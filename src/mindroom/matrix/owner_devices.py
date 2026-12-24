@@ -89,7 +89,6 @@ class _Device:
     client: OwnerDeviceClient | None = None
     fingerprint: str | None = None
     loans: set[asyncio.Task] = field(default_factory=set)
-    borrow_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     failure_type: str | None = None
     failure_reason: str | None = None
 
@@ -124,7 +123,6 @@ class OwnerDevices:
         self._config: Config | None = None
         self._devices: dict[str, _Device] = {}
         self._pending_logout: dict[str, _Device] = {}
-        self._logout_slots = asyncio.Semaphore(4)
         self._unavailable: set[str] = set()
         self._lock = asyncio.Lock()
 
@@ -319,11 +317,14 @@ class OwnerDevices:
             sessions = await run_blocking_until_complete(partial(read_megolm_export, file_text, passphrase))
         except ValueError as exc:
             raise OwnerDeviceError(str(exc)) from None
-        async with device.borrow_lock:
-            if client is not device.client or device.record.off or self._allowed_reason(agent, owner):
-                msg = "The Matrix device was turned off."
-                raise OwnerDeviceError(msg)
-            return await client.import_sessions(sessions)
+        if client is not device.client or device.record.off or self._allowed_reason(agent, owner):
+            msg = "The Matrix device was turned off."
+            raise OwnerDeviceError(msg)
+        imported = await client.import_sessions(sessions)
+        if client.process_shutdown_transport_fenced:
+            msg = "The Matrix device was turned off."
+            raise OwnerDeviceError(msg)
+        return imported
 
     @asynccontextmanager
     async def client(self, agent: str, owner: str) -> AsyncIterator[OwnerDeviceClient | None]:
@@ -344,8 +345,7 @@ class OwnerDevices:
         assert task is not None
         device.loans.add(task)
         try:
-            async with device.borrow_lock:
-                yield client
+            yield client
         except asyncio.CancelledError:
             if client.process_shutdown_transport_fenced:
                 msg = "The Matrix device was turned off."
@@ -367,18 +367,18 @@ class OwnerDevices:
             self._pending_logout.clear()
 
     def _fence(self, device: _Device) -> None:
-        if device.client is not None:
-            device.client.begin_process_shutdown_transport_fence()
+        if device.client is None or device.client.process_shutdown_transport_fenced:
+            return
+        device.client.begin_process_shutdown_transport_fence()
         for task in device.loans:
             task.cancel()
 
     async def _close_client(self, device: _Device) -> None:
         self._fence(device)
-        async with device.borrow_lock:
-            if device.client is not None:
-                await device.client.close()
-                device.client = None
-                device.fingerprint = None
+        if device.client is not None:
+            await device.client.close()
+            device.client = None
+            device.fingerprint = None
 
     async def _stop(self, device: _Device) -> None:
         self._fence(device)
@@ -468,8 +468,7 @@ class OwnerDevices:
 
     async def _advance(self, device: _Device) -> bool:
         if device.record.off:
-            async with self._logout_slots:
-                await self._logout(device)
+            await self._logout(device)
             return True
         if device.client is None:
             device.client = await self._open(device)

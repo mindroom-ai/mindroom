@@ -45,7 +45,6 @@ def _mock_client(*, encrypted: bool = False) -> AsyncMock:
     """Create a mock Matrix client with one room."""
     client = AsyncMock(spec=nio.AsyncClient)
     client.user_id = "@mindroom_test:localhost"
-    client.access_token = ""
     room = MagicMock()
     room.encrypted = encrypted
     client.rooms = {"!room:localhost": room}

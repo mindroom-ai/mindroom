@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 import nio
 from nio.store import SqliteStore
 
-from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context
 from mindroom.matrix.marked_client import MarkedMatrixClient
-from mindroom.matrix.owner_device_keys import save_megolm_sessions
 from mindroom.matrix.state_failures import StateFailure, state_failure
 
 if TYPE_CHECKING:
@@ -86,6 +84,7 @@ class OwnerDeviceClient(MarkedMatrixClient):
             ssl=maybe_ssl_context(homeserver, runtime_paths),
         )
         self._initial_sync = True
+        # Nio can persist encrypted-room state on a thread while applying a sync response.
         self._response_lock = asyncio.Lock()
 
     @property
@@ -95,43 +94,36 @@ class OwnerDeviceClient(MarkedMatrixClient):
         return self.olm.account.identity_keys["ed25519"]
 
     async def receive_response(self, response: nio.Response) -> None:
-        """Wait for the import commit before applying state or keys from an in-flight sync."""
+        """Keep the cached credential on soft logout so a retry does not log in again as the owner."""
         async with self._response_lock:
             token = self.access_token
             await super().receive_response(response)
             if isinstance(response, nio.ErrorResponse) and response.soft_logout:
-                # Do not forget the cached credential; retry it without re-logging in as the person.
                 self.access_token = token
 
     async def import_sessions(self, sessions: list[InboundGroupSession]) -> int:
-        """Commit the new keys before publishing them to nio, serializing with sync state application."""
-        async with self._response_lock:
-            return await run_coroutine_until_complete(self._import_sessions(sessions))
-
-    async def _import_sessions(self, sessions: list[InboundGroupSession]) -> int:
+        """Commit and publish short batches, letting sync apply keys between them."""
         assert self.olm is not None
         assert isinstance(self.store, SqliteStore)
         group_store = self.olm.inbound_group_store
-        selected: dict[tuple[str, str, str], InboundGroupSession] = {}
-        for session in sessions:
-            key = session.room_id, session.sender_key, session.id
-            known = selected.get(key) or group_store.get(*key)
-            if known is None or session.first_known_index < known.first_known_index:
-                selected[key] = session
-        if selected:
-            await run_blocking_until_complete(
-                partial(
-                    save_megolm_sessions,
-                    self.store.database_path,
-                    self.store.user_id,
-                    self.store.device_id,
-                    self.store.pickle_key,
-                    list(selected.values()),
-                ),
-            )
-            for (room, sender, session_id), session in selected.items():
-                group_store[room][sender][session_id] = session
-        return len(selected)
+        imported = 0
+        for batch in batched(sessions, 8, strict=False):
+            async with self._response_lock:
+                if self.process_shutdown_transport_fenced:
+                    break
+                saved: dict[tuple[str, str, str], InboundGroupSession] = {}
+                with self.store.database.atomic():
+                    for session in batch:
+                        key = session.room_id, session.sender_key, session.id
+                        known = saved.get(key) or group_store.get(*key)
+                        if known is None or session.first_known_index < known.first_known_index:
+                            self.store.save_inbound_group_session(session)
+                            saved[key] = session
+                for (room, sender, session_id), session in saved.items():
+                    group_store[room][sender][session_id] = session
+                imported += len(saved)
+            await asyncio.sleep(0)
+        return imported
 
     async def upload_identity(self) -> None:
         """Publish this device's public keys before offering it for verification."""

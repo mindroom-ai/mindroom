@@ -36,7 +36,6 @@ from mindroom.matrix.media import (
     parse_matrix_media_event_source,
 )
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
-from mindroom.matrix.state_failures import matrix_error_text
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.tool_system.events import tool_markers_in_text
@@ -159,7 +158,7 @@ async def matrix_json(
                 await asyncio.sleep(wait)
                 continue
         if response.status >= HTTPStatus.BAD_REQUEST:
-            raise _refusal(response.status, answer or {}, client.access_token)
+            raise _refusal(response.status, answer or {})
         if answer is None:
             msg = "The homeserver's answer was not a JSON object."
             raise MatrixRequestError(msg, status=response.status)
@@ -184,11 +183,9 @@ def _rate_limit_wait(retry_after: str | None, answer: dict[str, Any] | None) -> 
     return _DEFAULT_RATE_LIMIT_WAIT_SECONDS
 
 
-def _refusal(status: int | None, answer: dict[str, Any], access_token: str) -> MatrixRequestError:
+def _refusal(status: int | None, answer: dict[str, Any]) -> MatrixRequestError:
     errcode = answer.get("errcode") if isinstance(answer.get("errcode"), str) else None
     error = answer.get("error") if isinstance(answer.get("error"), str) else None
-    errcode = matrix_error_text(errcode, access_token) if errcode else None
-    error = matrix_error_text(error, access_token) if error else None
     answered = "Matrix answered" + (f" {status}" if status else "") + (f" {errcode}" if errcode else "")
     return MatrixRequestError(answered + (f": {error}" if error else ""), status=status, errcode=errcode)
 
@@ -229,7 +226,7 @@ async def room_named(client: nio.AsyncClient, room: str, runtime_paths: RuntimeP
         msg = f"No room is known as {room}."
         raise MatrixRequestError(msg)
     # nio's error answer holds the errcode and the error, not the HTTP status.
-    raise _refusal(None, {"errcode": resolved.status_code, "error": resolved.message}, client.access_token)
+    raise _refusal(None, {"errcode": resolved.status_code, "error": resolved.message})
 
 
 async def optional_json(client: nio.AsyncClient, path: str) -> dict[str, Any] | None:

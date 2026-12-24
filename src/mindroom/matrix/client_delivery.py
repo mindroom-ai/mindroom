@@ -42,7 +42,6 @@ from mindroom.matrix.provenance import FrozenContent, stamped
 from mindroom.matrix.state_failures import (
     StateFailure,
     is_transient_homeserver_status,
-    matrix_error_text,
     response_http_status,
     state_failure,
 )
@@ -654,16 +653,15 @@ async def _deliver_prepared_message(
         )
         return DeliveredMatrixEvent(event_id=str(response.event_id), content_sent=content_sent)
     failure_kind = MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE
-    safe_response = matrix_error_text(str(response), client.access_token)
-    failure_detail = safe_response
+    failure_detail = str(response)
     status = response_http_status(response)
     if isinstance(response, nio.RoomSendError):
         if response.status_code == "M_TOO_LARGE":
             failure_kind = MatrixDeliveryFailureKind.PAYLOAD_TOO_LARGE
-            failure_detail = matrix_error_text(response.message, client.access_token)
+            failure_detail = response.message
         elif room_encrypted and _refuses_encryption(response):
             failure_kind = MatrixDeliveryFailureKind.ENCRYPTION_REFUSED
-            failure_detail = matrix_error_text(response.message, client.access_token)
+            failure_detail = response.message
     emit_timing_event(
         "Matrix send timing",
         phase="send_finish",
@@ -671,13 +669,13 @@ async def _deliver_prepared_message(
         message_type=message_type,
         cache_bypass=cache_bypass,
         outcome="error",
-        error=safe_response,
+        error=str(response),
     )
     log = logger.warning if transient_failure_recoverable and is_transient_homeserver_status(status) else logger.error
     log(
         "matrix_message_send_failed",
         room_id=room_id,
-        error=safe_response,
+        error=str(response),
         http_status=status,
         cache_bypass=cache_bypass,
     )
@@ -840,13 +838,12 @@ async def _upload_checked_media_bytes(  # noqa: PLR0911
                 file_size=len(media_bytes),
                 max_upload_size=max_upload_size,
                 http_status=http_status,
-                response=matrix_error_text(str(upload_response), client.access_token),
+                response=upload_response,
             )
-        detail = matrix_error_text(str(raw_response), client.access_token)
-        logger.error("Failed Matrix media upload response", filename=filename, response=detail)
+        logger.error("Failed Matrix media upload response", filename=filename, response=str(upload_response))
         return MatrixDeliveryFailure(
             MatrixDeliveryFailureKind.UNEXPECTED_RESPONSE,
-            detail,
+            str(raw_response),
             status=http_status,
         )
 

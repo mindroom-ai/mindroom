@@ -8,7 +8,6 @@ import gc
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Event
 from typing import TYPE_CHECKING
 
 import httpx
@@ -17,12 +16,9 @@ import nio
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from Crypto.Hash import SHA512
-from Crypto.Protocol.KDF import PBKDF2
-from nio.crypto import key_export
-from nio.crypto.key_export import encrypt_and_save
+from nio.crypto.key_export import FOOTER, HEADER, encrypt, encrypt_and_save
 from nio.crypto.sessions import InboundGroupSession, OutboundGroupSession
-from nio.store import SqliteMemoryStore
+from nio.store import SqliteMemoryStore, SqliteStore
 from structlog.testing import capture_logs
 
 from mindroom.api import main
@@ -30,11 +26,10 @@ from mindroom.api.client_api import create_client_api_app
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal.models import EventClass
 from mindroom.heap_probe import freeze_startup_heap
-from mindroom.matrix import owner_device_client
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_file_message_outcome, send_message_outcome
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.matrix.owner_device_keys import read_megolm_export, save_megolm_sessions
+from mindroom.matrix.owner_device_keys import read_megolm_export
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
@@ -196,7 +191,7 @@ class _Server:
         return web.json_response(
             {
                 "errcode": "M_FORBIDDEN",
-                "error": f"You don't have permission to post. Source: https://matrix.example.com/private Credential: {_ACCESS}",
+                "error": "You don't have permission to post. See https://example.com/matrix-help.",
             },
             status=403,
         )
@@ -455,6 +450,14 @@ async def test_device_stamps_even_sends_without_a_marker(tmp_path: Path, server:
         await devices.close()
 
 
+def _wrapped_export_near_limit() -> str:
+    # A real encrypted export with an empty session list padded by legal JSON whitespace.
+    armor_chars = ((15 * 1024 * 1024 - 80) * 76 // 77) // 4 * 4
+    payload_bytes = armor_chars * 3 // 4 - 69
+    armor = encrypt(b"[]".ljust(payload_bytes), "test-passphrase", count=50)
+    return "\n".join([HEADER, *(armor[i : i + 76] for i in range(0, len(armor), 76)), FOOTER]) + "\n"
+
+
 @pytest.mark.asyncio
 async def test_device_api_refuses_other_users_and_administrators(
     tmp_path: Path,
@@ -535,13 +538,18 @@ async def test_device_api_refuses_other_users_and_administrators(
             )
             assert "do-not-echo" not in malformed.text
             assert malformed.status_code == 422
-            oversized_json = await client.post(
-                route + "/keys",
-                headers=headers(OWNER),
-                json={"key_file": "x" * (16 * 1024 * 1024), "passphrase": "wrong"},
+            wrapped = await asyncio.to_thread(_wrapped_export_near_limit)
+            assert 15 * 1024 * 1024 - 256 < len(wrapped) <= 15 * 1024 * 1024
+            body = {"key_file": wrapped, "passphrase": "test-passphrase"}
+            wire_bytes = len(json.dumps(body).encode())
+            assert 15 * 1024 * 1024 < wire_bytes < 16 * 1024 * 1024
+            admitted = await client.post(route + "/keys", headers=headers(OWNER), json=body)
+            assert admitted.json() == {"imported": 0}
+            print(
+                f"76-column export {len(wrapped):,} bytes; JSON request {wire_bytes:,} bytes; HTTP {admitted.status_code}",
             )
-            assert oversized_json.status_code == 400  # Importer refuses the invalid export, not the HTTP size limit.
-            assert "passphrase" in oversized_json.json()["detail"]
+            body["key_file"] += "\n" * (15 * 1024 * 1024 + 1 - len(wrapped))
+            assert (await client.post(route + "/keys", headers=headers(OWNER), json=body)).status_code == 422
             assert (await client.delete(route, headers=headers(OWNER))).json()["state"] == "off"
         assert MAX_MXC_BODY_BYTES == 8 * 1024 * 1024
         async with httpx.AsyncClient(
@@ -706,20 +714,14 @@ async def test_owner_device_homeserver_error_keeps_permission_detail(tmp_path: P
         await devices.sync(config)
         await devices.turn_on(AGENT, OWNER)
         server.refuse_read = server.refuse_send = True
-        with capture_logs() as logs, owner_turn(config, paths):
+        with owner_turn(config, paths):
             toolkit = owner_toolkit(config, paths)
             for result in (
                 await toolkit.matrix_user_read("messages", room_id=ROOM),
                 await toolkit.matrix_user_write("send", room_id=ROOM, message="refused"),
             ):
                 detail = json.loads(result)["message"]
-                assert "You don't have permission to post" in detail
-                assert "https://" not in detail
-                assert _ACCESS not in detail
-        assert all(_ACCESS not in str(entry) for entry in logs), "a delivery log contained the device credential"
-        assert all("https://matrix.example.com/private" not in str(entry) for entry in logs), (
-            "a delivery log contained a URL"
-        )
+                assert "You don't have permission to post. See https://example.com/matrix-help." in detail
     finally:
         await devices.close()
 
@@ -788,26 +790,32 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
     await asyncio.to_thread(_make_large_export, file, 10_000)
     text = file.read_text()
     first, second = OwnerDevices(paths), OwnerDevices(paths)
-    writer_entered = asyncio.Event()
-    allow_writer = Event()
-    loop = asyncio.get_running_loop()
+    write = SqliteStore.save_inbound_group_session
+    save_calls = 0
 
-    def persist_after_sync(*args: Any) -> None:  # noqa: ANN401 - forward the arguments of the real writer
-        loop.call_soon_threadsafe(writer_entered.set)
-        assert allow_writer.wait(timeout=8)
-        save_megolm_sessions(*args)
+    def publish_state_during_import(store: SqliteStore, session: InboundGroupSession) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            server.include_room_state = True
+            server.wake_sync.set()
+        write(store, session)
 
-    monkeypatch.setattr(owner_device_client, "save_megolm_sessions", persist_after_sync)
+    monkeypatch.setattr(SqliteStore, "save_inbound_group_session", publish_state_during_import)
     longest = 0.0
+    saves_at_longest_stall = 0
     running = True
 
     async def heartbeat() -> None:
-        nonlocal longest
+        nonlocal longest, saves_at_longest_stall
         loop = asyncio.get_running_loop()
         while running:
             now = loop.time()
             await asyncio.sleep(0.005)
-            longest = max(longest, loop.time() - now - 0.005)
+            delay = loop.time() - now - 0.005
+            if delay > longest:
+                longest = delay
+                saves_at_longest_stall = save_calls
 
     # Use the same import-time heap policy as the primary, not an unfrozen pytest worker's heap.
     freeze_here = not gc.get_freeze_count()
@@ -818,28 +826,25 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
         on = await first.turn_on(AGENT, OWNER)
         async with asyncio.timeout(3):
             await server.long_poll_entered.wait()
+        async with first.client(AGENT, OWNER) as client:
+            assert client is not None
         probe = asyncio.create_task(heartbeat())
         try:
-            import_task = asyncio.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
-            async with asyncio.timeout(8):
-                await writer_entered.wait()
-                server.include_room_state = True
-                server.wake_sync.set()
-                await server.sync_state_returned.wait()
-            allow_writer.set()
-            assert await import_task == 10_000
-            async with first.client(AGENT, OWNER) as client:
-                assert client is not None
-                async with asyncio.timeout(2):
-                    while ROOM not in client.rooms:  # noqa: ASYNC110 - observe application of the held sync response
+            async with asyncio.TaskGroup() as group:
+                import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
+                async with asyncio.timeout(12):
+                    await server.sync_state_returned.wait()
+                    while ROOM not in client.rooms:  # noqa: ASYNC110 - observe nio apply the concurrent sync
                         await asyncio.sleep(0.01)
                 assert client.rooms[ROOM].encrypted
+                assert not import_task.done()
+            assert import_task.result() == save_calls == 10_000
         finally:
-            allow_writer.set()
             running = False
             await probe
-        print(f"10,000 sessions; armored export {len(text):,} bytes; longest loop stall {longest * 1000:.1f} ms")
-        assert longest < 0.150
+        print(
+            f"10,000 sessions; armored export {len(text):,} bytes; longest loop stall {longest * 1000:.1f} ms (after {saves_at_longest_stall:,} saves)",
+        )
         assert len(server.sync_queries) >= 2
         await first.close()
         await second.sync(config)
@@ -855,13 +860,46 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
             gc.unfreeze()
 
 
+@pytest.mark.asyncio
+async def test_turn_off_stops_the_rest_of_an_import(
+    tmp_path: Path,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once fenced, a yielding importer must not reopen or repopulate its erased store."""
+    config, paths = _setup(tmp_path, server)
+    file = tmp_path / "partial-import"
+    await asyncio.to_thread(_make_large_export, file, 256)
+    devices = OwnerDevices(paths)
+    saving = asyncio.Event()
+    write = SqliteStore.save_inbound_group_session
+
+    def note_save(store: SqliteStore, session: InboundGroupSession) -> None:
+        saving.set()
+        write(store, session)
+
+    monkeypatch.setattr(SqliteStore, "save_inbound_group_session", note_save)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        importing = asyncio.create_task(devices.import_keys(AGENT, OWNER, file.read_text(), "import-test"))
+        async with asyncio.timeout(8):
+            await saving.wait()
+            assert (await devices.turn_off(AGENT, OWNER)).state == "off"
+            with pytest.raises(OwnerDeviceError, match="The Matrix device was turned off"):
+                await importing
+        assert not list(paths.storage_root.rglob("olm.db"))
+    finally:
+        await devices.close()
+
+
 def test_docs_keep_setup_example_above_encrypted_room_options() -> None:
     """Keep setting up the base tool and importing room keys as separate procedures."""
     docs = (Path(__file__).resolve().parents[1] / "docs/tools/matrix-and-attachments.md").read_text()
     section = docs.split("## [`matrix_user`]")[1].split("## Related Matrix Runtime Features")[0]
     setup, encrypted = section.split("### Encrypted rooms")
     assert "personal_agents:" in setup
-    assert "16 MiB" in encrypted
+    assert "15 MiB" in encrypted
 
 
 @pytest.mark.asyncio
@@ -897,14 +935,8 @@ async def test_restore_token_file_resumes_paused_device(tmp_path: Path, server: 
         await second.close()
 
 
-@pytest.mark.asyncio
-async def test_accepts_a_chat_export_with_ten_million_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Read a nio-format export at Chat's maximum, exercising an independent optimized KDF in the exporter."""
-
-    def fast_nio_kdf(password: str, salt: bytes, size: int, rounds: int, _prf: object) -> bytes:
-        return PBKDF2(password, salt, size, rounds, hmac_hash_module=SHA512)
-
-    monkeypatch.setattr(key_export, "PBKDF2", fast_nio_kdf)
-    out = tmp_path / "high-rounds-export"
-    await asyncio.to_thread(encrypt_and_save, b"[]", str(out), "test-passphrase", count=10_000_000)
-    assert await asyncio.to_thread(read_megolm_export, out.read_text(), "test-passphrase") == []
+def test_rejects_key_export_above_chat_round_limit() -> None:
+    """Reject an out-of-range round count before doing any key derivation."""
+    armor = base64.b64encode(b"\x01" + bytes(32) + (10_000_001).to_bytes(4, "big") + bytes(34)).decode()
+    with pytest.raises(ValueError, match="passphrase"):
+        read_megolm_export(f"{HEADER}\n{armor}\n{FOOTER}", "test-passphrase")

@@ -125,7 +125,7 @@ class MatrixUserTools(Toolkit):
     async def _as_owner(self, action: str, run: _Run) -> str:
         """Return ``run``'s result, given the call's owner and a client that acts as them, created for it and closed after.
 
-        A refusal, a missing token, and a failed request are the error payload, which never holds the token or a URL.
+        A refusal, a missing token, and a failed request become ordinary tool errors.
         """
         try:
             actor = self._actor()
