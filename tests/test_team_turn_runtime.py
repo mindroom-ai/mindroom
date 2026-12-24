@@ -35,7 +35,7 @@ from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, b
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.constants import subagent_sessions_dir
-from mindroom.delegation.state import DelegationChild, child_execution_identity
+from mindroom.delegation.state import DelegationChild, SubagentPersona, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content, persist_interrupted_replay_snapshot
@@ -78,11 +78,15 @@ from mindroom.tool_system.runtime_context import current_execution_identity, det
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_record import SourceDisposition
+from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import gated
 from tests.ai_user_id_helpers import _install_inert_post_response_effects
 from tests.approval_continuation_helpers import (
+    carries_approval_receipt,
+    receipt_call_ids,
     receipts,
     repeats_each_request,
+    request_call_ids,
 )
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
@@ -2334,6 +2338,37 @@ def _delegation_state(team: TeamTurn) -> tuple[TeamRunRecord, RunRecord, list[De
 
 
 @pytest.mark.asyncio
+async def test_a_member_can_author_a_persona_only_for_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inline delegation resolves self as the member who issued the call, not the team or another agent."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.")],
+        writer=[
+            calls(
+                tool_call("run_subagent", "foreign", agent_name="helper", task="Check", system_prompt="Member prompt"),
+            ),
+            calls(tool_call("run_subagent", "self", task="Check", system_prompt="Member prompt")),
+            answer("Child's response."),
+            answer("Writer done."),
+        ],
+        helper=[answer("Must not run")],
+    )
+    team.config.agents["writer"].delegate_to.append("writer")
+    with_responder_access(team.config, "writer", users=[REQUESTER_ID])
+    assert "Consensus." in await team.respond()
+    [child] = _children(team)
+    assert (child.caller_agent_name, child.child_agent_name) == ("writer", "writer")
+    assert child.persona == SubagentPersona(source_kind="inline", source_name="", system_prompt="Member prompt")
+    assert not team.models["helper-model"].requests
+    request = team.models["writer-model"].requests[-1]
+    [refusal] = [message for message in request.messages if message.tool_call_id == "foreign"]
+    assert refusal.content == (
+        "Cannot author a subagent for 'helper': system_prompt, tools, skills, knowledge, and profile apply only to yourself."
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_member_s_delegation_runs_its_child_and_the_team_continues_with_the_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2872,11 +2907,13 @@ async def test_a_stopped_team_turn_records_what_its_leader_wrote_before_its_memb
 
 
 @pytest.mark.asyncio
-async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_document(
+@pytest.mark.parametrize("outcome", ["stopped", "failed"])
+async def test_a_team_turn_interrupted_after_its_run_ended_records_the_finished_document(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
-    """A Stop that lands after the run ended, before the turn settles, records the finished reply's document.
+    """A Stop or settlement error after the run ended records the finished reply's document.
 
     The checker failed before any text and shows its error, which the document added once the team run ended.
     """
@@ -2886,6 +2923,9 @@ async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_docu
     async def stop_once_the_run_ended() -> None:
         if not finishing.is_set():
             finishing.set()
+            if outcome == "failed":
+                msg = "Could not settle finished turn"
+                raise RuntimeError(msg)
             await asyncio.Event().wait()
         await finalize_consumption()
 
@@ -2898,14 +2938,18 @@ async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_docu
     )
     task = asyncio.create_task(team.respond(show_tool_calls=False))
     await asyncio.wait_for(finishing.wait(), timeout=5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    if outcome == "stopped":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert "Could not settle finished turn" in await task
 
     record, [member] = team.stored_runs()
     assert (record.status, member.status) == (RunStatus.completed, RunStatus.error)
     assert team.recorder.outcome == "interrupted"
     assert team.recorder.assistant_text == "**Checker**: Checker overloaded\n\n\n**Team Consensus**:\n\nDone."
+    assert team.recorder.original_status is (RunStatus.cancelled if outcome == "stopped" else RunStatus.error)
 
 
 def _team_bot(team: TeamTurn, entity: str = "squad") -> AgentBot:
@@ -3446,3 +3490,7 @@ async def test_a_member_s_next_gated_delegation_during_the_resume_posts_the_next
     record, member, state = _delegation_state(team)
     assert (record.status, member.status) == (RunStatus.completed, RunStatus.completed)
     assert [child.status for child in state] == ["completed", "completed"]
+    first, second = [req for req in team.models["writer-model"].requests if carries_approval_receipt(req)]
+    assert receipt_call_ids(first) == ["call-sub"]
+    assert receipt_call_ids(second) == ["call-sub", "call-sub-2"]
+    assert request_call_ids(second) == ["call-sub", "call-sub-2"]

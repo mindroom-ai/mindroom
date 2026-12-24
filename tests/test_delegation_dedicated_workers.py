@@ -25,12 +25,16 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import (
+    ScriptedAgents,
     _delegate_runtime_context,
     default_delegation_executor,
     direct_failure_text,
     inline_delegation_config,
+    respond,
 )
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.scripted_agent_helpers import registered_toolkit
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -458,3 +462,40 @@ async def test_a_background_child_records_its_choice(tmp_path: Path) -> None:
 
     [child] = jobs
     assert (child.dedicated_worker, child.worker_resource_profile) == (True, "small")
+
+
+@pytest.mark.asyncio
+async def test_an_inline_child_calls_its_tools_placed_in_its_own_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tools of a child started with dedicated_worker run placed in that child's worker, and only during its run."""
+    paths = _paths(tmp_path, _KUBERNETES)
+    config = _config(paths)
+    PlacementProbeTools.seen.clear()
+    leader = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "delegate-0",
+                    agent_name="code",
+                    task="Probe",
+                    dedicated_worker=True,
+                    resource_profile="large",
+                ),
+            ),
+            answer("Parent done"),
+        ],
+    )
+    code = ScriptedModel([calls(tool_call("probe", "probe-0")), answer("Probed")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+
+    with registered_toolkit("placement_probe", PlacementProbeTools):
+        await respond("leader", "delegate", config=config, runtime_paths=paths, identity=_identity(), run_id="parent")
+
+    [handle] = (paths.storage_root / "subagent_sessions").glob("*.json")
+    child = DelegationChild.from_dict(json.loads(handle.read_text())["child"])
+    assert (child.dedicated_worker, child.worker_resource_profile) == (True, "large")
+    assert PlacementProbeTools.seen == [DedicatedWorkerPlacement(child.subagent_id, "large")]
+    assert placement_for_session(child.session_id) is None

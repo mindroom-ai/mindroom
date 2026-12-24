@@ -46,14 +46,14 @@ from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_call_progress_sink, note_call_refusal, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (
@@ -114,11 +114,11 @@ async def _respond(
         return (await ai.ai_response(turn, runtime.runtime_paths, runtime.config)).text
 
 
-def _tool_outputs(provider: ScriptedProvider, request: int = 1) -> list[str]:
+def _tool_outputs(provider: ScriptedProvider | ScriptedModel, request: int = 1) -> list[str]:
     return [message.get_content_string() for message in provider.requests[request].messages if message.role == "tool"]
 
 
-def _tool_output(provider: ScriptedProvider) -> str:
+def _tool_output(provider: ScriptedProvider | ScriptedModel) -> str:
     return _tool_outputs(provider)[0]
 
 
@@ -1080,7 +1080,22 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         "calculate",
         {"action": "add", "a": 17, "b": 20},
     )
-    grandchild = ScriptedProvider(steps=[[("run_shell_command", {"args": calculate})], "grandchild done"])
+    sinks = []
+
+    async def child_worker_progress() -> None:
+        sink = get_call_progress_sink()
+        sinks.append(sink)
+        if sink is not None:
+            sink("Starting the child's worker")
+        note_call_refusal()
+        await asyncio.sleep(0)
+
+    grandchild = ScriptedModel(
+        [
+            [Await(child_worker_progress), *calls(tool_call("run_shell_command", "calculate", args=calculate))],
+            answer("grandchild done"),
+        ],
+    )
     ScriptedAgents({"helper": root, "middle": middle, "code": grandchild}).install(monkeypatch)
 
     async with asyncio.timeout(20):
@@ -1093,7 +1108,11 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         assert "complete_goal" not in offered_tools(provider.requests[0])
         assert GOAL_INSTRUCTIONS not in goal_context(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
-    assert "grandchild done" in _tool_output(middle)
+    delegation_output = _tool_output(middle)
+    assert "grandchild done" in delegation_output
+    [*_, receipt] = [json.loads(line) for line in delegation_output.splitlines() if line.startswith("{")]
+    assert sinks == [None]
+    assert (receipt["status"], receipt["progress"], receipt["error_kind"]) == ("completed", None, None)
     output = _tool_output(grandchild)
     receipts = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     assert receipts, output

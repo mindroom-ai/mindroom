@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, cast
 
@@ -9,10 +10,12 @@ import pytest
 
 from mindroom import ai as ai_module
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.personas import follow_up_refusal
 from mindroom.delegation.state import SubagentPersona
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
@@ -28,12 +31,14 @@ from tests.delegation_helpers import (
     default_delegation_executor,
     direct_failure_text,
     inline_delegation_config,
+    offered_tools,
     respond,
     stored_run,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
+from tests.test_delegation_approval_ownership import _job_stack
 from tests.test_delegation_direct_audit import _identity
 
 if TYPE_CHECKING:
@@ -514,6 +519,31 @@ async def test_fresh_direct_persona_checks_the_current_config(tmp_path: Path, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selector", "refusal"),
+    [
+        ({"tools": ["filesystem"]}, "Cannot delegate: unknown tool 'filesystem'. Your tools: none."),
+        ({"knowledge": ["docs"]}, "Cannot delegate: unknown knowledge base 'docs'. Your knowledge bases: none."),
+    ],
+)
+async def test_direct_persona_authoring_refuses_a_caller_removed_during_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: dict[str, list[str]],
+    refusal: str,
+) -> None:
+    """A reload that removes the caller refuses its new persona before starting a model."""
+    harness = _Harness(tmp_path, monkeypatch, _config(knowledge_bases=("docs",)))
+    without_caller = harness.config.model_copy(update={"agents": {"child": harness.config.agents["child"]}})
+    result = await harness.run(
+        harness.toolkit.run_subagent(task="Read", system_prompt="Read carefully", **selector),
+        config=without_caller,
+    )
+    assert direct_failure_text(result) == refusal
+    assert not harness.model.requests
+
+
+@pytest.mark.asyncio
 async def test_plain_delegation_never_lists_caller_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Delegating without authoring arguments does not depend on resolving the caller's tool surface."""
     harness = _Harness(tmp_path, monkeypatch, _config())
@@ -595,3 +625,94 @@ async def test_authored_knowledge_narrows_the_childs_knowledge_bases(
     )
     assert requested == [("faq",)]
     assert harness.session_child()["persona"]["knowledge"] == ["faq"]
+
+
+@pytest.mark.asyncio
+async def test_child_job_uses_its_frozen_persona_after_the_profile_is_deleted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A profile child keeps its prompt, tools and knowledge across approval even after the profile is deleted."""
+    profile = _write_profile(
+        tmp_path,
+        "adder",
+        "---\ndescription: Adds numbers.\ntools: [calculator]\nknowledge: [docs]\n---\nYou add numbers.\n",
+    )
+    config = _config(tools=("calculator", "filesystem"), approval=True, knowledge_bases=("docs", "faq"))
+    config.background_tool_jobs.enabled = True
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    entity_ids(config, paths)
+    child = ScriptedModel([calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Sum is 3.")])
+    parent = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate", task="Add 1 and 2", profile="adder")),
+            answer("Done."),
+        ],
+    )
+    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
+    resumed_knowledge: list[object] = []
+
+    async def record_knowledge(*args: object, **kwargs: object) -> object:
+        resumed_knowledge.append(kwargs.get("only"))
+        return await resolve_agent_knowledge_access_async(*args, **kwargs)
+
+    async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+        reply = tasks.create_task(respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity))
+        job, card = await jobs.next_card()
+        assert delegation_child(job).persona == SubagentPersona(
+            source_kind="profile",
+            source_name="adder",
+            system_prompt="You add numbers.",
+            tools=("calculator",),
+            skills=(),
+            knowledge=("docs",),
+        )
+        profile.unlink()
+        monkeypatch.setattr(ai_module, "resolve_agent_knowledge_access_async", record_knowledge)
+        await jobs.decide(card)
+        assert (await asyncio.wait_for(reply, 10)).endswith("Done.")
+    assert authored_prompts(child) == ["You add numbers.", "You add numbers."]
+    assert resumed_knowledge == [("docs",)]
+    offered = offered_tools(child)
+    assert len(offered) == 2
+    assert all("calculate" in names and "read_file" not in names for names in offered)
+    assert any("Sum is 3." in text for text in _last_tool_results(parent))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("running_api")
+async def test_a_persona_job_resumes_when_its_cli_window_has_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admission sees a CLI-only calculator, but resuming the approved sleep does not need the old window."""
+    config = _config(tools=("shell", {"calculator": {"defer": "code_mode"}}, "sleep"))
+    config.background_tool_jobs.enabled = True
+    config.tool_approval.rules = [ApprovalRuleConfig(match="sleep", action="require_approval")]
+    paths, identity = _runtime_paths(tmp_path), _identity()
+    entity_ids(config, paths)
+    child = ScriptedModel([calls(tool_call("sleep", "approved-sleep", seconds=0)), answer("Child finished.")])
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "delegate",
+                    task="Wait.",
+                    system_prompt="Wait for approval.",
+                    tools=["shell", "calculator", "sleep"],
+                ),
+            ),
+            answer("Done."),
+        ],
+    )
+    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
+    async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+        reply = tasks.create_task(respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity))
+        _, card = await jobs.next_card()
+        assert card.call.tool_call_id.endswith(":approved-sleep")
+        assert "calculate" not in offered_tools(child)[0]
+        await jobs.decide(card)
+        await asyncio.wait_for(reply, 10)
+    assert any("Child finished." in text for text in _last_tool_results(parent))
+    assert any("Slept for 0 seconds" in text for text in _last_tool_results(child))

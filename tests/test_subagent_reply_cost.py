@@ -801,9 +801,11 @@ async def test_a_reply_resumed_after_an_approval_reports_its_subagent_s_cost(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", ["job"], indirect=True)
+@pytest.mark.parametrize("revoke", [False, True])
 async def test_reply_receives_both_siblings_when_one_needs_approval(
     conversation: _Conversation,
     monkeypatch: pytest.MonkeyPatch,
+    revoke: bool,
 ) -> None:
     """A job's approval and later result do not drop or duplicate its sibling's earlier receipt."""
     with registered_report_tool():
@@ -827,10 +829,18 @@ async def test_reply_receives_both_siblings_when_one_needs_approval(
             await cards.posted.wait()
             [sibling] = [job for job in runtime.retained_jobs() if job.tool_name == "leaf"]
             await wait_for_status(runtime, sibling.job_id, "completed")
+            if revoke:
+                conversation.config.agents["leader"].delegate_to.remove("mid")
             cards.decision.set_result(BackgroundApprovalDecision("approved", None))
 
-    assert conversation.saved_costs() == pytest.approx({"mid": 2 * _CHILD_USD, "leaf": _CHILD_USD})
-    assert replying.result()["cost"] == {"usd": _LEADER_USD, "subagents_usd": f"{3 * _CHILD_USD:g}"}
+    mid_requests = 1 if revoke else 2
+    assert conversation.saved_costs() == pytest.approx({"mid": mid_requests * _CHILD_USD, "leaf": _CHILD_USD})
+    assert replying.result()["cost"] == {"usd": _LEADER_USD, "subagents_usd": f"{(mid_requests + 1) * _CHILD_USD:g}"}
+    leader = conversation.agents.models["leader"]
+    assert isinstance(leader, ScriptedModel)
+    answers = {msg.tool_call_id: str(msg.content) for msg in leader.requests[-1].messages if msg.role == "tool"}
+    assert "Leaf done" in answers["early-job"]
+    assert ("Cannot delegate" if revoke else "Mid done") in answers["held-job"]
 
 
 @pytest.mark.asyncio

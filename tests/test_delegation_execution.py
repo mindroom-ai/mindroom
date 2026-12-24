@@ -17,14 +17,18 @@ from mindroom.ai import ai_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, direct, lifecycle
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import authorize_delegation
-from mindroom.delegation.state import DelegationChild
+from mindroom.delegation.sessions import load_retained_subagent_turn
+from mindroom.delegation.state import DelegationChild, child_execution_identity
+from mindroom.delegation.storage import open_child_storage
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
@@ -36,13 +40,16 @@ from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
+from tests.approval_continuation_helpers import repeats_each_request
 from tests.delegation_helpers import (
+    RECALLED_MEMORY,
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
@@ -50,6 +57,7 @@ from tests.delegation_helpers import (
     approval_executor,
     default_delegation_executor,
     offered_tools,
+    recall_memories,
     registered_metadata_probe_tool,
     registered_report_tool,
     respond,
@@ -1144,3 +1152,454 @@ async def test_delegated_child_fails_after_exhausted_empty_response_retry_and_ke
     reported, counted = _child_turn_usage(tmp_path, config, paths)
     assert counted == (220, 14)
     assert reported == counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["answered", "switched", "retried", "switched-before", "repaused", "nested"])
+async def test_child_job_approval_records_all_attempt_usage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """The audit sums the child's own attempts once, not the usage of a child it delegates to."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.background_tool_jobs.enabled = True
+    before = {
+        "retried": [answer("", usage(100, 5))],
+        "switched-before": [calls(_SWITCH, metrics=usage(100, 5))],
+    }.get(path, [])
+    first = calls(tool_call("write_report", "write"), content="Writing the report.", metrics=usage(10, 1))
+    after = []
+    if path == "nested":
+        after.append(calls(tool_call("run_subagent", "nested", agent_name="code", task="Read"), metrics=usage(40, 4)))
+        after.append(answer("Nested done", usage(200, 10)))
+    if path != "answered":
+        after.append(calls(_SWITCH, content="Switching models.", metrics=usage(20, 2)))
+    if path == "repaused":
+        after.append(calls(tool_call("write_report", "again"), metrics=usage(5, 1)))
+    code = ScriptedModel([*before, first, *after, answer("Child done", usage(30, 3))])
+    agents = ScriptedAgents({"code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, identity, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write")),
+                    answer("Done"),
+                ),
+            )
+            job, card = await jobs.next_card()
+            paused_child = await load_retained_subagent_turn(delegation_child(job), paths)
+            assert paused_child is not None
+            await jobs.decide(card)
+            if path == "repaused":
+                resumed_job, second = await jobs.next_card()
+                assert resumed_job.job_id == job.job_id
+                await jobs.decide(second)
+            response = await asyncio.wait_for(parent, 10)
+            assert json.loads(str(answer_of(response, "delegate").content))["result"] == "Child done"
+    assert report.written == ["written"] * (2 if path == "repaused" else 1)
+    assert len(code.requests) == len(before) + 2 + len(after)
+    child = delegation_child(job)
+    store = create_session_storage("code", config, paths, child_execution_identity(child))
+    expected = {
+        "answered": (40, 4),
+        "switched": (60, 6),
+        "retried": (160, 11),
+        "switched-before": (160, 11),
+        "repaused": (65, 7),
+        "nested": (100, 10),
+    }[path]
+    [audit] = [record for record in _record_files(tmp_path) if record["delegation_id"] == child.delegation_id]
+    reported = audit["usage"]
+    assert isinstance(reported, dict)
+    assert (reported["input_tokens"], reported["output_tokens"]) == counted_total(store, child.session_id) == expected
+    if path == "switched":
+        paused, final = store.list_runs(child.session_id)
+        assert paused.run_id == paused_child.run_id != final.run_id
+        assert paused.content == "Writing the report.\n\nSwitching models."
+        assert final.content == "Child done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["fresh", "partial", "approved"])
+async def test_child_job_reports_redacted_provider_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Keep the provider's explanation, not its credential, in receipts and child audit artifacts."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths)
+    config.background_tool_jobs.enabled = True
+    partial = "I will look into it."
+    before = {
+        "partial": [calls(tool_call("no_such_tool", "missing"), content=partial, metrics=usage(10, 1))],
+        "approved": [calls(tool_call("write_report", "write"), metrics=usage(10, 1))],
+    }.get(phase, [])
+    code = ScriptedModel([*before, [_provider_failure("provider connection lost: api_key=example-secret")]])
+    agents = ScriptedAgents({"code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, identity, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write")),
+                    answer("Done"),
+                ),
+            )
+            if phase == "approved":
+                _, card = await jobs.next_card()
+                await jobs.decide(card)
+            response = await asyncio.wait_for(parent, 10)
+    assert report.written == (["written"] if phase == "approved" else [])
+    result = answer_of(response, "delegate").content
+    assert isinstance(result, str)
+    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert "example-secret" not in result
+    assert (f"Partial text (not a final answer):\n{partial}" in json.loads(result)["result"]) is (phase == "partial")
+    [audit] = _record_files(tmp_path)
+    assert audit["status"] == "failed"
+    assert str(audit["error"]).startswith("provider connection lost: api_key=")
+    assert "example-secret" not in json.dumps(audit)
+    events = _record_events(tmp_path)
+    assert "example-secret" not in json.dumps(events)
+    *_, output = (event for event in events if event["kind"] == "output")
+    assert output["data"] == {"content": str(audit["error"]).partition("\n\nPartial text")[0]}
+    if phase == "approved":
+        assert audit["usage"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", ["default", "alternate"])
+async def test_child_job_rechecks_its_switched_model_at_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str,
+) -> None:
+    """Approval checks the paused attempt's selected model, not the original delegation argument."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.background_tool_jobs.enabled = True
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    config.agents["leader"].allowed_subagent_models = ["default", "alternate"]
+    code = ScriptedModel(
+        [calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"))],
+    )
+    alternate = ScriptedModel([calls(tool_call("write_report", "write")), answer("Child resumed")])
+    agents = ScriptedAgents({"code": code, "alternate": alternate})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, identity, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write", model="default")),
+                    answer("Done"),
+                ),
+            )
+            job, card = await jobs.next_card()
+            paused_child = await load_retained_subagent_turn(delegation_child(job), paths)
+            assert paused_child is not None
+            assert paused_child.requested_model_name == "alternate"
+            assert report.written == []
+            config.agents["leader"].allowed_subagent_models = [allowed]
+            await jobs.decide(card)
+            response = await asyncio.wait_for(parent, 10)
+    result = str(answer_of(response, "delegate").content)
+    assert len(code.requests) == 1
+    if allowed == "alternate":
+        assert report.written == ["written"]
+        assert "Child resumed" in result
+        assert len(alternate.requests) == 2
+        assert agents.built_models[-1] == "alternate"
+    else:
+        assert report.written == []
+        assert len(alternate.requests) == 1
+        assert "Cannot delegate: model is not allowed. Allowed models: default." in result
+        assert "alternate" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [2, 3, 5])
+async def test_child_job_keeps_its_model_budget_and_fold_across_approval_and_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+) -> None:
+    """The resumed run and replacement use one budget, and neither reopens summary-covered output."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.background_tool_jobs.enabled = True
+    config.agents["code"].max_model_calls_per_turn = limit
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    switch = tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "write")),
+            *([calls(tool_call("read_tool_output", "before", tool_call_id="on-disk"))] if limit == 5 else []),
+            calls(switch, content="Report written."),
+        ],
+    )
+    alternate = ScriptedModel(
+        [
+            calls(tool_call("read_tool_output", "after", tool_call_id="on-disk"), content="On the new model."),
+            answer("Child done"),
+        ],
+    )
+    agents = ScriptedAgents({"code": code, "alternate": alternate})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, identity, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write")),
+                    answer("Done"),
+                ),
+            )
+            job, card = await jobs.next_card()
+            child = delegation_child(job)
+            store = create_session_storage("code", config, paths, child_execution_identity(child))
+            if limit == 5:
+                _seed_folded_lookup(store, child.session_id)
+            await jobs.decide(card)
+            await asyncio.wait_for(parent, 10)
+    assert report.written == ["written"]
+    assert len(code.requests) + len(alternate.requests) == limit
+    assert ("alternate" in agents.built_models) is (limit > 2)
+    records = [record for record in store.list_runs(child.session_id) if record.run_id != "previous-turn"]
+    assert [record.model_calls for record in records] == {2: [2], 3: [2, 3], 5: [3, 5]}[limit]
+    assert records[-1].status is RunStatus.completed
+    if limit == 5:
+        assert _lookup_result(code.requests[-1], "before").startswith("No retained tool output")
+        assert _lookup_result(alternate.requests[-1], "after").startswith("No retained tool output")
+
+
+@pytest.mark.asyncio
+async def test_child_job_does_not_rebuild_after_its_session_disappears(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Approval cannot run a tool when the child's stored session is gone."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths)
+    config.background_tool_jobs.enabled = True
+    code = ScriptedModel([calls(tool_call("write_report", "write")), answer("Do not resume")])
+    agents = ScriptedAgents({"code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, identity, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write")),
+                    answer("Done"),
+                ),
+            )
+            job, card = await jobs.next_card()
+            child = delegation_child(job)
+            store = create_session_storage("code", config, paths, child_execution_identity(child))
+            with store.transaction(write=True, session_id=child.session_id) as connection:
+                connection.execute(
+                    f"DELETE FROM {quote_identifier(store.names.sessions)} WHERE session_id = ?",  # noqa: S608
+                    (child.session_id,),
+                )
+            assert not store.has_session(child.session_id)
+            builds = list(agents.built_models)
+            await jobs.decide(card)
+            response = await asyncio.wait_for(parent, 10)
+    assert agents.built_models == builds
+    assert not report.written
+    assert len(code.requests) == 1
+    assert "Delegated run no longer has its paused approval checkpoint" in str(answer_of(response, "delegate").content)
+
+
+@pytest.mark.asyncio
+async def test_fork_copies_history_once_after_its_approval_and_keeps_it_through_the_childs_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call gate binds the fork source; only the approved fork copies history, once."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths)
+    config.background_tool_jobs.enabled = True
+    code = ScriptedModel([answer("Source evidence"), calls(tool_call("write_report", "write")), answer("Branched")])
+    leader_model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "source", agent_name="code", task="Research")),
+            answer("Source ready"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader_model, "code": code})
+    agents.install(monkeypatch)
+
+    async def reply(run_id: str) -> str | PausedAttempt:
+        return await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity, run_id=run_id)
+
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            assert isinstance(await reply("source-run"), str)
+            [source] = _retained_children(paths)
+            fork_args = {"fork_of": source.subagent_id[:8], "task": "Branch"}
+            leader_model = ScriptedModel(
+                [
+                    calls(tool_call("run_subagent", "omitted", **fork_args)),
+                    answer("Omitted"),
+                    calls(
+                        tool_call(
+                            "run_subagent",
+                            "fork",
+                            agent_name="code",
+                            **{**fork_args, "fork_of": source.subagent_id},
+                        ),
+                    ),
+                    answer("Done"),
+                ],
+            )
+            ScriptedAgents({"leader": leader_model, "code": code}).install(monkeypatch)
+            assert isinstance(await reply("omitted-run"), str)
+            omitted = answer_of(_parent_record(config, paths, identity, "omitted-run"), "omitted")
+            assert omitted.content == "Cannot fork subagent: it runs as 'code'; pass agent_name=\"code\"."
+            config.tool_approval.rules.append(
+                ApprovalRuleConfig(
+                    match="run_subagent",
+                    arguments={"agent_name": "code"},
+                    action="require_approval",
+                ),
+            )
+            store = open_child_storage(config, paths, child_execution_identity(source))
+            gated = await reply("fork-run")
+            assert isinstance(gated, PausedAttempt)
+            assert gated.tools[0].call.tool_args == {**fork_args, "fork_of": source.subagent_id, "agent_name": "code"}
+            assert len(code.requests) == 1
+            assert [sid for sid, _ in store.list_updated_sessions(since=0)] == [source.session_id]
+            approved = tasks.create_task(_approve_the_parent_s_delegation_call(config, paths, gated, "allow-fork"))
+            job, card = await jobs.next_card()
+            fork = delegation_child(job)
+            assert {sid for sid, _ in store.list_updated_sessions(since=0)} == {source.session_id, fork.session_id}
+            assert fork.forked_from_subagent_id == source.subagent_id
+            await jobs.decide(card)
+            assert isinstance(await asyncio.wait_for(approved, 10), CompletedApprovalRun)
+    assert report.written == ["written"]
+    assert "Branched" in str(answer_of(_parent_record(config, paths, identity, "fork-run"), "fork").content)
+    assert [
+        m.content
+        for run in store.list_runs(fork.session_id)
+        for m in run.messages
+        if m.role == "assistant" and not m.tool_calls
+    ] == ["Source evidence", "Branched"]
+    for request in code.requests[1:]:
+        assert [m.content for m in request.messages if m.role == "assistant" and not m.tool_calls] == [
+            "Source evidence",
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends", ["output-limit", "provider-error"])
+async def test_inline_delegation_preserves_the_parents_hooks_and_finished_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ends: str,
+) -> None:
+    """The same run keeps its hooks and both completed delegation results when its provider fails."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths, child_tools=())
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "first", agent_name="code", task="Summarize")),
+            *([_cut_off_turn("cut-1"), _cut_off_turn("cut-2")] if ends == "output-limit" else []),
+            calls(tool_call("run_subagent", "second", agent_name="code", task="Review")),
+            _cut_off_turn("cut-3") if ends == "output-limit" else [_provider_failure("provider connection lost")],
+            answer("Should not retry"),
+        ],
+    )
+    code = ScriptedModel([answer("Summary"), answer("Review")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    text = await respond(
+        "leader",
+        "Delegate",
+        config=config,
+        runtime_paths=paths,
+        identity=identity,
+        run_id="parent-run",
+    )
+    assert isinstance(text, str)
+    assert ("output limit" if ends == "output-limit" else "provider connection lost") in text.lower()
+    assert len(leader.requests) == (5 if ends == "output-limit" else 3)
+    assert len(code.requests) == 2
+    if ends == "provider-error":
+        stored = _parent_record(config, paths, identity, "parent-run")
+        replay = next(message.content for message in stored.messages if message.role == "assistant")
+        assert isinstance(replay, str)
+        assert replay.startswith("(turn failed before completion; 2 tool call(s) had finished)")
+
+
+@pytest.mark.asyncio
+async def test_approved_child_with_a_refused_switch_answers_without_starting_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A switch refused by the tool-call budget does not start a fresh attempt after the child answers."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.background_tool_jobs.enabled = True
+    config.agents["code"].max_tool_calls_per_turn = 1
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    switch = tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "write")),
+            calls(switch),
+            answer("Child done"),
+            answer("Started again"),
+        ],
+    )
+    agents = ScriptedAgents({"code": code})
+    agents.install(monkeypatch)
+    with registered_report_tool() as report:
+        async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, identity, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write")),
+                    answer("Done"),
+                ),
+            )
+            _, card = await jobs.next_card()
+            await jobs.decide(card)
+            response = await asyncio.wait_for(parent, 10)
+    assert report.written == ["written"]
+    assert len(code.requests) == 3
+    assert "alternate" not in agents.built_models
+    [audit] = _record_files(tmp_path)
+    assert audit["output"] == "Child done"
+    assert json.loads(str(answer_of(response, "delegate").content))["result"] == "Child done"
+
+
+@pytest.mark.asyncio
+async def test_blocking_inline_delegation_keeps_the_exact_parent_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocking reply keeps recalled memory in place when the child hands back its result."""
+    paths, identity = _runtime_paths(tmp_path), _leader_identity()
+    config = _config(paths, child_tools=())
+    recall_memories(monkeypatch)
+    leader = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write")),
+            answer("Parent done"),
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": ScriptedModel([answer("Report written")])}).install(monkeypatch)
+    result = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(result, str)
+    assert "Parent done" in result
+    first, second = leader.requests
+    assert RECALLED_MEMORY in str(first.messages[-1].content)
+    assert repeats_each_request(leader.requests)
+    assert [message.role for message in second.messages[len(first.messages) :]] == ["assistant", "tool"]
