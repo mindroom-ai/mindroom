@@ -136,7 +136,7 @@ Have the agent retry with a smaller payload, such as saving large content to a w
 
 ## Tools That Cannot Pause for Approval
 
-The [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) has no approval cards, so it hides every tool function that matches a required-approval rule, including script rules.
+[Chat completions](https://docs.mindroom.chat/openai-api/) hide tool functions that could require approval, including under script rules; [runs started by mapped human requesters](https://docs.mindroom.chat/run-api/#approve-a-tool-call) can ask for approval over the API.
 Skill and knowledge-search functions (`skill` and `search_knowledge_base`) cannot pause for approval on any channel, so they are hidden when a required-approval rule or `default: require_approval` applies to them.
 Add an `auto_approve` rule for such a function to keep it available.
 
