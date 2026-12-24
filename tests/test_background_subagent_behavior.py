@@ -3000,7 +3000,11 @@ async def test_a_steered_lead_can_steer_its_own_running_subagent(
     """Steering releases a managed call so the lead can use its handle to steer its child."""
     conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
     steer = tool_call("steer_subagent", "redirect")
-    steering_sent, child_steered = asyncio.Event(), asyncio.Event()
+    research_started, steering_sent, child_steered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_first_plan() -> None:
+        research_started.set()
+        await child_steered.wait()
 
     async def redirect() -> None:
         child = delegation_child(_child_job(conversation, "research"))
@@ -3023,7 +3027,7 @@ async def test_a_steered_lead_can_steer_its_own_running_subagent(
         conversation,
         research=ScriptedModel(
             [
-                [Await(child_steered.wait), *answer("First plan")],
+                [Await(hold_first_plan), *answer("First plan")],
                 answer("Revised plan"),
             ],
         ),
@@ -3032,6 +3036,7 @@ async def test_a_steered_lead_can_steer_its_own_running_subagent(
         record = await conversation.reply(_delegate("lead", background_after=0), answer("Chat free"))
         handle = json.loads(str(answer_of(record, "lead").content))
         await _wait_until_awaited(conversation, "research", requests=1)
+        await asyncio.wait_for(research_started.wait(), JOB_TEST_TIMEOUT)
         steered = await conversation.reply(
             calls(
                 tool_call("steer_subagent", "steer", subagent_id=handle["subagent_id"], message="Work on the revision"),
