@@ -98,6 +98,8 @@ class ToolCallContext:
     session_id: str
     user_id: str | None
     call_id: str | None = None
+    # The call's position in its run record, independent of a provider's reused ID.
+    execution_index: int | None = None
     session_state: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
     history_scope: HistoryScope | None = None

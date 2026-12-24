@@ -112,6 +112,7 @@ class RunContext:
         call_id: str,
         *,
         execution: ToolExecution | None = None,
+        execution_index: int | None = None,
     ) -> ToolCallContext:
         """Return the context of the call ``call_id`` this run makes, sharing the run's state and scope."""
         return ToolCallContext(
@@ -119,6 +120,7 @@ class RunContext:
             session_id=self.session_id,
             user_id=self.user_id,
             call_id=call_id,
+            execution_index=execution_index,
             session_state=self.session_state,
             metadata=self.metadata or {},
             history_scope=self.history_scope,

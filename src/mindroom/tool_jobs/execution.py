@@ -786,7 +786,9 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     if not run_id or not call_id:
         msg = "Managed tool execution requires an exact run and tool-call identity"
         raise ValueError(msg)
-    legacy_id = legacy_call_job_id(owner, run_id, call_id)
+    # Nested jobs belong to a recorded call, even if the provider reuses its ID in another step.
+    index = job_call.context.execution_index
+    legacy_id = legacy_call_job_id(owner, run_id, f"{index}:{call_id}" if depth and index is not None else call_id)
     job_id = legacy_id[:JOB_ID_LENGTH]
     detached = _detached(job_call)
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.

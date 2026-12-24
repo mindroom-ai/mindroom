@@ -2819,3 +2819,64 @@ async def test_a_paused_lead_keeps_counting_running_children_against_its_cap(
             if not cards.decision.done():
                 cards.decision.cancel()
             await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_an_authored_lead_can_wait_for_a_child_it_backgrounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The persona's delegate tool comes with the controls needed to read its child jobs."""
+    config = _swarm_config()
+    config.agents["code"].delegate_to.append("code")
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    await conversation.open(
+        calls(
+            tool_call(
+                "run_subagent",
+                "copy",
+                task="Coordinate",
+                agent_name="code",
+                system_prompt="You lead.",
+                tools=["delegate"],
+            ),
+        ),
+        calls(_spawn("review", background_after=0)),
+        _wait_for_child(conversation, "review"),
+        answer("Copy finished"),
+        answer("Code finished"),
+    )
+    _script(conversation, review=ScriptedModel([answer("Review delivered")]))
+    try:
+        await conversation.reply(_delegate("lead"), answer("Done"))
+        copy = conversation.agents.models["code"].requests[1]
+        assert {tool.name for tool in copy.tools} >= {"job", "run_subagent", "steer_subagent"}
+        assert "Review delivered" in _request_text(conversation, "code", 3)
+        assert _child_job(conversation, "review").status == "completed"
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_nested_jobs_distinguish_reused_call_ids_without_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider's two calls with the same ID in one run remain two managed jobs."""
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+    await conversation.open(
+        calls(tool_call("run_subagent", "same", task="First", agent_name="review")),
+        calls(tool_call("run_subagent", "same", task="Second", agent_name="review")),
+        answer("Code finished"),
+    )
+    _script(conversation, review=ScriptedModel([answer("First delivered"), answer("Second delivered")]))
+    try:
+        await conversation.reply(_delegate("lead"), answer("Done"))
+        assert "First delivered" in _request_text(conversation, "code", 1)
+        assert "Second delivered" in _request_text(conversation, "code")
+        assert [job.status for job in conversation.runtime.retained_jobs() if job.depth == 1] == [
+            "completed",
+            "completed",
+        ]
+    finally:
+        await conversation.close()

@@ -792,7 +792,7 @@ def _conversation_key(owner: ToolExecutionIdentity) -> tuple[str, str | None, st
 
 
 def _ended_room_key(job: BackgroundJob | None) -> tuple[str, str] | None:
-    if job is None or job.depth != 0 or job.status not in TERMINAL_STATUSES or job.owner.room_id is None:
+    if job is None or job.status not in TERMINAL_STATUSES or job.owner.room_id is None:
         return None
     return (job.owner.recipient, job.owner.room_id)
 

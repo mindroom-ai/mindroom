@@ -347,7 +347,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         assert wait_mode(job_tool, depth=0, context=context) == "native"
         assert set(function.parameters["properties"]) == {"subagent_id", "message"}
         for depth, owner, jobs in [
-            (1, _IDENTITY, True),
+            (1, _IDENTITY, False),
             (0, replace(_IDENTITY, channel="headless"), True),
             (0, _IDENTITY, False),
         ]:

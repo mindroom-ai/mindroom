@@ -320,7 +320,8 @@ class JobTools(Toolkit):
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
-                A newer user message, an unread blocker from that job, or an unreported job ending can wake you.
+                A newer user message, an unread blocker from that job (even one sent before the wait), or an
+                unreported job ending can wake you.
                 A subagent also wakes when steered or when any of its children sends a blocker.
                 Use 0 to check immediately.
             after_revision: Workflow wait only. Wake when a node settles after this nonnegative progress revision,

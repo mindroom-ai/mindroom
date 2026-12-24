@@ -720,6 +720,7 @@ async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_cal
                 assert decision.consumed
             await wait_for_status(runtime, job_id, "completed")
         assert len(writer.requests) == 2
+        assert any("Second written" in str(message.content) for message in code.requests[-1].messages)
     finally:
         await manager.shutdown()
         await runtime.shutdown()

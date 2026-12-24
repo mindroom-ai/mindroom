@@ -204,6 +204,7 @@ class PlannedCall:
     index: int = 0
     stage: int = 0
     answer: Message | None = None
+    execution_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -540,7 +541,7 @@ async def _run_call(
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
-    context = run.call_context(execution.tool_call_id, execution=execution)
+    context = run.call_context(execution.tool_call_id, execution=execution, execution_index=call.execution_index)
     read_only = call.function.is_read_only_call(execution.tool_args)
     async with display_progress(
         lambda text: emit(ToolProgress(execution.tool_call_id, text)),
