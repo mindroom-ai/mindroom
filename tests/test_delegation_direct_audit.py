@@ -23,6 +23,7 @@ from mindroom.delegation.lifecycle import (
     child_run_context,
     observe_child_event,
     prepare_child_turn,
+    price_child,
     start_child_turn,
 )
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
 
 _CHILD_MODEL = MessageMeta(model=ModelProvenance("test-model", "test-provider"))
@@ -112,17 +114,32 @@ def _only_run(tmp_path: Path) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("second_stop", [False, True], ids=["one-stop", "second-stop-during-settlement"])
 async def test_stopped_direct_child_keeps_finished_tool_and_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    second_stop: bool,
 ) -> None:
-    """Continue a stopped child with its finished work in history and its stopped turn priced."""
+    """A stopped inline child keeps its finished work even if cancellation is repeated during settlement."""
     tools, config, paths = _tools(tmp_path)
     config.agents["child"].tools = ["calculator"]
     config.memory.backend = "none"
     config.models["default"].pricing = ModelPricing(input=1, output=1)
     entity_ids(config, paths)
-    started = asyncio.Event()
+    started, settling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pause_settlement(
+        child: DelegationChild,
+        response: RunRecord,
+        config: Config,
+        paths: RuntimePaths,
+    ) -> tuple[tuple[int, int] | None, float | None]:
+        settling.set()
+        await release.wait()
+        return await price_child(child, response, config, paths)
+
+    monkeypatch.setattr("mindroom.delegation.recovery.price_child", pause_settlement)
 
     async def wait_for_stop() -> None:
         started.set()
@@ -141,8 +158,14 @@ async def test_stopped_direct_child_keeps_finished_tool_and_cost(
             await asyncio.wait_for(started.wait(), 10)
         finally:
             running.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await running
+            try:
+                await asyncio.wait_for(settling.wait(), 10)
+                if second_stop:
+                    running.cancel()
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await running
         record = _only_run(tmp_path)
         subagent_id = str(record["subagent_id"])
         stopped = await load_subagent(

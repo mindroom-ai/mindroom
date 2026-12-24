@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.delegation.lifecycle import (
     child_run_context,
     finish_child_turn,
@@ -42,6 +43,11 @@ class _DirectChildResult:
     handoff: str
 
 
+async def _settle_cancelled(child: DelegationChild, config: Config, runtime_paths: RuntimePaths) -> None:
+    """Finish settling a stopped child before a repeated cancellation can release its liveness claim."""
+    await run_coroutine_until_complete(interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths))
+
+
 async def run_direct_child_turn(
     child: DelegationChild,
     *,
@@ -57,7 +63,7 @@ async def run_direct_child_turn(
         try:
             await reserve_child_turn(child, owner=owner, runtime_paths=runtime_paths)
         except asyncio.CancelledError:
-            await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
+            await _settle_cancelled(child, config, runtime_paths)
             raise
         observation = None
         try:
@@ -79,7 +85,7 @@ async def run_direct_child_turn(
                         supports_native_tool_approval=False,
                     )
         except asyncio.CancelledError:
-            await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
+            await _settle_cancelled(child, config, runtime_paths)
             raise
         except Exception as error:
             logger.exception(

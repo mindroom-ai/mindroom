@@ -15530,6 +15530,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.direct"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.delegation.parent_updates",
     "mindroom.delegation.recovery",
     "mindroom.delegation.lifecycle",
