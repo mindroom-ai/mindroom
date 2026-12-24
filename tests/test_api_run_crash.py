@@ -17,6 +17,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.llm.runs import joined_texts
 from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
 from tests.api.conftest import publish_api_config
@@ -62,7 +63,8 @@ class _AppendTool(Toolkit):
 
 
 def _model(mode: str, restart: bool) -> ScriptedModel:
-    first = calls(tool_call("append_line", "one", text="first"), metrics=usage(100, 20))
+    prose = "I will append two lines." if mode == "answer" else None
+    first = calls(tool_call("append_line", "one", text="first"), content=prose, metrics=usage(100, 20))
     second = calls(tool_call("append_line", "two", text="second"), metrics=usage(200, 30))
     final = answer("Both lines written.", usage(300, 40))
     if mode in {"child", "cost"}:
@@ -221,12 +223,14 @@ async def test_a_fresh_process_recovers_the_run_after_sigkill(tmp_path: Path, mo
             assert row.cost_usd == pytest.approx(0.0004)
         else:
             assert row.state == "completed"
-            assert row.output == "Both lines written."
+            messages = ["I will append two lines."] if mode == "answer" else []
+            messages.append("Both lines written.")
+            assert row.output == joined_texts(messages)
             assert row.cost_usd == pytest.approx(0.00078)
             (restart_event,) = [event for event in events if event.kind == "restarted"]
             unknown = [{key: started[-1].data[key] for key in ("call_id", "tool")}] if mode == "during" else []
             assert restart_event.data == {"unknown_calls": unknown}
-            assert [e.data["text"] for e in events if e.kind == "message"] == ["Both lines written."]
+            assert [e.data["text"] for e in events if e.kind == "message"] == messages
     finally:
         await store.close()
 

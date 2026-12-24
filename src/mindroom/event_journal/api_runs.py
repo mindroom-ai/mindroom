@@ -12,7 +12,7 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from .backend import Transaction, TransactionBackend
 
-__all__ = ["MAX_EVENT_NUMBER", "ApiRun", "ApiRunEvent", "ApiRunStore", "EndState"]
+__all__ = ["MAX_EVENT_NUMBER", "ApiRun", "ApiRunEvent", "ApiRunStore", "EndState", "storable_run_text"]
 
 MAX_EVENT_NUMBER = 2**63 - 1
 
@@ -52,7 +52,13 @@ class ApiRunEvent:
     data: dict
 
 
+def storable_run_text(text: str) -> str:
+    """Replace characters that cannot round-trip through both journal databases."""
+    return text.replace("\x00", "�").encode("utf-8", "replace").decode()
+
+
 def _insert_event(tx: Transaction, run_id: str, number: int, kind: str, data: dict) -> None:
+    data = {key: storable_run_text(value) if isinstance(value, str) else value for key, value in data.items()}
     tx.execute(
         "INSERT INTO api_run_events (run_id, number, kind, data, call_id) VALUES (?, ?, ?, ?, ?)",
         (run_id, number, kind, json.dumps(data), data.get("call_id")),
@@ -196,6 +202,8 @@ class ApiRunStore:
         cost_usd: float | None = None,
     ) -> int | None:
         """End once, in the same transaction as the final event, without overriding a saved cancel."""
+        output = storable_run_text(output) if output is not None else None
+        error = storable_run_text(error) if error is not None else None
 
         def write(tx: Transaction) -> int | None:
             row = tx.fetchone(

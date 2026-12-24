@@ -78,3 +78,16 @@ async def test_submit_prunes_old_runs_and_their_events(journal_store: EventJourn
     assert next_run.id != run.id
     assert await runs.get(run.id, "caller") is None
     assert await runs.events(run.id, 0) == ()
+
+
+async def test_run_text_is_storable(journal_store: EventJournalStore) -> None:
+    """Reserved characters from a model must not turn an answer into an unsavable row."""
+    runs = journal_store.api_runs
+    row, _ = await runs.submit("owner", "caller", None, None, "agent", "go")
+    text = "a\x00b\ud800c"
+    await runs.append(row.id, "owner", "message", {"text": text})
+    await runs.end(row.id, "owner", "completed", output=text, error=text)
+    row = await runs.get(row.id, "caller")
+    assert row is not None
+    assert row.output == row.error == "a�b?c"
+    assert (await runs.events(row.id, 0))[0].data == {"text": row.output}

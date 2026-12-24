@@ -20,6 +20,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.delegation.continuation import continuation_prompt
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.recovery import settle_detached_subagents
+from mindroom.event_journal.api_runs import storable_run_text
 from mindroom.failure_text import failure_text
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
@@ -27,7 +28,7 @@ from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import ReportedCall, RunFinished, ToolStarted
 from mindroom.llm.provider import TextDelta
-from mindroom.llm.runs import RunStatus
+from mindroom.llm.runs import RunStatus, joined_texts
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
 __all__ = ["RunService"]
 
 logger = get_logger(__name__)
+_PROSE_CURSOR = "api_run_prose_after"
 
 
 def _call_account(events: Sequence[ApiRunEvent]) -> str:
@@ -98,12 +100,21 @@ class _LiveRun:
             await self.flush()
         if isinstance(event, TextDelta):
             async with self.condition:
-                self.text += event.text
+                self.text += storable_run_text(event.text)
                 self.condition.notify_all()
 
     async def flush(self) -> None:
         if self.text:
             await self.emit("message", {"text": self.text})
+
+    async def answer(self, after: int = 0) -> str:
+        events = await self.store.events(self.row.id, after)
+        return joined_texts([event.data["text"] for event in events if event.kind == "message"])
+
+    async def finish_prose(self, text: str, after: int) -> None:
+        shown = (await self.answer(after)).strip()
+        if missing := storable_run_text(text).strip().removeprefix(shown).lstrip():
+            await self.emit("message", {"text": missing})
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +149,6 @@ class _Calls:
 @dataclass(frozen=True, slots=True)
 class _Ending:
     state: EndState
-    output: str | None = None
     error: str | None = None
     cost: float | None = None
     budget_cost: float | None = None
@@ -149,7 +159,7 @@ def _recover(
     config: Config,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity,
-) -> tuple[InterruptedTurn, float | None, bool, str | None]:
+) -> tuple[InterruptedTurn, float | None, bool, tuple[str, int] | None]:
     scope = HistoryScope("agent", row.agent)
     store = create_scope_session_storage(scope=scope, config=config, runtime_paths=paths, execution_identity=identity)
     attempt = recover_interrupted_turn(store, row.session_id, scope, {row.id}, natively=True)
@@ -164,7 +174,7 @@ def _recover(
     )
     for record in reversed(records):
         if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None:
-            return attempt, cost, unknown, record.content
+            return attempt, cost, unknown, (record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0))
     return attempt, cost, unknown, None
 
 
@@ -265,7 +275,7 @@ class RunService:
                 row.id,
                 row.owner,
                 ending.state,
-                output=ending.output,
+                output=await live.answer() if ending.state == "completed" else None,
                 error=ending.error,
                 cost_usd=ending.cost,
             )
@@ -275,6 +285,12 @@ class RunService:
                 monitor.response_finished(row.requester_id, ending.budget_cost, datetime.fromisoformat(row.created_at))
         except Exception:
             logger.exception("Couldn't settle API run", run_id=row.id)
+            if self.ready:
+                try:
+                    number = await self.store.end(row.id, row.owner, "failed", error="Could not save the run result")
+                    live.last_event = number or live.last_event
+                except Exception:
+                    logger.exception("Couldn't save API run failure", run_id=row.id)
         finally:
             self._active.pop(row.id, None)
             async with live.condition:
@@ -304,6 +320,7 @@ class RunService:
         if isinstance(access, str):
             return _Ending("failed", error=access, cost=prior_cost)
         config, authority = access
+        after = metadata[_PROSE_CURSOR] = live.last_event
         runtime = app_state(self.app).runtime
         with detached_requester_context(authority), live_config_context(config_provider), detached_tool_scope(identity):
             turn = await prepare_agent_turn(identity, config, self.paths, prompt, runtime)
@@ -318,7 +335,8 @@ class RunService:
         unknown = prior_unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
         cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
         if complete:
-            return _Ending("completed", output=result.text, cost=cost, budget_cost=budget_cost)
+            await live.finish_prose(result.text, after)
+            return _Ending("completed", cost=cost, budget_cost=budget_cost)
         error = "Agent execution failed"
         if result.failed:
             error = redact_sensitive_text(failure_text(result.failed.reply.error))
@@ -344,14 +362,12 @@ class RunService:
             return _Ending("cancelled", cost=cost, budget_cost=model_cost)
         unknown = await self.store.unknown_calls(row, restarting=True)
         await live.emit("restarted", {"unknown_calls": unknown})
-        events = await self.store.events(row.id, 0, row.last_event)
-        if answer is not None:
-            if answer and not any(e.kind == "message" and e.data["text"] == answer for e in events):
-                await live.emit("message", {"text": answer})
-            return _Ending("completed", output=answer, cost=cost, budget_cost=model_cost or 0.0)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=cost)
-        account = _call_account(events)
+        if answer is not None:
+            await live.finish_prose(*answer)
+            return _Ending("completed", cost=cost, budget_cost=model_cost or 0.0)
+        account = _call_account(await self.store.events(row.id, 0, row.last_event))
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
             account = f"{account}\n\n{handles}"
         if account:

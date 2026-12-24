@@ -13,8 +13,10 @@ from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
+from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.runs import joined_texts
 from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.runtime_fakes import openai_compat_app
@@ -24,7 +26,7 @@ from tests.support.turn_mocks import install_model_providers
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal.api_runs import ApiRun, ApiRunStore
+    from mindroom.event_journal.api_runs import ApiRun, EndState
 
 
 IDENTITY = ModelIdentity(id="test-model", provider="Ollama")
@@ -108,7 +110,10 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
         await asyncio.Event().wait()
 
     first = ScriptedModel(
-        [calls(tool_call("read_file", "a", path="note"), metrics=usage(100, 20)), [Await(wait)]],
+        [
+            calls(tool_call("read_file", "a", path="note"), content="I will read it.", metrics=usage(100, 20)),
+            [Await(wait)],
+        ],
         identity=IDENTITY,
     )
     install_model_providers(monkeypatch, {"default": first})
@@ -134,16 +139,19 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             ended = await wait_ended(store.api_runs, row)
             assert ended.state == "completed", ended.error
             assert ended.restarts == 1
+            assert ended.output == "I will read it.\n\nAll done."
             assert ended.cost_usd == (pytest.approx(0.0004) if priced else None)
             events = await store.api_runs.events(row.id, 0)
             assert [event.kind for event in events] == [
+                "message",
                 "tool_started",
                 "tool_finished",
                 "restarted",
                 "message",
                 "ended",
             ]
-            assert events[2].data == {"unknown_calls": []}
+            assert events[3].data == {"unknown_calls": []}
+            assert joined_texts([event.data["text"] for event in events if event.kind == "message"]) == ended.output
     finally:
         await resumed.close()
         await original.close()
@@ -156,8 +164,6 @@ async def test_cancel_saved_before_a_tool_start_cannot_strand_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A tool denied by the durable cancel can be the first notification that the turn was stopped."""
-    from mindroom.event_journal.api_runs import ApiRunStore  # noqa: PLC0415
-
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     waiting, release = asyncio.Event(), asyncio.Event()
 
@@ -193,6 +199,44 @@ async def test_cancel_saved_before_a_tool_start_cannot_strand_the_run(
             ended = await asyncio.wait_for(service.cancel(row), 8)
             assert ended.state == "cancelled"
             assert [e.kind for e in await store.api_runs.events(row.id, 0)] == ["ended"]
+    finally:
+        await service.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A terminal row rejected by the journal does not leave a taskless running row."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
+    app = openai_compat_app(paths)
+    publish_api_config(app, run_config())
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    end = ApiRunStore.end
+
+    async def refuse_completion(
+        self: ApiRunStore,
+        run_id: str,
+        owner: str,
+        state: EndState,
+        **_kwargs: str | float | None,
+    ) -> int | None:
+        if state == "completed":
+            raise ValueError
+        return await end(self, run_id, owner, state)
+
+    monkeypatch.setattr(ApiRunStore, "end", refuse_completion)
+    try:
+        await service.start()
+        row, _ = await service.submit("caller", None, "key", "general", "Work")
+        live = service.live(row.id)
+        assert live is not None
+        await asyncio.wait_for(live.task, 10)
+        ended = await store.api_runs.get(row.id, row.caller)
+        assert ended is not None
+        assert ended.state == "failed"
+        assert ended.error == "Could not save the run result"
     finally:
         await service.close()
         await store.close()
