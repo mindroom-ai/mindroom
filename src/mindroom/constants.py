@@ -376,7 +376,6 @@ class RuntimePaths:
     control_state_root: Path | None = None
     process_env: Mapping[str, str] = field(default_factory=dict, repr=False)
     env_file_values: Mapping[str, str] = field(default_factory=dict, repr=False)
-    no_matrix: bool = False
 
     def __post_init__(self) -> None:
         """Snapshot both layers, including mapping proxies backed by a caller's mutable dict."""
@@ -385,7 +384,7 @@ class RuntimePaths:
 
     def __reduce__(
         self,
-    ) -> tuple[type[RuntimePaths], tuple[Path, Path, Path, Path, Path | None, dict[str, str], dict[str, str], bool]]:
+    ) -> tuple[type[RuntimePaths], tuple[Path, Path, Path, Path, Path | None, dict[str, str], dict[str, str]]]:
         """Pickle and copy via the constructor, restoring read-only env layers without cached properties."""
         return type(self), (
             self.config_path,
@@ -395,7 +394,6 @@ class RuntimePaths:
             self.control_state_root,
             dict(self.process_env),
             dict(self.env_file_values),
-            self.no_matrix,
         )
 
     @overload

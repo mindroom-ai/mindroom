@@ -14,7 +14,7 @@ from contextlib import (
     suppress,
 )
 from contextvars import Context
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
@@ -370,6 +370,7 @@ class _MultiAgentOrchestrator:
     matrix_http_target: MatrixHttpTarget | None = field(default=None, init=False, repr=False)
     on_session_poisoned: Callable[[str], None] | None = None
     shutdown_requested: asyncio.Event | None = field(default=None, repr=False)
+    no_matrix: bool = False
     fleet: EntityFleet = field(init=False)
     scheduled_tasks: ScheduledTaskRuntime = field(init=False)
     thread_snooze: ThreadSnoozeRuntimeCoordinator = field(init=False)
@@ -604,7 +605,7 @@ class _MultiAgentOrchestrator:
             self._thread_export_runner,
             self._idle_compaction,
         )
-        if self.runtime_paths.no_matrix:
+        if self.no_matrix:
             self._services = (self._knowledge_source_watcher, self._knowledge_graph, self._budgets)
         self._script_runtime = build_script_runtime(
             self.runtime_paths,
@@ -652,9 +653,7 @@ class _MultiAgentOrchestrator:
                 shutdown_pending=lambda: self.config_reload.shutting_down,
             ),
             shutdown_pending=self._shutdown_pending,
-            apply_update_plan=self._apply_api_only_update_plan
-            if self.runtime_paths.no_matrix
-            else self._apply_config_update_plan,
+            apply_update_plan=self._apply_api_only_update_plan if self.no_matrix else self._apply_config_update_plan,
             response_admission_gate=self.response_admission_gate,
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
             rebind_published_config_consumers=lambda: self._bind_trigger_runtimes(),
@@ -949,7 +948,7 @@ class _MultiAgentOrchestrator:
         if manager is None:
             manager = MCPServerManager(
                 self.runtime_paths,
-                on_catalog_change=None if self.runtime_paths.no_matrix else self._notify_mcp_catalog_change,
+                on_catalog_change=self._notify_mcp_catalog_change,
             )
             self._mcp_manager = manager
         bind_mcp_server_manager(manager)
@@ -1077,7 +1076,8 @@ class _MultiAgentOrchestrator:
 
     def _bind_trigger_runtimes(self) -> None:
         """Bind external-trigger, computer, and call-transcript work once their targets run, never after shutdown began."""
-        if self.runtime_paths.no_matrix or not self.running:
+        # The call-transcript binder starts a polling loop even with an empty fleet.
+        if self.no_matrix or not self.running:
             return
         for binder in self._runtime_binders:
             binder.bind_if_ready(self.config, self.agent_bots)
@@ -1221,7 +1221,7 @@ class _MultiAgentOrchestrator:
             reset_worker_launch_config()
         else:
             self._commit_plugins(staged, new_config)
-        if plan.reply_membership_policy_changed and not self.runtime_paths.no_matrix:
+        if plan.reply_membership_policy_changed:
             self.agent_reply_membership_sync.invalidate(new_config, reason="config_reload")
         for bot in self.agent_bots.values():
             bot.apply_published_config()
@@ -1328,7 +1328,7 @@ class _MultiAgentOrchestrator:
         """Start all agent bots from the config startup loaded and publish readiness state."""
         start_loading_o200k()
         try:
-            if self.runtime_paths.no_matrix:
+            if self.no_matrix:
                 await self._start_api_only()
             else:
                 await self._start_runtime()
@@ -1419,8 +1419,6 @@ class _MultiAgentOrchestrator:
         logger.info("All agent bots started successfully")
 
     async def _after_config_reload(self) -> None:
-        if self.runtime_paths.no_matrix:
-            return
         self._desktop_shares_changed.set()
         await self._rooms.publish_room_state()
 
@@ -2675,11 +2673,6 @@ def _start_auxiliary_tasks(
             name="event_journal_watch",
         ),
     )
-    # The heartbeat ends by itself for unpaired or rejected installs, so it must not be restarted;
-    # create_background_task logs an unexpected failure as soon as it happens.
-    if not runtime_paths.no_matrix:
-        tasks.append(create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"))
-        tasks.append(create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"))
     tasks.extend(heap_tasks)
     return tasks
 
@@ -2707,7 +2700,6 @@ async def main(
         raise PermanentStartupError(msg)
     try:
         if no_matrix:
-            runtime_paths = replace(runtime_paths, no_matrix=True)
             require_offline_storage(runtime_paths)
         await _run_runtime(
             log_level,
@@ -2717,6 +2709,7 @@ async def main(
             api_port=api_port,
             api_host=api_host,
             api_socket_holder=api_socket_holder,
+            no_matrix=no_matrix,
         )
     finally:
         try:
@@ -2725,7 +2718,7 @@ async def main(
             release_file_lock(runtime_lock)
 
 
-async def _run_runtime(  # noqa: C901, PLR0915
+async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
     log_level: str,
     runtime_paths: RuntimePaths,
     *,
@@ -2734,6 +2727,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
     api_port: int,
     api_host: str,
     api_socket_holder: Path | None = None,
+    no_matrix: bool = False,
 ) -> None:
     """Run the multi-agent bot system until it stops."""
     orchestrator: _MultiAgentOrchestrator | None = None
@@ -2816,6 +2810,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
                 api_enabled=api,
                 on_session_poisoned=request_poisoned_session_shutdown,
                 shutdown_requested=shutdown_requested,
+                no_matrix=no_matrix,
             )
             # Hold the journal and finish its legacy imports before serving API requests or starting bots.
             blockers = [*pre_blockers, *post_blockers]
@@ -2839,6 +2834,14 @@ async def _run_runtime(  # noqa: C901, PLR0915
         auxiliary_tasks.extend(
             _start_auxiliary_tasks(orchestrator, runtime_paths, shutdown_requested, journal_lost),
         )
+        if not no_matrix:
+            # Pairing credentials and a pending Desktop share withdrawal can outlive the Matrix fleet.
+            auxiliary_tasks.extend(
+                (
+                    create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"),
+                    create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"),
+                ),
+            )
 
         if api:
             api_task = asyncio.create_task(

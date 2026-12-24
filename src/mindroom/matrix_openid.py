@@ -139,8 +139,6 @@ async def _verify_openid_subject(
     audience: str | None,
     request_origin: str | None = None,
 ) -> str:
-    if paths.no_matrix:
-        raise MatrixOpenIDError(503, "Matrix sign-in is unavailable with --no-matrix.")
     url = runtime_matrix_homeserver(paths).rstrip("/") + "/_matrix/federation/v1/openid/userinfo"
     params = {"access_token": access_token}
     if audience is not None:
@@ -187,7 +185,7 @@ async def homeserver_openid_binding(paths: RuntimePaths) -> bool | None:
     Kubernetes service links: without an audience, a binding homeserver still accepts unbound tokens, which clients
     other than current MindRoom Chat request, so a verification then proves nothing about this deployment.
     """
-    if paths.no_matrix or openid_audience(paths) is None:
+    if openid_audience(paths) is None:
         return False
     features = await homeserver_unstable_features(
         runtime_matrix_homeserver(paths),

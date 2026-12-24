@@ -168,6 +168,8 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
                 "PYTHONPATH": os.pathsep.join((str(checkout / "src"), str(checkout))),
                 "MATRIX_HOMESERVER": f"http://127.0.0.1:{matrix_port}",
                 "MINDROOM_PROVISIONING_URL": f"http://127.0.0.1:{matrix_port}",
+                "MINDROOM_LOCAL_CLIENT_ID": "paired-id",
+                "MINDROOM_LOCAL_CLIENT_SECRET": "paired-secret",
                 "MINDROOM_AUTO_BUILD_FRONTEND": "0",
                 "OPENAI_API_KEY": "unused",
                 "OPENAI_COMPAT_API_KEYS": "test-key",
@@ -190,19 +192,6 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
                 _until(process, log, lambda: client.get("/api/ready").status_code == 200)
                 assert client.get("/api/health").status_code == 200
                 assert (tmp_path / "plugin-started").exists()
-                openid = client.post(
-                    "/api/client-sessions",
-                    json={
-                        "openid_token": {
-                            "access_token": "fake",
-                            "token_type": "Bearer",
-                            "expires_in": 60,
-                            "matrix_server_name": "127.0.0.1",
-                        },
-                    },
-                )
-                assert openid.status_code == 503
-                assert "--no-matrix" in openid.json()["detail"]
                 initial_receipt = client.get("/api/config/reload-status").json()
                 initial = complete("old")
                 assert initial.status_code == 200, initial.text

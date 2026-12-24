@@ -182,7 +182,6 @@ def connectivity_retry_stream(
     """Wait and reissue an uncommitted request after a corroborated host/network outage."""
     if (
         runtime_paths is None
-        or runtime_paths.no_matrix
         or request.overrides.transient_retries != "pipeline"
         or not request.overrides.wait_for_connectivity
     ):
