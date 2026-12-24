@@ -20599,6 +20599,15 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.tools.tinyfish"
+depends_on = [
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_system.declarations",
+    "mindroom.tool_system.registration",
+    "mindroom.logging_config",
+]
+
+[[modules]]
 path = "mindroom.tools.todo"
 depends_on = ["mindroom.custom_tools.todo", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 

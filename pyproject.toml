@@ -466,6 +466,9 @@ thread_resolution = []
 thread_snooze = []
 thread_summary = []
 thread_tags = []
+tinyfish = [
+  "httpx>=0.27",
+]
 todo = []
 todoist = [
   "todoist-api-python",
