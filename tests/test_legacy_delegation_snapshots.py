@@ -460,7 +460,9 @@ async def test_an_unclean_session_file_withholds_the_receipt_until_repaired(defe
     await migrate_subagent_sessions(paths)
 
     assert receipt.is_file()
-    assert set(json.loads(target_path.read_text())["child"]) == _CHILD_FIELDS
+    child = json.loads(target_path.read_text())["child"]
+    assert set(child) == _CHILD_FIELDS | {"parent_requirement_id"}
+    assert set(_view(DelegationChild.from_dict(child))) == _CHILD_FIELDS
 
 
 @pytest.mark.asyncio
