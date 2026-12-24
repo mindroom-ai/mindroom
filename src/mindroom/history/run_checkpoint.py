@@ -11,7 +11,6 @@ prose or called a tool; a run its user stopped, once a response of it had begun.
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -20,7 +19,7 @@ from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
@@ -102,12 +101,17 @@ def checkpoint_hooks(
         return None
     store, session = storage.store, storage.session
 
-    async def checkpoint(state: LoopState, *, during_dispatch: bool = False) -> None:
-        run = replace(state.record, messages=list(state.history_messages))
+    async def checkpoint(state: LoopState) -> None:
+        record = state.record
+        # Siblings can update their executions and append paused team members while the checkpoint is written.
+        run = replace(
+            record,
+            messages=list(state.history_messages),
+            tools=[replace(tool) for tool in record.tools] if record.tools is not None else None,
+        )
+        if isinstance(run, TeamRunRecord):
+            run.member_responses = list(run.member_responses)
         try:
-            if during_dispatch:
-                # Siblings can change executions while the storage lane is writing the row.
-                run = deepcopy(run)
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:
             logger.warning("run_checkpoint_failed", run_id=run.run_id, exc_info=True)
@@ -128,10 +132,7 @@ def checkpoint_hooks(
     async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
-    async def after_partial_dispatch(state: LoopState) -> None:
-        await checkpoint(state, during_dispatch=True)
-
-    return CheckpointHooks(before_request, before_dispatch, after_partial_dispatch)
+    return CheckpointHooks(before_request, before_dispatch, checkpoint)
 
 
 def is_recovered_run(run: AnyRunRecord) -> bool:

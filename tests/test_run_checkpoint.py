@@ -7,6 +7,7 @@ import html
 import json
 import shutil
 import sqlite3
+import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -81,7 +82,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.tool_function import ToolValue
@@ -107,7 +108,8 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.store import SaveOutcome
+    from mindroom.session_storage.types import ConversationSession
 
 _SCOPE = HistoryScope(kind="agent", scope_id="general")
 _SESSION = "session-1"
@@ -509,6 +511,70 @@ async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
         turn.cancel()
         with suppress(asyncio.CancelledError):
             await turn
+
+
+@pytest.mark.asyncio
+async def test_parallel_results_keep_separate_checkpoints_during_a_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first write cannot see a sibling result that arrives after its snapshot."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE))
+    assert checkpoint is not None
+    loop = asyncio.get_running_loop()
+    writing, both_saved = asyncio.Event(), asyncio.Event()
+    second_finished = threading.Event()
+    results: list[list[str | None]] = []
+
+    async def read(name: str) -> str:
+        """Return the name when this call is ready."""
+        if name == "second":
+            await writing.wait()
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: second_finished.set())
+        if name == "last":
+            await both_saved.wait()
+        return name
+
+    save_run = ConversationStore.save_run
+
+    def hold_write(
+        opened: ConversationStore,
+        session: ConversationSession,
+        run: AnyRunRecord,
+        *,
+        record_usage: bool,
+        state: dict[str, Any] | None = None,
+    ) -> SaveOutcome:
+        if len(results) == 1:
+            loop.call_soon_threadsafe(writing.set)
+            assert second_finished.wait(10)
+        outcome = save_run(opened, session, run, record_usage=record_usage, state=state)
+        stored = opened.get_run(run.run_id)
+        assert stored is not None
+        assert stored.tools is not None
+        results.append([execution.result for execution in stored.tools])
+        if len(results) == 3:
+            loop.call_soon_threadsafe(both_saved.set)
+        return outcome
+
+    monkeypatch.setattr(ConversationStore, "save_run", hold_write)
+    model = ScriptedModel(
+        [calls(*(tool_call("read", name, name=name) for name in ("first", "second", "last"))), answer("Done")],
+    )
+    async with asyncio.timeout(15):
+        await run_loop(
+            spec(model, toolkit(read)),
+            [Message(role="user", content="Start")],
+            hooks=LoopHooks(
+                before_dispatch=checkpoint.before_dispatch,
+                after_partial_dispatch=checkpoint.after_partial_dispatch,
+            ),
+        )
+    assert results == [[None, None, None], ["first", None, None], ["first", "second", None]]
 
 
 @pytest.mark.asyncio
