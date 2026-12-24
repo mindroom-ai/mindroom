@@ -105,7 +105,8 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild, DelegationHookState
+    from mindroom.delegation.hooks import DelegationHookState
+    from mindroom.delegation.state import DelegationChild
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.reply_scope import SpanHandle

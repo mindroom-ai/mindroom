@@ -113,7 +113,8 @@ if TYPE_CHECKING:
 
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationChild, DelegationHookState
+    from mindroom.delegation.hooks import DelegationHookState
+    from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 

@@ -1,14 +1,13 @@
-"""Persist plugin hook phases across subagent approval continuations."""
+"""Run plugin tool hooks around a subagent job."""
 
 from __future__ import annotations
 
 import time
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.delegation.state import DelegationHookState
 from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
-from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 
 if TYPE_CHECKING:
     from typing import Any
@@ -17,7 +16,18 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["after_delegation", "before_delegation"]
+__all__ = ["DelegationHookState", "after_delegation", "before_delegation"]
+
+
+@dataclass(frozen=True)
+class DelegationHookState:
+    """Inputs shared by a subagent job's before and after hooks."""
+
+    execution_identity: ToolExecutionIdentity
+    arguments: dict[str, Any]
+    started_at: float
+    tool_name: str
+    blocked_result: str | None
 
 
 async def before_delegation(
@@ -29,21 +39,17 @@ async def before_delegation(
     runtime_paths: RuntimePaths,
 ) -> DelegationHookState:
     """Run the plugin gate before child execution and retain its isolated inputs."""
-    state = DelegationHookState(
-        execution_identity=serialize_tool_execution_identity(execution_identity),
-        arguments=deepcopy(arguments),
-        started_at=time.time(),
-        tool_name=tool_name,
-    )
-    state.blocked_result = await dispatch_external_tool_hooks(
+    arguments = deepcopy(arguments)
+    started_at = time.time()
+    blocked_result = await dispatch_external_tool_hooks(
         execution_identity=execution_identity,
         config=config,
         runtime_paths=runtime_paths,
-        tool_name=state.tool_name,
-        arguments=state.arguments,
+        tool_name=tool_name,
+        arguments=arguments,
         before=True,
     )
-    return state
+    return DelegationHookState(execution_identity, arguments, started_at, tool_name, blocked_result)
 
 
 async def after_delegation(
@@ -54,11 +60,9 @@ async def after_delegation(
     result: str | None,
     error: BaseException | None = None,
 ) -> None:
-    """Emit the terminal tool result once per retained lifecycle, never on pause."""
-    if state.after_called:
-        return
+    """Emit the final tool result when the job ends."""
     await dispatch_external_tool_hooks(
-        execution_identity=parse_tool_execution_identity_payload(state.execution_identity),
+        execution_identity=state.execution_identity,
         config=config,
         runtime_paths=runtime_paths,
         tool_name=state.tool_name,
@@ -69,4 +73,3 @@ async def after_delegation(
         blocked=state.blocked_result is not None,
         duration_ms=max(0, (time.time() - state.started_at) * 1000),
     )
-    state.after_called = True

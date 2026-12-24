@@ -39,7 +39,6 @@ __all__ = [
     "ChildResponseRunner",
     "DelegationChild",
     "DelegationExecutor",
-    "DelegationHookState",
     "DelegationTerminalStatus",
     "DirectChildResponseRunner",
     "PersonaSourceKind",
@@ -408,18 +407,6 @@ def child_execution_identity(child: DelegationChild) -> ToolExecutionIdentity:
 def child_scope(child: DelegationChild) -> HistoryScope:
     """Return the history scope the child's runs are stored in: its agent's."""
     return HistoryScope(kind="agent", scope_id=child.child_agent_name)
-
-
-@dataclass
-class DelegationHookState:
-    """Before/after hook phases for one delegation job."""
-
-    execution_identity: dict[str, object]
-    arguments: dict[str, Any]
-    started_at: float
-    tool_name: str = RUN_SUBAGENT
-    blocked_result: str | None = None
-    after_called: bool = False
 
 
 def member_slot_id(member_ids: Collection[str], member: str | None, reported_name: str | None = None) -> str:

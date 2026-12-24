@@ -821,19 +821,17 @@ def _record_child_spend(
 def budget_for_child_admission(
     config: Config,
     *,
-    record: AnyRunRecord | None = None,
     parent_workflow_id: str | None = None,
 ) -> tuple[RunCostBudget | None, float, str | None]:
     """Charge the caller's completed request before checking whether it may start more child work.
 
-    Tool batches dispatch before the next request hook runs. The job passes the paused record it is
-    answering; inline tools use the live record, whose usage the loop already updated before dispatch.
+    Tools dispatch after the loop updates usage in the live run record and before the next request hook runs.
     A workflow script's RPC uses its workflow's binding when there is no running child in context.
     """
     budget = current_run_cost_budget()
     observation = running_child_run()
     if budget is not None and observation is not None:
-        caller = observation.running if record is None else record
+        caller = observation.running
         if observation.owns(caller):
             _record_child_spend(budget, observation, caller, config)
         key = observation.child.delegation_id

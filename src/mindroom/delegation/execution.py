@@ -1,4 +1,4 @@
-"""Run subagents: the children a paused run's delegation calls wait on, and the child a subagent call's job runs."""
+"""Run subagent jobs from start through approval and settlement."""
 
 from __future__ import annotations
 
@@ -125,7 +125,6 @@ async def _run_child(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
-    fresh: bool,
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
@@ -143,7 +142,7 @@ async def _run_child(
         config=config,
         runtime_paths=runtime_paths,
         carried_cost=carried_cost,
-        resume=not fresh,
+        resume=approval_calls is not None,
         steering=steering,
         job_turn=job_turn,
     ) as observation:
@@ -166,7 +165,6 @@ async def _run_child(
                 runtime_paths=runtime_paths,
                 refresh_scheduler=refresh_scheduler,
                 approval_calls=approval_calls,
-                fresh=fresh,
                 prompt=prompt,
                 carried_cost=carried_cost,
             )
@@ -210,14 +208,13 @@ async def _execute_child(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
-    fresh: bool,
     prompt: str | None,
     carried_cost: SubagentCost | None,
 ) -> _ChildOutcome:
     """Start a fresh envelope or resume the exact stored child under its own scope."""
     identity = child_execution_identity(child)
-    context = _require_child_context(identity, runtime_paths, allow_detached=fresh)
-    if fresh:
+    context = _require_child_context(identity, runtime_paths, allow_detached=approval_calls is None)
+    if approval_calls is None:
         return await _start_child_envelope(
             child,
             observation,
@@ -234,7 +231,6 @@ async def _execute_child(
             child,
             config,
             runtime_paths,
-            include_predecessor_calls=approval_calls is not None,
             retry_as=DelegationPendingError,
         ),
     )
@@ -244,8 +240,7 @@ async def _execute_child(
         raise RuntimeError(msg)
     # The attempt goes on collecting from what the turn's earlier attempts, before its pauses, received.
     observation.subagent_cost.add_stored(persisted.metadata)
-    if persisted.status != RunStatus.paused or approval_calls is None:
-        # A retained pause must never acquire ownership from a later reconstruction.
+    if persisted.status != RunStatus.paused:
         return _ChildOutcome(persisted, {})
     if child.worker_sandbox is not None and (
         (active_placement := placement_for_session(child.session_id)) is None
@@ -572,7 +567,6 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
             outcome = paused or await run(
                 config=config,
                 approval_calls=None,
-                fresh=True,
                 prompt=prompt,
                 steering=steering,
                 job_turn=job_turn,
@@ -611,7 +605,6 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 outcome = await run(
                     config=authorized,
                     approval_calls=calls,
-                    fresh=False,
                     steering=steering,
                     job_turn=job_turn,
                 )
