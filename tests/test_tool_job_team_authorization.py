@@ -192,7 +192,7 @@ async def test_team_member_starts_a_service_under_its_own_identity(
                 _, record = await run_loop(
                     member.spec,
                     [Message(role="user", content="Start a service")],
-                    hooks=member.hooks("run-1"),
+                    hooks=member.new_hooks(),
                     request_template=member.request_template,
                 )
         shell = next(tool for tool in model.requests[0].tools if tool.name == "run_shell_command")
@@ -714,9 +714,7 @@ async def test_the_member_that_posts_an_ad_hoc_teams_replies_hears_when_its_jobs
             active_model_names=dict.fromkeys(["alpha", "zeta"], "default"),
         )
         hooks = {
-            name: _team_member(name, members, "", config=config, runtime_paths=runtime_paths)
-            .build()
-            .hooks("member-run")
+            name: _team_member(name, members, "", config=config, runtime_paths=runtime_paths).build().new_hooks()
             for name in members.requested_agent_names
         }
         await start_job(runtime, "ended", tool_name="report", depth=0, adapter={}, owner=identity, operation=operation)

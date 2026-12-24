@@ -242,13 +242,6 @@ type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable
 type TurnProgressHook = Callable[[LoopState], None]
 
 
-class RunStartHook(Protocol):
-    """Observe a run before its tools connect."""
-
-    def __call__(self, record: AnyRunRecord, run: RunContext, /, *, resuming: bool) -> None:
-        """Prepare the run record, including on a resume."""
-
-
 class LoopEndHook(Protocol):
     """Observe the live messages and record before the caller persists them."""
 
@@ -304,8 +297,6 @@ class TurnLoopControl(Protocol):
 class LoopHooks:
     """The extension points of one loop, each fired at a fixed stage.
 
-    - ``on_run_start``: called with the record and run after restoring the call budget and before connecting tools,
-      with ``resuming`` distinguishing a resume from a new run.
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
@@ -352,7 +343,6 @@ class LoopHooks:
       messages, record, and run, with flags for pauses, interruptions, and whether trailing results are still unsent.
     """
 
-    on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
     rewrite_request: RewriteRequestHook | None = None
     optional_input: OptionalInputHook | None = None
@@ -1582,7 +1572,6 @@ __all__ = [
     "RetryEmptyOutput",
     "RewriteRequestHook",
     "RewriteToolCalls",
-    "RunStartHook",
     "SendRequest",
     "StopText",
     "StreamSteerHook",

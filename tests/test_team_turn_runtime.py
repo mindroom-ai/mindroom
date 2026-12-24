@@ -47,7 +47,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
@@ -112,7 +112,6 @@ from tests.team_turn_helpers import (
     rendered,
     squad_turn,
 )
-from tests.teams.squad import member as squad_member
 from tests.test_reply_records_turns import _last_trace_events
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import saved_jobs, tool_job_runtime
@@ -2418,26 +2417,6 @@ async def test_a_member_keeps_its_hooks_across_its_delegation_continuation(
     assert "The output limit cut off 3 of this model's responses" in str(
         team.models["default"].requests[-1].messages[-1].content,
     )
-
-
-def test_a_copy_of_a_member_build_keeps_the_hooks_of_its_runs() -> None:
-    """A member's build is a frozen spec that holds its runs' hooks, so ``replace`` must carry them over.
-
-    A copy continues a run with the hooks the run started with, and a new run gets one set whichever copy runs it.
-    """
-    made: list[LoopHooks] = []
-
-    def new_hooks() -> LoopHooks:
-        made.append(LoopHooks())
-        return made[-1]
-
-    writer = replace(squad_member("writer", "Writer", ScriptedModel([])).build(), new_hooks=new_hooks)
-    first = writer.hooks("run-1")
-    copy = replace(writer, request_template=ModelRequest(messages=()))
-
-    assert copy.hooks("run-1") is first
-    assert copy.hooks("run-2") is writer.hooks("run-2")
-    assert len(made) == 2
 
 
 @pytest.mark.asyncio

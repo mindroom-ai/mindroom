@@ -25,11 +25,11 @@ from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest, ScopeSummary
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, ScopeSummary
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
@@ -1715,7 +1715,6 @@ async def test_a_resume_connects_before_the_approved_call_runs() -> None:
     assert log == ["database connect", "approved call", "request", "database close"]
 
 
-@pytest.mark.parametrize("live", [True, False], ids=["same-turn", "after-restart"])
 @pytest.mark.parametrize(
     ("failure", "status"),
     [(OSError, RunStatus.error), (asyncio.CancelledError, RunStatus.cancelled), (GeneratorExit, RunStatus.cancelled)],
@@ -1723,7 +1722,6 @@ async def test_a_resume_connects_before_the_approved_call_runs() -> None:
 @pytest.mark.asyncio
 async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
     *,
-    live: bool,
     failure: type[BaseException],
     status: RunStatus,
 ) -> None:
@@ -1734,9 +1732,6 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
     paused.metadata = {"mindroom_pending_compaction": True}
     run = context(run_id=paused.run_id)
     assert run.compaction_requests is not None
-    if live:
-        scope = HistoryScope(kind="agent", scope_id="code")
-        run.compaction_requests[scope] = MidTurnCompactionRequest(tool_call_ids=("fold",))
 
     async def connect() -> None:
         msg = "Tool setup interrupted"
@@ -1750,7 +1745,7 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
         approved=[_approval("c1", "add", {"a": 1, "b": 2})],
         denied={},
         context=lambda _run_id: run,
-        hooks=LoopHooks(on_run_start=carry_live_compaction_request, on_loop_end=settle_compaction_at_loop_end),
+        hooks=LoopHooks(on_loop_end=settle_compaction_at_loop_end),
         persist=store,
         request_template=EMPTY_REQUEST,
     )
@@ -1762,15 +1757,7 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
     [message] = [item for item in record.messages if item.tool_call_id == "fold"]
     [tool] = [item for item in record.tools or () if item.tool_call_id == "fold"]
     assert record.status is status
-    assert (
-        message.content
-        == tool.result
-        == (
-            "Mid-turn compaction skipped: the run was interrupted before compaction could finish."
-            if live
-            else "Mid-turn compaction skipped: the run paused before compaction could run."
-        )
-    )
+    assert message.content == tool.result == "Mid-turn compaction skipped: the run paused before compaction could run."
     assert "mindroom_pending_compaction" not in (record.metadata or {})
     assert not run.compaction_requests
     assert not model.requests
