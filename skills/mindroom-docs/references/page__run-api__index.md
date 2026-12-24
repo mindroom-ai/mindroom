@@ -22,14 +22,18 @@ Removing a bearer key does not stop the runs it started; cancel them first.
 
 ## Approve a tool call
 
-A key mapped to a human requester can [approve required tool calls](https://docs.mindroom.chat/tool-approval/) for that requester's runs while they still have access to the agent; unmapped keys cannot offer those tools.
+A key mapped to a human requester can [approve required tool calls](https://docs.mindroom.chat/tool-approval/) for that requester's runs while they still have access to the agent.
+Gated tools stay hidden from runs started with unmapped keys and from subagents started by a run.
 Anyone holding the key can approve, so do not give it to the agent or its worker.
 Each entry in `approvals` (empty when nothing is waiting) and each `approval_requested` event has `approval_id`, `tool`, `agent`, redacted `arguments`, and `expires_at`.
 If `arguments` is `null`, the call cannot be reviewed in full and can only be denied.
-Send `POST /v1/runs/{id}/approvals/{approval_id}` with `{"decision":"approved"}` or `{"decision":"denied","reason":"Not today"}`; `reason` is optional.
-The endpoint returns the run with `200 OK`, including on a retry of the same decision, and returns `409 Conflict` for a changed decision, expiry, or cancellation.
+Send `POST /v1/runs/{id}/approvals/{approval_id}` with `{"decision":"approved"}` or `{"decision":"denied","reason":"Not today"}`.
+`reason` is optional.
+The endpoint returns the run with `200 OK`, including on a retry of the same decision.
+A new decision returns `409 Conflict` after expiry, cancellation, or a different answer.
 An `approval_decided` event reports the `approval_id`, `decision` (`approved`, `denied`, or `expired`), and `reason`.
-Pending requests and saved decisions survive restarts, but if the server dies while executing approved calls, the agent may ask again for any approved call that had not started instead of running it automatically.
+Pending requests and saved decisions survive restarts.
+If the server dies while executing approved calls, the agent may ask again for any approved call that had not started instead of running it automatically.
 
 ## Follow events
 
