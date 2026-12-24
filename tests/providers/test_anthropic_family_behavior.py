@@ -3904,7 +3904,8 @@ async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     agent = spec(provider, toolkit(snap))
     messages = _user("Establish a shared starting point.")
     await run_loop(agent, messages)
-    messages.append(Message(role="user", content="View the pictures."))
+    instructions = [{"type": "text", "text": f"View instruction {i}."} for i in range(24)]
+    messages.append(Message(role="user", content=instructions))
     await run_loop(agent, messages, hooks=LoopHooks(before_request=(_prune_in_turn_tool_images_hook(provider),)))
     first_view_boundary = _message_breakpoints(wire.body(1))[1][-1]
     assert is_v2_stamp(messages[4].meta.request_identity)
@@ -3917,5 +3918,62 @@ async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     assert _message_breakpoints(end)[1][-2] == first_view_boundary
     if route == "anthropic":
         reads = _cached_message_prefixes(wire)
-        assert reads[1] == _message_breakpoints(wire.body(0))[1][-1]
+        previous_boundary = _message_breakpoints(wire.body(0))[1][-1]
+        assert _message_breakpoints(wire.body(1))[1][-2] == reads[1] == previous_boundary
         assert reads[-1] == first_view_boundary
+
+
+@pytest.mark.asyncio
+async def test_a_native_checkpoint_ends_the_search_for_a_cached_request(tmp_path: Path) -> None:
+    """An answer whose request the checkpoint consumed cannot move a marker in the new replay."""
+    checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
+    wire = Wire(
+        _picture_reply("anthropic"),
+        sse_reply([checkpoint, {"type": "text", "text": "Compacted answer."}], usage=_COMPACTION_USAGE),
+        _picture_reply("anthropic"),
+    )
+    adapter = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
+    replay = native_settings(adapter, history_generation="cache-checkpoint")
+    assert replay is not None
+    agent = spec(pipeline_provider(adapter))
+    template = replace(EMPTY_REQUEST, native_compaction=replay)
+    messages = _user()
+    for next_prompt in ("Compact this.", "Continue.", None):
+        await run_loop(agent, messages, request_template=template)
+        assert is_v2_stamp(messages[-1].meta.request_identity)
+        if next_prompt is not None:
+            messages.append(Message(role="user", content=next_prompt))
+    blocks, marks = _message_breakpoints(wire.body())
+    assert blocks[0] == ("assistant", checkpoint)
+    assert [blocks[mark - 1][1]["text"] for mark in marks] == ["Compacted answer.", "Continue."]
+
+
+@pytest.mark.asyncio
+async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind(tmp_path: Path) -> None:
+    """The primary's matching answer moves its own marker; the fallback keeps its usual rungs and no stamp."""
+    denied = httpx.Response(401, json={"type": "error", "error": {"type": "authentication_error", "message": "Denied"}})
+    primary_wire = Wire(_picture_reply("anthropic"), denied)
+    fallback_wire = Wire(_picture_reply("anthropic"))
+    primary = pipeline_provider(route_provider("anthropic", tmp_path, primary_wire))
+    fallback = pipeline_provider(route_provider("bedrock_claude", tmp_path, fallback_wire))
+    provider = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="cache-primary",
+            cooldown_key="cache-primary",
+            chain=(ChainModel("cache-fallback", None, lambda: fallback, "cache-fallback"),),
+        ),
+    )
+    messages = _user("First request.")
+    agent = spec(provider)
+    expected = request_prefixes(provider, replace(EMPTY_REQUEST, messages=tuple(messages)))[-1]
+    await run_loop(agent, messages)
+    assert is_v2_stamp(expected)
+    assert messages[-1].meta.request_identity == expected
+    messages.append(Message(role="user", content="Follow-up."))
+    await run_loop(agent, messages)
+    assert _message_breakpoints(primary_wire.body())[1] == [1, 3]
+    assert _message_breakpoints(fallback_wire.body())[1] == [2, 3]
+    assert messages[-1].meta.attempt_rewritten
+    assert messages[-1].meta.request_identity is None
