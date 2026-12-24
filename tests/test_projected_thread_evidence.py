@@ -300,7 +300,7 @@ async def test_a_rewalk_asked_for_a_message_s_edits_sees_one_the_recursive_walk_
 
 
 async def _truncate_room_recovery(principal: PrincipalStore, client: FakeClient, thread_id: str) -> None:
-    """Leave the room with a recovery that stopped at its ceiling, and confirm the projection now reports it."""
+    """Leave the room with a recovery that stopped at its ceiling, and read the thread once since."""
     recovery = await record_room_history_recovery(principal, ROOM)
     assert recovery is not None
     await principal.settle_room_history_recovery(
@@ -310,7 +310,8 @@ async def _truncate_room_recovery(principal: PrincipalStore, client: FakeClient,
         attempted_policy_rank=1,
         expected_membership_epoch=await principal.membership_epoch(ROOM),
     )
-    assert not (await complete_thread_history(_reader(principal, client), ROOM, thread_id)).is_full_history
+    await complete_thread_history(_reader(principal, client), ROOM, thread_id)
+    assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
 
 
 class TestRoomRecoveryThatStoppedShort:

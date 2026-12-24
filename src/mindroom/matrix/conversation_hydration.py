@@ -822,7 +822,8 @@ class ConversationHydrator:
         What the walk cannot always say is which thread the event belonged to:
         an unreadable edit names only its target and a malformed event names
         nothing. So the settlement records the room conversation as incomplete
-        and revokes every thread's marker, and each thread's own next walk
+        and revokes every thread's marker, as it does after a walk that stopped
+        at a ceiling, and each thread's own next walk
         decides whether it is complete. That walk is also where a caller that
         needs completeness refuses, for exactly the threads that hold an event
         it could not read.

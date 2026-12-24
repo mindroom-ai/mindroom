@@ -1119,7 +1119,9 @@ async def test_a_thread_read_after_a_truncated_room_recovery_is_whole(router: Pr
 
     assert history.is_full_history
     assert bodies(list(history)) == ["root", "reply"]
-    assert bodies(await export(reader_for(router, homeserver))) == ["root", "reply"]
+    # The gap may also have skipped a redaction, which this walk cannot see, so nothing may copy the thread out.
+    with pytest.raises(_ThreadExportIncompleteError):
+        await export(reader_for(router, homeserver))
 
 
 async def test_a_thread_the_prompt_path_already_hydrated_still_exports_whole(

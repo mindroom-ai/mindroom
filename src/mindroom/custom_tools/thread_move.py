@@ -301,7 +301,12 @@ async def _prepare_move(  # noqa: PLR0911
     if not await room_access_allowed(context, target_room_id):
         return "Not authorized to access the target room."
     history = await complete_thread_history(context.conversation_reader, context.room_id, root_id)
-    if not history.is_full_history or not await window.allows_thread(root_id, history, allow_redacted_root=True):
+    if (
+        not history.is_full_history
+        # A full page can still show a message whose redaction a sync gap lost, and a move would post it again.
+        or not await context.conversation_reader.is_complete(room_id=context.room_id, thread_id=root_id)
+        or not await window.allows_thread(root_id, history, allow_redacted_root=True)
+    ):
         return "This thread could not be read in full, so it cannot be moved."
     carry_inline_media = await _check_move_encryption(context.client, context.room_id, target_room_id)
     if isinstance(carry_inline_media, str):

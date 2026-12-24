@@ -263,6 +263,10 @@ class ConversationReader:
         """
         return await self.store.conversation_hydration_was_truncated(room_id=room_id, thread_id=thread_id)
 
+    async def is_complete(self, *, room_id: str, thread_id: str | None) -> bool:
+        """Return whether this conversation may be copied as it stands, with no message or redaction missed."""
+        return await self.store.conversation_is_complete(room_id=room_id, thread_id=thread_id)
+
     async def latest_thread_event_id(
         self,
         *,
