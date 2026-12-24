@@ -57,7 +57,7 @@ from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs, conversa
 from mindroom.tool_jobs.control import current_job_id
 from mindroom.tool_jobs.conversation import current_source_turn
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_jobs.instances import pin_background_tool_jobs, tool_job_instance
+from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
 from mindroom.tool_jobs.publication import _jobs_state_content
 from mindroom.tool_jobs.runtime import _REPLY_STOPPED_REASON, describe_job, register_background_runtime
@@ -1496,40 +1496,31 @@ async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuat
 
 
 @pytest.mark.asyncio
-async def test_a_subagent_that_waited_for_an_inline_subagent_is_not_continued_after_a_restart(
+async def test_a_subagent_waiting_on_a_nested_job_can_resume_after_a_restart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A restart cannot replay a paused turn that was waiting for an inline subagent."""
-    config = delegating_config()
-    config.agents["code"].delegate_to = ["helper"]
-    config.agents["helper"] = AgentConfig(display_name="Helper")
-    with_responder_access(config, "helper", users=[DELEGATING_REQUESTER])
+    """A restart interrupts the nested job even when its lead was still waiting for the start call."""
     started, held = _held_child()
-    conversation = _Conversation(tmp_path, monkeypatch, config=config)
-
-    async def keep_nested_inline() -> None:
-        instance = tool_job_instance(conversation.paths)
-        assert instance is not None
-        instance.settings.exclude_toolkits = ["delegate"]
-
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
     await conversation.open(
-        [Await(keep_nested_inline), *calls(tool_call("run_subagent", "nested", task="Help", agent_name="helper"))],
-        answer("Never"),
+        calls(_spawn("research")),
+        calls(tool_call("job", "collect", action="collect")),
+        answer("Continued"),
     )
-    conversation.agents.models["helper"] = ScriptedModel([held, answer("Never")])
+    _script(conversation, research=ScriptedModel([held]))
     try:
         record = await conversation.reply(_delegate("first", background_after=0), answer("Parent free"))
         job_id = json.loads(str(answer_of(record, "first").content))["job_id"]
-        await asyncio.wait_for(started.wait(), JOB_TEST_TIMEOUT)
-        with capture_logs() as logs:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            await started.wait()
             await conversation.restart()
-        job = await conversation.job(job_id)
-        assert (job.status, job.result) == ("interrupted", RESTART_INTERRUPTION_REASON)
-        assert [len(conversation.agents.models[name].requests) for name in ("code", "helper")] == [1, 1]
-        [(declined, reason)] = _declined(logs)
-        assert declined == job_id
-        assert "a run paused for a decision or a subagent" in reason
+            ending = await conversation.runtime.wait(job_id, owner=_IDENTITY, depth=0)
+            await conversation.runtime.release_wait(job_id, ending.claim)
+        assert ending.job.status == "completed", ending.job.result
+        child = _child_job(conversation, "research")
+        assert child.status == "interrupted"
+        assert delegation_child(child).subagent_id in _request_text(conversation, "code")
     finally:
         await conversation.close()
 
@@ -2708,6 +2699,7 @@ async def test_restart_only_resumes_the_root_job_and_carries_unread_spend(  # no
             [
                 calls(_spawn("reader", background_after=0), metrics=usage(100_000, 0)),
                 child_held,
+                calls(tool_call("job", "collect", action="collect")),
                 answer("Resumed research", usage(20_000, 0)),
             ],
             identity=identity,
@@ -2756,8 +2748,9 @@ async def test_restart_only_resumes_the_root_job_and_carries_unread_spend(  # no
         [completed] = [
             job
             for job in conversation.runtime.retained_jobs()
-            if job.tool_name == "research" and job.status == "completed"
+            if job.tool_name == "research" and job.job_id != research.job_id
         ]
+        assert completed.status == "completed", completed.result
         assert delegation_child(completed).session_id == delegation_child(interrupted).session_id
         prior_run = await read_child_run(delegation_child(interrupted), conversation.config, conversation.paths)
         assert prior_run is not None
