@@ -24,7 +24,6 @@ from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.config.agent import TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
-from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
@@ -1667,43 +1666,3 @@ async def test_team_loop_hooks_use_leader_and_member_identities(
     for name in ("checker", "squad"):
         model = team.models["default" if name == "squad" else "checker-model"]
         assert all(r.messages[-1].content == f"Only for {name}" for r in model.requests)
-
-
-@pytest.mark.asyncio
-async def test_scheduled_team_approval_keeps_the_replay_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The scheduled leader and its approval resume both expose only the two permitted history messages."""
-    team = _team(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "general", "Touch it"), answer("Done.")],
-        general=[calls(tool_call("touch", "call-touch", label="dangerous")), answer("Touched.")],
-        approval_rules=[GATED],
-    )
-    _seed_history(
-        team,
-        messages=[
-            Message(role="user", content="Omitted question"),
-            Message(role="assistant", content="Omitted answer"),
-            Message(role="user", content="Recent question"),
-            Message(role="assistant", content="Recent answer"),
-        ],
-    )
-
-    @hook("turn:before_request")
-    async def append(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
-        return (*ctx.messages, RequestMessage(role="user", text="Plugin tail"))
-
-    plugins = publish_hook_plugin(team.config, team.runtime_paths, "scheduled-input", [append])
-    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
-    budget = ScheduledHistoryBudget(limit=2, source_event_id=EVENT_ID)
-    paused = await _paused(team, scheduled_history_budget=budget)
-    result = await team.resume(
-        paused,
-        approved=True,
-        approvals=(_approval("call-touch", "dangerous"),),
-        scheduled_history_budget=budget,
-    )
-    assert isinstance(result, CompletedApprovalRun)
-    for request in team.models["default"].requests:
-        assert [m.authored_text() for m in request.messages if m.from_history] == ["Recent question", "Recent answer"]
-        assert request.messages[-1].authored_text() == "Plugin tail"

@@ -226,7 +226,7 @@ def request_rewriter(
 _PLUGIN_CONTINUATIONS = "mindroom.turn.plugin_continuations"
 
 
-def answer_plugins(  # noqa: C901 - preserve control, plugin, queue and goal precedence
+def answer_plugins(
     turn: HookTurn,
     agent: str,
     registry: HookRegistry | None,
@@ -259,10 +259,6 @@ def answer_plugins(  # noqa: C901 - preserve control, plugin, queue and goal pre
                 continuations=continuations,
             ),
         )
-        if turn.loop_control is not None:
-            control = await turn.loop_control.continue_after_text(state, answer)
-            if not isinstance(control, PassText):
-                return control
         if choice is None:
             return PassText()
         if choice is False:

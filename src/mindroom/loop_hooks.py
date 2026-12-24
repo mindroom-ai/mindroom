@@ -408,9 +408,11 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     if turn.continue_after_text:
         boundary = len(continue_after_text)
         text_hooks = (*text_hooks[:boundary], skip_goal, *text_hooks[boundary:])
-    text_hooks = (after_answer, *text_hooks)
-    if control is not None:
-        text_hooks = (control.continue_after_text, *text_hooks)
+    if control is None:
+        text_hooks = (after_answer, *text_hooks)
+    else:
+        # Input can arrive while the plugin decides.
+        text_hooks = (control.continue_after_text, after_answer, control.continue_after_text, *text_hooks)
     output_limit = OutputLimitPolicy()
 
     def retry_empty_output(messages: Sequence[Message]) -> Message | None:

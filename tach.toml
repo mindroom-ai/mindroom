@@ -5751,7 +5751,6 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.history.conversation_text",
     "mindroom.history.policy",
-    "mindroom.history.replay",
     "mindroom.history.request_messages",
     "mindroom.history.request_size",
     "mindroom.history.runtime",
@@ -15085,7 +15084,6 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.execution_preparation",
     "mindroom.plugin_loop_hooks",
     "mindroom.history.context_gauge",
     "mindroom.history.native_checkpoint",
