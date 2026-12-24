@@ -36,7 +36,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A completed approval moves to the end of the log, after the turns that happened while it waited, because its continuation saw them.
 - Seen ids are derived from the loaded runs and the summary rows after the latest barrier rather than stored, so they follow the remaining history after a compaction, an edit, or a redaction.
   A second copy in session metadata would outlive the runs an edit removes and hide their messages from the regenerated turn.
-  So a team turn records the events it consumed only in its stored run, and the seen ids that earlier releases copied into session metadata are not read.
+  So a team turn records the events it consumed only in its stored run.
 
 ### Cuts
 
@@ -53,20 +53,18 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 ## Manual requests
 
 - `/compact`, or `compact_context` called outside a running turn, stores a request that the `/compact` run or the compaction before the scope's next reply reads.
-  Folds leave it alone, and idle compaction skips a scope that has one.
-  The request has an id, and a compaction clears only the request it read, so a newer one queued meanwhile stays.
-  A failed compaction clears its request so that it does not retry on every reply.
-  If the conversation changed while it was being compacted, the request stays, so the next reply compacts the new state.
-- Inside a running turn, `compact_context` never runs as a background job, because it acts on the enclosing model loop.
-  It compacts before the scope's next model request, even when automatic compaction is off or the request is below the trigger.
+  A compaction clears only the request it read, so a newer one queued meanwhile stays.
+  A failed request is cleared too, because it would otherwise retry on every reply.
+  If the conversation changed before any summary was stored, the request stays, so the next reply compacts the new state; once a part is stored, the request counts as done.
+- Inside a running turn, `compact_context` compacts before the scope's next model request, even when automatic compaction is off.
+  It never runs as a background job, because it acts on the enclosing model loop.
 
 ## The summary request
 
 - On a warm prompt cache, compaction first sends a fork: the reply's own request with the compaction prompt appended, so the provider reads the history from its cache.
   The fork keeps the tools, system prompt, replay policy, and thinking setting unchanged, and sends the prompt as transient context so that Claude and OpenRouter cache breakpoints stay on the reply's prefix.
-- A fork needs the summary model to be the reply's model on the same cache-routing key, a verified prefix within the route's cache lifetime, and room in the model's real context window.
-  Structured output, an explicit tool choice, and routes without a prompt cache policy, such as `claude_code`, rule it out.
-  Active native compaction also rules it out, except for a mid-turn fold on a client-triggered route that replays no checkpoint, and for idle compaction.
+- A fork needs the reply's own model and connection, a prefix that still matches the request of the newest assistant answer within the route's cache lifetime, and room in the model's real context window.
+  `src/mindroom/history/summary_fork.py` lists what else rules it out, such as structured output and most native compaction.
 - The fork's prompt asks for only the conversation and tool activity, because the resumed agent already receives the system prompt, tools, and standing context again.
 - A fork that is ineligible, refused, calls a tool, or fails falls back to a tool-less XML summary request.
   Cancellation, terminal failures, and failures after a hosted tool started work that a retry would repeat propagate instead.
@@ -86,20 +84,20 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A compaction can still end a held system prompt or a kept `MEMORY.md` copy, and then instruction or memory edits made since enter the system prompt.
 - After a fold it follows that turn's durable prompt and standing turn context instead, in the rewritten request, its resume, and later turns while that run replays first.
   A fast model that reads the prompt last restarts the request even when the summary records it finished (evidence in `docs/dev/2026-10-10-compaction-unification-design.md`).
-  The stored messages before the summary are marked, so approval resumes and later turns reproduce the prefix byte for byte.
+  Approval resumes and later turns reproduce that prefix byte for byte.
 - The scope's summary is marked as history, so it is never stored in a run, and an approval resume rebuilds it with the rest of its history.
 - A request without persisted replay (team members, workflow participants, scheduled tasks with `history_limit: 0`) compacts run-locally: its summary is an ordinary message of its own run and is stored with it.
 
 ## Sizing
 
 - History is fitted once before a reply, and the mid-turn hook checks every model request of the reply, the first included.
-  Both use the same sizer and the same limit, but neither passes its size to the other, because they size different requests: the provisional first request, and the one that is sent, with its receipt and notices.
-- Above the limit, the check before a reply compacts as text whenever automatic compaction is available, unless a cheaper step, such as replacing old tool outputs with placeholders or an on-demand checkpoint, is enough.
-- Between the trigger and the limit, native compaction comes first, so that check compacts as text only without an active native route, or when a client-triggered one leaves the request over the trigger.
-  It skips a trigger that the request would still reach with the summary as its only history, because compacting there would rewrite the summary on every reply.
+  Both use the same sizer, but neither passes its size to the other, because they size different requests: the provisional first request, and the one that is sent, with its receipt and notices.
+- Between the trigger and the limit, native compaction goes first.
+  Text compaction there skips a trigger that the request would still reach with the summary as its only history, because it would rewrite the summary on every reply.
+- The mid-turn hook folds above the limit, or already above the trigger on a client-triggered native route once the current turn has an assistant exchange; until then the check before the reply owns the trigger.
 - A provider-reported size wins even when the estimate is larger.
   The estimate carries a family margin that counts most text high (see [token counting](token-counting.md#evidence)), so taking the larger count would compact conversations early on every reply.
-- Trimming still uses estimates, since only they can size a candidate subset of runs; when the reported size is larger than the estimate, the room shrinks by that ratio.
+- Trimming still uses estimates, since only they can size a candidate subset of runs.
 - The history estimate keeps its margin because no fixed tokenizer fits every provider.
   On one Qwen thread, tool results counted 1.49 times their characters / 4, tool call arguments 1.44 times, and assistant text 1.20 times.
   There `o200k_base` still undercounted by about 10%, and a history estimated under the trigger went out as a 126,847-token request in a 128K window.
@@ -111,35 +109,34 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 
 ## Folds during a reply
 
-- The rewritten request is `[system, *before_summary, <compacted_history>, *after_summary]`: the durable prompt and standing turn context come before the summary, and unread runtime events and live queue notices after it.
-- An assistant exchange of the current turn consumes the wake prompt, job handoffs, room activity, approval receipts, and parent steering before it, so the next fold removes them from verbatim replay.
+- An assistant exchange of the current turn consumes the wake prompt, job handoffs, room activity, approval receipts, and parent steering before it, so the next fold removes them from verbatim replay; unread ones stay after the summary.
   Summaries read folded wakes, handoffs, and steering to carry unresolved work forward, but leave out standing context and one-time notices.
   Queue notices follow the live queue and are never consumed by compaction.
 - The request keeps each tool batch whole, but the XML summarizer reads every folded message as its own unit.
   A model can read several large files in one parallel batch, and a batch larger than one summary input would be cut short and lose the later results.
-  Each tool result therefore names its own tool and arguments, which also covers providers whose calls carry no ids.
-- A fold stores its summary row and the messages it took in one transaction, because a run is otherwise stored only when it ends.
+  Each tool result therefore names its own tool and arguments.
+- A fold stores its summary row and the messages it took in one transaction, because the rewritten request no longer holds those messages, so the run's next checkpoint or final save would drop them.
   A folded message never replays again, whichever copy of the run is saved later.
 - The row keeps the event ids the running run had answered and read at the fold, so a cut finds what the fold summarized even after that run's row is gone.
 - The fold's in-memory effects and its success notice happen together with its commit, even when the turn is cancelled meanwhile, so a stopped reply never reports a stored fold as failed.
 - An interrupted record leaves out exactly the calls the stored summary holds.
   The folded rows name only the attempt that folded them, so the turn recorder's set covers the turn's earlier attempts, and the rows cover paths without a recorder, such as a restarted CLI approval recovery.
-- A refused or failed automatic fold leaves the request unchanged and stops automatic folds for the reply, until a config reload, an approval resume, or a manual fold that brings the request under the limit.
-  A fold that succeeds but leaves the request over the limit stops them too, because folding again would only summarize each new tool result before the model saw it.
-  A fold that lost to a concurrent change of the conversation is tried again at a later request.
+- An automatic fold that is refused or fails stops automatic folds for the reply, unless it only lost to a concurrent change of the conversation.
+  One that leaves the request over the limit stops them too, because folding again would only summarize each new tool result before the model saw it.
+  A config reload, an approval resume, or a manual fold that brings the request under the limit allows them again.
 - Keeping a refused summary only in the current request was rejected, because the turn's folded tool calls and results would be stored nowhere.
   Storing it with the run was rejected too, because it would replay beside the raw runs it covers.
 - A run-local summary has no later reply to protect, so it only has to fit the model's own window; an automatic one that does not fit fails the reply.
 
 ## Native checkpoints
 
-- A native checkpoint stands in for the transcript before it only on its own route, and the response that created it was billed for that transcript.
+- In native replay, a checkpoint stands in for the transcript before it only on its own route.
 - Text compaction starts from the latest readable native checkpoint, because the provider already summarized everything its request replayed.
   Re-summarizing that history after a model switch took a local model over an hour.
 - The summary input holds the checkpoint's own run from the checkpoint on, as native replay sends it.
   Reading that run whole summarized again what the checkpoint already held: in one thread it made a 408,592-token summary input, almost all of it tool output from before the checkpoint.
   A checkpoint made after an answer covers its whole run, so the input starts with the next run.
-- The checkpoint's text also covers its run's prompt, so the summary built on it always folds the whole run, and an edit or redaction of the prompt removes both.
+- The checkpoint's text also covers its run's prompt, so the summary built on it always covers the whole run, and an edit or redaction of the prompt removes both.
 - Each checkpoint records a digest of the summary and run ids its request replayed, and text compaction uses it only while those still precede its run.
   They can stop doing so because a completed approval sorts after the turns it waited for, and retiring a legacy summary keeps its runs.
   Text compaction does not use a checkpoint without that record, although native replay on its route still accepts one.
@@ -152,7 +149,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - On a route whose model window exceeds its replay window, a refused fold can leave a request over the model's window when one tool batch outgrows that gap, and the reply then fails with a provider error.
   Tools with output files save outputs above 50 KiB to the workspace by default, so it takes several large parallel outputs or a tool without that support.
   Storing the summary in that case was rejected, because it would answer that reply but fail every later reply that replays it.
-- Folded requests' usage lives in the run's metadata, so it is lost when the run never saves, as a crashed run's usage is.
+- Folded requests' usage lives in the run's metadata, so it is lost when the run saves neither a checkpoint nor its final record after the fold.
 - An edit or redaction of a recent turn while an approval of an older turn is resuming can leave the resuming run unfenced, because that run sorts before the recent turn, so its completion can store content derived from the cut turn.
   This happens when the run was paused before that turn (`tests/test_summary_rows.py::test_a_pending_approval_before_the_cut_survives`), or when the resume's fresh session replays turns stored after the run's mid-turn fold.
 - A voice-call reply runs outside the conversation's lifecycle lock.
