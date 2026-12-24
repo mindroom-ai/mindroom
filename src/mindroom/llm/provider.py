@@ -11,7 +11,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.llm.errors import ModelSafeguardRefusal, incomplete_stream_error
-from mindroom.llm.message_meta import UNSET, Unset
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -433,7 +432,6 @@ class TurnCompleted:
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
     live_image_received: bool = False
-    sent_request_identity: str | None | Unset = field(default=UNSET, compare=False, repr=False)
 
     @property
     def context_window_exceeded(self) -> bool:

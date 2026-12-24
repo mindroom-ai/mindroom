@@ -100,19 +100,6 @@ def _is_markable_block(block: object) -> bool:
     return True
 
 
-def _message_rungs(messages: list[Any], end: int) -> Iterator[tuple[int, int]]:
-    for index in range(end - 1, -1, -1):
-        message = as_dict(messages[index])
-        content = message.get("content") if message is not None else None
-        if not isinstance(content, list):
-            continue
-        for block_index in range(len(content) - 1, -1, -1):
-            block = content[block_index]
-            if has_cache_marker(block) or _is_markable_block(block):
-                yield index, block_index
-                break
-
-
 def mark_message_cache_rungs(
     messages: list[Any],
     cache_control: dict[str, str],
@@ -120,24 +107,38 @@ def mark_message_cache_rungs(
     *,
     before_turn: int | None = None,
 ) -> list[Any]:
-    """Mark the newest cacheable block, and favor a second rung before the stated turn when one fits.
+    """Return a copy of the messages with the newest cacheable block of up to ``rung_budget`` trailing messages marked.
 
-    At most one block per message is marked. A block that already carries a marker occupies a rung.
-    The input structure is never mutated.
+    At most one block per message is marked, scanning from the end of the request, so consecutive requests in a tool
+    loop always share the previous request's newest boundary. A block that already carries a marker occupies a rung.
+    With two rungs, prefer one before the anchor turn when both sides can be marked. The input is never mutated.
     """
+    if before_turn is not None and rung_budget == MESSAGE_RUNG_COUNT:
+        before, after = messages[:before_turn], messages[before_turn:]
+        newest = mark_message_cache_rungs(after, cache_control, 1)
+        if newest != after and (earlier := mark_message_cache_rungs(before, cache_control, 1)) != before:
+            return [*earlier, *newest]
     marked_messages = list(messages)
-    rungs = _message_rungs(messages, len(messages))
-    for rung in range(rung_budget):
-        if (position := next(rungs, None)) is None:
+    rungs_occupied = 0
+    for message_index in range(len(marked_messages) - 1, -1, -1):
+        if rungs_occupied >= rung_budget:
             break
-        index, block_index = position
-        if rung == 1 and before_turn is not None and index >= before_turn:
-            index, block_index = next(_message_rungs(messages, before_turn), position)
-        message = messages[index]
-        content = list(message["content"])
-        if not has_cache_marker(content[block_index]):
-            content[block_index] = {**content[block_index], "cache_control": dict(cache_control)}
-            marked_messages[index] = {**message, "content": content}
+        message_dict = as_dict(marked_messages[message_index])
+        content = message_dict.get("content") if message_dict is not None else None
+        if message_dict is None or not isinstance(content, list):
+            continue
+        for block_index in range(len(content) - 1, -1, -1):
+            block = content[block_index]
+            if has_cache_marker(block):
+                rungs_occupied += 1
+                break
+            if not _is_markable_block(block):
+                continue
+            marked_content = list(content)
+            marked_content[block_index] = {**block, "cache_control": dict(cache_control)}
+            marked_messages[message_index] = {**message_dict, "content": marked_content}
+            rungs_occupied += 1
+            break
     return marked_messages
 
 

@@ -47,10 +47,8 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_context import has_bound_request_headers
 from mindroom.llm.request_identity import matching_answer_indices, message_digest, request_prefixes
 from mindroom.native_compaction import native_replay
-from mindroom.providers.names import is_openrouter_anthropic_model
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.yaml_io import write_text_atomic
@@ -272,22 +270,11 @@ def _identities(inner: ModelProvider, request: ModelRequest, sent: ModelRequest)
     return request_prefixes(as_sent, request)
 
 
-def held_request(inner: ModelProvider, request: ModelRequest) -> ModelRequest:
-    """Return ``request`` as ``inner`` is sent it, with the held system prompt and updates."""
-    return _read_hold(inner, request)[0]
-
-
-def _read_hold(
-    inner: ModelProvider,
-    request: ModelRequest,
-    *,
-    pins: bool = False,
-) -> tuple[ModelRequest, list[str | None] | None]:
-    """Project a read-only hold, retaining the prefixes used to verify its first pinned request."""
+def held_request(inner: ModelProvider, request: ModelRequest, *, pins: bool = False) -> ModelRequest:
+    """Return ``request`` as ``inner`` is sent it: with the held system prompt and updates, which a sent run ``pins``."""
     pin = request.prompt_hold_pin
     if request.prompt_hold is None:
-        return request, None
-    prefixes = None
+        return request
     state = pin[0] if pin else _read(inner, request, request.prompt_hold, time.time())
     plan = _plan(inner, request, state) if _holds(inner, request) else None
     sent = replace(request, messages=request.messages if plan is None else plan[0], prompt_hold=None)
@@ -295,13 +282,11 @@ def _read_hold(
         # The run it continues may have been sent another prompt than the file holds: only its newest answer tells.
         newest = max((at for at, message in enumerate(request.messages) if message.role == "assistant"), default=-1)
         recorded = request.messages[newest].meta.request_identity if plan and newest >= 0 else None
-        if recorded is not None:
-            prefixes = _identities(inner, request, sent)
-        if prefixes is None or recorded != prefixes[newest]:
-            state, sent, prefixes = None, replace(request, prompt_hold=None), None
+        if recorded is None or newest < 0 or recorded != _identities(inner, request, sent)[newest]:
+            state, sent = None, replace(request, prompt_hold=None)
         if pins:
             pin.append(state)
-    return sent, prefixes
+    return sent
 
 
 def _commit(inner: ModelProvider, request: ModelRequest) -> tuple[ModelRequest, os.stat_result | None]:
@@ -347,38 +332,6 @@ def _touch_completed_hold(path: Path, version: os.stat_result) -> None:
             os.utime(path, (now, now))
 
 
-def _cache_anchor(
-    inner: ModelProvider,
-    request: ModelRequest,
-    prefixes: Sequence[str | None],
-) -> str | None:
-    route = request.native_compaction.route if request.native_compaction is not None else None
-    boundary = native_replay(
-        request.messages,
-        route,
-        reset_scope=inner.capabilities.replay_reset_scope,
-        stripped=request.strip_encrypted_replay,
-    ).boundary
-    index = next(matching_answer_indices(inner, request, prefixes, boundary), None)
-    return request.messages[index].id if index is not None else None
-
-
-def _uses_cache_anchor(inner: ModelProvider, request: ModelRequest) -> bool:
-    """Whether the route has a Claude message ladder and can reuse the static replay route."""
-    policy, identity = inner.capabilities.prompt_cache, inner.identity
-    return (
-        request.overrides.prompt_cache
-        and policy is not None
-        and policy.fixed_ttl
-        and not has_bound_request_headers()
-        and not request.strip_encrypted_replay
-        and (
-            identity.provider in {"Anthropic", "AwsBedrock", "VertexAI"}
-            or (identity.provider == "OpenRouter" and is_openrouter_anthropic_model(identity.id))
-        )
-    )
-
-
 async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with its conversation's held system prompt, which only a request that may write it records."""
     sent = request
@@ -388,23 +341,31 @@ async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> Asy
         if request.prompt_hold_pin is None:
             sent, version = await run_blocking_until_complete(_commit, inner, request)
         else:
-            sent, prefixes = await asyncio.to_thread(_read_hold, inner, request, pins=True)
-    held = sent is not request
-    if _uses_cache_anchor(inner, request):
-        prefixes = prefixes or await asyncio.to_thread(_identities, inner, request, sent)
-        if (anchor_id := _cache_anchor(inner, request, prefixes)) is not None:
-            sent = replace(sent, cache_anchor_id=anchor_id)
+            sent = await asyncio.to_thread(held_request, inner, request, pins=True)
+    policy = inner.capabilities.prompt_cache
+    if request.overrides.prompt_cache and policy is not None and policy.fixed_ttl:
+        prefixes = await asyncio.to_thread(_identities, inner, request, sent)
+        replay = request.native_compaction
+        boundary = native_replay(
+            request.messages,
+            replay.route if replay else None,
+            reset_scope=inner.capabilities.replay_reset_scope,
+            stripped=request.strip_encrypted_replay,
+        ).boundary
+        if (index := next(matching_answer_indices(inner, request, prefixes, boundary), None)) is not None:
+            sent = replace(sent, cache_anchor_id=request.messages[index].id)
     events = inner.stream(sent)
     async with closing_async_stream(events):
         async for event in events:
-            if not isinstance(event, TurnCompleted) or event.message.meta.attempt_rewritten:
-                yield event
-                continue
-            if held:
+            if (
+                (path is not None or prefixes is not None)
+                and isinstance(event, TurnCompleted)
+                and not event.message.meta.attempt_rewritten
+            ):
                 if path is not None and version is not None:
                     await run_blocking_until_complete(_touch_completed_hold, path, version)
-                # Reading the hold again would not surely give the request that was sent.
-                prefixes = prefixes or await asyncio.to_thread(_identities, inner, request, sent)
-                if prefixes[-1] is not None:
-                    event.message.meta = replace(event.message.meta, request_identity=prefixes[-1])
-            yield event if prefixes is None else replace(event, sent_request_identity=prefixes[-1])
+                # The identity of the request as it was sent, which reading the hold again would not surely give.
+                identity = (prefixes or await asyncio.to_thread(_identities, inner, request, sent))[-1]
+                if identity is not None:
+                    event.message.meta = replace(event.message.meta, request_identity=identity)
+            yield event

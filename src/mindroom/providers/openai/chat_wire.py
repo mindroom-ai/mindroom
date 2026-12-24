@@ -17,8 +17,8 @@ from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable, WarmCacheUnavailableError
-from mindroom.llm.messages import is_context_gauge_message, system_texts, tool_result_view, with_joined_system
+from mindroom.llm.errors import MALFORMED_TOOL_CALL, ProviderError, ProviderUnavailable
+from mindroom.llm.messages import is_context_gauge_message, tool_result_view, with_joined_system
 from mindroom.llm.provider import (
     STRUCTURED_OUTPUT_TOOL,
     ReasoningDelta,
@@ -40,7 +40,6 @@ from mindroom.providers.names import (
 )
 from mindroom.providers.openai.adapter_common import native_tool_kind, stream_int
 from mindroom.providers.openai.media import chat_audio_part, chat_file_part, chat_image_part, chat_video_part
-from mindroom.providers.openai.openrouter_cache import request_kwargs_with_prompt_cache, takes_automatic_markers
 from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.tool_ids import chat_call_id, reformat_tool_call_ids
 from mindroom.providers.tool_policy import disable_tool_selection
@@ -363,12 +362,10 @@ def _chat_messages(
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
     inline_file_ids: dict[int, str] | None = None,
-    cache_anchor_id: str | None = None,
-) -> tuple[list[dict[str, Any]], int | None]:
-    """Join the system prompt, fit foreign tool ids, and locate the cache anchor's rendered turn."""
+) -> list[dict[str, Any]]:
+    """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
     sent: list[dict[str, Any]] = []
-    anchor_turn = None
     for message in canonical:
         if (
             fold_tool_context_gauge
@@ -398,13 +395,7 @@ def _chat_messages(
                 inline_file_ids=inline_file_ids,
             ),
         )
-        if (
-            cache_anchor_id is not None
-            and message.id == cache_anchor_id
-            and (sent[-1].get("content") or sent[-1].get("tool_calls"))
-        ):
-            anchor_turn = len(sent) - 1
-    return sent, anchor_turn
+    return sent
 
 
 def function_definition(tool: ToolSpec) -> dict[str, Any]:
@@ -596,9 +587,6 @@ def chat_request_kwargs(
     fallback_model: str | None = None,
     plain_text: bool = False,
     inline_file_ids: dict[int, str] | None = None,
-    cache_control: dict[str, str] | None = None,
-    cache_anchor_id: str | None = None,
-    warm_cache_only: bool = False,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
@@ -627,27 +615,23 @@ def chat_request_kwargs(
             params["extra_body"] = {key: value for key, value in extra_body.items() if key != "response_format"}
     # Inspect the same routing fields as the final body, including SDK extra_body overrides.
     body = merge_body_layers(params, params.get("extra_body")) if wire.route == "openrouter" else params
-    turns, anchor_turn = _chat_messages(
-        messages,
-        wire,
-        provider,
-        fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
-        wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
-        fallback_model=fallback_model,
-        inline_file_ids=inline_file_ids,
-        cache_anchor_id=cache_anchor_id,
-    )
-    params = {"model": model_id, "messages": turns, **disable_tool_selection(params, tool_choice)}
+    params = {
+        "model": model_id,
+        "messages": _chat_messages(
+            messages,
+            wire,
+            provider,
+            fold_tool_context_gauge=folds_chat_tool_context_gauge(wire, body, model_id),
+            wrap_gemini_tool_results=wraps_openrouter_gemini_tool_results(wire, body, model_id),
+            fallback_model=fallback_model,
+            inline_file_ids=inline_file_ids,
+        ),
+        **disable_tool_selection(params, tool_choice),
+    }
     params["stream"] = True
     if wire.route not in _UNASKED_STREAM_USAGE_ROUTES:
         params["stream_options"] = {"include_usage": True}
-    kwargs = sdk_call_kwargs(params, "chat")
-    if cache_control is None:
-        return kwargs
-    if warm_cache_only and not takes_automatic_markers(kwargs):
-        reason = "authored_cache_markers"
-        raise WarmCacheUnavailableError(reason)
-    return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(messages), before_turn=anchor_turn)
+    return sdk_call_kwargs(params, "chat")
 
 
 def chat_body_parts(body: Mapping[str, Any], messages: Sequence[Message], parts: RequestParts, *, static: bool) -> None:

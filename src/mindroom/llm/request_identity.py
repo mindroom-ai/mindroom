@@ -113,8 +113,7 @@ def matching_answer_indices(
     boundary: int,
 ) -> Iterator[int]:
     """Yield newest first the replayed answers that answered this request's prefix on the same route."""
-    routing = model.cache_route_key
-    messages = request.messages
+    messages, routing = request.messages, model.cache_route_key
     sends_audio = "audio" not in model.capabilities.omitted_media
     for index in range(len(messages) - 1, boundary, -1):
         message = messages[index]
