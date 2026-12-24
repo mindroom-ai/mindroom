@@ -2813,6 +2813,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             quiet=False,
             progress=None,
             system_enrichment_items=request.system_enrichment_items,
+            system_hook_turn_items=request.system_hook_turn_items,
         )
 
     if placement_change != "unchanged":
@@ -2838,7 +2839,10 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
     _, _, recovered = alternate.requests
-    assert instruction.text in system_text(recovered.messages)
+    assert instruction.text not in system_text(recovered.messages)
+    [hook_context] = [m for m in recovered.messages if instruction.text in m.get_content_string()]
+    assert hook_context.is_turn_context
+    assert not hook_context.from_history
     replay = [message for message in recovered.messages if message.role != "system"]
     assert replay[0].content == stand_in.content
     assert [m.content for m in replay[1:3]] == [recovery_note.content, switch_note.content]
