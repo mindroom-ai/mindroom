@@ -17,6 +17,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
 from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -80,10 +81,8 @@ def _model(mode: str, restart: bool) -> ScriptedModel:
 
 
 def _pause_after_session_answer(patch: pytest.MonkeyPatch) -> None:
-    original = run_storage.persist_to
-
     def persist(*args: Any, **kwargs: Any) -> Callable[[AnyRunRecord], Awaitable[None]]:  # noqa: ANN401
-        save = original(*args, **kwargs)
+        save = store_persist_to(*args, **kwargs)
 
         async def saved(record: AnyRunRecord) -> None:
             await save(record)
