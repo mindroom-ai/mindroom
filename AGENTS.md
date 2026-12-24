@@ -186,7 +186,7 @@ Update that page in the same PR when a change alters the trust model or anything
 
 - **DO NOT** manually edit the CLI help messages in `README.md`. They are auto-generated.
 - **NEVER** use `git add .`.
-- **NEVER** claim a task is done without all `pytest` tests passing in CI.
+- **NEVER** claim a task is done before the `pytest` tests CI selected pass, or that the full core suite passes when CI ran only a part.
 - **NEVER** run `sleep <guessed duration>` in a Bash tool call to wait for something.
   This rule is about how you drive your own terminal, not about MindRoom's runtime code: `asyncio.sleep` in `src/` is unaffected.
   A guessed duration is always wrong: too short and you read a half-written result, too long and you burn wall-clock doing nothing.

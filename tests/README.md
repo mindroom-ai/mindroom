@@ -12,7 +12,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | How does an approved call go on? | `respond`, `approval_calls_for`, `resume` (`tests/delegation_helpers.py`) | `tests/test_approval_resume_model.py::test_an_agent_approval_resume_runs_its_tools_on_the_agent_s_model` |
 | The same through a bot, its saved approval and its Matrix messages? | `setup_turn`, `install_approval_store`, `approve_call` (`tests/streaming_metadata_helpers.py`) | `tests/test_streaming_live_usage.py::test_approval_pause_and_resume_carry_live_usage` |
 | How does a background job run, and how is it read? | `tool_job_runtime`, `start_job` (`tests/tool_job_helpers.py`) | `tests/test_job_tools.py::test_job_wait_waits_and_restores_rich_result` |
-| What does a subagent do inside its parent's reply? | `ScriptedAgents`, `native_delegation_config` (`tests/delegation_helpers.py`) | `tests/test_delegation_history_scrub.py::test_delegating_run_is_stored_without_replayed_history` |
+| What does a subagent do inside its parent's reply? | `ScriptedAgents`, `inline_delegation_config` (`tests/delegation_helpers.py`) | `tests/test_delegation_history_scrub.py::test_delegating_run_is_stored_without_replayed_history` |
 | What does a subagent do as a background job? | `_Conversation` in the test's file | `tests/test_background_subagent_behavior.py::test_a_released_wait_answers_with_a_handle_that_names_the_subagent` |
 
 ## Restarts
@@ -28,7 +28,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | Question | Helper | Test to copy |
 |---|---|---|
 | What did a tool send to the room? | `make_chat_ui_context` (`tests/chat_ui_contract_fixture.py`), then `context.client.room_send` | `tests/test_react_tool.py::test_react_sends_annotation` |
-| What did a reply send to the room? | `setup_turn` (`tests/streaming_metadata_helpers.py`), then `turn.homeserver.writes` | `tests/test_streaming_model_metadata.py::test_agent_placeholder_streaming_and_final_metadata_lifecycle` |
+| What did a reply send to the room? | `setup_turn`, `wait_for_writes` (`tests/streaming_metadata_helpers.py`), then `turn.homeserver.writes` | `tests/test_streaming_model_metadata.py::test_agent_placeholder_streaming_and_final_metadata_lifecycle`, with `wait_for_writes` in place of its loop |
 | What happens when a person edits a message? | `_harness` in the test's file | `tests/test_edit_regenerator.py::test_simple_edit_regenerates_and_records_new_response` |
 | What happens when a person deletes a message? | `_streaming_bot`, `_blocked_stream` in the test's file | `tests/test_reply_records_turns.py::test_deleting_the_prompt_mid_stream_removes_its_reply` |
 
@@ -38,7 +38,8 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 |---|---|---|
 | What does a dashboard route answer? | `test_client` fixture (`tests/api/conftest.py`, so only under `tests/api/`) | `tests/api/test_api.py::test_get_tools` |
 | What does a client route answer to a signed-in person? | `matrix_http_client`, `matrix_identity` (`tests/support/matrix_http.py`) | `tests/reminders/test_api.py::test_create_list_patch_delete_and_foreign_404` |
-| Do a plugin's routes, tools and hooks work? | `load_plugin` (`src/mindroom/plugin_testing.py`) | `tests/test_plugin_testing.py::test_tool_call_answers_with_the_plugin_settings_and_the_gate_declines` |
+| What does a plugin's route answer, and to whom? | `load_plugin` (`src/mindroom/plugin_testing.py`), then `plugin.client` | `tests/test_plugin_testing.py::test_route_answers_a_signed_in_member_only` |
+| Do a plugin's tools and hooks work? | `load_plugin`, then `plugin.call_tool` | `tests/test_plugin_testing.py::test_tool_call_answers_with_the_plugin_settings_and_the_gate_declines` |
 | Does MindRoom call a hook, and what does it do with the result? | `_reply` with `plugins` in the test's file, and `_hook_plugin` (`tests/bot_helpers.py`) | `tests/test_agent_turn_runtime.py::test_plugin_hooks_gate_and_observe_every_tool_call_and_the_call_is_recorded` |
 | Is this `config.yaml` accepted, and what does the error say? | `load_config_yaml` (`tests/support/config_reload.py`) | `tests/test_reasoning_levels.py::test_a_bare_yaml_off_says_to_quote_it` |
 | Does a config edit apply without a restart? | `orchestrator_runtime_paths` (`tests/support/config_reload.py`), `write_config_yaml` (`tests/support/plugins.py`) | `tests/test_model_config_reload.py::test_model_reload_updates_next_response_without_restarting_bots` |
@@ -64,7 +65,8 @@ The Postgres half starts a container and is skipped on a machine without Docker,
 - `pre-commit` runs on all files and also type-checks `tests/`, for Linux and macOS; `.pre-commit-config.yaml` has the command of each check.
 - It also fails on unused code (`vulture`), names that should be private (`privata`), undeclared imports (`tach`) and generated files that are out of date.
 - A test that changes a tracked file fails the job even when it passes.
-- CI runs the tests a pull request affects; the label `ci:full-pytest` makes it run all of them.
+- CI selects the core tests a pull request affects, which can be none, so a green pull request does not mean that the full suite passed; the summary of the `plan` job says how many it selected.
+  When you need a result for the full core suite, add the label `ci:full-pytest` before a push, because adding it starts no run.
 
 ## Traps
 
@@ -75,7 +77,7 @@ The Postgres half starts a container and is skipped on a machine without Docker,
 
 ## Never
 
-- Never run the whole suite on your machine; run the files above, and leave the rest to CI, which must pass before the work is done.
+- Never run the whole suite on your machine; run the files above, and leave the rest to CI; the tests it selects must pass before the work is done.
 - Never reach the real network: a test fails when `httpx` dials out, but `aiohttp`, `requests` and raw sockets are not caught, so fake those yourself (`aioresponse` fixture for `aiohttp`).
 - Never sleep for a guessed time: wait for an `asyncio.Event`, which a scripted model can hold or set with `Await`.
-  When there is no event to wait for, poll the condition under `asyncio.wait_for`.
+  When there is no event to wait for, poll the condition under `asyncio.wait_for`, or use `wait_for_writes` for Matrix writes, so that the test fails when it never comes.
