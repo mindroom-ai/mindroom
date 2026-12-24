@@ -877,10 +877,23 @@ async def test_assistant_rewrite_reaches_real_adapter_without_stale_provider_tex
         b,
         Message(role="user", content="End"),
     ]
-    await run_loop(spec(model), messages, hooks=_plugin_agent_hooks(tmp_path, model, [rewrite]))
+    await run_loop(
+        spec(model),
+        messages,
+        hooks=_plugin_agent_hooks(tmp_path, model, [rewrite]),
+        request_template=ModelRequest(
+            messages=(),
+            portable_replay=False,
+            prompt_hold=tmp_path / "held-prompt.json",
+            prompt_hold_pin=[{"held": True}],
+        ),
+    )
     [request] = model.requests
     assert request.messages[3] is b
     assert request.messages[1].provider_data is None
+    assert request.portable_replay is True
+    assert request.prompt_hold is None
+    assert request.prompt_hold_pin is None
     rendered = _render_request(route, request)
     assert "Plugin text" in rendered
     assert "kept provider text" in rendered

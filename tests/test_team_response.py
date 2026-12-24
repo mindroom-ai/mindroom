@@ -65,6 +65,7 @@ from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
@@ -1635,16 +1636,23 @@ async def test_team_loop_hooks_use_leader_and_member_identities(
         checker=[answer("Checked.")],
     )
     observed: list[tuple[str, str]] = []
+    member_execution_agents: list[str | None] = []
+
+    def observe(label: str, agent_name: str) -> None:
+        observed.append((label, agent_name))
+        if agent_name == "checker":
+            identity = current_execution_identity()
+            member_execution_agents.append(identity.agent_name if identity is not None else None)
 
     def callbacks(agent: str) -> tuple[HookCallback, HookCallback]:
         @hook("turn:before_request", name=f"rewrite-{agent}", agents=[agent])
         async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
-            observed.append((agent, ctx.agent_name))
+            observe(agent, ctx.agent_name)
             return (*ctx.messages, RequestMessage(role="user", text=f"Only for {agent}"))
 
         @hook("turn:after_answer", name=f"finished-{agent}", agents=[agent])
         async def finished(ctx: AfterAnswerContext) -> None:
-            observed.append((ctx.answer, ctx.agent_name))
+            observe(ctx.answer, ctx.agent_name)
 
         return rewrite, finished
 
@@ -1663,6 +1671,7 @@ async def test_team_loop_hooks_use_leader_and_member_identities(
         ("squad", "squad"),
         ("Finished.", "squad"),
     ]
+    assert member_execution_agents == ["checker", "checker"]
     for name in ("checker", "squad"):
         model = team.models["default" if name == "squad" else "checker-model"]
         assert all(r.messages[-1].content == f"Only for {name}" for r in model.requests)
