@@ -5406,6 +5406,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_reads"
 depends_on = [
+    "mindroom.matrix.state_failures",
     "mindroom.matrix.owner_device_client",
     "mindroom.bounded_bytes",
     "mindroom.constants",
@@ -5422,6 +5423,7 @@ visibility = ["mindroom.custom_tools.matrix_user", "mindroom.custom_tools.matrix
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_writes"
 depends_on = [
+    "mindroom.matrix.state_failures",
     "mindroom.matrix.owner_device_client",
     "mindroom.agent_activity.recorder",
     "mindroom.entity_resolution",
@@ -6430,6 +6432,8 @@ visibility = ["mindroom.matrix.owner_device_client", "mindroom.matrix.user_masqu
 [[modules]]
 path = "mindroom.matrix.owner_device_client"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.matrix.owner_device_keys",
     "mindroom.matrix.client_session",
     "mindroom.matrix.marked_client",
     "mindroom.matrix.state_failures",
@@ -6439,7 +6443,7 @@ visibility = ["mindroom.custom_tools.matrix_user_reads", "mindroom.custom_tools.
 [[modules]]
 path = "mindroom.matrix.owner_device_keys"
 depends_on = []
-visibility = ["mindroom.api.connections_matrix_device", "mindroom.matrix.owner_devices"]
+visibility = ["mindroom.api.connections_matrix_device", "mindroom.matrix.owner_devices", "mindroom.matrix.owner_device_client"]
 
 [[modules]]
 path = "mindroom.matrix.owner_devices"

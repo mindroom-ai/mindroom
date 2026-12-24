@@ -1,14 +1,21 @@
-"""Classify Matrix state-event read and write failures by HTTP status."""
+"""Classify Matrix state failures and report homeserver errors without leaking request credentials."""
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import nio
 
-__all__ = ["StateFailure", "is_transient_homeserver_status", "response_http_status", "state_failure"]
+__all__ = [
+    "StateFailure",
+    "is_transient_homeserver_status",
+    "matrix_error_text",
+    "response_http_status",
+    "state_failure",
+]
 
 _FALLBACK_STATUS = {"M_FORBIDDEN": 403, "M_NOT_FOUND": 404}
 _TRANSIENT_HOMESERVER_HTTP_STATUSES = frozenset({502, 503, 504})
@@ -51,3 +58,10 @@ def response_http_status(response: object) -> int | None:
 def is_transient_homeserver_status(http_status: int | None) -> bool:
     """Return whether an HTTP status indicates a transient homeserver gateway/restart failure."""
     return http_status in _TRANSIENT_HOMESERVER_HTTP_STATUSES
+
+
+def matrix_error_text(text: str, access_token: str) -> str:
+    """Keep the homeserver's reason but not URLs or the credential used for the request."""
+    if access_token:
+        text = text.replace(access_token, "[redacted]")
+    return re.sub(r"(?i)\b(?:https?|mxc)://[^\s<>]+", "[URL]", text)

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 import httpx
@@ -14,13 +17,24 @@ import nio
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from Crypto.Hash import SHA512
+from Crypto.Protocol.KDF import PBKDF2
+from nio.crypto import key_export
+from nio.crypto.key_export import encrypt_and_save
+from nio.crypto.sessions import InboundGroupSession, OutboundGroupSession
 from nio.store import SqliteMemoryStore
+from structlog.testing import capture_logs
 
 from mindroom.api import main
+from mindroom.api.client_api import create_client_api_app
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal.models import EventClass
+from mindroom.heap_probe import freeze_startup_heap
+from mindroom.matrix import owner_device_client
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_file_message_outcome, send_message_outcome
+from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.owner_device_keys import read_megolm_export
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
@@ -44,7 +58,6 @@ from tests.matrix_user_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
     from typing import Any
 
     from mindroom.config.main import Config
@@ -58,6 +71,8 @@ class _Server:
     url: str = ""
     ids: list[str] = field(default_factory=list)
     sync_queries: list[dict[str, str]] = field(default_factory=list)
+    sync_state_returned: asyncio.Event = field(default_factory=asyncio.Event)
+    include_room_state: bool = False
     fingerprints: dict[str, str] = field(default_factory=dict)
     events: dict[str, dict[str, Any]] = field(default_factory=dict)
     uploads: dict[str, bytes] = field(default_factory=dict)
@@ -66,11 +81,16 @@ class _Server:
     logout_offline: bool = False
     removed: bool = False
     soft_logout: bool = False
+    refuse_read: bool = False
+    refuse_send: bool = False
     first_poll: asyncio.Event = field(default_factory=asyncio.Event)
+    long_poll_entered: asyncio.Event = field(default_factory=asyncio.Event)
     wake_sync: asyncio.Event = field(default_factory=asyncio.Event)
+    read_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    read_resume: asyncio.Event | None = None
     logged_out: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def answer(self, request: web.Request) -> web.Response:  # noqa: C901, PLR0911, PLR0912 - fake endpoint dispatch
+    async def answer(self, request: web.Request) -> web.Response:  # noqa: C901, PLR0911, PLR0912, PLR0915 - fake endpoint dispatch
         action = request.path.rsplit("/", 1)[-1]
         if action == "login":
             body = await request.json()
@@ -101,6 +121,7 @@ class _Server:
             self.first_poll.set()
             assert request.query["set_presence"] == "offline"
             if request.query.get("timeout"):
+                self.long_poll_entered.set()
                 await self.wake_sync.wait()
                 self.wake_sync.clear()
             if self.removed or self.soft_logout:
@@ -108,7 +129,30 @@ class _Server:
                     {"errcode": "M_UNKNOWN_TOKEN", "error": "Removed", "soft_logout": self.soft_logout},
                     status=401,
                 )
-            return web.json_response({"next_batch": "s1", "device_one_time_keys_count": {"signed_curve25519": 50}})
+            batch: dict[str, object] = {
+                "next_batch": f"s{len(self.sync_queries)}",
+                "device_one_time_keys_count": {"signed_curve25519": 50},
+            }
+            if self.include_room_state:
+                batch["rooms"] = {
+                    "join": {
+                        ROOM: {
+                            "timeline": {"events": [], "limited": False, "prev_batch": "t1"},
+                            "state": {
+                                "events": [
+                                    room_event(
+                                        "$encryption",
+                                        "m.room.encryption",
+                                        {"algorithm": "m.megolm.v1.aes-sha2"},
+                                        state_key="",
+                                    ),
+                                ],
+                            },
+                        },
+                    },
+                }
+                self.sync_state_returned.set()
+            return web.json_response(batch)
         if action == "logout":
             if self.logout_offline:
                 return web.json_response({}, status=503)
@@ -126,6 +170,8 @@ class _Server:
         if action == "query":
             return web.json_response({"device_keys": {OWNER: {}}})
         if "/send/" in request.path:
+            if self.refuse_send:
+                return self.permission_error()
             event_id = f"$out-{len(self.events)}"
             self.events[event_id] = room_event(
                 event_id,
@@ -138,8 +184,22 @@ class _Server:
         if "/event/" in request.path:
             return web.json_response(self.events[action])
         if action == "messages":
+            if self.refuse_read:
+                return self.permission_error()
+            self.read_entered.set()
+            if self.read_resume is not None:
+                await self.read_resume.wait()
             return web.json_response({"chunk": list(reversed(self.events.values()))})
         raise AssertionError(request.path)
+
+    def permission_error(self) -> web.Response:
+        return web.json_response(
+            {
+                "errcode": "M_FORBIDDEN",
+                "error": f"You don't have permission to post. Source: https://matrix.example.com/private Credential: {_ACCESS}",
+            },
+            status=403,
+        )
 
 
 @pytest_asyncio.fixture
@@ -295,7 +355,7 @@ async def test_tool_removal_ends_an_active_loan(tmp_path: Path, server: _Server)
             changed = config.model_copy(deep=True)
             changed.agents[AGENT].tools = []
             await devices.sync(changed)
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(OwnerDeviceError, match="The Matrix device was turned off"):
                 await task
         assert devices.status(AGENT).state == "off"
         assert not list(paths.storage_root.rglob("*.db"))
@@ -475,7 +535,20 @@ async def test_device_api_refuses_other_users_and_administrators(
             )
             assert "do-not-echo" not in malformed.text
             assert malformed.status_code == 422
+            oversized_json = await client.post(
+                route + "/keys",
+                headers=headers(OWNER),
+                json={"key_file": "x" * (16 * 1024 * 1024), "passphrase": "wrong"},
+            )
+            assert oversized_json.status_code == 400  # Importer refuses the invalid export, not the HTTP size limit.
+            assert "passphrase" in oversized_json.json()["detail"]
             assert (await client.delete(route, headers=headers(OWNER))).json()["state"] == "off"
+        assert MAX_MXC_BODY_BYTES == 8 * 1024 * 1024
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_client_api_app(main.app)),
+            base_url=origin,
+        ) as client:
+            assert (await client.post(route + "/keys", json={"key_file": "x", "passphrase": "y"})).status_code == 404
     finally:
         await devices.close()
 
@@ -523,3 +596,316 @@ async def test_soft_logout_preserves_keys(tmp_path: Path, server: _Server) -> No
         assert server.ids == [on.device_id]
     finally:
         await devices.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secret", ["MATRIX_USER_APPSERVICE_TOKEN", "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"])
+@pytest.mark.parametrize("value", [None, "invalid"])
+async def test_existing_device_survives_deployment_secret_problem(
+    tmp_path: Path,
+    server: _Server,
+    secret: str,
+    value: str | None,
+) -> None:
+    """A stopped startup with unavailable secrets keeps the exact device and its persisted crypto store."""
+    if secret.endswith("APPSERVICE_TOKEN") and value is not None:
+        # Invalid token-file configuration, not a server rejection of an opaque token.
+        value = None
+        invalid_file = {"MATRIX_USER_APPSERVICE_TOKEN_FILE": str(tmp_path / "missing-token-file")}
+    else:
+        invalid_file = {}
+    config, paths = _setup(tmp_path, server)
+    first = OwnerDevices(paths)
+    await first.sync(config)
+    on = await first.turn_on(AGENT, OWNER)
+    await first.close()
+    settings = {k: v for k, v in paths.process_env.items() if k != secret} | invalid_file
+    if value is not None:
+        settings[secret] = value
+    stopped = OwnerDevices(replace(paths, process_env=settings))
+    resumed = OwnerDevices(paths)
+    try:
+        await stopped.sync(config)
+        assert secret in (stopped.status(AGENT).reason or "")
+        (store,) = list(paths.storage_root.rglob("olm.db"))
+        async with stopped.client(AGENT, OWNER) as unavailable:
+            assert unavailable is None
+        await stopped.close()
+        assert store.exists()
+        await resumed.sync(config)
+        assert await resumed.turn_on(AGENT, OWNER) == on
+        assert server.ids == [on.device_id]
+    finally:
+        await stopped.close()
+        await resumed.close()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_pending_logout_does_not_block_a_new_device(tmp_path: Path, server: _Server) -> None:
+    """After local erasure a lingering logout, even under an unreadable former key, cannot fence the new device."""
+    config, paths = _setup(tmp_path, server)
+    first = OwnerDevices(paths)
+    rotated = replace(
+        paths,
+        process_env={
+            **paths.process_env,
+            "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"rotated!" * 4).decode(),
+        },
+    )
+    second = OwnerDevices(rotated)
+    try:
+        await first.sync(config)
+        prior = await first.turn_on(AGENT, OWNER)
+        server.logout_offline = True
+        assert (await first.turn_off(AGENT, OWNER)).state == "off"
+        assert not list(paths.storage_root.rglob("olm.db"))
+        await first.close()
+        await second.sync(config)
+        active = await second.turn_on(AGENT, OWNER)
+        assert active.device_id != prior.device_id
+        assert len(list(paths.storage_root.rglob("olm.db"))) == 1
+        assert len(list(paths.storage_root.rglob("device.json"))) == 2
+    finally:
+        await first.close()
+        await second.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_off_interrupts_only_the_tool_not_the_turn(tmp_path: Path, server: _Server) -> None:
+    """An in-flight read receives an ordinary result and the same turn can issue another read."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    server.read_resume = asyncio.Event()
+
+    async def stop_during_read() -> None:
+        await server.read_entered.wait()
+        await devices.turn_off(AGENT, OWNER)
+
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        tool = owner_toolkit(config, paths)
+        stop = asyncio.create_task(stop_during_read())
+        with owner_turn(config, paths):
+            result = json.loads(await tool.matrix_user_read("messages", room_id=ROOM))
+            assert result["status"] == "error"
+            assert result["message"] == "The Matrix device was turned off."
+            assert not asyncio.current_task().cancelling()
+        await stop
+    finally:
+        server.read_resume.set()
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_device_homeserver_error_keeps_permission_detail(tmp_path: Path, server: _Server) -> None:
+    """Return the Matrix reason that tells an owner how to resolve a refusal."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        server.refuse_read = server.refuse_send = True
+        with capture_logs() as logs, owner_turn(config, paths):
+            toolkit = owner_toolkit(config, paths)
+            for result in (
+                await toolkit.matrix_user_read("messages", room_id=ROOM),
+                await toolkit.matrix_user_write("send", room_id=ROOM, message="refused"),
+            ):
+                detail = json.loads(result)["message"]
+                assert "You don't have permission to post" in detail
+                assert "https://" not in detail
+                assert _ACCESS not in detail
+        assert all(_ACCESS not in str(entry) for entry in logs), "a delivery log contained the device credential"
+        assert all("https://matrix.example.com/private" not in str(entry) for entry in logs), (
+            "a delivery log contained a URL"
+        )
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_device_first_failure_and_recovery_are_logged(tmp_path: Path, server: _Server) -> None:
+    """Log the start and end of an outage at actionable levels, without logging server bodies."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        with capture_logs() as logs:
+            await devices.sync(config)
+            await devices.turn_on(AGENT, OWNER)
+            server.soft_logout = True
+            server.wake_sync.set()
+            async with asyncio.timeout(5):
+                while devices.status(AGENT).state != "error":  # noqa: ASYNC110
+                    await asyncio.sleep(0.01)
+                server.soft_logout = False
+                server.wake_sync.set()
+                while devices.status(AGENT).state != "on":  # noqa: ASYNC110
+                    await asyncio.sleep(0.01)
+        warning, recovery = [
+            entry
+            for entry in logs
+            if entry["event"]
+            in {
+                "matrix_owner_device_unavailable",
+                "matrix_owner_device_recovered",
+            }
+        ]
+        assert warning["log_level"] == "warning"
+        assert recovery["log_level"] == "info"
+        assert warning["error_type"] == recovery["error_type"]
+    finally:
+        await devices.close()
+
+
+def _make_large_export(path: Path, count: int) -> None:
+    sessions = []
+    for _ in range(count):
+        outbound = OutboundGroupSession()
+        session = InboundGroupSession(outbound.session_key, "test-signing", "test-sender", ROOM)
+        sessions.append(
+            {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "session_key": session.export_session(0),
+                "sender_claimed_keys": {"ed25519": session.ed25519},
+                "sender_key": session.sender_key,
+                "room_id": ROOM,
+                "forwarding_curve25519_key_chain": [],
+            },
+        )
+    encrypt_and_save(json.dumps(sessions).encode(), str(path), "import-test", count=100)
+
+
+@pytest.mark.asyncio
+async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915 - one lifespan and concurrent sync probe
+    tmp_path: Path,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Import 10,000 distinct sessions while the sync loop keeps processing and measure loop stalls."""
+    config, paths = _setup(tmp_path, server)
+    file = tmp_path / "large-export"
+    await asyncio.to_thread(_make_large_export, file, 10_000)
+    text = file.read_text()
+    first, second = OwnerDevices(paths), OwnerDevices(paths)
+    writer_entered = asyncio.Event()
+    allow_writer = Event()
+    loop = asyncio.get_running_loop()
+    persist = owner_device_client.save_megolm_sessions
+
+    def persist_after_sync(*args: Any) -> None:  # noqa: ANN401 - forward the arguments of the real writer
+        loop.call_soon_threadsafe(writer_entered.set)
+        assert allow_writer.wait(timeout=8)
+        persist(*args)
+
+    monkeypatch.setattr(owner_device_client, "save_megolm_sessions", persist_after_sync)
+    longest = 0.0
+    running = True
+
+    async def heartbeat() -> None:
+        nonlocal longest
+        loop = asyncio.get_running_loop()
+        while running:
+            now = loop.time()
+            await asyncio.sleep(0.005)
+            longest = max(longest, loop.time() - now - 0.005)
+
+    # Use the same import-time heap policy as the primary, not an unfrozen pytest worker's heap.
+    freeze_here = not gc.get_freeze_count()
+    if freeze_here:
+        freeze_startup_heap()
+    try:
+        await first.sync(config)
+        on = await first.turn_on(AGENT, OWNER)
+        async with asyncio.timeout(3):
+            await server.long_poll_entered.wait()
+        probe = asyncio.create_task(heartbeat())
+        try:
+            import_task = asyncio.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
+            async with asyncio.timeout(8):
+                await writer_entered.wait()
+                server.include_room_state = True
+                server.wake_sync.set()
+                await server.sync_state_returned.wait()
+            allow_writer.set()
+            assert await import_task == 10_000
+            async with first.client(AGENT, OWNER) as client:
+                assert client is not None
+                async with asyncio.timeout(2):
+                    while ROOM not in client.rooms:  # noqa: ASYNC110 - observe application of the held sync response
+                        await asyncio.sleep(0.01)
+                assert client.rooms[ROOM].encrypted
+        finally:
+            allow_writer.set()
+            running = False
+            await probe
+        print(f"10,000 sessions; armored export {len(text):,} bytes; longest loop stall {longest * 1000:.1f} ms")
+        assert longest < 0.150
+        assert len(server.sync_queries) >= 2
+        await first.close()
+        await second.sync(config)
+        assert await second.turn_on(AGENT, OWNER) == on
+        async with second.client(AGENT, OWNER) as client:
+            assert client is not None
+            assert client.olm is not None
+            assert sum(1 for _ in client.olm.inbound_group_store) == 10_000
+    finally:
+        await first.close()
+        await second.close()
+        if freeze_here:
+            gc.unfreeze()
+
+
+def test_docs_keep_setup_example_above_encrypted_room_options() -> None:
+    """Keep setting up the base tool and importing room keys as separate procedures."""
+    docs = (Path(__file__).resolve().parents[1] / "docs/tools/matrix-and-attachments.md").read_text()
+    section = docs.split("## [`matrix_user`]")[1].split("## Related Matrix Runtime Features")[0]
+    setup, encrypted = section.split("### Encrypted rooms")
+    assert "personal_agents:" in setup
+    assert "16 MiB" in encrypted
+
+
+@pytest.mark.asyncio
+async def test_restore_token_file_resumes_paused_device(tmp_path: Path, server: _Server) -> None:
+    """A missing token file parks a previously enabled device without a network login or a config restart."""
+    config, paths = _setup(tmp_path, server)
+    token_file = tmp_path / "appservice-token"
+    paths = replace(
+        paths,
+        process_env={
+            **{key: value for key, value in paths.process_env.items() if key != "MATRIX_USER_APPSERVICE_TOKEN"},
+            "MATRIX_USER_APPSERVICE_TOKEN_FILE": str(token_file),
+        },
+    )
+    token_file.write_text(TOKEN)
+    first, second = OwnerDevices(paths), OwnerDevices(paths)
+    try:
+        await first.sync(config)
+        on = await first.turn_on(AGENT, OWNER)
+        await first.close()
+        # Change the file contents in place to model an unreadable secret value.
+        token_file.write_text("")
+        await second.sync(config)
+        assert not second.status(AGENT).allowed
+        assert list(paths.storage_root.rglob("olm.db"))
+        token_file.write_text(TOKEN)
+        async with asyncio.timeout(4):
+            while second.status(AGENT) != on:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        assert server.ids == [on.device_id]
+    finally:
+        await first.close()
+        await second.close()
+
+
+@pytest.mark.asyncio
+async def test_accepts_a_chat_export_with_ten_million_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read a nio-format export at Chat's maximum, exercising an independent optimized KDF in the exporter."""
+
+    def fast_nio_kdf(password: str, salt: bytes, size: int, rounds: int, _prf: object) -> bytes:
+        return PBKDF2(password, salt, size, rounds, hmac_hash_module=SHA512)
+
+    monkeypatch.setattr(key_export, "PBKDF2", fast_nio_kdf)
+    out = tmp_path / "high-rounds-export"
+    await asyncio.to_thread(encrypt_and_save, b"[]", str(out), "test-passphrase", count=10_000_000)
+    assert await asyncio.to_thread(read_megolm_export, out.read_text(), "test-passphrase") == []

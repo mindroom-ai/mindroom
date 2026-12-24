@@ -21,7 +21,7 @@ from mindroom.llm.media import canonical_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_file import encrypted_file_content
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.state_failures import response_http_status
+from mindroom.matrix.state_failures import matrix_error_text, response_http_status
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 
 __all__ = [
@@ -229,7 +229,9 @@ async def homeserver_max_upload_size(client: nio.AsyncClient, *, force_refresh: 
         return response.upload_size
 
     if isinstance(response, nio.ContentRepositoryConfigError):
-        logger.debug("homeserver_upload_limit_error_response", error=str(response))
+        logger.debug(
+            "homeserver_upload_limit_error_response", error=matrix_error_text(str(response), client.access_token)
+        )
     return None
 
 

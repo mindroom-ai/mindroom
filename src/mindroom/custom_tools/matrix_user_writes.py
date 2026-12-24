@@ -56,6 +56,7 @@ from mindroom.matrix.message_builder import build_reaction_content
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_membership import joined_mention_entity_names, room_membership_is_complete
+from mindroom.matrix.state_failures import matrix_error_text
 
 if TYPE_CHECKING:
     from mindroom.attachments.storage import AttachmentRecord
@@ -341,7 +342,11 @@ async def _require_room_encryption(client: nio.AsyncClient, room_id: str) -> Non
     if isinstance(client, OwnerDeviceClient):
         try:
             await client.confirm_room_encryption(room_id)
-        except (*REQUEST_FAILURES, nio.LocalProtocolError):
+        except nio.LocalProtocolError as error:
+            detail = matrix_error_text(str(error), client.access_token).rstrip(".")
+            msg = f"{_ENCRYPTION_UNKNOWN} ({detail})."
+            raise MatrixRequestError(msg) from None
+        except REQUEST_FAILURES:
             msg = f"{_ENCRYPTION_UNKNOWN}."
             raise MatrixRequestError(msg) from None
         return

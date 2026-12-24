@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 import nio
+from cryptography.exceptions import InvalidTag
 from pydantic import BaseModel, Field
 
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
@@ -50,6 +51,7 @@ logger = get_logger(__name__)
 
 _RECORD = "device.json"
 _CRYPTO = "crypto"
+_RETIRED = "retired-"
 _bound: dict[Path, OwnerDevices] = {}
 
 
@@ -71,7 +73,7 @@ class OwnerDeviceStatus:
 class _Record(BaseModel):
     agent: str
     owner: str
-    device_id: str
+    device_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     homeserver: str
     off: bool = False
     credential: str | None = Field(default=None, repr=False)
@@ -87,7 +89,9 @@ class _Device:
     client: OwnerDeviceClient | None = None
     fingerprint: str | None = None
     loans: set[asyncio.Task] = field(default_factory=set)
-    error: bool = False
+    borrow_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    failure_type: str | None = None
+    failure_reason: str | None = None
 
     def save(self, record: _Record) -> None:
         write_json_file_durable(self.directory / _RECORD, record.model_dump(), strict_atomic_replace=True)
@@ -119,6 +123,8 @@ class OwnerDevices:
         self._homeserver = runtime_matrix_homeserver(runtime_paths).rstrip("/")
         self._config: Config | None = None
         self._devices: dict[str, _Device] = {}
+        self._pending_logout: dict[str, _Device] = {}
+        self._logout_slots = asyncio.Semaphore(4)
         self._unavailable: set[str] = set()
         self._lock = asyncio.Lock()
 
@@ -126,7 +132,7 @@ class OwnerDevices:
         value = self._paths.process_env.get(CREDENTIALS_ENCRYPTION_KEY_ENV, "")
         return decode_credentials_encryption_key(value)
 
-    def _allowed_reason(self, agent: str, owner: str | None) -> str | None:  # noqa: PLR0911
+    def _revocation_reason(self, agent: str, owner: str | None) -> str | None:
         config = self._config
         if config is None:
             return "The Matrix device service is not running."
@@ -137,6 +143,9 @@ class OwnerDevices:
             return "Encrypted rooms for matrix_user are disabled in this deployment."
         if "matrix_user" not in resolve_agent(config, agent).tools.tool_names:
             return "This agent does not have matrix_user."
+        return None
+
+    def _prerequisite_reason(self) -> str | None:
         try:
             token = user_appservice_token(self._paths)
         except (OSError, ValueError):
@@ -148,6 +157,12 @@ class OwnerDevices:
         except ValueError:
             return "A valid MINDROOM_CREDENTIALS_ENCRYPTION_KEY is required."
         return None
+
+    def _allowed_reason(self, agent: str, owner: str | None) -> str | None:
+        return self._revocation_reason(agent, owner) or self._prerequisite_reason()
+
+    def _all_devices(self) -> list[_Device]:
+        return [*self._devices.values(), *self._pending_logout.values()]
 
     def owns(self, agent: str, owner: str) -> bool:
         """Check exact personal ownership, independently of deployment enablement or administrative rights."""
@@ -165,8 +180,8 @@ class OwnerDevices:
             return OwnerDeviceStatus(reason is None, reason or "The Matrix device is being removed.", "error")
         if reason or device is None or device.record.off or instance is None or instance.user_id != device.record.owner:
             return OwnerDeviceStatus(reason is None, reason, "off")
-        if device.fingerprint is None or device.error:
-            return OwnerDeviceStatus(True, "The Matrix device is not ready.", "error")
+        if device.fingerprint is None or device.failure_type is not None:
+            return OwnerDeviceStatus(True, device.failure_reason or "The Matrix device is not ready.", "error")
         return OwnerDeviceStatus(True, None, "on", device.record.device_id, device.fingerprint)
 
     async def sync(self, config: Config) -> None:
@@ -179,22 +194,31 @@ class OwnerDevices:
             except OSError:
                 logger.warning("matrix_owner_device_scan_failed")
                 return
+            known_directories = {device.directory for device in self._all_devices()}
             for record_path in directories:
-                if any(device.directory == record_path.parent for device in self._devices.values()):
-                    continue
-                self._restore(record_path)
-            for device in list(self._devices.values()):
+                if record_path.parent not in known_directories:
+                    self._restore(record_path)
+            for device in self._all_devices():
                 try:
-                    if not device.record.off and (
-                        device.record.homeserver != self._homeserver
-                        or self._allowed_reason(device.record.agent, device.record.owner)
-                    ):
-                        await run_coroutine_until_complete(self._turn_off(device))
-                    elif device.task is None:
-                        self._start(device)
+                    await self._reconcile_device(device)
                 except OSError:
                     logger.warning("matrix_owner_device_reconcile_failed")
             _bound[self._paths.storage_root] = self
+
+    async def _reconcile_device(self, device: _Device) -> None:
+        record = device.record
+        if not device.directory.name.startswith(_RETIRED):
+            if (
+                record.off
+                or record.homeserver != self._homeserver
+                or self._revocation_reason(record.agent, record.owner)
+            ):
+                await run_coroutine_until_complete(self._turn_off(device))
+                return
+            if device.client is not None and self._prerequisite_reason():
+                await self._stop(device)
+        if device.task is None:
+            self._start(device)
 
     def _restore(self, record_path: Path) -> None:
         lock = None
@@ -204,6 +228,9 @@ class OwnerDevices:
                 record = _Record.model_validate_json(record_path.read_bytes())
                 if record_path.parent.name == _directory_name(record.agent):
                     self._devices[record.agent] = _Device(record_path.parent, lock, record)
+                    return
+                if record.off and record_path.parent.name == _RETIRED + record.device_id:
+                    self._pending_logout[record.device_id] = _Device(record_path.parent, lock, record)
                     return
         except (OSError, ValueError):
             logger.warning("matrix_owner_device_restore_failed")
@@ -218,8 +245,8 @@ class OwnerDevices:
                 raise OwnerDeviceError(reason)
             device = self._devices.get(agent)
             if device is not None and (device.record.off or device.record.owner != owner):
-                msg = "The previous Matrix device is still being removed."
-                raise OwnerDeviceError(msg)
+                await run_coroutine_until_complete(self._turn_off(device))
+                device = None
             if device is None:
                 directory = self._root / _directory_name(agent)
                 create_directory_durable(self._root, mode=0o700)
@@ -247,7 +274,7 @@ class OwnerDevices:
             pass
         status = self.status(agent)
         if status.state != "on":
-            msg = "The device is not ready; MindRoom will retry in the background."
+            msg = status.reason or "The device is not ready; MindRoom will retry in the background."
             raise OwnerDeviceError(msg)
         return status
 
@@ -266,9 +293,17 @@ class OwnerDevices:
             return self.status(agent)
 
     async def _turn_off(self, device: _Device) -> None:
-        device.save(device.record.model_copy(update={"off": True}))
+        if not device.record.off:
+            device.save(device.record.model_copy(update={"off": True}))
         await self._stop(device)
         _erase_crypto(device)
+        # Move the held lock with the off intent. The active directory can now hold a fresh device.
+        retired = self._root / (_RETIRED + device.record.device_id)
+        device.directory.rename(retired)
+        device.directory = retired
+        self._devices.pop(device.record.agent, None)
+        self._pending_logout[device.record.device_id] = device
+        fsync_directory_durable(self._root)
         self._start(device)
 
     async def import_keys(self, agent: str, owner: str, file_text: str, passphrase: str) -> int:
@@ -284,20 +319,11 @@ class OwnerDevices:
             sessions = await run_blocking_until_complete(partial(read_megolm_export, file_text, passphrase))
         except ValueError as exc:
             raise OwnerDeviceError(str(exc)) from None
-        if client is not device.client or device.record.off or self._allowed_reason(agent, owner):
-            msg = "The Matrix device was turned off."
-            raise OwnerDeviceError(msg)
-        assert client.olm is not None
-        assert client.store is not None
-        imported = 0
-        for session in sessions:
-            known = client.olm.inbound_group_store.get(session.room_id, session.sender_key, session.id)
-            if (
-                known is None or session.first_known_index < known.first_known_index
-            ) and client.olm.inbound_group_store.add(session):
-                client.store.save_inbound_group_session(session)
-                imported += 1
-        return imported
+        async with device.borrow_lock:
+            if client is not device.client or device.record.off or self._allowed_reason(agent, owner):
+                msg = "The Matrix device was turned off."
+                raise OwnerDeviceError(msg)
+            return await client.import_sessions(sessions)
 
     @asynccontextmanager
     async def client(self, agent: str, owner: str) -> AsyncIterator[OwnerDeviceClient | None]:
@@ -313,11 +339,18 @@ class OwnerDevices:
         ):
             yield None
             return
+        client = device.client
         task = asyncio.current_task()
         assert task is not None
         device.loans.add(task)
         try:
-            yield device.client
+            async with device.borrow_lock:
+                yield client
+        except asyncio.CancelledError:
+            if client.process_shutdown_transport_fenced:
+                msg = "The Matrix device was turned off."
+                raise OwnerDeviceError(msg) from None
+            raise
         finally:
             device.loans.discard(task)
 
@@ -327,16 +360,28 @@ class OwnerDevices:
             if get_owner_devices(self._paths) is self:
                 del _bound[self._paths.storage_root]
             self._config = None
-            await asyncio.gather(*(self._stop(device) for device in self._devices.values()))
-            for device in self._devices.values():
+            await asyncio.gather(*(self._stop(device) for device in self._all_devices()))
+            for device in self._all_devices():
                 release_file_lock(device.lock)
             self._devices.clear()
+            self._pending_logout.clear()
 
-    async def _stop(self, device: _Device) -> None:
+    def _fence(self, device: _Device) -> None:
         if device.client is not None:
             device.client.begin_process_shutdown_transport_fence()
         for task in device.loans:
             task.cancel()
+
+    async def _close_client(self, device: _Device) -> None:
+        self._fence(device)
+        async with device.borrow_lock:
+            if device.client is not None:
+                await device.client.close()
+                device.client = None
+                device.fingerprint = None
+
+    async def _stop(self, device: _Device) -> None:
+        self._fence(device)
         if device.task is not None:
             device.task.cancel()
             await asyncio.gather(device.task, return_exceptions=True)
@@ -344,6 +389,7 @@ class OwnerDevices:
         device.attempted.set()
 
     def _start(self, device: _Device) -> None:
+        device.attempted.clear()
         device.task = asyncio.create_task(self._run(device), name="matrix_owner_device")
 
     async def _access_token(self, device: _Device) -> str:
@@ -351,7 +397,11 @@ class OwnerDevices:
         key = self._credentials_key()
         scope = f"matrix-owner-device:{record.homeserver}:{record.agent}:{record.owner}:{record.device_id}"
         if record.credential is not None:
-            credential = decrypt_credentials_payload(record.credential.encode(), service=scope, key=key)
+            try:
+                credential = decrypt_credentials_payload(record.credential.encode(), service=scope, key=key)
+            except (InvalidTag, ValueError):
+                msg = "The saved Matrix device cannot be opened with the current credential encryption key."
+                raise OwnerDeviceError(msg) from None
             return str(credential["access_token"])
         token = user_appservice_token(self._paths)
         if token is None or record.homeserver != self._homeserver:
@@ -380,46 +430,67 @@ class OwnerDevices:
         try:
             while True:
                 try:
-                    if device.record.off:
-                        _erase_crypto(device)
-                        await self._logout(device)
+                    logged_out = await self._advance(device)
+                    self._recovered(device)
+                    if logged_out:
                         break
-                    if device.client is None:
-                        device.client = await self._open(device)
-                    client = device.client
-                    if device.fingerprint is None:
-                        await client.upload_identity()
-                        device.fingerprint = client.fingerprint
-                        device.error = False
-                        device.attempted.set()
-                    await client.sync_keys()
-                    device.error = False
                     backoff = 1
                 except OwnerDeviceRevoked:
                     device.save(device.record.model_copy(update={"off": True}))
                     break
                 except Exception as exc:  # One failed device must not take down the runtime.
-                    device.error = not device.record.off
+                    if device.failure_type is None:
+                        device.failure_type = type(exc).__name__
+                        logger.warning(
+                            "matrix_owner_device_unavailable",
+                            agent=device.record.agent,
+                            error_type=device.failure_type,
+                        )
+                    device.failure_reason = str(exc) if isinstance(exc, OwnerDeviceError) else None
                     device.attempted.set()
-                    logger.debug("matrix_owner_device_unavailable", error_type=type(exc).__name__)
                     await asyncio.sleep(backoff)
                     backoff = min(60, backoff * 2)
         finally:
             device.attempted.set()
             if device.client is not None:
-                device.client.begin_process_shutdown_transport_fence()
-                for loan in device.loans:
-                    loan.cancel()
-                await device.client.close()
-                device.client = None
-                device.fingerprint = None
+                await run_coroutine_until_complete(self._close_client(device))
         _erase_crypto(device)
         (device.directory / _RECORD).unlink(missing_ok=True)
         fsync_directory_durable(device.directory)
-        self._devices.pop(device.record.agent, None)
+        retired = device.directory.name.startswith(_RETIRED)
+        if retired:
+            self._pending_logout.pop(device.record.device_id, None)
+        else:
+            self._devices.pop(device.record.agent, None)
         release_file_lock(device.lock)
+        if retired:
+            shutil.rmtree(device.directory)
+
+    async def _advance(self, device: _Device) -> bool:
+        if device.record.off:
+            async with self._logout_slots:
+                await self._logout(device)
+            return True
+        if device.client is None:
+            device.client = await self._open(device)
+        client = device.client
+        if device.fingerprint is None:
+            await client.upload_identity()
+            device.fingerprint = client.fingerprint
+            self._recovered(device)
+            device.attempted.set()
+        await client.sync_keys()
+        return False
+
+    def _recovered(self, device: _Device) -> None:
+        if device.failure_type is not None:
+            logger.info("matrix_owner_device_recovered", agent=device.record.agent, error_type=device.failure_type)
+            device.failure_type = None
+            device.failure_reason = None
 
     async def _open(self, device: _Device) -> OwnerDeviceClient:
+        if reason := self._prerequisite_reason():
+            raise OwnerDeviceError(reason)
         record = device.record
         agent = current_entity_id(record.agent, self._paths)
         access_token = await self._access_token(device)

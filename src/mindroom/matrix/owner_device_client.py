@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import nio
 from nio.store import SqliteStore
 
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context
 from mindroom.matrix.marked_client import MarkedMatrixClient
+from mindroom.matrix.owner_device_keys import save_megolm_sessions
 from mindroom.matrix.state_failures import StateFailure, state_failure
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from nio.crypto.sessions import InboundGroupSession
 
     from mindroom.constants import RuntimePaths
 
@@ -82,6 +86,7 @@ class OwnerDeviceClient(MarkedMatrixClient):
             ssl=maybe_ssl_context(homeserver, runtime_paths),
         )
         self._initial_sync = True
+        self._response_lock = asyncio.Lock()
 
     @property
     def fingerprint(self) -> str:
@@ -90,12 +95,43 @@ class OwnerDeviceClient(MarkedMatrixClient):
         return self.olm.account.identity_keys["ed25519"]
 
     async def receive_response(self, response: nio.Response) -> None:
-        """Keep server-supplied error bodies out of tool results and delivery logs."""
-        if isinstance(response, nio.ErrorResponse):
-            response.message = "The Matrix device request failed."
-            if response.status_code is not None and not re.fullmatch(r"M_[A-Z_]+", str(response.status_code)):
-                response.status_code = None
-        await super().receive_response(response)
+        """Wait for the import commit before applying state or keys from an in-flight sync."""
+        async with self._response_lock:
+            token = self.access_token
+            await super().receive_response(response)
+            if isinstance(response, nio.ErrorResponse) and response.soft_logout:
+                # Do not forget the cached credential; retry it without re-logging in as the person.
+                self.access_token = token
+
+    async def import_sessions(self, sessions: list[InboundGroupSession]) -> int:
+        """Commit the new keys before publishing them to nio, serializing with sync state application."""
+        async with self._response_lock:
+            return await run_coroutine_until_complete(self._import_sessions(sessions))
+
+    async def _import_sessions(self, sessions: list[InboundGroupSession]) -> int:
+        assert self.olm is not None
+        assert isinstance(self.store, SqliteStore)
+        group_store = self.olm.inbound_group_store
+        selected: dict[tuple[str, str, str], InboundGroupSession] = {}
+        for session in sessions:
+            key = session.room_id, session.sender_key, session.id
+            known = selected.get(key) or group_store.get(*key)
+            if known is None or session.first_known_index < known.first_known_index:
+                selected[key] = session
+        if selected:
+            await run_blocking_until_complete(
+                partial(
+                    save_megolm_sessions,
+                    self.store.database_path,
+                    self.user_id,
+                    self.device_id,
+                    self.store.pickle_key,
+                    list(selected.values()),
+                ),
+            )
+            for (room, sender, session_id), session in selected.items():
+                group_store[room][sender][session_id] = session
+        return len(selected)
 
     async def upload_identity(self) -> None:
         """Publish this device's public keys before offering it for verification."""
@@ -130,7 +166,11 @@ class OwnerDeviceClient(MarkedMatrixClient):
         elif isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
             encrypted = room_id in self.encrypted_rooms or (room is not None and room.encrypted)
         else:
-            msg = "Unable to verify whether the room is encrypted."
+            msg = (
+                response.message
+                if isinstance(response, nio.ErrorResponse)
+                else "Unable to verify whether the room is encrypted."
+            )
             raise nio.LocalProtocolError(msg)
         if room is None:
             room = self.rooms.setdefault(room_id, nio.MatrixRoom(room_id, self.user_id, encrypted=encrypted))
