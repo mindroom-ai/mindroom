@@ -163,6 +163,8 @@ from .orchestration.plugin_http_runtime import bind_room_members, unbind_room_me
 from .orchestration.plugin_watch import PluginReloadDeferredError, PluginWatchState, watch_plugins_task
 from .orchestration.rooms import RoomSetup
 from .orchestration.runtime import (
+    cancel_logged_task,
+    create_logged_task,
     is_permanent_startup_error,
     log_startup_phase_finished,
     log_startup_phase_started,
@@ -2237,7 +2239,7 @@ async def _run_api_server(  # noqa: C901, PLR0915
     )
 
     state = ensure_app_state(api_main.app)
-    runs = state.run_service = RunService(api_main.app, runtime_paths)
+    runs = state.run_service = RunService(api_main.app, runtime_paths, orchestrator.event_journal_store().api_runs)
     codex_usage = state.codex_usage
     assert codex_usage is not None
     target = MatrixHttpTarget(api_main.client_api_app, state.boot_epoch)
@@ -2257,13 +2259,12 @@ async def _run_api_server(  # noqa: C901, PLR0915
 
     async def start_runs() -> None:
         await orchestrator.wait_until_runtime_ready()
-        await runs.start(orchestrator.event_journal_store().api_runs)
+        await runs.start()
 
-    starting_runs = asyncio.create_task(start_runs(), name="start_api_runs")
+    starting_runs = create_logged_task(start_runs(), name="start_api_runs", failure_message="API run recovery failed")
 
     async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
-        starting_runs.cancel()
-        await asyncio.gather(starting_runs, return_exceptions=True)
+        await cancel_logged_task(starting_runs)
         await runs.close()
         orchestrator.matrix_http_target = None
         await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)

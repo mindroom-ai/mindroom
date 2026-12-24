@@ -133,7 +133,12 @@ async def settle_detached_subagents(owner: ToolExecutionIdentity, config: Config
             continue
         if child.status == "running" or interrupted_by_restart(child):
             ids.append(subagent_id)
-    return f"Check these retained handles with continue_subagent if needed: {', '.join(ids)}" if ids else ""
+    if not ids:
+        return ""
+    return (
+        "The restart also cut short these subagents. Continue one with continue_subagent if you still need it: "
+        + ", ".join(ids)
+    )
 
 
 def _job_still_runs(child: DelegationChild, runtime_paths: RuntimePaths) -> bool:

@@ -12,7 +12,9 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from .backend import Transaction, TransactionBackend
 
-__all__ = ["ApiRun", "ApiRunEvent", "ApiRunStore", "EndState"]
+__all__ = ["MAX_EVENT_NUMBER", "ApiRun", "ApiRunEvent", "ApiRunStore", "EndState"]
+
+MAX_EVENT_NUMBER = 2**63 - 1
 
 type EndState = Literal["completed", "failed", "cancelled"]
 
@@ -51,7 +53,10 @@ class ApiRunEvent:
 
 
 def _insert_event(tx: Transaction, run_id: str, number: int, kind: str, data: dict) -> None:
-    tx.execute("INSERT INTO api_run_events VALUES (?, ?, ?, ?)", (run_id, number, kind, json.dumps(data)))
+    tx.execute(
+        "INSERT INTO api_run_events (run_id, number, kind, data, call_id) VALUES (?, ?, ?, ?, ?)",
+        (run_id, number, kind, json.dumps(data), data.get("call_id")),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +96,9 @@ class ApiRunStore:
 
     async def get(self, run_id: str, caller: str) -> ApiRun | None:
         """Read this caller's run without disclosing another caller's IDs."""
-        row = await self.backend.read(lambda tx: tx.fetchone("SELECT * FROM api_runs WHERE id=? AND caller=?", (run_id, caller)))  # fmt: skip
+        row = await self.backend.read(
+            lambda tx: tx.fetchone("SELECT * FROM api_runs WHERE id=? AND caller=?", (run_id, caller)),
+        )
         return ApiRun(**row) if row is not None else None
 
     async def take_over(self, owner: str) -> tuple[ApiRun, ...]:
@@ -105,17 +112,37 @@ class ApiRunStore:
         )
         return tuple(ApiRun(**row) for row in rows)
 
-    async def events(self, run_id: str, after: int) -> tuple[ApiRunEvent, ...]:
-        """Read durable frames in order after a cursor."""
-        rows = await self.backend.read(lambda tx: tx.fetchall(
-            "SELECT number, kind, data FROM api_run_events WHERE run_id=? AND number>? ORDER BY number", (run_id, after),
-        ))  # fmt: skip
+    async def events(self, run_id: str, after: int, through: int = MAX_EVENT_NUMBER) -> tuple[ApiRunEvent, ...]:
+        """Read durable frames in order up to the follower's snapshot."""
+        rows = await self.backend.read(
+            lambda tx: tx.fetchall(
+                """SELECT number, kind, data FROM api_run_events
+                   WHERE run_id=? AND number>? AND number<=? ORDER BY number""",
+                (run_id, after, through),
+            ),
+        )
         return tuple(ApiRunEvent(row["number"], row["kind"], json.loads(row["data"])) for row in rows)
 
-    async def append(self, run_id: str, owner: str, kind: str, data: dict) -> bool:
+    async def unknown_calls(self, row: ApiRun, *, restarting: bool = False) -> list[dict[str, str]]:
+        """Report unmatched starts, excluding calls that may still be running on this server."""
+        rows = await self.backend.read(
+            lambda tx: tx.fetchall(
+                """SELECT s.call_id, s.data FROM api_run_events s
+                   WHERE s.run_id=? AND s.kind='tool_started' AND s.number<=?
+                   AND (? OR s.number<(SELECT MAX(r.number) FROM api_run_events r
+                       WHERE r.run_id=s.run_id AND r.kind='restarted' AND r.number<=?))
+                   AND NOT EXISTS (SELECT 1 FROM api_run_events f WHERE f.run_id=s.run_id
+                       AND f.call_id=s.call_id AND f.kind='tool_finished' AND f.number<=?)
+                   ORDER BY s.number""",
+                (row.id, row.last_event, restarting or row.ended_at is not None, row.last_event, row.last_event),
+            ),
+        )
+        return [{"call_id": item["call_id"], "tool": json.loads(item["data"])["tool"]} for item in rows]
+
+    async def append(self, run_id: str, owner: str, kind: str, data: dict) -> int | None:
         """Allocate a number and commit its frame; a refused start must not run a tool."""
 
-        def write(tx: Transaction) -> bool:
+        def write(tx: Transaction) -> int | None:
             row = tx.fetchone(
                 """UPDATE api_runs SET last_event=last_event+1,
                    idle_restarts=CASE WHEN ? THEN 0 ELSE idle_restarts END
@@ -124,12 +151,12 @@ class ApiRunStore:
                 (kind == "tool_finished", run_id, owner, kind == "tool_started"),
             )
             if row is None:
-                return False
+                return None
             _insert_event(tx, run_id, row["last_event"], kind, data)
-            return True
+            return row["last_event"]
 
         written = await self.backend.write(write)
-        if not written and kind == "tool_started":
+        if written is None and kind == "tool_started":
             raise asyncio.CancelledError
         return written
 
@@ -143,7 +170,10 @@ class ApiRunStore:
                 (run_id, owner, caller),
             )
             if row is None:
-                row = tx.fetchone("SELECT * FROM api_runs WHERE id=? AND caller=? AND ended_at IS NOT NULL", (run_id, caller))  # fmt: skip
+                row = tx.fetchone(
+                    "SELECT * FROM api_runs WHERE id=? AND caller=? AND ended_at IS NOT NULL",
+                    (run_id, caller),
+                )
             return ApiRun(**row) if row is not None else None
 
         return await self.backend.write(write)
@@ -157,10 +187,10 @@ class ApiRunStore:
         output: str | None = None,
         error: str | None = None,
         cost_usd: float | None = None,
-    ) -> bool:
+    ) -> int | None:
         """End once, in the same transaction as the final event, without overriding a saved cancel."""
 
-        def write(tx: Transaction) -> bool:
+        def write(tx: Transaction) -> int | None:
             row = tx.fetchone(
                 """UPDATE api_runs SET state=CASE WHEN cancel_requested THEN 'cancelled' ELSE ? END,
                    output=CASE WHEN cancel_requested THEN NULL ELSE ? END,
@@ -170,8 +200,14 @@ class ApiRunStore:
                 (state, output, error, cost_usd, datetime.now(UTC).isoformat(), run_id, owner),
             )
             if row is None:
-                return False
-            _insert_event(tx, run_id, row["last_event"], "ended", {key: row[key] for key in ("state", "output", "error")})  # fmt: skip
-            return True
+                return None
+            _insert_event(
+                tx,
+                run_id,
+                row["last_event"],
+                "ended",
+                {key: row[key] for key in ("state", "output", "error")},
+            )
+            return row["last_event"]
 
         return await self.backend.write(write)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING
 
 import httpx
@@ -34,16 +35,22 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     app.include_router(router)
     publish_api_config(app, run_config())
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
-    service = RunService(app, paths)
-    app_state(app).run_service = service
     store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    app_state(app).run_service = service
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
             request = {"agent": "general", "input": "Do it"}
             headers = {"Authorization": "Bearer first", "Idempotency-Key": "key"}
             assert (await client.post("/v1/runs", json=request)).status_code == 401
             assert (await client.post("/v1/runs", json=request, headers=headers)).status_code == 503
-            await service.start(store.api_runs)
+            digest = hashlib.sha256(b"first").hexdigest()
+            retained, _ = await store.api_runs.submit("previous", digest, None, None, "general", "An older run")
+            await store.api_runs.end(retained.id, "previous", "completed", output="Already done")
+            assert (await client.get(f"/v1/runs/{retained.id}", headers=headers)).json()["output"] == "Already done"
+            assert (await client.get(f"/v1/runs/{retained.id}/events", headers=headers)).status_code == 200
+            assert (await client.post(f"/v1/runs/{retained.id}/cancel", headers=headers)).status_code == 503
+            await service.start()
             assert (await client.post("/v1/runs", json={**request, "extra": True}, headers=headers)).status_code == 400
             assert (
                 await client.post("/v1/runs", json={**request, "agent": "auto"}, headers=headers)

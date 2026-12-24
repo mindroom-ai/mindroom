@@ -21,6 +21,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
 from mindroom.delegation.continuation import continuation_prompt
+from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.recovery import settle_detached_subagents
 from mindroom.failure_text import failure_text
 from mindroom.history.interrupted_replay import render_stopped_attempt
@@ -56,21 +57,18 @@ if TYPE_CHECKING:
     from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["RunService", "agent_is_offered", "unknown_calls"]
+__all__ = ["RunService", "agent_is_offered"]
+
+_ACCESS_WAIT_SECONDS = 600  # Room grants may never resolve on a server running without Matrix.
 
 logger = get_logger(__name__)
 
 
 def agent_is_offered(agent: str, config: Config) -> bool:
     """Runs target only agents that can appear in the OpenAI-compatible model list."""
-    return not (agent in RESERVED_MODEL_NAMES or agent.startswith(TEAM_MODEL_PREFIX)) and agent in openai_compatible_agent_names(config)  # fmt: skip
-
-
-def unknown_calls(events: Sequence[ApiRunEvent]) -> list[dict[str, str]]:
-    """A durable start without a durable result may have had an effect."""
-    finished = {event.data["call_id"] for event in events if event.kind == "tool_finished"}
-    return [{"call_id": e.data["call_id"], "tool": e.data["tool"]} for e in events
-            if e.kind == "tool_started" and e.data["call_id"] not in finished]  # fmt: skip
+    return not (
+        agent in RESERVED_MODEL_NAMES or agent.startswith(TEAM_MODEL_PREFIX)
+    ) and agent in openai_compatible_agent_names(config)
 
 
 def _call_account(events: Sequence[ApiRunEvent]) -> str:
@@ -82,9 +80,12 @@ def _call_account(events: Sequence[ApiRunEvent]) -> str:
         info = event.data
         result = results.get(info["call_id"])
         entry = ToolTraceEntry(
-            "tool_call_started" if result is None else "tool_call_completed", info["tool"], args_preview=info["arguments"],
-            result_preview=result["result"] if result else None, is_error=bool(result and result["failed"]),
-        )  # fmt: skip
+            "tool_call_started" if result is None else "tool_call_completed",
+            info["tool"],
+            args_preview=info["arguments"],
+            result_preview=result["result"] if result else None,
+            is_error=bool(result and result["failed"]),
+        )
         (interrupted if result is None else completed).append(entry)
     return render_stopped_attempt(partial_text="", completed_tools=completed, interrupted_tools=interrupted)
 
@@ -95,12 +96,22 @@ class _LiveRun:
     store: ApiRunStore
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     text: str = ""
+    last_event: int = field(init=False)
+    done: bool = False
     task: asyncio.Task[None] = field(init=False)
     cancelling: bool = False
 
+    def __post_init__(self) -> None:
+        self.last_event = self.row.last_event
+
     async def emit(self, kind: str, data: dict) -> None:
         async with self.condition:
-            await self.store.append(self.row.id, self.row.owner, kind, data)
+            await self._append(kind, data)
+
+    async def _append(self, kind: str, data: dict) -> None:
+        number = await self.store.append(self.row.id, self.row.owner, kind, data)
+        if number is not None:
+            self.last_event = number
             self.condition.notify_all()
 
     async def prose(self, event: AIStreamChunk) -> None:
@@ -114,9 +125,8 @@ class _LiveRun:
     async def flush(self) -> None:
         async with self.condition:
             if self.text:
-                await self.store.append(self.row.id, self.row.owner, "message", {"text": self.text})
+                await self._append("message", {"text": self.text})
                 self.text = ""
-                self.condition.notify_all()
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +150,10 @@ class _Calls:
         _, trace = format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=self.limits)
         _, preview = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
         try:
-            await self.live.emit("tool_finished", {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview})  # fmt: skip
+            await self.live.emit(
+                "tool_finished",
+                {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview},
+            )
         except Exception:
             logger.warning("Couldn't record a finished API run tool", call_id=call_id, exc_info=True)
 
@@ -165,10 +178,21 @@ def _recover(
     records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
     calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
     cost, _, _ = price_run_usage(
-        sum(attempt.usage.values(), RunMetrics()), calls.values(), model_provider=None, model_id=None,
-        prices=model_prices(config), unpriced_as_zero=True,
-    )  # fmt: skip
-    answer = next((r.content for r in reversed(records) if r.status is RunStatus.completed and not is_recovered_run(r) and r.content is not None), None)  # fmt: skip
+        sum(attempt.usage.values(), RunMetrics()),
+        calls.values(),
+        model_provider=None,
+        model_id=None,
+        prices=model_prices(config),
+        unpriced_as_zero=True,
+    )
+    answer = next(
+        (
+            r.content
+            for r in reversed(records)
+            if r.status is RunStatus.completed and not is_recovered_run(r) and r.content is not None
+        ),
+        None,
+    )
     return attempt, cost, answer
 
 
@@ -178,18 +202,17 @@ class RunService:
 
     app: FastAPI
     paths: RuntimePaths
-    store: ApiRunStore | None = field(default=None, init=False)
+    store: ApiRunStore
     ready: bool = field(default=False, init=False)
     _owner: str = field(default_factory=lambda: uuid4().hex, init=False)
     _active: dict[str, _LiveRun] = field(default_factory=dict, init=False)
     _admission: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
 
-    async def start(self, store: ApiRunStore) -> None:
+    async def start(self) -> None:
         """Take over interrupted rows after the runtime has acquired the journal."""
         async with self._admission:
-            self.store = store
-            for row in await store.take_over(self._owner):
-                self._spawn(row, store)
+            for row in await self.store.take_over(self._owner):
+                self._spawn(row)
             self.ready = True
 
     async def close(self) -> None:
@@ -201,20 +224,29 @@ class RunService:
                 request_task_cancel(task, process_shutdown=True)
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def submit(self, caller: str, requester: str | None, key: str | None, agent: str, prompt: str) -> tuple[ApiRun, bool]:  # fmt: skip
+    async def submit(
+        self,
+        caller: str,
+        requester: str | None,
+        key: str | None,
+        agent: str,
+        prompt: str,
+    ) -> tuple[ApiRun, bool]:
         """Start a task only for a freshly admitted row."""
         async with self._admission:
-            if not self.ready or self.store is None:
+            if not self.ready:
                 msg = "Run service is not ready"
                 raise RuntimeError(msg)
             row, created = await self.store.submit(self._owner, caller, requester, key, agent, prompt)
             if created:
-                self._spawn(row, self.store)
+                self._spawn(row)
             return row, created
 
     async def cancel(self, row: ApiRun) -> ApiRun:
         """Save a cancel before signalling the task, and join its settlement."""
-        assert self.store is not None
+        if not self.ready:
+            msg = "Run service is not ready"
+            raise RuntimeError(msg)
         saved = await self.store.cancel(row.id, self._owner, row.caller)
         live = self._active.get(row.id)
         if saved is not None and saved.ended_at is None and live is not None and self.ready:
@@ -228,8 +260,8 @@ class RunService:
         """The unfinished text and wakeup for the task, if owned by this server."""
         return self._active.get(run_id)
 
-    def _spawn(self, row: ApiRun, store: ApiRunStore) -> None:
-        live = _LiveRun(row, store)
+    def _spawn(self, row: ApiRun) -> None:
+        live = _LiveRun(row, self.store)
         self._active[row.id] = live
         live.task = asyncio.create_task(self._drive(live), name=f"api-run:{row.id}")
 
@@ -239,20 +271,33 @@ class RunService:
             try:
                 ending = await self._attempt(live)
             except asyncio.CancelledError:
-                if not self.ready or not live.cancelling:
+                if not self.ready:
                     return
-                ending = await self._attempt(live, cancelled=True)
+                saved = await self.store.get(row.id, row.caller)
+                if saved is not None and saved.cancel_requested:
+                    ending = await self._attempt(live, cancelled=True)
+                else:
+                    ending = _Ending("failed", error="The agent's turn was cancelled")
             except Exception as exc:
                 logger.exception("API run failed", run_id=row.id)
                 ending = _Ending("failed", error=redact_sensitive_text(failure_text(exc)))
-            if self.ready and await live.store.end(
-                row.id,
-                row.owner,
-                ending.state,
-                output=ending.output,
-                error=ending.error,
-                cost_usd=ending.cost,
+            # Once the turn hands over its outcome, only the journal arbitrates the cancel/answer race.
+            live.cancelling = True
+            if (
+                self.ready
+                and (
+                    number := await live.store.end(
+                        row.id,
+                        row.owner,
+                        ending.state,
+                        output=ending.output,
+                        error=ending.error,
+                        cost_usd=ending.cost,
+                    )
+                )
+                is not None
             ):
+                live.last_event = number
                 app_state(self.app).runtime.budget_monitor.response_finished(
                     row.requester_id,
                     ending.cost,
@@ -263,9 +308,10 @@ class RunService:
         finally:
             self._active.pop(row.id, None)
             async with live.condition:
+                live.done = True
                 live.condition.notify_all()
 
-    async def _attempt(self, live: _LiveRun, *, cancelled: bool = False) -> _Ending:  # noqa: C901, PLR0911, PLR0912 - one restart decision before running the turn
+    async def _attempt(self, live: _LiveRun, *, cancelled: bool = False) -> _Ending:  # noqa: C901, PLR0911, PLR0912, PLR0915 - one restart decision before running the turn
         row = live.row
         config_provider = partial(current_config, self.app, self.paths)
         config = config_provider()
@@ -284,39 +330,61 @@ class RunService:
         prompt, metadata, prior_cost, model_calls = row.input, {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}, None, 0
         if row.restarts or cancelled or row.cancel_requested:
             attempt, prior_cost, answer = await run_blocking_until_complete(_recover, row, config, self.paths, identity)
+            receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
+            if receipts.usd is not None:
+                prior_cost = (prior_cost or 0.0) + receipts.usd
             if cancelled or row.cancel_requested:
                 return _Ending("cancelled", cost=prior_cost)
             events = await live.store.events(row.id, 0)
-            await live.emit("restarted", {"unknown_calls": unknown_calls(events)})
+            unknown = await self.store.unknown_calls(row, restarting=True)
+            await live.emit("restarted", {"unknown_calls": unknown})
             if answer is not None:
                 if answer and not any(e.kind == "message" and e.data["text"] == answer for e in events):
                     await live.emit("message", {"text": answer})
                 return _Ending("completed", output=answer, cost=prior_cost)
             if row.idle_restarts > 5:
                 return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=prior_cost)
-            account = "\n\n".join(filter(None, (_call_account(events), await settle_detached_subagents(identity, config, self.paths))))  # fmt: skip
+            account = _call_account(events)
+            if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
+                account = f"{account}\n\n{handles}"
             if account:
                 task = "Continue from the compacted history." if attempt.prompt_folded else prompt
                 prompt = continuation_prompt(task, account, config)
             metadata = (
-                with_prior_usage({**metadata, CONTINUED_RUNS_METADATA_KEY: attempt.attempts}, attempt.usage) or metadata
+                with_prior_usage(
+                    {**metadata, CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **receipts.to_metadata()},
+                    attempt.usage,
+                )
+                or metadata
             )
             model_calls = attempt.model_calls
 
         runtime = app_state(self.app).runtime
-        while True:
-            config = config_provider()
-            if config is None or not agent_is_offered(row.agent, config):
-                return _Ending("failed", error="Agent is no longer offered on /v1", cost=prior_cost)
-            authority = requester_authority(self.app, row.requester_id, config, self.paths)
-            try:
-                if isinstance(authority, JSONResponse) or not requester_allows_model(row.agent, authority):
-                    return _Ending("failed", error="Requester is no longer authorized for the agent", cost=prior_cost)
-            except ReplyMembershipPendingError:
-                await runtime.refresh_agent_reply_memberships_when_needed()
-                await asyncio.sleep(0.25)
-            else:
-                break
+        try:
+            async with asyncio.timeout(_ACCESS_WAIT_SECONDS):
+                while True:
+                    config = config_provider()
+                    if config is None or not agent_is_offered(row.agent, config):
+                        return _Ending("failed", error="Agent is no longer offered on /v1", cost=prior_cost)
+                    authority = requester_authority(self.app, row.requester_id, config, self.paths)
+                    try:
+                        if isinstance(authority, JSONResponse) or not requester_allows_model(
+                            row.agent,
+                            authority,
+                            require_resolved_membership=True,
+                        ):
+                            return _Ending(
+                                "failed",
+                                error="Requester is no longer authorized for the agent",
+                                cost=prior_cost,
+                            )
+                    except ReplyMembershipPendingError:
+                        await runtime.refresh_agent_reply_memberships_when_needed()
+                        await asyncio.sleep(0.25)
+                    else:
+                        break
+        except TimeoutError:
+            return _Ending("failed", error="Room membership did not resolve for this requester", cost=prior_cost)
         with detached_requester_context(authority), live_config_context(config_provider), detached_tool_scope(identity):
             turn = await prepare_agent_turn(identity, config, self.paths, prompt, runtime)
             turn = replace(turn, matrix_run_metadata=metadata, recovered_model_calls=model_calls, show_tool_calls=False)

@@ -673,6 +673,7 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
+    "mindroom.api.runs",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.approval.placement",
     "mindroom.approval.resume",
@@ -3417,6 +3418,7 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.requester_identity",
+    "mindroom.event_journal",
 ]
 
 [[modules]]
@@ -3432,6 +3434,7 @@ depends_on = [
     "mindroom.budgets.pricing",
     "mindroom.cancellation",
     "mindroom.delegation.continuation",
+    "mindroom.delegation.cost",
     "mindroom.delegation.recovery",
     "mindroom.failure_text",
     "mindroom.history.interrupted_replay",

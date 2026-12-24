@@ -67,10 +67,10 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
     app = openai_compat_app(paths)
     publish_api_config(app, run_config())
     store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    service = RunService(app, paths)
+    service = RunService(app, paths, store.api_runs)
     try:
         with registered_probe_tools():
-            await service.start(store.api_runs)
+            await service.start()
             row, created = await service.submit("caller", None, "key", "general", "Read the note")
             assert created
             ended = await wait_ended(store.api_runs, row)
@@ -108,10 +108,10 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
     app = openai_compat_app(paths)
     publish_api_config(app, run_config())
     store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
-    original, resumed = RunService(app, paths), RunService(app, paths)
+    original, resumed = RunService(app, paths, store.api_runs), RunService(app, paths, store.api_runs)
     try:
         with registered_probe_tools():
-            await original.start(store.api_runs)
+            await original.start()
             row, _ = await original.submit("caller", None, None, "general", "Read the note")
             await asyncio.wait_for(held.wait(), 8)
             await original.close()
@@ -120,7 +120,7 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             assert stopped.state == "running"
             next_model = ScriptedModel([answer("All done.", usage(200, 30))], identity=IDENTITY)
             install_model_providers(monkeypatch, {"default": next_model})
-            await resumed.start(store.api_runs)
+            await resumed.start()
             ended = await wait_ended(store.api_runs, row)
             assert ended.state == "completed", ended.error
             assert ended.restarts == 1
@@ -137,4 +137,52 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
     finally:
         await resumed.close()
         await original.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_saved_before_a_tool_start_cannot_strand_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool denied by the durable cancel can be the first notification that the turn was stopped."""
+    from mindroom.event_journal.api_runs import ApiRunStore  # noqa: PLC0415
+
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_request() -> None:
+        waiting.set()
+        await release.wait()
+
+    model = ScriptedModel(
+        [[Await(hold_request), *calls(tool_call("read_file", "a", path="secret"))]],
+        identity=IDENTITY,
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    app = openai_compat_app(paths)
+    publish_api_config(app, run_config())
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    cancel = ApiRunStore.cancel
+
+    async def commit_then_let_tool_try(self: ApiRunStore, run_id: str, owner: str, caller: str) -> ApiRun | None:
+        live = service.live(run_id)
+        assert live is not None
+        saved = await cancel(self, run_id, owner, caller)
+        release.set()
+        await live.task
+        return saved
+
+    monkeypatch.setattr(ApiRunStore, "cancel", commit_then_let_tool_try)
+    try:
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit("caller", None, None, "general", "Read the note")
+            await asyncio.wait_for(waiting.wait(), 8)
+            ended = await asyncio.wait_for(service.cancel(row), 8)
+            assert ended.state == "cancelled"
+            assert [e.kind for e in await store.api_runs.events(row.id, 0)] == ["ended"]
+    finally:
+        await service.close()
         await store.close()

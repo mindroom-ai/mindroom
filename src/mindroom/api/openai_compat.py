@@ -409,7 +409,12 @@ def requester_authority(
     )
 
 
-def requester_allows_model(model: str, authority: DetachedRequesterContext | None) -> bool:
+def requester_allows_model(
+    model: str,
+    authority: DetachedRequesterContext | None,
+    *,
+    require_resolved_membership: bool = False,
+) -> bool:
     """Apply the selected agent's or team's own responder access to a mapped caller.
 
     A team's access grants its exact member agents for team requests, so members are not checked separately.
@@ -423,6 +428,7 @@ def requester_allows_model(model: str, authority: DetachedRequesterContext | Non
         authority.config,
         authority.runtime_paths,
         authority.agent_reply_memberships,
+        require_resolved_membership=require_resolved_membership,
     )
 
 

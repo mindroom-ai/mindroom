@@ -15,9 +15,10 @@ from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.api.openai_compat import authenticate_request, requester_allows_model, requester_authority
 from mindroom.api.openai_streaming_protocol import error_response
-from mindroom.api.run_service import agent_is_offered, unknown_calls
+from mindroom.api.run_service import agent_is_offered
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.event_journal.api_runs import MAX_EVENT_NUMBER
 from mindroom.requester_identity import resolve_human_requester_alias
 
 if TYPE_CHECKING:
@@ -48,16 +49,7 @@ def _caller(request: Request) -> tuple[str, str | None] | JSONResponse:
 
 
 async def _public(service: RunService, row: ApiRun, status: int = 200) -> JSONResponse:
-    assert service.store is not None
-    events = [event for event in await service.store.events(row.id, 0) if event.number <= row.last_event]
-    unknown = (
-        unknown_calls(events)
-        if row.ended_at
-        else next(
-            (event.data["unknown_calls"] for event in reversed(events) if event.kind == "restarted"),
-            [],
-        )
-    )
+    unknown = await service.store.unknown_calls(row)
     fields = ["id", "agent", "state", "output", "error", "cost_usd", "restarts", "last_event", "created_at", "ended_at"]
     return JSONResponse(
         {**{key: value for key, value in asdict(row).items() if key in fields}, "unknown_calls": unknown},
@@ -87,10 +79,14 @@ async def submit(request: Request) -> JSONResponse:  # noqa: PLR0911 - ordered a
         return error_response(404, "Agent is not offered on /v1", code="model_not_found")
     authority = requester_authority(request.app, caller[1], config, snapshot.runtime_paths)
     try:
-        if isinstance(authority, JSONResponse) or not requester_allows_model(body.agent, authority):
+        if isinstance(authority, JSONResponse) or not requester_allows_model(
+            body.agent,
+            authority,
+            require_resolved_membership=True,
+        ):
             return error_response(403, "Requester is not authorized for this agent", code="permission_denied")
     except ReplyMembershipPendingError:
-        pass  # The task waits for membership before it can run.
+        return error_response(503, "Room membership is still loading; try again", error_type="server_error")
     try:
         row, created = await run_coroutine_until_complete(service.submit(*caller, key, body.agent, body.input))
     except RuntimeError:
@@ -100,56 +96,84 @@ async def submit(request: Request) -> JSONResponse:  # noqa: PLR0911 - ordered a
     return await _public(service, row, 202 if created else 200)
 
 
-@router.get("/{run_id}", response_model=None)
-@router.get("/{run_id}/events", response_model=None)
-@router.post("/{run_id}/cancel", response_model=None)
-async def run_resource(request: Request, run_id: str) -> JSONResponse | StreamingResponse:
-    """Read, follow or cancel a run visible to this caller."""
+async def _lookup(request: Request, run_id: str) -> tuple[RunService, ApiRun] | JSONResponse:
     caller = _caller(request)
     if isinstance(caller, JSONResponse):
         return caller
     service = app_state(request.app).run_service
-    if service is None or service.store is None or (row := await service.store.get(run_id, caller[0])) is None:
+    if service is None or (row := await service.store.get(run_id, caller[0])) is None:
         return error_response(404, "Run not found")
-    if request.method == "POST":
+    return service, row
+
+
+@router.get("/{run_id}")
+async def get_run(request: Request, run_id: str) -> JSONResponse:
+    """Read the caller's run."""
+    found = await _lookup(request, run_id)
+    return found if isinstance(found, JSONResponse) else await _public(*found)
+
+
+@router.post("/{run_id}/cancel")
+async def cancel(request: Request, run_id: str) -> JSONResponse:
+    """Save the caller's request to stop this run."""
+    found = await _lookup(request, run_id)
+    if isinstance(found, JSONResponse):
+        return found
+    service, row = found
+    try:
         row = await run_coroutine_until_complete(service.cancel(row))
-    if not request.url.path.endswith("/events"):
-        return await _public(service, row)
+    except RuntimeError:
+        return error_response(503, "Run service is not ready", error_type="server_error")
+    return await _public(service, row)
+
+
+@router.get("/{run_id}/events", response_model=None)
+async def events(request: Request, run_id: str) -> JSONResponse | StreamingResponse:
+    """Follow stored and live events without owning the task."""
+    found = await _lookup(request, run_id)
+    if isinstance(found, JSONResponse):
+        return found
     try:
         after = int(request.query_params.get("after", request.headers.get("Last-Event-ID", "0")))
     except ValueError:
         after = -1
-    if not 0 <= after <= 2**63 - 1:
+    if not 0 <= after <= MAX_EVENT_NUMBER:
         return error_response(400, "Invalid event cursor")
-    return StreamingResponse(_follow(service, row, after), media_type="text/event-stream")
+    return StreamingResponse(_follow(*found, after), media_type="text/event-stream")
 
 
-async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator[str]:
-    assert service.store is not None
+async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator[str]:  # noqa: C901, PLR0912
     offset = 0
-    live = service.live(row.id)
-    condition = live.condition if live else asyncio.Condition()
     while True:
-        frames = []
-        async with condition:
+        live = service.live(row.id)
+        ping = False
+        if live is None:
             current = await service.store.get(row.id, row.caller)
-            for event in await service.store.events(row.id, after):
-                after = event.number
-                frames.append(f"id: {after}\nevent: {event.kind}\ndata: {json.dumps(event.data)}\n\n")
+            if current is None:
+                return
+            through, text, done = current.last_event, "", current.ended_at is not None
+        else:
+            async with live.condition:
+                if live.last_event <= after and len(live.text) == offset and not live.done:
+                    try:
+                        async with asyncio.timeout(15):
+                            await live.condition.wait()
+                    except TimeoutError:
+                        ping = True
+                through, text, done = live.last_event, live.text, live.done
+        if through > after:
+            for event in await service.store.events(row.id, after, through):
+                yield f"id: {event.number}\nevent: {event.kind}\ndata: {json.dumps(event.data)}\n\n"
                 if event.kind == "message":
                     offset = 0
-            text = live.text if live and service.live(row.id) is live else ""
-            if text[offset:]:
-                frames.append(f"event: text\ndata: {json.dumps({'text': text[offset:]})}\n\n")
-                offset = len(text)
-            if service.ready and not frames and current and not current.ended_at:
-                try:
-                    await asyncio.wait_for(condition.wait(), 15)
-                except TimeoutError:
-                    frames.append(": keep-alive\n\n")
-        for frame in frames:
-            yield frame
-        if current is None or current.ended_at or not service.ready:
+            after = through
+        if text[offset:]:
+            yield f"event: text\ndata: {json.dumps({'text': text[offset:]})}\n\n"
+            offset = len(text)
+        if done:
             return
-        if live is None and (live := service.live(row.id)) is not None:
-            condition = live.condition
+        if live is None:
+            await asyncio.sleep(15)
+            ping = True
+        if ping:
+            yield ": keep-alive\n\n"
