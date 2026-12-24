@@ -117,13 +117,39 @@ async def test_a_paused_approval_resumes_into_a_completed_run(
     assert request.messages[-2].tool_call_id == f"call-{run_id}"
 
 
-_RECEIPT = (
-    "[SYSTEM NOTICE — TOOL APPROVAL RECEIPT] This trusted MindRoom runtime receipt records how paused tool calls "
-    "were authorized. Do not infer approval policy from tool success alone.\n- `multiply` (tool call id `{call_id}`): "
-    "{outcome}"
-)
-_GRANTED = "approval was granted, but its approval provenance is unavailable."
-_PRODUCT_RESULT = '{"operation": "multiplication", "result": 42.0}'
+@pytest.mark.parametrize("run_id", ["run-approved", "run-rejected"])
+async def test_a_resume_sends_each_model_its_stored_request_then_its_decided_results_and_the_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_id: str,
+) -> None:
+    """The resumed request extends the saved prefix by exactly one result and the trusted receipt."""
+    case = AGENT_RESUMES[run_id]
+    run = await _setup_case(case, tmp_path, monkeypatch)
+    prefix = list(run.paused.messages)
+
+    await resume_case(case, run)
+
+    [request] = run.code.requests
+    assert list(request.messages[: len(prefix)]) == prefix
+    call_id = f"call-{run_id}"
+    outcome = (
+        "approval was granted, but its approval provenance is unavailable."
+        if case.approve
+        else "approval was denied; the tool was not executed."
+    )
+    receipt = (
+        "[SYSTEM NOTICE — TOOL APPROVAL RECEIPT] This trusted MindRoom runtime receipt records how paused tool calls "
+        "were authorized. Do not infer approval policy from tool success alone.\n"
+        f"- `multiply` (tool call id `{call_id}`): {outcome}"
+    )
+    assert [
+        (message.role, message.tool_call_id, message.content, message.tool_call_error)
+        for message in request.messages[len(prefix) :]
+    ] == [
+        ("tool", call_id, PRODUCT if case.approve else "Alice declined the multiplication.", not case.approve),
+        ("user", None, receipt, None),
+    ]
 
 
 def _save(run: CodeResume, record: RunRecord) -> None:
@@ -141,8 +167,7 @@ async def test_a_resume_refuses_tampered_or_incomplete_decisions_before_anything
     """Exact coverage of the waiting calls, checked digests, and no planted or unresolved entries, or nothing runs.
 
     ``planted_confirmed`` adds a second gated call already marked confirmed to the stored row; ``mismatched_digest``
-    approves the real call under other arguments; ``unknown_id`` approves a call the run never made; and
-    delegation, which no decision resolves.
+    approves the real call under other arguments; ``unknown_id`` approves a call the run never made.
     """
     code = scripted("code-model")  # Any request would fail: the scripted model has no turn for it.
     run = await setup_resume(tmp_path, monkeypatch, thread="$approved", run_id="run-approved", code=code)
@@ -151,10 +176,10 @@ async def test_a_resume_refuses_tampered_or_incomplete_decisions_before_anything
         tampered = deepcopy(run.paused)
         extra = ToolExecution(
             tool_call_id="call-planted",
-            tool_name="multiply" if tampering == "planted_confirmed" else "fetch_remote",
-            tool_args={"a": 6, "b": 8} if tampering == "planted_confirmed" else {"url": "https://example.org"},
-            requires_confirmation=tampering == "planted_confirmed",
-            confirmed=True if tampering == "planted_confirmed" else None,
+            tool_name="multiply",
+            tool_args={"a": 6, "b": 8},
+            requires_confirmation=True,
+            confirmed=True,
         )
         tampered.tools = [*(tampered.tools or ()), extra]
         _save(run, tampered)

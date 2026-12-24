@@ -97,8 +97,10 @@ async def _job_stack(
     config: Config,
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    owner: ToolExecutionIdentity | None = None,
 ) -> AsyncIterator[_Jobs]:
-    owner = _identity()
+    owner = owner or _identity()
     runtime = await tool_job_runtime(paths.storage_root)
     instance = pin_background_tool_jobs(config, paths)
     register_background_runtime(paths, runtime)

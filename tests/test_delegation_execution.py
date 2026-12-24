@@ -62,6 +62,7 @@ from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
 from tests.support.turn_mocks import make_turn_context
+from tests.test_delegation_approval_ownership import _job_stack
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
 from tests.tool_job_helpers import (
@@ -179,6 +180,60 @@ def _child_record(child: DelegationChild, config: Config, paths: RuntimePaths) -
     record = create_session_storage("code", config, paths, _child_identity(child)).get_run(child.run_id)
     assert isinstance(record, RunRecord)
     return record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("feed", [True, False], ids=["feed", "no-feed"])
+async def test_a_call_resumed_after_its_approval_keeps_its_first_start_in_the_caller_s_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feed: bool,
+) -> None:
+    """The approved job child reports the original tool start, even without a live feed."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    config.background_tool_jobs.enabled = True
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", agent_name="code", task="Report")), answer("Done")],
+    )
+    code = ScriptedModel([calls(tool_call("write_report", "held")), answer("Child done")])
+    ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
+    clock = SimpleNamespace(now=100.0)
+    for module in (activity, lifecycle):
+        monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock.now))
+    snapshots: list[activity.SubagentSnapshot] = []
+    monkeypatch.setattr(lifecycle, "_subagent_sink", lambda *_args: snapshots.append if feed else None)
+    progress: list[str] = []
+    monkeypatch.setattr(lifecycle, "report_tool_progress", progress.append)
+    with registered_report_tool():
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            parent = tasks.create_task(
+                respond(
+                    "leader",
+                    "Delegate",
+                    config=config,
+                    runtime_paths=paths,
+                    identity=jobs.owner,
+                ),
+            )
+            _, card = await jobs.next_card()
+            clock.now = 10_900.0
+            await jobs.decide(card)
+    result = parent.result()
+    assert isinstance(result, str)
+    assert result.endswith("Done")
+    # The final report includes activity after resume, not merely the notice published before the card.
+    assert progress[-1].endswith("Child done")
+    assert [line for line in progress[-1].splitlines() if line.startswith("Calling")] == [
+        "Calling write_report (started 00:01:40 UTC)",
+    ]
+    if feed:
+        assert {item.started_at for snapshot in snapshots for item in snapshot.items if item.kind == "tool"} == {100.0}
+        assert [(item.started_at, item.ended_at) for item in snapshots[-1].items if item.kind == "tool"] == [
+            (100.0, 10_900.0),
+        ]
+    else:
+        assert not snapshots
 
 
 @pytest.mark.asyncio

@@ -1327,7 +1327,7 @@ async def test_a_denied_call_answers_with_its_note_as_a_failed_call_that_keeps_i
 
 
 async def test_a_resume_keeps_refusing_a_tool_that_was_failing_before_the_pause() -> None:
-    # A delegation's result resumes its parent without anyone deciding, so the count lives on the stored record.
+    # A resume reads the streak saved before the pause.
     model = ScriptedModel([calls(tool_call("boom", "c1", reason="again")), answer("done")])
     paused = run_record()
     paused.status = RunStatus.paused
@@ -1344,7 +1344,7 @@ async def test_a_resume_keeps_refusing_a_tool_that_was_failing_before_the_pause(
 
 
 async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_resume_answers_it() -> None:
-    # A model that pairs the refused tool with a delegation every time would otherwise loop through resumes.
+    # A model that pairs the refused tool with a gated call could otherwise loop through resumes.
     model = ScriptedModel(
         [
             calls(tool_call("boom", "refused", reason="again"), tool_call("echo", "delegated", text="hi")),
@@ -1379,6 +1379,38 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
     assert [entry["event"] for entry in logs if entry["event"].startswith("failing_tool_")] == [
         "failing_tool_ended_run",
     ]
+
+
+async def test_the_calls_a_resume_answers_count_toward_their_tools_failures() -> None:
+    """An approved failure increments its streak and an approved success clears its own."""
+    model = ScriptedModel(
+        [
+            calls(tool_call("boom", "bad", reason="still broken"), tool_call("flaky", "good", ok=True)),
+            answer("done"),
+        ],
+    )
+    agent = spec(model, gated(boom, flaky))
+    record = run_record()
+    record.failing_tools = {
+        tool: FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES - 1, last_error="earlier")
+        for tool in ("boom", "flaky")
+    }
+    messages = _prompt()
+    events, paused = await run_loop(agent, messages, record=record)
+    assert events[-1] == LoopEnded(paused=True)
+    paused.status = RunStatus.paused
+    restored = resumed_record(RunRecord.from_dict(paused.to_dict()))
+    requirements = restored.requirements
+    assert len(requirements) == 2
+    for requirement in requirements:
+        requirement.confirm()
+
+    _, finished = await run_loop(agent, messages, record=restored, resumed=requirements)
+
+    assert finished.failing_tools == {
+        "boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES, last_error="still broken"),
+    }
+    assert [message.content for message in messages if message.role == "tool"] == ["still broken", "fine"]
 
 
 async def test_a_batch_that_stops_the_run_skips_the_batch_hooks() -> None:

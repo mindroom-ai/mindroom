@@ -194,6 +194,34 @@ def test_persona_snapshot_with_malformed_names_is_rejected(field: str, value: ob
         SubagentPersona.from_dict(snapshot)
 
 
+@pytest.mark.asyncio
+async def test_persona_round_trips_through_session_record(tmp_path: Path) -> None:
+    """A fresh handle read restores the authored persona without reloading its profile."""
+    paths = _runtime_paths(tmp_path)
+    config = Config(agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])})
+    owner = _identity()
+    child = _self_child(
+        config,
+        owner,
+        SubagentPersona(
+            source_kind="profile",
+            source_name="critic",
+            system_prompt="Review {subject}.",
+            tools=("calculator",),
+            skills=("research",),
+            knowledge=("notes",),
+        ),
+    )
+    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
+    child.status = "completed"
+    await update_subagent_turn(child, paths)
+
+    restored = await load_subagent(child.subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+
+    assert restored.persona == child.persona
+    assert restored == child
+
+
 async def _save_handle(
     paths: RuntimePaths,
     config: Config,

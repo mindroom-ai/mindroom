@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,6 +11,8 @@ import pytest
 
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -40,6 +43,8 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     _runtime_paths,
     inline_delegation_config,
+    registered_report_tool,
+    respond,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -49,11 +54,13 @@ from tests.support.delivery import delivered_matrix_side_effect
 from tests.support.turn_inputs import request_envelope
 from tests.support.turn_mocks import install_model_providers, make_turn_context, patch_response_runner_module
 from tests.test_cancelled_response_hook import _envelope, _response_hook_service, _team_bot
+from tests.test_delegation_approval_ownership import _job_stack
 from tests.test_delegation_direct_audit import _identity
 from tests.test_queued_message_notify import _bot
 from tests.test_response_payload_preparation import _preparation, _request
 from tests.test_response_runner_session_lifecycle import _session_runner, _thread_request
 from tests.test_tool_hooks import _plugin, _tool_runtime_context
+from tests.tool_job_helpers import delegating_config
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -198,6 +205,61 @@ async def test_a_delegated_child_s_tool_calls_carry_its_own_turn_id_and_its_call
         ("after", "child", "calculate", child_turn, "turn-leader"),
         ("after", "leader", "run_subagent", "turn-leader", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_child_resumed_after_approval_keeps_its_turn_id_when_a_model_switch_continues_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both the approved call and the model-switched attempt run under one child turn."""
+    seen: list[tuple[str, str | None]] = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL, agents=["code"])
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        seen.append((ctx.tool_name, ctx.turn_id))
+
+    paths = _runtime_paths(tmp_path)
+    config = delegating_config(
+        child_tools=["report", "thread_model"],
+        rules=[ApprovalRuleConfig(match="write_report", action="require_approval")],
+    )
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    entity_ids(config, paths)
+    leader = ScriptedModel([calls(tool_call("run_subagent", "child", agent_name="code", task="Write")), answer("Done")])
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "report")),
+            calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
+        ],
+    )
+    alternate = ScriptedModel(
+        [
+            calls(tool_call("thread_model", "later", action="switch", model_name="default", when="next-turn")),
+            answer("Child done"),
+        ],
+    )
+    ScriptedAgents({"leader": leader, "code": code, "alternate": alternate}).install(monkeypatch)
+    registry = HookRegistry.from_plugins([_plugin("turn-ids", [before])])
+    with registered_report_tool():
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                respond(
+                    "leader",
+                    "Delegate",
+                    config=config,
+                    runtime_paths=paths,
+                    identity=jobs.owner,
+                    hook_registry=registry,
+                ),
+            )
+            _, card = await jobs.next_card()
+            await jobs.decide(card)
+
+    assert len(alternate.requests) == 2
+    assert [name for name, _turn in seen] == ["write_report", "thread_model", "thread_model"]
+    [turn] = {turn for _name, turn in seen}
+    assert turn is not None
 
 
 @pytest.mark.asyncio

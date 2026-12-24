@@ -940,6 +940,71 @@ async def test_existing_tool_checkpoint_survives_judgment_and_cancellation(*, ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["judge", "defer_reaction"])
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_a_failing_judge_or_defer_reaction_costs_no_reply(*, failure: str, resumed: bool) -> None:
+    """A judge that errors wraps the turn up and a defer reaction Matrix refuses is skipped; the reply finishes.
+
+    The judgment runs after a completed tool batch, or, when the batch needed approval, once the resume
+    completes it.
+    """
+    state = _Conversation()
+    reactions: list[str] = []
+    judgments: list[JudgmentRequest] = []
+
+    def work() -> str:
+        """Do the work."""
+        state.add_waiting_human_message("$new", text="Thanks")
+        return "Completed action"
+
+    def held() -> str:
+        """Run only after approval."""
+        return "Approved result"
+
+    async def evaluate(request: JudgmentRequest) -> bool | None:
+        judgments.append(request)
+        if failure == "judge":
+            msg = "judgment backend unavailable"
+            raise RuntimeError(msg)
+        return True
+
+    async def react(event_id: str) -> None:
+        reactions.append(event_id)
+        msg = "Matrix unavailable"
+        raise RuntimeError(msg)
+
+    tools = (toolkit(work), gated(held))
+    batch = (tool_call("work", "work"), *((tool_call("held", "held"),) if resumed else ()))
+    model = ScriptedModel([calls(*batch), answer("Done")])
+    gate = MidTurnGate(active_text="Do the task", evaluate=evaluate, on_defer=react)
+    with queued_message_signal_context(state, mid_turn_gate=gate):
+        record = await _run_turn(model, *tools)
+        if resumed:
+            assert record.status == RunStatus.paused
+            record = await _resume_turn(
+                model,
+                record,
+                *tools,
+                approved=[
+                    ApprovalCall(
+                        "held",
+                        "held",
+                        "code",
+                        2**62,
+                        toolkit_name="gated",
+                        arguments_digest=approval_arguments_digest({}),
+                    ),
+                ],
+            )
+    assert record.status == RunStatus.completed
+    assert record.content == "Done"
+    assert len(judgments) == 1
+    assert reactions == ([] if failure == "judge" else ["$new"])
+    # A failed judgment wraps the turn up; a decision to finish stands when only its reaction failed.
+    assert _has_notice(model.requests[-1].messages) is (failure == "judge")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("probability", "threshold", "finish"),
     [

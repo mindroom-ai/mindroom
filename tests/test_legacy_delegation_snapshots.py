@@ -24,8 +24,9 @@ from mindroom.delegation import legacy_snapshots
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
 from mindroom.delegation.sessions import update_subagent_turn
 from mindroom.delegation.state import DelegationChild, SubagentPersona
+from mindroom.history.types import HistoryScope
 from mindroom.orchestration import storage_preparation
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.schema import LOG_VERSION, TableNames
 from mindroom.storage_format import finalize_storage_format
@@ -528,3 +529,39 @@ async def test_retryable_snapshot_errors_withhold_receipt_and_stamp(tmp_path: Pa
     assert not volume.stamp_path.exists()
     await migrate_subagent_sessions(paths)
     assert receipt.is_file()
+
+
+@pytest.mark.asyncio
+async def test_the_step_from_version_4_takes_no_backup(tmp_path: Path) -> None:
+    """A release at layout version 4 reads what the step to version 5 leaves, so the step backs nothing up."""
+    paths = _restore("v2026.10.683", tmp_path)
+    before = sorted(path.name for path in _database(paths).parent.iterdir())
+
+    await _start(paths)
+
+    assert sorted(path.name for path in _database(paths).parent.iterdir()) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [4, 5])
+async def test_the_startup_sweep_takes_a_team_databases_owner_from_its_meta_row(
+    version: int,
+    tmp_path: Path,
+) -> None:
+    """A team database at version 4 or 5, whose rows no longer name the team, converts at startup without a warning."""
+    paths = _paths(tmp_path)
+    scope = HistoryScope(kind="team", scope_id="crew")
+    names = TableNames.of_team(scope)
+    team_root = paths.storage_root / "teams" / names.storage_name
+    create_state_storage(names.storage_name, team_root, scope)
+    database = names.database_path(team_root)
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(f'UPDATE "{names.log_meta}" SET version = ?', (version,))  # noqa: S608
+
+    with capture_logs() as logs:
+        await migrate_conversation_storage(paths)
+
+    assert [entry for entry in logs if entry["event"] == "conversation_conversion_skipped_store"] == []
+    assert _query(database, f'SELECT version, owner_kind, owner_id FROM "{names.log_meta}"') == [  # noqa: S608
+        (LOG_VERSION, "team", "crew"),
+    ]
