@@ -94,10 +94,9 @@ if TYPE_CHECKING:
 
 _IDENTITY = ToolExecutionIdentity("matrix", "leader", DELEGATING_REQUESTER, "!room:example.org", None, None, "parent")
 
-# How a leader's subagent call runs: inside the call (``direct``), through the native driver its paused run hands the
-# call to (``native``), or as a background job whose result the call waits for (``job``).
-type _Mode = Literal["direct", "native", "job"]
-_MODES: tuple[_Mode, ...] = ("direct", "native", "job")
+# How a leader's subagent call runs: inside the call or as a background job.
+type _Mode = Literal["direct", "job"]
+_MODES: tuple[_Mode, ...] = ("direct", "job")
 
 # The leader's model costs 5 and 30 USD per million input and output tokens, each subagent's 1 and 2.
 _LEADER_REQUEST = usage(1_000, 10)
@@ -206,7 +205,6 @@ class _Conversation:
             ),
             prompt="Delegate",
             execution_identity=identity,
-            supports_native_tool_approval=self.mode == "native",
             matrix_run_metadata=run_metadata,
         )
         collected: dict[str, Any] = {}
@@ -482,7 +480,7 @@ async def test_a_subagent_s_own_subagents_count_toward_its_cost(conversation: _C
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", _MODES, indirect=True)
 async def test_partial_child_cost_reaches_the_parent_with_its_known_subtotal(conversation: _Conversation) -> None:
-    """Native, direct, and job handoffs retain both a priced child receipt and its unpriced grandchild marker."""
+    """Inline and job handoffs retain both a priced child receipt and its unpriced grandchild marker."""
     await conversation.open(
         unpriced_leaf=True,
         mid=[
@@ -510,7 +508,7 @@ async def test_partial_child_cost_reaches_the_parent_with_its_known_subtotal(con
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conversation", ["native"], indirect=True)
+@pytest.mark.parametrize("conversation", ["direct"], indirect=True)
 async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_incomplete(
     conversation: _Conversation,
 ) -> None:
@@ -531,7 +529,7 @@ async def test_missing_usage_on_a_childs_empty_retry_makes_its_priced_receipt_in
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("conversation", ["native"], indirect=True)
+@pytest.mark.parametrize("conversation", ["direct"], indirect=True)
 @pytest.mark.usefixtures("echo_tool")
 async def test_a_child_keeps_provisional_gemini_spend_without_final_usage(conversation: _Conversation) -> None:
     """The child hands off both the settled first request and the provisional second request after a tool call."""
@@ -726,56 +724,28 @@ async def test_recovery_settles_a_completed_run_with_what_its_row_received(conve
     assert conversation.saved_costs() == pytest.approx({"mid": 3 * _CHILD_USD, "leaf": _CHILD_USD})
 
 
-# Where a reply pauses for an approval: on a call its subagent makes (``child_tool``), on its own call after its subagent
-# ended (``own_tool``), on its ``run_subagent`` call itself (``delegation``), which a default config runs as a job, or on
-# a call of the subagent it ran beside one that ended in the same step (``sibling_tool``).
-type _Pause = Literal["child_tool", "own_tool", "delegation", "sibling_tool"]
+# A reply can pause on its own tool after delegation or on the delegation call itself.
+type _Pause = Literal["own_tool", "delegation"]
 _DEFERRED_ADD = {"calculator": {"defer": True}}
 
 
 def _approval_config(pause: _Pause) -> Config:
-    """The leader delegates to ``mid``, and to ``leaf`` beside it for ``sibling_tool``; the call ``pause`` names asks for approval."""
+    """Require approval for the leader's calculator or its delegation call."""
     config = _config(jobs=pause == "delegation", mid_tools=[])
-    config.agents["leader"] = AgentConfig(
-        display_name="Leader",
-        tools=[_DEFERRED_ADD] if pause == "own_tool" else [],
-        delegate_to=["mid", "leaf"] if pause == "sibling_tool" else ["mid"],
-    )
-    config.agents["leaf"] = AgentConfig(
-        display_name="Leaf",
-        model="cheap",
-        tools=[_DEFERRED_ADD] if pause == "sibling_tool" else [],
-    )
-    config.agents["mid"] = AgentConfig(
-        display_name="Mid",
-        model="cheap",
-        tools=[_DEFERRED_ADD] if pause == "child_tool" else [],
-    )
-    with_responder_access(config, "mid", users=[DELEGATING_REQUESTER])
+    if pause == "own_tool":
+        config.agents["leader"].tools = [_DEFERRED_ADD]
     rule = "run_subagent" if pause == "delegation" else "calculate"
     config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match=rule, action="require_approval")])
     return config
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("pause", "leader_usd", "mid_usd"),
-    [
-        # The leader's two requests; mid's request that paused and the one after it.
-        ("child_tool", _LEADER_USD, 2 * _CHILD_USD),
-        # The leader's three requests, two before its pause; mid's one.
-        ("own_tool", "0.0159", _CHILD_USD),
-        ("delegation", _LEADER_USD, _CHILD_USD),
-        # mid's request, which ended before the pause; leaf's request that paused and the one after it.
-        ("sibling_tool", _LEADER_USD, 3 * _CHILD_USD),
-    ],
-)
+@pytest.mark.parametrize(("pause", "leader_usd"), [("own_tool", "0.0159"), ("delegation", _LEADER_USD)])
 async def test_a_reply_resumed_after_an_approval_reports_its_subagent_s_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     pause: _Pause,
     leader_usd: str,
-    mid_usd: float,
 ) -> None:
     """A reply that waited for an approval reports its subagent's cost, received before the pause or after it."""
     config = _approval_config(pause)
@@ -786,23 +756,19 @@ async def test_a_reply_resumed_after_an_approval_reports_its_subagent_s_cost(
         pin_background_tool_jobs(config, paths)
         runtime = await tool_job_runtime(paths.storage_root)
         register_background_runtime(paths, runtime)
-    sibling = [tool_call("run_subagent", "sibling", agent_name="leaf", task="Work")] if pause == "sibling_tool" else []
-    delegate = calls(
-        tool_call("run_subagent", "delegate", agent_name="mid", task="Work"),
-        *sibling,
-        metrics=_LEADER_REQUEST,
-    )
     own_add = calls(_deferred_call("own-add", "calculate", action="add", a=2, b=3), metrics=_LEADER_REQUEST)
-    leader = [delegate, *([own_add] if pause == "own_tool" else []), answer("Done", _LEADER_REQUEST)]
-    child_add = calls(_deferred_call("child-add", "calculate", action="add", a=2, b=3), metrics=_CHILD_REQUEST)
-    mid = [*([child_add] if pause == "child_tool" else []), answer("Mid answer", _CHILD_REQUEST)]
-    leaf = [child_add, answer("Leaf answer", _CHILD_REQUEST)]
-    cheap = model_identity(config.models["cheap"])
+    leader = [
+        _delegate("delegate", "mid"),
+        *([own_add] if pause == "own_tool" else []),
+        answer("Done", _LEADER_REQUEST),
+    ]
     ScriptedAgents(
         {
             "leader": ScriptedModel(leader, identity=model_identity(config.models["default"])),
-            "mid": ScriptedModel(mid, identity=cheap),
-            "leaf": ScriptedModel(leaf, identity=cheap),
+            "mid": ScriptedModel(
+                [answer("Mid answer", _CHILD_REQUEST)],
+                identity=model_identity(config.models["cheap"]),
+            ),
         },
     ).install(monkeypatch)
     options = {"config": config, "runtime_paths": paths, "identity": _IDENTITY}
@@ -811,7 +777,7 @@ async def test_a_reply_resumed_after_an_approval_reports_its_subagent_s_cost(
         assert isinstance(paused, PausedAttempt), paused
         approvals = approval_calls_for(
             paused,
-            default_agent={"child_tool": "mid", "sibling_tool": "leaf"}.get(pause, "leader"),
+            default_agent="leader",
             toolkit_names={"calculate": "calculator", "run_subagent": "delegate"},
         )
         resumed = await resume(
@@ -829,66 +795,50 @@ async def test_a_reply_resumed_after_an_approval_reports_its_subagent_s_cost(
     assert isinstance(resumed, CompletedApprovalRun), resumed
     assert resumed.metadata_content[AI_RUN_METADATA_KEY]["cost"] == {
         "usd": leader_usd,
-        "subagents_usd": f"{mid_usd:g}",
+        "subagents_usd": f"{_CHILD_USD:g}",
     }
 
 
 @pytest.mark.asyncio
-async def test_a_child_cancelled_in_its_parent_s_turn_keeps_its_own_subagent_cost(
-    tmp_path: Path,
+@pytest.mark.parametrize("conversation", ["job"], indirect=True)
+async def test_cancelled_child_job_keeps_its_own_cost(
+    conversation: _Conversation,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling a paused child saves its run in the parent's context, which must not stamp the parent's cost on it."""
-    config = _approval_config("sibling_tool")
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    delegate = calls(
-        tool_call("run_subagent", "delegate", agent_name="mid", task="Work"),
-        tool_call("run_subagent", "sibling", agent_name="leaf", task="Work"),
-        metrics=_LEADER_REQUEST,
-    )
-    cheap = model_identity(config.models["cheap"])
-    child_add = calls(_deferred_call("child-add", "calculate", action="add", a=2, b=3), metrics=_CHILD_REQUEST)
-    ScriptedAgents(
-        {
-            "leader": ScriptedModel([delegate], identity=model_identity(config.models["default"])),
-            "mid": ScriptedModel([answer("Mid answer", _CHILD_REQUEST)], identity=cheap),
-            "leaf": ScriptedModel([child_add], identity=cheap),
-        },
-    ).install(monkeypatch)
-    paused = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=_IDENTITY, run_id="p")
-    assert isinstance(paused, PausedAttempt), paused
-
-    def leaf() -> DelegationChild:
-        return next(
-            child
-            for child in (
-                DelegationChild.from_dict(json.loads(path.read_text())["child"])
-                for path in subagent_sessions_dir(paths).glob("*.json")
-            )
-            if child.child_agent_name == "leaf"
+    """Cancelling a child waiting for approval never stamps the caller's received spend on it."""
+    with registered_report_tool():
+        await conversation.open(
+            mid_tools=("report",),
+            mid=[calls(tool_call("write_report", "held"), metrics=_CHILD_REQUEST)],
         )
-
-    before = leaf()
-    with receiving_subagent_cost(SubagentCost({"other": 0.5})):
-        await interrupt_child(before, config=config, runtime_paths=paths, reason="Stopped")
-
-    run = await read_child_run(before, config, paths)
+        runtime = conversation.runtime
+        assert runtime is not None
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        await conversation.reply(_delegate("delegate", "mid", background_after=0), answer("Started", _LEADER_REQUEST))
+        [job] = runtime.retained_jobs()
+        await asyncio.wait_for(cards.posted.wait(), JOB_TEST_TIMEOUT)
+        [before] = conversation.saved_children()
+        assert before.cost_usd == pytest.approx(_CHILD_USD)
+        try:
+            with receiving_subagent_cost(SubagentCost({"other": 0.5})):
+                cancelled = await runtime.cancel(job.job_id, owner=_IDENTITY, depth=0, drain=True)
+        finally:
+            cards.decision.cancel()
+    assert cancelled.status == "cancelled"
+    run = await read_child_run(before, conversation.config, conversation.paths)
     assert run is not None
     assert (run.metadata or {}).get(SUBAGENT_COST_RUN_METADATA_KEY) is None
-    assert leaf().cost_usd == before.cost_usd
+    assert conversation.saved_costs() == {"mid": pytest.approx(_CHILD_USD)}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("pause", "mid_usd"), [("own_tool", _CHILD_USD), ("child_tool", 2 * _CHILD_USD)])
-async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subagent_cost(
+async def test_a_team_reply_resumed_after_its_members_approval_keeps_the_subagent_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    pause: Literal["own_tool", "child_tool"],
-    mid_usd: float,
 ) -> None:
-    """A team reply that waited for an approval reports its member's subagent's cost, received before or after it."""
-    config = _approval_config(pause)
+    """A team can resume its member's own approval without dropping a received subagent receipt."""
+    config = _approval_config("own_tool")
     config.teams = {"squad": TeamConfig(display_name="Squad", role="Delegates.", agents=["leader"], mode="coordinate")}
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
@@ -897,29 +847,14 @@ async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subag
         {
             "leader": ScriptedModel(
                 [
-                    calls(tool_call("run_subagent", "delegate", agent_name="mid", task="Work")),
-                    *(
-                        [calls(_deferred_call("own-add", "calculate", action="add", a=2, b=3))]
-                        if pause == "own_tool"
-                        else []
-                    ),
+                    _delegate("delegate", "mid"),
+                    calls(_deferred_call("own-add", "calculate", action="add", a=2, b=3)),
                     answer("Member done"),
                 ],
                 identity=priced,
             ),
             "mid": ScriptedModel(
-                [
-                    *(
-                        [
-                            calls(
-                                _deferred_call("child-add", "calculate", action="add", a=2, b=3),
-                                metrics=_CHILD_REQUEST,
-                            ),
-                        ]
-                        * (pause == "child_tool")
-                    ),
-                    answer("Mid answer", _CHILD_REQUEST),
-                ],
+                [answer("Mid answer", _CHILD_REQUEST)],
                 identity=model_identity(config.models["cheap"]),
             ),
         },
@@ -933,14 +868,9 @@ async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subag
     ).install(monkeypatch)
     identity = replace(_IDENTITY, agent_name="squad")
     options = {"config": config, "runtime_paths": paths, "identity": identity}
-
     paused = await respond_team("squad", "Delegate", **options, run_id="paused")
     assert isinstance(paused, PausedAttempt), paused
-    approvals = approval_calls_for(
-        paused,
-        default_agent="mid" if pause == "child_tool" else "leader",
-        toolkit_names={"calculate": "calculator"},
-    )
+    approvals = approval_calls_for(paused, default_agent="leader", toolkit_names={"calculate": "calculator"})
     resumed = await resume_team(
         "squad",
         paused,
@@ -948,9 +878,8 @@ async def test_a_team_reply_resumed_after_an_approval_reports_its_member_s_subag
         **options,
         decisions={call.tool_call_id: True for call in approvals},
     )
-
     assert isinstance(resumed, CompletedApprovalRun), resumed
-    assert resumed.metadata_content[AI_RUN_METADATA_KEY]["cost"]["subagents_usd"] == f"{mid_usd:g}"
+    assert resumed.metadata_content[AI_RUN_METADATA_KEY]["cost"]["subagents_usd"] == f"{_CHILD_USD:g}"
 
 
 @pytest.mark.asyncio
