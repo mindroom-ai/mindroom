@@ -308,7 +308,6 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.events"]
 expose = [
-    "emit_cli_run_event",
     "emit_cli_suspension",
     "emit_cli_tool_event",
     "stream_cli_events",
@@ -15019,11 +15018,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.delegation.hooks"
-depends_on = [
-    "mindroom.delegation.state",
-    "mindroom.tool_system.tool_hooks",
-    "mindroom.tool_system.worker_routing",
-]
+depends_on = ["mindroom.tool_system.tool_hooks"]
 
 # Delegation records that predate primary-owned state, left as they were.
 [[modules]]
@@ -17013,7 +17008,6 @@ expose = [
     "execute_agent_shell_call",
     "cli_dispatch_active",
     "cli_dispatch_scope",
-    "structured_result_preview",
 ]
 
 [[modules]]
