@@ -21,6 +21,7 @@ from mindroom.memory.contracts import MemoryBackendUnavailableError
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator, _StagedPlugins
 from mindroom.plugin_api import RequestMessage, RequestToolCall
+from mindroom.session_storage.store import ConversationStore
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.authoring import Toolkit
@@ -1025,6 +1026,7 @@ async def test_docs_loop_plugins_in_headless_goal(tmp_path: Path, monkeypatch: p
 
 @pytest.mark.parametrize("action", ["steer", "interrupt"])
 async def test_after_answer_delivers_control_received_during_the_hook(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     action: str,
 ) -> None:
@@ -1044,7 +1046,7 @@ async def test_after_answer_delivers_control_received_during_the_hook(
         else:
             ctx.continue_with("Unsent plugin instruction")
 
-    async with HeadlessSession(_config(), agent="coder", hooks=[hold]) as session:
+    async with HeadlessSession(_config(), agent="coder", storage=tmp_path, hooks=[hold]) as session:
         task = asyncio.create_task(session.send("Write a draft"))
         await asyncio.wait_for(entered.wait(), 10)
         if action == "steer":
@@ -1059,5 +1061,8 @@ async def test_after_answer_delivers_control_received_during_the_hook(
             assert "Use the latest notes" in model.requests[1].messages[-1].authored_text()
         else:
             assert result.stop_reason == "interrupted"
+            store = ConversationStore(tmp_path / "agent_state/agents/coder/sessions/coder.db", read_only=True)
+            [run] = store.list_runs(session.session_id)
+            assert all("Unsent plugin instruction" not in m.authored_text() for m in run.messages)
             assert (await session.send("New question")).completed
             assert not any("Unsent plugin instruction" in m.authored_text() for m in model.requests[1].messages)
