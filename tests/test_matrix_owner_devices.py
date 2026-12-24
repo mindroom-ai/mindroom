@@ -314,14 +314,26 @@ async def test_import_counts_only_saved_keys_without_leaving_a_file(tmp_path: Pa
     export = tmp_path / "export"
     await source.export_keys(str(export), "test-passphrase", count=50)
     text = export.read_text()
+    armor = "".join(text.splitlines()[1:-1])
+    tampered = bytearray(base64.b64decode(armor + "=" * (-len(armor) % 4)))
+    tampered[-1] ^= 1  # Change only the MAC; the original ciphertext still decrypts to valid JSON.
+    bad_mac = f"{HEADER}\n{base64.b64encode(tampered).decode()}\n{FOOTER}"
     devices = OwnerDevices(paths)
     try:
         await devices.sync(config)
         await devices.turn_on(AGENT, OWNER)
         with pytest.raises(OwnerDeviceError, match="passphrase"):
             await devices.import_keys(AGENT, OWNER, text, "wrong-passphrase")
+        with pytest.raises(OwnerDeviceError, match="passphrase"):
+            await devices.import_keys(AGENT, OWNER, bad_mac, "test-passphrase")
         assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 1
         assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 0
+        async with devices.client(AGENT, OWNER) as client:
+            assert client is not None
+            assert client.olm is not None
+            (imported,) = client.olm.inbound_group_store
+            (original,) = source.olm.inbound_group_store
+            assert imported.export_session(0) == original.export_session(0)
         assert not list(paths.storage_root.rglob("*.keys"))
     finally:
         await source.close()
