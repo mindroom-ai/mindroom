@@ -203,10 +203,10 @@ async def test_a_resumed_delegated_child_attributes_its_requests_to_the_child_tu
         [
             calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write"), metrics=_billed()),
             answer("Parent done.", _billed()),
-        ]
+        ],
     )
     code = ScriptedModel(
-        [calls(tool_call("write_report", "held"), metrics=_billed()), answer("Child done.", _billed())]
+        [calls(tool_call("write_report", "held"), metrics=_billed()), answer("Child done.", _billed())],
     )
     ScriptedAgents({"leader": _logged(leader, log_dir), "code": _logged(code, log_dir)}).install(monkeypatch)
     with registered_report_tool(), capture_logs() as logs:
@@ -220,7 +220,7 @@ async def test_a_resumed_delegated_child_attributes_its_requests_to_the_child_tu
                     identity=identity,
                     run_id="parent-run",
                     correlation_id=CORRELATION,
-                )
+                ),
             )
             job, card = await jobs.next_card()
             child = delegation_child(job)

@@ -993,7 +993,7 @@ async def test_a_failing_judge_or_defer_reaction_costs_no_reply(*, failure: str,
                         2**62,
                         toolkit_name="gated",
                         arguments_digest=approval_arguments_digest({}),
-                    )
+                    ),
                 ],
             )
     assert record.status == RunStatus.completed

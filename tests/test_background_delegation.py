@@ -1053,7 +1053,7 @@ async def test_inline_child_failure_retains_liveness_through_settlement(
                     calls(tool_call("run_subagent", "child", agent_name="code", task="Read")),
                     answer("Parent done"),
                     run_child=fail,
-                )
+                ),
             )
             try:
                 await settling.wait()

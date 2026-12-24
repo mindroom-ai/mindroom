@@ -1387,7 +1387,7 @@ async def test_the_calls_a_resume_answers_count_toward_their_tools_failures() ->
         [
             calls(tool_call("boom", "bad", reason="still broken"), tool_call("flaky", "good", ok=True)),
             answer("done"),
-        ]
+        ],
     )
     agent = spec(model, gated(boom, flaky))
     record = run_record()

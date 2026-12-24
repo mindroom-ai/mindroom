@@ -304,7 +304,11 @@ async def test_a_child_that_plants_a_directory_over_its_record_export_is_still_s
     )
 
     await settle_child_response(
-        child, paused, config=config, runtime_paths=paths, approval_calls=answered_calls(["gated"], approved=True)
+        child,
+        paused,
+        config=config,
+        runtime_paths=paths,
+        approval_calls=answered_calls(["gated"], approved=True),
     )
     await finish_child_turn(child, config=config, runtime_paths=paths, status="failed", reason="Child failed")
 

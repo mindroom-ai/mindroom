@@ -194,7 +194,7 @@ async def test_a_call_resumed_after_its_approval_keeps_its_first_start_in_the_ca
     config = _config(paths)
     config.background_tool_jobs.enabled = True
     leader = ScriptedModel(
-        [calls(tool_call("run_subagent", "child", agent_name="code", task="Report")), answer("Done")]
+        [calls(tool_call("run_subagent", "child", agent_name="code", task="Report")), answer("Done")],
     )
     code = ScriptedModel([calls(tool_call("write_report", "held")), answer("Child done")])
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
@@ -214,7 +214,7 @@ async def test_a_call_resumed_after_its_approval_keeps_its_first_start_in_the_ca
                     config=config,
                     runtime_paths=paths,
                     identity=jobs.owner,
-                )
+                ),
             )
             _, card = await jobs.next_card()
             clock.now = 10_900.0

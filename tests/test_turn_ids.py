@@ -231,13 +231,13 @@ async def test_a_child_resumed_after_approval_keeps_its_turn_id_when_a_model_swi
         [
             calls(tool_call("write_report", "report")),
             calls(tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")),
-        ]
+        ],
     )
     alternate = ScriptedModel(
         [
             calls(tool_call("thread_model", "later", action="switch", model_name="default", when="next-turn")),
             answer("Child done"),
-        ]
+        ],
     )
     ScriptedAgents({"leader": leader, "code": code, "alternate": alternate}).install(monkeypatch)
     registry = HookRegistry.from_plugins([_plugin("turn-ids", [before])])
@@ -251,7 +251,7 @@ async def test_a_child_resumed_after_approval_keeps_its_turn_id_when_a_model_swi
                     runtime_paths=paths,
                     identity=jobs.owner,
                     hook_registry=registry,
-                )
+                ),
             )
             _, card = await jobs.next_card()
             await jobs.decide(card)

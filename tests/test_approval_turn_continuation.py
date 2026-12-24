@@ -979,7 +979,7 @@ async def test_approved_run_streams_progress_from_its_saved_presentation(
                     answer("Both results are ready."),
                 ]
             ),
-        ]
+        ],
     )
     install_model_providers(monkeypatch, {"default": model})
     paused = await _paused_turn(config, paths, identity, "Add then continue.", show_tool_calls=True)
