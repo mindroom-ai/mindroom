@@ -726,7 +726,6 @@ depends_on = [
     "mindroom.tool_system.call_record",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
-    "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
     "mindroom.final_delivery",
     "mindroom.logging_config",
@@ -3449,9 +3448,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.tool_function",
     "mindroom.usage.settlement",
-    "mindroom.usage.turn",
     "mindroom.session_storage.lanes",
     "mindroom.delegation.state",
 ]
@@ -7118,7 +7115,6 @@ depends_on = [
     "mindroom.turn_restrictions",
     "mindroom.cancellation",
     "mindroom.tool_jobs.instances",
-    "mindroom.usage.turn",
     "mindroom.usage.turn_storage",
 ]
 
@@ -11395,7 +11391,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.tool_system.call_record"
-depends_on = ["mindroom.tool_system.tool_function"]
+depends_on = ["mindroom.tool_system.events", "mindroom.tool_system.tool_function"]
 visibility = [
     "mindroom.api.run_service",
     "mindroom.custom_tools.code_mode",
@@ -13830,6 +13826,7 @@ expose = [
     "persist_interrupted_replay_snapshot",
     "render_stopped_attempt",
     "split_interrupted_tool_trace",
+    "stopped_attempt_account",
     "stored_prompt_index",
     "stored_turn_input",
 ]
