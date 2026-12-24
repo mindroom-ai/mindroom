@@ -519,8 +519,7 @@ class RunService:
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
             account = f"{account}\n\n{handles}"
-        if account:
-            base = "Continue from the compacted history." if attempt.prompt_folded else prompt
-            prompt = continuation_prompt(base, guidance, account, config)
+        base = "Continue from the compacted history." if attempt.prompt_folded else prompt
+        prompt = continuation_prompt(base, guidance, account, config)
         metadata.update(attempt.continuation_metadata(recovered.receipts))
         return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, attempt.model_calls)
