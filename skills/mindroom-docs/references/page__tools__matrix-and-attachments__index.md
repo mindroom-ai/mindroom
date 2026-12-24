@@ -473,6 +473,7 @@ Messages the device has no key for are still unreadable, and the MCP gateway doe
 The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
 
 Only enable this for an agent you trust with your encrypted rooms: instructions embedded in messages or other content can steer the agent to read them, and these reads do not ask for approval.
+Decrypted text can leave its room through the agent’s ordinary replies or other tools, even if `matrix_user_write` requires approval.
 Use an approval rule for `matrix_user_write` if you want a confirmation before the agent sends as you.
 You can turn the device off or remove it from your Matrix account, and after restoring a MindRoom backup, turn the device off and back on and verify its new fingerprint.
 
