@@ -32,6 +32,7 @@ from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipP
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_BOT_READY
+from mindroom.matrix import decrypt_failure
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
@@ -47,7 +48,7 @@ from mindroom.room_settings import MODEL, resolve_room_setting
 from mindroom.runtime_shutdown import ShutdownBudget
 from mindroom.scheduling.runtime import ScheduledTaskRuntime
 from mindroom.startup_errors import PermanentStartupError
-from tests.access_schema_support import refresh_memberships
+from tests.access_schema_support import refresh_memberships, with_responder_access
 from tests.bot_helpers import _hook_plugin, make_matrix_client_mock
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_helpers import admit_dispatch_event, membership_position
@@ -679,7 +680,7 @@ async def test_failed_durable_join_retains_pending_invitation(
     tmp_path: Path,
     status: int,
 ) -> None:
-    """An ambiguous HTTP failure must retain both the invitation and decrypt fence."""
+    """An ambiguous HTTP failure must retain the invitation."""
     config, bot, room, event = _live_invite_scenario(tmp_path)
     bot.change_local_membership = AgentBot.change_local_membership.__get__(bot)
     bot._room_lifecycle.deps = replace(bot._room_lifecycle.deps, change_membership=bot.change_local_membership)
@@ -689,7 +690,6 @@ async def test_failed_durable_join_retains_pending_invitation(
         with pytest.raises(RuntimeError, match="Failed to join invited room"):
             await _handle_invite(bot, room, event)
         assert room.room_id in _pending_room_invites(config, _INVITEE)
-        assert bot._room_lifecycle.decrypt_notice_is_fenced(room.room_id)
 
 
 @pytest.mark.asyncio
@@ -753,7 +753,6 @@ async def test_invite_authorization_is_rechecked_after_membership_waits(
             await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
             request.assert_not_awaited()
             assert room.room_id not in bot._room_lifecycle.invited_room_ids()
-            assert not bot._room_lifecycle.decrypt_notice_is_fenced(room.room_id)
         finally:
             release.set()
             if bot._local_membership_lock.locked():
@@ -1001,12 +1000,6 @@ async def test_upgrade_keeps_old_history_silent_and_preserves_crypto(
         (tracking / "event_journal_binding.json").write_text(
             '{"generation":"old-journal","database":"sqlite tracking/event_journal.db"}',
         )
-        continuity = tmp_path / "sync_continuity"
-        continuity.mkdir()
-        (continuity / "code.json").write_text(
-            '{"version":"mindroom-sync-continuity-v3","revision":2,"pending_join_decrypt_fences":[], '
-            '"checkpoint":{"store_generation":"old-journal","token":"old-checkpoint"}}',
-        )
     bot = _agent_bot(tmp_path)
     principal = bot.journal_principal()
     legacy = legacy_default_store_client(
@@ -1042,7 +1035,6 @@ async def test_upgrade_keeps_old_history_silent_and_preserves_crypto(
         return json.dumps(body).encode()
 
     async with _owned_session(bot) as session:
-        await bot._room_lifecycle.restore_pending_join_decrypt_fences()
         assert bot.client is not None
         assert bot.client.olm is not None
         assert bot.client.olm.account.identity_keys == identity_keys
@@ -1607,3 +1599,142 @@ async def test_sliding_restart_after_an_interrupted_join_lets_later_membership_c
         assert await asyncio.wait_for(joining, timeout=SETTLE_TIMEOUT_SECONDS) is True
 
     assert joined == [ROOM, other]
+
+
+def _undecryptable(name: str) -> dict[str, object]:
+    """Return a message encrypted with a key the bot never received."""
+    return {
+        "type": "m.room.encrypted",
+        "event_id": f"${name}",
+        "sender": "@alice:example.org",
+        "origin_server_ts": 100,
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "sender_key": "sender-key",
+            "device_id": "ALICE",
+            "session_id": f"session-{name}",
+            "ciphertext": "AgAAAA",
+        },
+    }
+
+
+def _encrypted_room_sync(mode: str, user_id: str, position: int) -> dict[str, object]:
+    """Return the rooms of the sync at a position: the invite to `ROOM`, an older message with the join, a new one."""
+    member = {"type": "m.room.member", "sender": "@alice:example.org", "state_key": user_id, "origin_server_ts": 1}
+    if position == 0:
+        invite = [{**member, "content": {"membership": "invite"}}]
+        if mode == "classic":
+            return {"invite": {ROOM: {"invite_state": {"events": invite}}}}
+        return {ROOM: {"initial": True, "membership": "invite", "stripped_state": invite}}
+    join = {**member, "sender": user_id, "event_id": "$own-join", "content": {"membership": "join"}}
+    encryption = {
+        **member,
+        "type": "m.room.encryption",
+        "event_id": "$encryption",
+        "state_key": "",
+        "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+    }
+    state = [join, encryption] if position == 1 else []
+    timeline = [_undecryptable("before-join" if position == 1 else "after-join")]
+    if mode == "classic":
+        return {"join": {ROOM: {"state": {"events": state}, "timeline": {"limited": False, "events": timeline}}}}
+    # The server counts even the older message as live: only the join itself makes it history.
+    room = {"initial": position == 1, "membership": "join", "num_live": 1, "prev_batch": f"start-{position}"}
+    return {ROOM: {**room, "required_state": state, "timeline": timeline}}
+
+
+def _encrypted_room_homeserver(
+    user_id: str,
+    mode: str,
+    *,
+    unanswered: set[str],
+    waiting: asyncio.Event,
+) -> Callable[..., Awaitable[bytes]]:
+    """Serve each sync of `ROOM` by its position, those after the invite only once the bot joined.
+
+    The join, or every sync after it, gets no answer while `unanswered` names it, and `waiting` is set.
+    """
+    joined = False
+
+    async def request(_method: str, path: str, *_args: object, **_kwargs: object) -> bytes:
+        nonlocal joined
+        is_join = "/join/" in path
+        joined = joined or is_join
+        if joined and ("join" if is_join else "sync") in unanswered:
+            waiting.set()
+            await asyncio.Event().wait()
+        if is_join:
+            return json.dumps({"room_id": ROOM}).encode()
+        query = parse_qs(urlparse(path).query)
+        token = query.get("since" if mode == "classic" else "pos", ["0"])[0]
+        position = max(int(token), int(joined))
+        if position > 2 * joined:
+            await asyncio.Event().wait()
+        next_token = "next_batch" if mode == "classic" else "pos"
+        rooms = _encrypted_room_sync(mode, user_id, position)
+        return json.dumps({next_token: str(position + 1), "rooms": rooms}).encode()
+
+    return request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart_before", [None, "join", "sync"])
+@pytest.mark.parametrize("mode", ["classic", "sliding"])
+async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    restart_before: str | None,
+) -> None:
+    """The sync that reports a join delivers history, also when the bot restarts before the join or that sync answers."""
+    bot = _agent_bot(tmp_path)
+    bot.rooms = []
+    with_responder_access(bot.config, bot.agent_name, users=["@alice:example.org"])
+    if mode == "sliding":
+        bot.config.matrix_sync = MatrixSyncConfig.model_construct(mode="sliding", sliding_timeline_limit=5)
+    config = DurableSyncConfig(sliding=SlidingSyncConfig() if mode == "sliding" else None)
+    invited = asyncio.Event()
+    monkeypatch.setattr(bot, "_on_ingestion_frame_completion", AsyncMock(side_effect=lambda _new: invited.set()))
+    undecrypted: asyncio.Queue[SyncRecord] = asyncio.Queue()
+    schedule = bot._decryption_diagnostics.schedule
+
+    def observe(record: SyncRecord) -> None:
+        schedule(record)
+        undecrypted.put_nowait(record)
+
+    monkeypatch.setattr(bot._decryption_diagnostics, "schedule", observe)
+    notify = AsyncMock(return_value=True)
+    monkeypatch.setattr(decrypt_failure, "_send_decrypt_failure_notice", notify)
+    unanswered = set() if restart_before is None else {restart_before}
+    waiting = asyncio.Event()
+    request = _encrypted_room_homeserver(bot.agent_user.user_id, mode, unanswered=unanswered, waiting=waiting)
+
+    @asynccontextmanager
+    async def joining() -> AsyncIterator[None]:
+        async with _owned_session(bot, config) as session:
+            assert bot.client is not None
+            monkeypatch.setattr(bot.client, "request_room_key", AsyncMock())
+            session._transport.request = request
+            skip_crypto_maintenance(session)
+            sync = asyncio.create_task(bot.sync_forever())
+            await invited.wait()
+            join = asyncio.create_task(AgentBot.change_local_membership(bot, ROOM, "join"))
+            try:
+                yield
+            finally:
+                join.cancel()
+                sync.cancel()
+                await asyncio.gather(join, sync, return_exceptions=True)
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        if restart_before is not None:
+            async with joining():
+                await waiting.wait()
+            unanswered.clear()
+        async with joining():
+            before, after = await undecrypted.get(), await undecrypted.get()
+            assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
+
+    assert (before.source["event_id"], before.provenance) == ("$before-join", nio.TimelineEventProvenance.HISTORY)
+    assert (after.source["event_id"], after.provenance) == ("$after-join", nio.TimelineEventProvenance.LIVE)
+    assert [call.args[2].event_id for call in notify.await_args_list] == ["$after-join"]

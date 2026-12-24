@@ -19,7 +19,6 @@ from mindroom.knowledge.legacy_index_state import migrate_knowledge_index_state
 from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.logging_config import get_logger
-from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
@@ -103,9 +102,6 @@ async def prepare_runtime_storage(  # noqa: C901 - one ordered startup migration
     except (OSError, sqlite3.Error) as exc:
         blockers.append(f"reminders: {type(exc).__name__}")
         logger.warning("Reminders database migration skipped", error_type=type(exc).__name__)
-    await run_blocking_until_complete(
-        partial(migrate_legacy_sync_continuity_files, runtime_paths.storage_root, blockers=blockers),
-    )
     if before_conversion is not None:
         await before_conversion()
     await migrate_conversation_storage(
