@@ -127,7 +127,7 @@ def _native_after_rewrite(
         reset_scope=model.capabilities.replay_reset_scope,
         stripped=request.strip_encrypted_replay,
     )
-    if replay.route is None or replay.boundary < 0:
+    if replay.route is None:
         return native
     prefix = (message for message in request.messages[: replay.boundary + 1] if message.role != "system")
     new = (message for message in rewritten if message.role != "system")
@@ -181,21 +181,22 @@ def request_rewriter(
         hooks, kwargs = resolved
 
         def prepare() -> tuple[
-            Sequence[Message],
+            bool,
             tuple[RequestMessage, ...],
             dict[str, tuple[Message, RequestMessage]],
         ]:
             messages = _whole_request_history(turn, scope, settings, request.messages)
             views = tuple(map(_request_view, messages))
             originals = {message.id: (message, view) for message, view in zip(messages, views, strict=True)}
-            return messages, views, originals
+            return messages is not request.messages, views, originals
 
-        messages, views, originals = await asyncio.to_thread(prepare)
+        widened, views, originals = await asyncio.to_thread(prepare)
         inputs = turn.history_inputs or resolve_history_preparation_inputs(
             config=turn.config,
             history_settings=settings,
             active_model_name=turn.model_name,
         )
+        sizer = request_sizer(model, turn.config, turn.model_name)
 
         def replaced(views: Sequence[RequestMessage]) -> ModelRequest:
             rewritten = tuple(_render_request_message(view, originals) for view in views)
@@ -210,7 +211,6 @@ def request_rewriter(
 
         def fitted_replacement(views: Sequence[RequestMessage], limit: int) -> ModelRequest:
             candidate = replaced(views)
-            sizer = request_sizer(model, turn.config, turn.model_name)
             tokens = sizer.size(candidate).tokens
             if tokens > limit and tokens > sizer.size(request).tokens:
                 logger.warning("Widened plugin rewrite exceeds the request limit", tokens=tokens, token_limit=limit)
@@ -218,7 +218,6 @@ def request_rewriter(
             return candidate
 
         async def count_tokens(views: Sequence[RequestMessage]) -> int:
-            sizer = request_sizer(model, turn.config, turn.model_name)
             return (await asyncio.to_thread(sizer.size, replaced(views))).tokens
 
         token_limit = inputs.execution_plan.fit_limit_tokens
@@ -232,9 +231,9 @@ def request_rewriter(
                 _count_tokens=count_tokens,
             ),
         )
-        if result is None or (result == views and messages is request.messages):
+        if result is None or (result == views and not widened):
             return request
-        if messages is not request.messages and token_limit is not None:
+        if widened and token_limit is not None:
             return await asyncio.to_thread(fitted_replacement, result, token_limit)
         return replaced(result)
 
@@ -265,8 +264,7 @@ def answer_plugins(
         if resolved is None:
             return PassText()
         hooks, kwargs = resolved
-        count = (state.record.metadata or {}).get(_PLUGIN_CONTINUATIONS, 0)
-        continuations = count if isinstance(count, int) else 0
+        continuations = (state.record.metadata or {}).get(_PLUGIN_CONTINUATIONS, 0)
         views = await asyncio.to_thread(lambda: tuple(map(_request_view, state.messages)))
         choice = await emit_after_answer(
             hooks,
@@ -283,11 +281,12 @@ def answer_plugins(
             decision = StopText()
         else:
             notice = continuation_notice_message(choice)
+            proposed = ContinueText(notice)
 
             async def propose(_state: LoopState, _answer: TurnCompleted) -> TextContinuation:
-                return ContinueText(notice)
+                return proposed
 
-            decision = ContinueText(notice) if check_queue is None else await check_queue(propose)(state, answer)
+            decision = proposed if check_queue is None else await check_queue(propose)(state, answer)
             if isinstance(decision, ContinueText) and decision.notice is notice:
                 state.record.metadata = {**(state.record.metadata or {}), _PLUGIN_CONTINUATIONS: continuations + 1}
         if isinstance(decision, StopText):

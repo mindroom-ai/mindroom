@@ -380,6 +380,18 @@ async def _eligible_hooks(
     return tuple(eligible_hooks)
 
 
+def _emit_too_deep(depth: int, event_name: str, context: HookContext) -> bool:
+    if depth < _MAX_EMIT_DEPTH:
+        return False
+    logger.warning(
+        "Dropping nested hook emission after recursion limit",
+        event_name=event_name,
+        correlation_id=context.correlation_id,
+        max_depth=_MAX_EMIT_DEPTH,
+    )
+    return True
+
+
 async def emit(
     registry: HookRegistry,
     event_name: str,
@@ -391,13 +403,7 @@ async def emit(
 ) -> None:
     """Run observer hooks serially for one event; ``service`` marks the runtime's own once-per-process ``bot:ready``."""
     depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
-        logger.warning(
-            "Dropping nested hook emission after recursion limit",
-            event_name=event_name,
-            correlation_id=context.correlation_id,
-            max_depth=_MAX_EMIT_DEPTH,
-        )
+    if _emit_too_deep(depth, event_name, context):
         return
 
     token = _EMIT_DEPTH.set(depth + 1)
@@ -596,13 +602,7 @@ async def emit_gate(
 ) -> None:
     """Run gate hooks serially and stop at an explicit decline or a required hook failure."""
     depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
-        logger.warning(
-            "Dropping nested hook emission after recursion limit",
-            event_name=event_name,
-            correlation_id=context.correlation_id,
-            max_depth=_MAX_EMIT_DEPTH,
-        )
+    if _emit_too_deep(depth, event_name, context):
         if any(hook.required for hook in await _eligible_hooks(registry, event_name, context)):
             context.decline("Required tool hook nested too deeply.")
         return
@@ -818,13 +818,7 @@ async def emit_before_request(
 ) -> tuple[RequestMessage, ...] | None:
     """Pass each valid rewrite to the next hook, or return None if none supplied one."""
     depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
-        logger.warning(
-            "Dropping nested hook emission after recursion limit",
-            event_name=context.event_name,
-            correlation_id=context.correlation_id,
-            max_depth=_MAX_EMIT_DEPTH,
-        )
+    if _emit_too_deep(depth, context.event_name, context):
         return None
     token = _EMIT_DEPTH.set(depth + 1)
     try:
@@ -834,11 +828,12 @@ async def emit_before_request(
             previous = context.messages if messages is None else messages
             bound = _bind_hook_context(registry, hook, replace(context, messages=previous))
             invocation = await _invoke_stoppable_hook(hook, bound)
-            if invocation.succeeded and invocation.value is not None:
-                if (rewrite := _request_rewrite(invocation.value, previous, originals)) is not None:
-                    messages = rewrite
-                else:
-                    bound.logger.error("Invalid model request rewrite", correlation_id=context.correlation_id)
+            if invocation.value is None:
+                continue
+            if (rewrite := _request_rewrite(invocation.value, previous, originals)) is not None:
+                messages = rewrite
+            else:
+                bound.logger.error("Invalid model request rewrite", correlation_id=context.correlation_id)
         return messages
     finally:
         _EMIT_DEPTH.reset(token)
@@ -847,13 +842,7 @@ async def emit_before_request(
 async def emit_after_answer(registry: HookRegistry, context: AfterAnswerContext) -> str | Literal[False] | None:
     """Return the first successful continuation or stop decision."""
     depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
-        logger.warning(
-            "Dropping nested hook emission after recursion limit",
-            event_name=context.event_name,
-            correlation_id=context.correlation_id,
-            max_depth=_MAX_EMIT_DEPTH,
-        )
+    if _emit_too_deep(depth, context.event_name, context):
         return None
     token = _EMIT_DEPTH.set(depth + 1)
     try:

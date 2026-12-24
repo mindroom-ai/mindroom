@@ -3,8 +3,8 @@
 An agent turn, an approval resume, a delegated child's resume, a team member's run or resume, and a team leader's
 turn or resume install the hooks ``_loop_hooks`` composes once: the wait budget of managed tool-job calls, the
 participation gate, the approval receipt, mid-turn compaction, the run's checkpoints, the output-limit answer,
-portable tool search, the tool-call middleware, and the queued-message and tool-job notices. Which of those a run has
-is an input: ``agent_loop_hooks`` and ``leader_loop_hooks`` name what an agent's and a leader's run differ by,
+portable tool search, the tool-call middleware, plugin request rewrites and answer decisions, and the queued-message
+and tool-job notices. Which of those a run has is an input: ``agent_loop_hooks`` and ``leader_loop_hooks`` name what an agent's and a leader's run differ by,
 and ``HookTurn`` holds what every run takes from its turn. Every run has the approval receipt hook; the hook adds
 the receipt only to the runs the bound approval continuation names (``mindroom.approval.receipt``). Every agent run
 likewise has the hook that publishes a delegated child's usage, which does nothing in any other run
@@ -49,10 +49,7 @@ from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
 from mindroom.history.unread_tool_results import unread_tool_result_hooks
-from mindroom.hooks.context import (
-    ToolBatchCall,
-    ToolBeforeBatchContext,
-)
+from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
 from mindroom.hooks.execution import emit_tool_before_batch
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
@@ -252,7 +249,7 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
         tool_hook_registry=built.tool_hook_registry,
         functions=built.spec.leader.functions,
         # Hook filters name the configured team, not the channel-specific routing identity.
-        batch_hook_agent_name=built.configured_team_name,
+        hook_agent_name=built.configured_team_name,
         participation=None,
         job_definitions=None,
         job_notices_for=jobs.name if jobs is not None else None,
@@ -313,7 +310,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     steering: bool,
     tool_hook_registry: HookRegistry | None = None,
     functions: Mapping[str, ToolFunction] | None = None,
-    batch_hook_agent_name: str | None = None,
+    hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     mail_hooks: tuple[OptionalInputHook, AfterTurnHook, ContinueAfterTextHook] | None = None,
@@ -400,14 +397,11 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         if queued_notices
         else None
     )
-    hook_agent = batch_hook_agent_name or scope.scope_id
+    hook_agent = hook_agent_name or scope.scope_id
     after_answer, skip_goal = answer_plugins(turn, hook_agent, tool_hook_registry, check_queue)
-    text_hooks = (*continue_after_text, *turn.continue_after_text)
+    text_hooks = (*continue_after_text, skip_goal, *turn.continue_after_text)
     if check_queue is not None:
         text_hooks = tuple(map(check_queue, text_hooks))
-    if turn.continue_after_text:
-        boundary = len(continue_after_text)
-        text_hooks = (*text_hooks[:boundary], skip_goal, *text_hooks[boundary:])
     if control is None:
         text_hooks = (after_answer, *text_hooks)
     else:
@@ -432,7 +426,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
             freeze_worker_approval_options(
                 record.requirements,
                 turn.runtime_paths,
-                batch_hook_agent_name or scope.scope_id,
+                hook_agent,
                 functions or {},
             )
         settle_compaction_at_loop_end(
@@ -466,7 +460,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         answer_tool_calls=_answer_tool_calls(output_limit.answer_tool_calls),
         retry_empty_output=retry_empty_output,
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
-        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
+        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=hook_agent_name),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
         after_tool_batch=(

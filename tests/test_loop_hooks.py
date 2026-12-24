@@ -201,8 +201,12 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monk
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
     ]
-    assert _stages(agent.continue_after_text) == ["answer_plugins", "queued_notice_on_text_continuation"]
-    assert _stages(leader.continue_after_text) == ["answer_plugins"]
+    assert _stages(agent.continue_after_text) == [
+        "answer_plugins",
+        "queued_notice_on_text_continuation",
+        "queued_notice_on_text_continuation",
+    ]
+    assert _stages(leader.continue_after_text) == ["answer_plugins", "queued_notice_on_text_continuation"]
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None
     assert agent.rewrite_tool_calls is resolve_call_tool_calls

@@ -269,8 +269,8 @@ def _member_build(
     """Build one member as the team runs it: this turn's system messages, its loop hooks, and its toolkit owners.
 
     A member runs under the agent hook policy: its own tool-call policy, output-limit policy, portable tool search,
-    mid-turn compaction, and the approval receipt hook. Batch planning, tool-call policy, and tools use the member's
-    identity. The member replays no history, so its compaction stays within the run, and the leader owns the turn's
+    mid-turn compaction, and the approval receipt hook. All plugin callbacks and tools run as the member. The member
+    replays no history, so its compaction stays within the run, and the leader owns the turn's
     queued-message notices. The member runs on its configured model for this turn (``members.model_names``), whose
     window its compaction sizes against.
     """

@@ -355,12 +355,11 @@ def resolve_loop_hooks(
     detached_registry: HookRegistry | None,
 ) -> _ResolvedToolContext | None:
     """Resolve loop hooks from the conversation or detached runner bindings."""
-    context = get_tool_runtime_context()
-    detached = get_detached_requester_context()
-    if context is not None:
+    registry = detached_registry
+    if (context := get_tool_runtime_context()) is not None:
         registry = context.hooks.registry
-    else:
-        registry = detached.hooks.registry if detached is not None and detached.hooks is not None else detached_registry
+    elif (detached := get_detached_requester_context()) is not None and detached.hooks is not None:
+        registry = detached.hooks.registry
     if registry is None or not registry.has_hooks(event_name):
         return None
     return _resolve_tool_context(

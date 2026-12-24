@@ -1342,8 +1342,7 @@ class ContactBeforeSendContext(HookContext):
 
 # Contexts that carry their agent, room, and requester outside a message envelope.
 CallHookContext = (
-    BeforeRequestContext
-    | AfterAnswerContext
+    _LoopHookContext
     | ToolBeforeBatchContext
     | ToolBeforeCallContext
     | ToolAfterCallContext
