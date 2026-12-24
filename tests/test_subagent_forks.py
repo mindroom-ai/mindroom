@@ -36,7 +36,7 @@ from tests.delegation_helpers import (
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     registered_report_tool,
     subagent_id_from_result,
 )
@@ -106,7 +106,7 @@ class _ForkTools:
 @pytest.fixture
 def fork_tools(tmp_path: Path) -> Iterator[_ForkTools]:
     """Allow two provider routes and keep a third model out of the allowlist."""
-    config = native_delegation_config(
+    config = inline_delegation_config(
         {
             "leader": AgentConfig(
                 display_name="Leader",
@@ -142,11 +142,11 @@ def fork_tools(tmp_path: Path) -> Iterator[_ForkTools]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_fork_copies_completed_turns_without_running_their_tools(
     fork_tools: _ForkTools,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """The new model sees paired tool messages from the cut, while the source and other branch stay unchanged."""
     f = fork_tools
@@ -160,7 +160,7 @@ async def test_fork_copies_completed_turns_without_running_their_tools(
 
     async def fork(task: str, turn: int | None) -> str:
         args = {"task": task, "agent_name": "worker", "fork_of": source_id[:8], "model": "other@high", "at_turn": turn}
-        if native:
+        if through_loop:
             reply = await leader.reply(calls(tool_call("run_subagent", task, **args)), answer("Parent"), run_id=task)
             return subagent_id_from_result(answer_of(reply, task).content)
         return subagent_id_from_result(

@@ -142,9 +142,9 @@ async def _delegate(
     leader: ScriptedModel | None,
     **arguments: object,
 ) -> str:
-    """Call a delegate function directly, or, given the ``leader``'s model, through its reply and the native driver.
+    """Call a delegate function directly, or, given the ``leader``'s model, inside its reply's tool call.
 
-    The native call's result is what the leader's next request answers the call with.
+    The inline reply's tool result is what the leader's next request answers the call with.
     """
     if leader is None:
         result = await toolkit.functions[tool_name](**arguments)
@@ -274,7 +274,7 @@ def test_sandbox_only_minimal_guidance_does_not_override_profile(tmp_path: Path)
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 @pytest.mark.parametrize(
     ("target", "approval"),
     [
@@ -290,7 +290,7 @@ async def test_ineligible_minimal_child_fails_with_a_standard_subagent_hint(
     monkeypatch: pytest.MonkeyPatch,
     target: str,
     approval: ToolApprovalConfig | None,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """A child without usable shell commands fails before any Bash and tells the caller how to recover."""
     config = _config(helper_tools=["shell"], approval=approval)
@@ -313,7 +313,7 @@ async def test_ineligible_minimal_child_fails_with_a_standard_subagent_hint(
             config,
             paths,
             "run_subagent",
-            leader=leader if native else None,
+            leader=leader if through_loop else None,
             task="Report",
             agent_name=target,
             minimal=True,
@@ -325,11 +325,11 @@ async def test_ineligible_minimal_child_fails_with_a_standard_subagent_hint(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """A minimal child sees one Bash tool and a short prompt, never gated tools; its follow-up stays minimal."""
     config = _config(
@@ -377,7 +377,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
             config,
             paths,
             "run_subagent",
-            leader=leader if native else None,
+            leader=leader if through_loop else None,
             task="Report",
             agent_name="helper",
             minimal=True,
@@ -393,7 +393,7 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
             config,
             paths,
             "continue_subagent",
-            leader=leader if native else None,
+            leader=leader if through_loop else None,
             subagent_id=saved["subagent_id"],
             message="More detail",
         )
@@ -407,13 +407,13 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
         assert "optional long role" not in system
         assert "mindroom-agent" in system
     assert len(listings) == 2
-    # Native callers support approval, but a minimal child must never pause for it.
+    # Even when the caller can pause for approval, the inline child cannot.
     assert all("calculate" in names and "sleep" not in names for names in listings), listings
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("caller", ["direct", "native"])
+@pytest.mark.parametrize("caller", ["direct-tool", "inline-turn"])
 async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -460,7 +460,7 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
             snapshot,
             paths,
             "run_subagent",
-            leader=leader if caller == "native" else None,
+            leader=leader if caller == "inline-turn" else None,
             task="Report",
             agent_name="helper",
             minimal=True,

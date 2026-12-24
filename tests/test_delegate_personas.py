@@ -27,7 +27,7 @@ from tests.delegation_helpers import (
     authored_prompts,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     stored_run,
 )
@@ -58,7 +58,7 @@ def _config(
     approval: bool = False,
     knowledge_bases: tuple[str, ...] = (),
 ) -> Config:
-    return native_delegation_config(
+    return inline_delegation_config(
         agents={
             "leader": AgentConfig(
                 display_name="Leader",
@@ -336,7 +336,7 @@ async def test_a_direct_follow_up_is_refused_for_its_lost_tool_before_its_revoke
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A follow-up that fails both checks names the subagent's lost tool on every channel, as the native driver does."""
+    """A follow-up that fails both checks names the subagent's lost tool on every channel."""
     harness = _Harness(tmp_path, monkeypatch, _config())
     await harness.run(harness.toolkit.run_subagent(task="Work", system_prompt="P", tools=["filesystem"]))
     subagent_id = str(harness.session_child()["subagent_id"])

@@ -1,9 +1,7 @@
 """Background subagent jobs retain exact execution and approval ownership.
 
 The leader runs as ``DelegatingLeader`` builds it: a reply's agent on the owned loop whose subagent calls run as
-managed jobs, or, with background jobs off or the ``delegate`` toolkit excluded, pause for the native driver, which
-runs their children and continues through the production resume. A child that needs approvals runs as a real child
-turn of ``code``.
+managed jobs, or inline when jobs are disabled or exclude ``delegate``. Only a child job can ask for approvals.
 """
 
 from __future__ import annotations
@@ -410,7 +408,7 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
                 tool_runtime_context(
                     replace(
                         _delegate_runtime_context(config, paths, execution_identity=identity),
-                        membership_turn_id="$native-reader",
+                        membership_turn_id="$reader",
                     ),
                 ),
                 pending_human_messages_context(signal),
@@ -1460,10 +1458,10 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cleanup_error", "cleanup_text"),
-    [(OSError("native cleanup unavailable"), "native cleanup unavailable"), (OSError(), "OSError")],
+    [(OSError("child cleanup unavailable"), "child cleanup unavailable"), (OSError(), "OSError")],
     ids=["with_text", "without_text"],
 )
-async def test_child_failure_remains_primary_when_native_interruption_fails(
+async def test_child_failure_remains_primary_when_interruption_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cleanup_error: OSError,
@@ -1483,7 +1481,7 @@ async def test_child_failure_remains_primary_when_native_interruption_fails(
     async def interrupt(*_args: object, **_kwargs: object) -> None:
         raise cleanup_error
 
-    finish = AsyncMock(side_effect=AssertionError("Unsettled native cleanup cannot be reported as terminal"))
+    finish = AsyncMock(side_effect=AssertionError("Unsettled child cleanup cannot be reported as terminal"))
     monkeypatch.setattr(delegation_execution, "interrupt_child", interrupt)
     monkeypatch.setattr(delegation_execution, "finish_child_turn", finish)
     runtime = await tool_job_runtime(tmp_path)
@@ -1566,7 +1564,7 @@ async def test_only_a_build_whose_subagent_calls_become_jobs_offers_background_w
     """Only calls that can become jobs are offered a background wait.
 
     A nested subagent's calls run inside its parent's job, a minimal agent's return to the CLI command that made them,
-    and an excluded toolkit's keep their native wait.
+    and an excluded toolkit's run inline.
     """
     paths = _runtime_paths(tmp_path)
     config = delegating_config()

@@ -28,7 +28,7 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
 )
 from tests.identity_helpers import entity_ids
 
@@ -65,7 +65,7 @@ def _paths(tmp_path: Path, env: dict[str, str]) -> RuntimePaths:
 
 def _config(paths: RuntimePaths, *, allowed: bool = True) -> Config:
     config = with_responder_access(
-        native_delegation_config(
+        inline_delegation_config(
             {
                 "leader": AgentConfig(
                     display_name="Leader",

@@ -39,7 +39,7 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    native_delegation_config,
+    inline_delegation_config,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -152,7 +152,7 @@ async def test_a_delegated_child_s_tool_calls_carry_its_own_turn_id_and_its_call
     async def after(ctx: ToolAfterCallContext) -> None:
         seen.append(("after", ctx.agent_name, ctx.tool_name, ctx.turn_id, ctx.parent_turn_id))
 
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child", tools=["calculator"]),

@@ -1,6 +1,6 @@
 """Every caller of the shared run persistence leaves the session it loaded holding what the store holds.
 
-An agent turn, an approval resume, a team turn with its members, and a delegation driver's parent run each hand
+An agent turn, an approval resume, a team turn with its members, and an inline delegation's parent run each hand
 their records to the store; after each save the loaded session's runs are the runs a fresh load of the store
 returns, also when the store refuses a save because a cut removed the run. A delegation's last state save onto a
 parent run a summary covered patches only its key, and the session's copy of the run is the patched row, though a
@@ -80,7 +80,7 @@ def _config(paths: RuntimePaths) -> Config:
             defaults=DefaultsConfig(tools=[]),
             memory={"backend": "none"},
             tool_approval=ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")]),
-            # These turns pause for approval and delegate through the native delegation driver.
+            # Run delegations inline; gated calls pause the turn.
             background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
         ),
         "code",
@@ -399,7 +399,7 @@ async def test_a_delegating_turn_leaves_its_parent_run_in_its_loaded_session_as_
     monkeypatch: pytest.MonkeyPatch,
     opened_scopes: list[ScopeSessionContext],
 ) -> None:
-    """The driver's pause, child-state, continuation, and final-state saves leave the parent run as the store holds it.
+    """An inline delegation leaves its parent run in the loaded session as the store holds it.
 
     The delegated child runs in a session of its own that it opens empty, so its turn's first session holds its run
     as the child's store does.

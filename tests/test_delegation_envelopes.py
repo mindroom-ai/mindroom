@@ -25,7 +25,7 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     _runtime_paths,
     default_delegation_executor,
-    native_delegation_config,
+    inline_delegation_config,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import entity_ids
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
 
 def _leader_and_child() -> Config:
-    return native_delegation_config(
+    return inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child"),

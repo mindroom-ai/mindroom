@@ -1,4 +1,4 @@
-"""Native subagents preserve plugin gates across durable approval pauses."""
+"""Inline subagents honor plugin hooks and gates."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 def _leader_and_child(**config: object) -> Config:
-    return native_delegation_config(
+    return inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child", tools=["calculator"]),

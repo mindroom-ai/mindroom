@@ -1,8 +1,8 @@
-"""Shared scripted models, requester contexts, and approval drivers for delegation integration tests.
+"""Shared scripted models, requester contexts, and approval continuations for delegation integration tests.
 
 Tests script one ``ScriptedModel`` per agent through ``ScriptedAgents``, run agent replies through ``respond`` and
 team replies through ``respond_team``, and continue their pauses through ``resume`` and ``resume_team``.
-``pause_parent`` stops a parent at its stored pause, for tests that drive the delegation driver themselves.
+``pause_parent`` captures a stored pause for tests that resume the agent loop from it.
 """
 
 from __future__ import annotations
@@ -86,7 +86,6 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.fakes.scripted_model import ScriptedModel
@@ -137,7 +136,7 @@ def replay_run_metadata(turn: InterruptedTurn, jobs: Mapping[str, str | None]) -
     return with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
 
 
-def native_delegation_config(agents: Mapping[str, AgentConfig], **fields: object) -> Config:
+def inline_delegation_config(agents: Mapping[str, AgentConfig], **fields: object) -> Config:
     """Return a config of these agents, without default tools or memory, plus ``fields``.
 
     Background tool jobs are off: subagents run inline.
@@ -453,11 +452,10 @@ def stored_run(
 
 @dataclass(frozen=True)
 class PausedParent:
-    """A parent run the loop stored paused on its delegation calls, and the resume that continues it."""
+    """A run the loop stored paused on an approval, with its storage and continuation."""
 
     record: RunRecord
     store: ConversationStore
-    session: ConversationSession
     runner: SessionContinuation
 
 
@@ -470,7 +468,7 @@ async def pause_parent(
     identity: ToolExecutionIdentity,
     run_id: str = "parent-run",
 ) -> PausedParent:
-    """Run one turn of ``agent_name`` on the loop alone, without the delegation driver, until it pauses."""
+    """Run one turn of ``agent_name`` on the agent loop until it pauses for approval."""
     store = create_session_storage(agent_name, config, runtime_paths, identity)
     build = agents.create_agent(
         agent_name,
@@ -509,7 +507,7 @@ async def pause_parent(
         storage=RunStorage(store, session, HistoryScope(kind="agent", scope_id=agent_name)),
         user_id=identity.requester_id,
     )
-    return PausedParent(record, store, session, runner)
+    return PausedParent(record, store, runner)
 
 
 async def respond_team(

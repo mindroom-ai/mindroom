@@ -21,7 +21,7 @@ from tests.delegation_helpers import (
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     respond_team,
     resume,
@@ -47,7 +47,7 @@ async def test_default_subagent_target_keeps_caller_scope_and_policy(
 ) -> None:
     """Omitted/null targets run self, including after approval; empty/disallowed targets cannot execute."""
     allowed = ["other"] if target == "not_allowed" else ["leader"]
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", tools=["calculator"], delegate_to=allowed),
             "other": AgentConfig(display_name="Other"),

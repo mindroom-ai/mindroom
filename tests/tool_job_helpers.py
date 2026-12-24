@@ -862,7 +862,7 @@ def job_owner() -> ToolExecutionIdentity:
 
 
 def job_child(job_id: str = "a" * 32) -> DelegationChild:
-    """A native child owned by `job_owner`, with a reusable subagent ID."""
+    """A child job owned by `job_owner`, with a reusable subagent ID."""
     return DelegationChild(
         delegation_id=job_id,
         parent_tool_call_id="call",
@@ -898,7 +898,7 @@ def managed_team_config(tmp_path: Path) -> Config:
 
 
 def completed_delegation_job() -> BackgroundJob:
-    """A finished native delegation from `lead` to `worker`, as `managed_team_config` routes it."""
+    """A finished delegation job from `lead` to `worker`, as `managed_team_config` routes it."""
     owner = ToolExecutionIdentity(
         channel="matrix",
         agent_name="lead",
@@ -1044,12 +1044,7 @@ def delegating_config(
 
 @dataclass
 class DelegatingLeader:
-    """The leader as a reply builds it: its subagent calls run as jobs, or pause for the native driver without jobs.
-
-    Each turn builds the leader with ``create_agent`` and runs it on the owned loop with the hooks every agent turn
-    installs; ``drive`` hands the delegations a turn paused on to the native driver, which continues it through the
-    production resume.
-    """
+    """Build a leader reply and run its subagent calls as jobs or inline, according to its config."""
 
     config: Config
     paths: RuntimePaths
@@ -1079,7 +1074,7 @@ class DelegatingLeader:
         run_child: ChildResponseRunner | None = None,
         run_id: str = "parent-run",
     ) -> RunRecord:
-        """Run the leader on ``turns`` until it completes or pauses on its delegations.
+        """Run the leader on ``turns`` until it completes or pauses for approval.
 
         The turn owns its tool execution as a reply does: its managed calls become jobs whose results the leader's saved
         run acknowledges.

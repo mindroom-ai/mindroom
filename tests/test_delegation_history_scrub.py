@@ -18,7 +18,7 @@ from tests.delegation_helpers import (
     _runtime_paths,
     approval_calls_for,
     approval_executor,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     resume,
 )
@@ -41,7 +41,7 @@ async def test_delegating_run_is_stored_without_replayed_history(
 ) -> None:
     """The stored parent row keeps its own turn only, also when a policy approval pauses it."""
     paths = _runtime_paths(tmp_path)
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child"),

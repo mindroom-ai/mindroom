@@ -1,4 +1,4 @@
-"""Native delegated-run audit adaptation tests."""
+"""Delegated-run audit adaptation tests."""
 
 from __future__ import annotations
 

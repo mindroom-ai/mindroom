@@ -19,7 +19,7 @@ from tests.delegation_helpers import (
     _runtime_paths,
     approval_calls_for,
     approval_executor,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     resume,
 )
@@ -52,7 +52,7 @@ async def test_rejected_subagent_closes_streaming_tool_trace(
     expected_result: str,
 ) -> None:
     """Every rejection must deliver its result through the real stream presentation, answering the call as failed."""
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(
@@ -136,7 +136,7 @@ async def test_a_refused_subagent_call_answers_with_its_refusal_instead_of_its_o
     expected_result: str,
 ) -> None:
     """A refusal after the output path was accepted writes no file; the model reads the refusal as a failed call."""
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             # A private leader has the workspace that output redirection writes to.
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"], private=AgentPrivateConfig(per="user")),

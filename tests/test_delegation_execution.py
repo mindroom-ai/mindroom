@@ -557,7 +557,7 @@ async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
 
 
 @pytest.mark.asyncio
-async def test_native_fork_does_not_run_if_storage_changes_at_start(
+async def test_inline_fork_does_not_run_if_storage_changes_at_start(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

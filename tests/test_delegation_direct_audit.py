@@ -1,4 +1,4 @@
-"""Direct delegation records outside native Matrix approval continuation."""
+"""Audit records for inline delegation."""
 
 from __future__ import annotations
 

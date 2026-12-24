@@ -1,4 +1,4 @@
-"""Native subagent results obey the same output-file policy as direct tools."""
+"""Subagent results obey the output-file policy."""
 
 from __future__ import annotations
 
@@ -245,13 +245,13 @@ async def test_delegation_obeys_output_file_policy(  # noqa: C901, PLR0915
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True], ids=["native-inline", "managed"])
+@pytest.mark.parametrize("managed", [False, True], ids=["inline", "managed"])
 async def test_delegation_delivers_raw_json_beside_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: bool,
 ) -> None:
-    """Native and managed results use the same envelope without decorating the authored JSON."""
+    """Inline and job results use the same envelope without decorating the authored JSON."""
     paths, identity = _runtime_paths(tmp_path), _identity()
     config = delegating_config(jobs=managed)
     raw = '{"ok": true}'

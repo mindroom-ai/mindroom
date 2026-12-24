@@ -23,7 +23,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from mindroom.history.run_visibility import replays_in_scope
-from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.llm.runs import TeamRunRecord
 from mindroom.session_storage.codec import seen_event_ids, source_event_ids
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_VALUES, quote_identifier
 from tests.storage_oracle.actions import KIND_WEIGHTS, NAMED, OPENING_KINDS, Action, Scenario

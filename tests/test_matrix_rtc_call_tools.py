@@ -461,7 +461,7 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     assert chat_functions["calculate"].gate is (ToolGate.JOB if jobs else ToolGate.POLICY)
     add = call_functions["calculate"]
     assert add.gate is None
-    # Chat runs a subagent call as its job with jobs on, else pauses for the native driver; a call runs it directly.
+    # Chat can run a subagent call as a job; the voice call runs it inline.
     assert chat_functions["run_subagent"].gate is None
     assert call_functions["run_subagent"].gate is None
 

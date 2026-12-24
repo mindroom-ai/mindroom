@@ -343,7 +343,7 @@ async def test_a_child_with_an_authored_persona_is_judged_by_its_grant(
 
 
 @pytest.mark.asyncio
-async def test_ad_hoc_member_native_delegation_retains_transport_and_ancestry(tmp_path: Path) -> None:
+async def test_ad_hoc_member_delegation_job_retains_transport_and_ancestry(tmp_path: Path) -> None:
     """Native child tools and durable results keep an ordinary agent's ad hoc team transport."""
     config = managed_team_config(tmp_path)
     config.agents["carrier"] = config.agents["lead"].model_copy(deep=True)

@@ -53,7 +53,7 @@ from tests.support.sessions import delete_runs, seed_session_state
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Sequence
     from pathlib import Path
 
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
@@ -89,22 +89,10 @@ class _Writes:
     """
 
     store: ConversationStore
-    results: list[tuple[AnyRunRecord | None, SaveOutcome | bool]] = field(default_factory=list)
+    results: list[tuple[AnyRunRecord, SaveOutcome]] = field(default_factory=list)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self.store, name)
-
-    def save_run(
-        self,
-        session: ConversationSession,
-        run: AnyRunRecord,
-        *,
-        record_usage: bool,
-        state: dict[str, Any] | None = None,
-    ) -> SaveOutcome:
-        outcome = self.store.save_run(session, run, record_usage=record_usage, state=state)
-        self.results.append((run, outcome))
-        return outcome
 
     def save_interrupted_record(
         self,
@@ -116,18 +104,6 @@ class _Writes:
         outcome = self.store.save_interrupted_record(session, record, state=state)
         self.results.append((record, outcome))
         return outcome
-
-    def patch_run_metadata(
-        self,
-        session_id: str,
-        run_id: str,
-        changes: Mapping[str, Any],
-        *,
-        session: ConversationSession | None = None,
-    ) -> bool:
-        patched = self.store.patch_run_metadata(session_id, run_id, changes, session=session)
-        self.results.append((None, patched))
-        return patched
 
 
 def edit_cut(store: ConversationStore, scope: HistoryScope, event_id: str) -> bool:
@@ -292,7 +268,6 @@ class StoreBackend(Driver):
             state=state,
         )
         [(record, outcome)] = writes.results
-        assert record is not None
         if outcome == "written":
             self._written(record)
         return record, outcome

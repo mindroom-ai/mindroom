@@ -2487,7 +2487,7 @@ async def test_two_members_delegations_under_one_call_id_each_run_once_and_the_t
         assert helper_run is not None
         answers[child.caller_agent_name] = str(helper_run.content)
     assert sorted(answers.values()) == ["Helper one.", "Helper two."]
-    # The driver's events about each member's call land in that member's slot, each call finished with its child.
+    # Each member's completed delegation is shown in its own slot.
     completed = []
     for entry in chunks[-1].tool_trace or []:
         if entry.tool_name != "run_subagent":

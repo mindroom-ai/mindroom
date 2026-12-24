@@ -76,7 +76,7 @@ def _config(paths: RuntimePaths) -> Config:
             defaults=DefaultsConfig(tools=[]),
             memory={"backend": "none"},
             tool_approval={"rules": [{"match": "write_report", "action": "require_approval"}]},
-            # These turns pause for approval and delegate through the native delegation driver.
+            # Run delegations inline; gated calls pause the turn.
             background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
         ),
         "code",
