@@ -3,7 +3,7 @@
 Participation decisions and judgments expect JSON; a draft reply does not. An adapter may also need to turn off
 provider-managed tools where its provider does not reliably honour a disabled selection.
 
-Adapters that keep live sessions also ask here whether a request is one-off, and so leaves those sessions alone.
+Adapters that keep live sessions also ask here whether a request is one-off.
 """
 
 from __future__ import annotations
@@ -26,7 +26,8 @@ def disables_tools(tool_choice: ToolChoice | None) -> bool:
 def is_one_off(request: ModelRequest) -> bool:
     """Return whether ``request`` is a one-off decision or summary.
 
-    It neither retires a conversation's live sessions nor leaves its own idle.
+    Its adapter skips taking over the conversation's resting sessions and does not leave the new one idle. A full
+    registry can still evict a resting session to start it.
     """
     return disables_tools(request.tool_choice) or request.overrides.prompt_cache is False
 
