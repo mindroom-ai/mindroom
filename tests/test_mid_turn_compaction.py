@@ -117,7 +117,6 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
-from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -4098,12 +4097,12 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("squad_probe")
-async def test_compact_context_in_team_member_preserved_across_member_delegation_resume(
+async def test_member_compaction_request_survives_an_inline_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
 ) -> None:
-    """LeaderRun preserves a team member's compaction request across a member delegation pause and resume."""
+    """The leader acts on a member's compaction request after the member delegates inline and finishes."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -4122,21 +4121,9 @@ async def test_compact_context_in_team_member_preserved_across_member_delegation
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
     team.config.agents["helper"].tools = []
-    original_resume = LeaderRun.resume
-    resumed_runs: list[str] = []
-
-    def spy_resume(self: LeaderRun, paused: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        assert summary_calls.inputs == []
-        assert self.compaction_requests == {team.scope: MidTurnCompactionRequest(tool_call_ids=("call-compact",))}
-        resumed_runs.append(paused.run_id)
-        return original_resume(self, paused, *args, **kwargs)
-
-    monkeypatch.setattr(LeaderRun, "resume", spy_resume)
-
     chunks = await team.stream()
 
     assert chunks[-1].content.endswith("Leader finished.")
-    assert len(resumed_runs) == 1
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 3
