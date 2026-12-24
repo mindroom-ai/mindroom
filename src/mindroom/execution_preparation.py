@@ -890,7 +890,6 @@ async def prepare_execution_context(
     timezone: str,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     pruned_tool_output_version: int,
-    before_compaction: Callable[[], None] | None = None,
 ) -> PreparedExecutionContext:
     """Prepare what one attempt of an agent or team turn sends its model, and the replay plan behind it.
 
@@ -999,7 +998,6 @@ async def prepare_execution_context(
         config=config,
         scope_context=scope_context if replays_scope_history else None,
         compaction_lifecycle=ctx.compaction_lifecycle,
-        before_compaction=before_compaction,
         pipeline_timing=pipeline_timing,
         allow_native_compaction=scheduled_history_budget is None,
         allow_tool_output_pruning=scheduled_history_budget is None,

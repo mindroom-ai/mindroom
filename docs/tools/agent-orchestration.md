@@ -113,6 +113,7 @@ The panel needs [live updates](../streaming.md#live-updates), shows tool call de
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
 When a subagent job needs approval for a tool, the card appears in the source room and thread and the job continues after the decision.
 Subagents started in the same step can run concurrently.
+Each MindRoom process builds up to four background subagents at a time.
 When background jobs are off, `delegate` is excluded, or an agent of a workflow run starts them, subagents run inside the call and are not offered tools that need approval.
 An approval rule for `run_subagent` or `continue_subagent` can still ask for approval of the call itself.
 A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
@@ -339,7 +340,6 @@ An approval that needed a job fails when it resumes while the option is off.
 
 Tools that can run as background jobs accept an optional `background_after` argument, which the tool itself never receives.
 It is how many seconds the call may hold the reply before it continues in the background, separate from a tool's own execution or network timeout.
-A MindRoom process prepares up to four background subagents at a time; you can steer or stop one while it waits, and waiting for a model response does not block new starts.
 The name `background_after` is reserved on managed tools.
 If a custom or plugin tool already declares that application parameter, exclude its toolkit as shown below or rename the parameter; the affected call is rejected before execution without breaking the agent's other tools.
 The function name `job` is reserved for the job controls, so while background jobs are on, every reply of an agent whose tools offer another function named `job` fails with `Tool function name job is reserved for managed job controls`; rename that function or turn background jobs off.

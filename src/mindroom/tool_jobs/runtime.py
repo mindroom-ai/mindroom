@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -1019,7 +1019,7 @@ class ToolJobRuntime:
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
         self._cold_legacy_ids: set[str] = set()
-        self.child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
+        self._child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
@@ -1027,6 +1027,14 @@ class ToolJobRuntime:
         self._shutdown_task: asyncio.Task[None] | None = None
         self.changed = asyncio.Event()
         self._endings = asyncio.Event()
+
+    @asynccontextmanager
+    async def child_start_slot(self) -> AsyncIterator[Callable[[], None]]:
+        """Limit concurrent child builds until released or the attempt exits."""
+        with ExitStack() as slot:
+            await self._child_start_slots.acquire()
+            slot.callback(self._child_start_slots.release)
+            yield slot.close
 
     def signal_endings(self) -> None:
         """Pulse waiters when a terminal record may have become available to announce."""

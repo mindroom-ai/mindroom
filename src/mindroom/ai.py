@@ -1131,6 +1131,9 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
+    if (child := running_child_run()) is not None and child.child.run_id == ctx.run_id and child.release_start_slot:
+        child.release_start_slot()
+
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
             build,
@@ -1156,8 +1159,6 @@ async def _prepare_agent_and_prompt(
     account = (
         None if ctx.outside_matrix else entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
     )
-    # History can compact before the first-request hook runs.
-    child = running_child_run()
     execution = await prepare_execution_context(
         ctx,
         scope_context=scope_context,
@@ -1177,7 +1178,6 @@ async def _prepare_agent_and_prompt(
         runtime_paths=runtime_paths,
         timezone=entity_timezone(config, agent_name),
         pruned_tool_output_version=offered_tool_output_version(build.spec) if owns_scoped_replay else 1,
-        before_compaction=child.start_slot.close if child is not None and child.child.run_id == ctx.run_id else None,
     )
     system_messages = await _system_messages_after_compaction(
         system_messages,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -45,14 +44,13 @@ from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, JobApprovalCards, answer_of, delegating_config, wait_for_status
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from pathlib import Path
     from typing import Any
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.delegation.audit import ChildAudit
-    from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.state import DelegationChild
+    from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
     from mindroom.response_turn import ResponseTurnContext
@@ -86,32 +84,32 @@ def _audit_events(root: Path) -> list[dict[str, Any]]:
 
 @pytest.mark.asyncio
 async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Queued jobs can be steered or stopped, and streaming children leave room for more starts."""
+    """Queued jobs can be steered or stopped, and history preparation leaves room for more starts."""
     waiting: asyncio.Queue[str] = asyncio.Queue()
     starting: asyncio.Queue[str] = asyncio.Queue()
-    requesting: asyncio.Queue[None] = asyncio.Queue()
-    release_starts, release_models = asyncio.Event(), asyncio.Event()
-    run_context, open_audit = execution.child_run_context, lifecycle.open_child_audit
+    preparing_history: asyncio.Queue[None] = asyncio.Queue()
+    release_starts, release_history = asyncio.Event(), asyncio.Event()
+    run_child, open_audit, prepare = execution._run_child, lifecycle.open_child_audit, ai.prepare_execution_context
 
-    @asynccontextmanager
-    async def enter_context(child: DelegationChild, **kwargs: Any) -> AsyncIterator[ChildRunObservation]:  # noqa: ANN401 - Forward the real context arguments.
+    async def enter_attempt(child: DelegationChild, **kwargs: Any) -> execution._ChildOutcome:  # noqa: ANN401 - Forward the real attempt arguments.
         waiting.put_nowait(child.subagent_id)
-        async with run_context(child, **kwargs) as observation:
-            yield observation
+        return await run_child(child, **kwargs)
 
     async def hold_start(child: DelegationChild, **kwargs: Any) -> ChildAudit:  # noqa: ANN401 - Forward the real audit arguments.
         starting.put_nowait(child.subagent_id)
         await release_starts.wait()
         return await open_audit(child, **kwargs)
 
-    async def hold_model() -> None:
-        requesting.put_nowait(None)
-        await release_models.wait()
+    async def hold_history(ctx: ResponseTurnContext, **kwargs: Any) -> PreparedExecutionContext:  # noqa: ANN401 - Forward the real preparation arguments.
+        preparing_history.put_nowait(None)
+        await release_history.wait()
+        return await prepare(ctx, **kwargs)
 
-    monkeypatch.setattr(execution, "child_run_context", enter_context)
+    monkeypatch.setattr(ai, "prepare_execution_context", hold_history)
+    monkeypatch.setattr(execution, "_run_child", enter_attempt)
     monkeypatch.setattr(lifecycle, "open_child_audit", hold_start)
     conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
-    await conversation.open(*([Await(hold_model), *answer("Done")] for _ in range(7)))
+    await conversation.open(*(answer("Done") for _ in range(7)))
     try:
         async with asyncio.timeout(JOB_TEST_TIMEOUT):
             jobs = dict([await _start(conversation) for _ in range(7)])
@@ -130,10 +128,14 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
             release_starts.set()
             assert [await starting.get(), await starting.get()] == [steered, last]
             for _ in range(6):
-                await requesting.get()
+                await preparing_history.get()
             extra_job, extra_child = await _start(conversation)
             assert await starting.get() == extra_child
-            await requesting.get()
+            await preparing_history.get()
+            release_history.set()
+            for job_id in (*jobs, extra_job):
+                if job_id != by_child[stopped]:
+                    await wait_for_status(conversation.runtime, job_id, "completed")
             notes = [
                 message.content
                 for request in _child_model(conversation).requests
@@ -141,13 +143,9 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
                 if is_parent_steering_message(message)
             ]
             assert notes == [f"[PARENT STEERING UPDATE from leader]\n{note}"]
-            release_models.set()
-            for job_id in (*jobs, extra_job):
-                if job_id != by_child[stopped]:
-                    await wait_for_status(conversation.runtime, job_id, "completed")
     finally:
         release_starts.set()
-        release_models.set()
+        release_history.set()
         await conversation.close()
 
 
