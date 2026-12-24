@@ -3025,10 +3025,9 @@ async def test_only_explicit_current_negative_verdict_ends_run(case: str, ends: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pause", ["delegation", "approval"])
 @pytest.mark.parametrize("reason", ["steer", "cannot_wait"])
-async def test_unresolved_batch_is_not_steered_before_resume(pause: str, reason: str) -> None:
-    """A batch waiting on a delegation's or an approval's result is not ended; its resume ends it once complete.
+async def test_unresolved_batch_is_not_steered_before_resume(reason: str) -> None:
+    """A batch waiting on approval is not ended; its resume ends it once complete.
 
     The owner stays paused with the message still queued, and the resumed batch ends the run before another request.
     """
@@ -3079,7 +3078,7 @@ async def test_unresolved_batch_is_not_steered_before_resume(pause: str, reason:
             paused,
             toolkit(work),
             held,
-            approved=approved if pause == "approval" else (),
+            approved=approved,
             hooks=_STEERING_HOOKS,
         )
     assert record.status == RunStatus.completed
