@@ -211,3 +211,12 @@ def test_action_toggles_narrow_the_offered_schema() -> None:
     assert "disabled" in only_search.tinyfish("fetch", urls=["https://a.com"]).lower()
 
     assert not tool_class(api_key="k", enable_search=False, enable_fetch=False).functions
+
+
+def test_max_content_length_has_a_floor_of_one() -> None:
+    """A zero or negative max_content_length keeps the first character, not the end."""
+    body = {"results": [{"url": "https://a.com", "text": "abcdef"}]}
+    with patch("httpx.request", return_value=_response(200, body)):
+        out = json.loads(_toolkit(max_content_length=-5).tinyfish("fetch", urls=["https://a.com"]))
+
+    assert out["pages"][0]["text"] == "a... (content truncated)"

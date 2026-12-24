@@ -19,7 +19,7 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`serper`] | API key | Paid Google web, news, and Scholar results plus a webpage scrape call. |
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
-| [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch, on one key. |
+| [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch. |
 
 ## Setup
 
@@ -311,7 +311,7 @@ agents:
 ## [`tinyfish`]
 
 `tinyfish` provides `tinyfish(action, query=None, location=None, language=None, urls=None)` (`search`, `fetch`) on one TinyFish API key.
-`tinyfish(action="search", query=...)` uses TinySearch, a web search API built for agents, and returns JSON results with `position`, `title`, `url`, `snippet`, `site_name`, and `date` when known.
+`tinyfish(action="search", query=...)` uses TinySearch and returns JSON results with `position`, `title`, `url`, `snippet`, `site_name`, and `date` when known.
 A call that passes `location` or `language` uses only its own values; with neither set anywhere, results are for the US in English.
 `tinyfish(action="fetch", urls=[...])` uses TinyFetch to read URLs as Markdown and returns JSON `pages` plus `errors` for URLs it could not read, with TinyFetch's reason (such as `page_not_found` or `bot_blocked`).
 

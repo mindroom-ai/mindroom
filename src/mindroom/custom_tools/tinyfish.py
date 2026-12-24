@@ -67,7 +67,7 @@ class TinyFishTools(Toolkit):
             logger.debug("No TinyFish API key provided")
         self.location = (location or "").strip().upper() or None
         self.language = (language or "").strip().lower() or None
-        self.max_content_length = max_content_length
+        self.max_content_length = max(1, int(max_content_length))
         self.timeout = max(_MIN_TIMEOUT, int(timeout))
 
         toggles: dict[_TinyFishAction, bool] = {
