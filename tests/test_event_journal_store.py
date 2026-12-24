@@ -6338,10 +6338,7 @@ class TestOutbox:
         assert claimed.payload["body"] == "final preview"
         assert claimed.result == {"body": "final full result"}
 
-    async def test_claiming_freezes_the_payload_and_rejects_a_late_preflight_failure(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
+    async def test_claiming_freezes_the_payload(self, alice: PrincipalStore) -> None:
         """Claiming freezes the payload and its live delivery state.
 
         The case this closes: Matrix accepted the old text, and the regenerated
@@ -6362,7 +6359,6 @@ class TestOutbox:
             room_id=ROOM,
             thread_id=None,
             payload=text("regenerated"),
-            permanent_failure_reason="regenerated payload cannot fit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
@@ -6480,11 +6476,11 @@ class TestOutbox:
         assert await alice.unacknowledged_matrix_deliveries() == ()
         assert await alice.claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL) is None
 
-    async def test_preflight_failure_atomically_hands_sources_to_terminal_state(
+    async def test_refusing_an_unattempted_final_answer_keeps_its_sources_settled(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """A locally impossible payload and its source ownership commit together."""
+        """A final answer refused before any attempt stays refused, and its turn is not replayed."""
         await admit(alice, "$turn")
 
         enqueued = await alice.enqueue_final_answer(
@@ -6493,12 +6489,18 @@ class TestOutbox:
             thread_id=None,
             payload=text("unrepresentable"),
             turn_key=None,
-            permanent_failure_reason="matrix event exceeds the hard size limit",
+        )
+        assert enqueued is not None
+        assert enqueued.settled_event_ids == ("$turn",)
+        assert not await alice.is_pending("$turn")
+
+        await alice.record_permanent_matrix_delivery_failure(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            reason="matrix event exceeds the hard size limit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
-        assert enqueued is not None
-        assert enqueued.settled_event_ids == ("$turn",)
         assert stored is not None
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
         assert not stored.attempted
