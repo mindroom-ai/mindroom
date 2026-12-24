@@ -12,11 +12,14 @@ import pytest
 
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.placement import scratch_approval_digest
+from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.models import ModelConfig
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.event_journal.approval_calls import tool_job_run_id
+from mindroom.llm.provider import ModelIdentity
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -27,9 +30,11 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import pinned_worker_kind, pinned_worker_state_scope_key, resolve_worker_key
 from mindroom.workers import named
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_responder_access
 from tests.approval_card_helpers import wait_for_pending_card
+from tests.budget_helpers import priced_model
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
 from tests.test_delegation_direct_audit import _identity
@@ -247,7 +252,9 @@ async def test_approved_child_shell_reaches_its_named_worker(
     backend = _FakeBackend()
     posts = _route_through(monkeypatch, backend)
     monkeypatch.setattr(
-        named, "lease_configured_primary_worker_manager", lambda _paths: _static_worker_manager_lease(backend)
+        named,
+        "lease_configured_primary_worker_manager",
+        lambda _paths: _static_worker_manager_lease(backend),
     )
     with idle_worker_cleanup_owner():
         async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
@@ -256,7 +263,7 @@ async def test_approved_child_shell_reaches_its_named_worker(
                 leader.reply(
                     calls(tool_call("run_subagent", "delegate", agent_name="code", task="Run it")),
                     answer("Done."),
-                )
+                ),
             )
             _, card = await jobs.next_card()
             assert card.invoking_agent == "code"
@@ -288,3 +295,59 @@ async def test_approved_child_shell_reaches_its_named_worker(
         assert request["routing_agent_name"] == "code"
         assert request["execution_identity"]["requester_id"] == jobs.owner.requester_id
     assert await _retired(backend) == [worker.worker_key]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cap", "requests"), [(1.0, 2), (1.2, 3)])
+async def test_child_job_approval_counts_earlier_own_and_descendant_spend_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: float,
+    requests: int,
+) -> None:
+    """Approval resumes at $1.10 spent, so only the higher cap allows another model request."""
+    paths = _runtime_paths(tmp_path)
+    config = delegating_config(
+        child_tools=["notes"],
+        rules=[ApprovalRuleConfig(match="write_note", action="require_approval")],
+    )
+    config.agents["code"].delegate_to = ["reader"]
+    config.agents["reader"] = AgentConfig(display_name="Reader", tools=[])
+    with_responder_access(config, "reader", users=[_identity().requester_id or ""])
+    config.models["default"] = ModelConfig.model_validate(priced_model("priced"))
+    model = ModelIdentity(provider="OpenAI", id="priced")
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "nested", agent_name="reader", task="Read"), metrics=usage(0, 0)),
+            calls(tool_call("write_note", "note", text="approved note"), metrics=usage(600_000, 0)),
+            answer("Child done.", usage(50_000, 0)),
+        ],
+        identity=model,
+    )
+    agents = ScriptedAgents(
+        {
+            "code": child,
+            "reader": ScriptedModel([answer("Nested result", usage(500_000, 0))], identity=model),
+        },
+    )
+    agents.install(monkeypatch)
+    _Notes.effects.clear()
+    with registered_toolkit("notes", _Notes):
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, jobs.owner, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write", max_cost_usd=cap)),
+                    answer("Done."),
+                ),
+            )
+            job, card = await jobs.next_card()
+            await jobs.decide(card)
+            await asyncio.wait_for(parent, 10)
+            settled = jobs.runtime.retained_job(job.job_id)
+            assert settled is not None
+            final = delegation_child(settled)
+            assert final.subagents_cost_usd == pytest.approx(0.50)
+            assert final.cost_usd == pytest.approx(1.10 if requests == 2 else 1.15)
+            assert len(child.requests) == requests
+            assert _Notes.effects == [("notes", "approved note")]
