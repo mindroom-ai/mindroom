@@ -24,7 +24,7 @@ from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.reply_lifecycle import WriteStage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
-from mindroom.tool_jobs.runtime import register_background_runtime
+from mindroom.tool_jobs.runtime import parent_channel, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import pinned_worker_kind, pinned_worker_state_scope_key, resolve_worker_key
@@ -161,7 +161,15 @@ async def test_child_job_only_restores_the_exact_approved_call(
         child_tools=["notes"],
         rules=[ApprovalRuleConfig(match="write_note", action="require_approval")],
     )
-    child_model = ScriptedModel([calls(tool_call("write_note", "note", text="approved note")), answer("Child done.")])
+    # A note the child wrote before a pause belongs to the job, too.
+    before = [calls(tool_call("notify_parent", "progress", message="Draft ready."))] if decision == "approve" else []
+    child_model = ScriptedModel(
+        [
+            *before,
+            calls(tool_call("write_note", "note", text="approved note")),
+            answer("Child done."),
+        ],
+    )
     agents = ScriptedAgents({"code": child_model})
     agents.install(monkeypatch)
     _Notes.effects.clear()
@@ -178,6 +186,13 @@ async def test_child_job_only_restores_the_exact_approved_call(
             child = delegation_child(job)
             assert card.invoking_agent == "code"
             assert _Notes.effects == []
+            if before:
+                channel = parent_channel(job)
+                assert channel.next_seq == 2
+                assert [(update.seq, update.message) for update in channel.updates] == [(1, "Draft ready.")]
+                saved = await jobs.runtime._store.load_by_id(job.job_id)
+                assert saved is not None
+                assert "Draft ready." in saved.job_json
             if decision.endswith("removed"):
                 config.agents["code"].tools = []
             elif decision == "wrong_owner":
@@ -207,7 +222,10 @@ async def test_child_job_only_restores_the_exact_approved_call(
             if decision in {"approve", "deny_removed"}:
                 assert not result.tool_call_error
                 assert "Child done." in str(result.content)
-                [message] = [message for message in child_model.requests[-1].messages if message.role == "tool"]
+                assert [
+                    message.tool_call_id for message in child_model.requests[-1].messages if message.role == "tool"
+                ] == (["progress", "note"] if before else ["note"])
+                [message] = [message for message in child_model.requests[-1].messages if message.tool_call_id == "note"]
                 assert (message.tool_call_id, message.content) == (
                     "note",
                     "Wrote approved note" if decision == "approve" else "Not approved by requester",
