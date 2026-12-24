@@ -54,11 +54,6 @@ A worker that skips revisions already superseded was rejected because it cannot 
 Approvals needed their exact-call identity kept durably, but neither existing owner could hold it: `visible_messages` models conversation messages, and the journal clears a settled event's payload on purpose.
 They got their own small durable projection instead of widening either.
 
-### A changed sending device reconciles against the room
-
-Recovery was first framed as a choice between refusing to resend after a device change, which loses the answer silently, and resending under a fresh transaction ID, which duplicates if the original landed and breaks the deterministic-ID invariant.
-Keeping the deterministic ID and reading the room for an answer already there avoids both, because reusing the string on a new device is still deterministic and still deduplicates that device's later retries.
-
 ## First fixes that were themselves the bug
 
 Several fixes over-corrected past the defect they targeted and produced something worse, each reasoned from the one ordering that had been demonstrated.

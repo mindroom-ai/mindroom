@@ -174,7 +174,6 @@ def _configure_approval_test_transport(bot: AgentBot, cards: list[MatrixDelivery
         resolve_approval_delivery=AsyncMock(return_value=None),
         cards=bot._journal_store.principal("router@shared"),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
 
 

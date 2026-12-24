@@ -158,13 +158,8 @@ class FakeOutbox:
         *,
         delivery_id: str,
         stage: DeliveryStage,
-        sending_device_id: str | None = None,
     ) -> MatrixDelivery | None:
-        """Freeze one delivery before any network call, returning its prior state.
-
-        The prior attempted state comes back while the first device intent is
-        committed atomically, exactly as the real outbox does.
-        """
+        """Freeze one delivery before any network call and return it."""
         key = (delivery_id, stage.value)
         row = self.rows.get(key)
         if row is None or row.retired or row.permanently_failed:
@@ -184,25 +179,9 @@ class FakeOutbox:
             and initial.acknowledged_event_id is None
         ):
             return None
-        claimed = replace(
-            row,
-            attempted=True,
-            sending_device_id=sending_device_id if not row.attempted else row.sending_device_id,
-        )
+        claimed = replace(row, attempted=True)
         self.rows[key] = claimed
-        return replace(claimed, attempted=row.attempted)
-
-    async def record_matrix_delivery_device(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        device_id: str | None,
-    ) -> None:
-        """Record the device namespace this delivery is about to send under."""
-        key = (delivery_id, stage.value)
-        if key in self.rows:
-            self.rows[key] = replace(self.rows[key], sending_device_id=device_id)
+        return claimed
 
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Return one delivery without claiming it."""

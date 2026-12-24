@@ -201,7 +201,6 @@ class ApprovalMatrixTransport:
                 store=store,
                 send=send,
                 event_type="m.room.message",
-                sending_device_id=client.device_id or None,
                 resolve_delivered=partial(
                     self._resolve_approval_delivery,
                     client,
@@ -271,8 +270,8 @@ class ApprovalMatrixTransport:
         fits = all(fits_one_event(bot.client, room_id, payload, room_encrypted=True) for payload in (labeled, edit))
         return labeled if fits else prepared
 
-    async def pinned_delivery(self, delivery_id: str | None) -> tuple[SendDelivery, ResolveDelivered, str | None]:
-        """Pin the one client a card's deliveries go out through, with its device, before a delivery is claimed.
+    async def pinned_delivery(self, delivery_id: str | None) -> tuple[SendDelivery, ResolveDelivered]:
+        """Pin the one client a card's deliveries go out through before a delivery is claimed.
 
         A sender that is not ready, or has no bot while it is replaced, raises: nothing is claimed and a later pass retries.
         """
@@ -285,12 +284,7 @@ class ApprovalMatrixTransport:
                 msg = f"The sender of approval delivery {delivery_id!r} is not ready"
                 raise ToolApprovalTransportError(msg)
             client = bot.client
-        send = partial(self._send_approval_delivery, client)
-        return (
-            send,
-            partial(self._resolve_approval_delivery, client),
-            None if client is None else client.device_id or None,
-        )
+        return partial(self._send_approval_delivery, client), partial(self._resolve_approval_delivery, client)
 
     async def _send_approval_delivery(self, client: nio.AsyncClient | None, claimed: MatrixDelivery) -> str:
         """Send one already-frozen approval event or deterministic edit through the pinned client of its sender."""
@@ -317,7 +311,7 @@ class ApprovalMatrixTransport:
         *,
         source_event_ids: tuple[str, ...] = (),
     ) -> str | None:
-        """Adopt the exact card, terminal edit, or notice its sender left before a device change."""
+        """Adopt the exact card, terminal edit, or notice its sender left in the room."""
         if client is None or not client.user_id:
             return None
         return await find_outbox_delivery_event_id_via_room_messages(

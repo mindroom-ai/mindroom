@@ -8731,11 +8731,6 @@ async def test_expired_cli_grant_hands_exact_approval_to_native_resume(  # noqa:
                 ),
             )
             assert await store.claim_matrix_delivery(delivery_id="expiry-card", stage=DeliveryStage.INITIAL) is not None
-            await store.record_matrix_delivery_device(
-                delivery_id="expiry-card",
-                stage=DeliveryStage.INITIAL,
-                device_id="device",
-            )
             await store.acknowledge_matrix_delivery(
                 delivery_id="expiry-card",
                 stage=DeliveryStage.INITIAL,

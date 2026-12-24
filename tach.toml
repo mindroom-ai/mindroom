@@ -13434,7 +13434,6 @@ expose = [
     "find_outbox_delivery_event_id_via_room_messages",
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
-    "missing_outbox_delivery_copy_indices_via_room_messages",
     "recent_sender_messages",
 ]
 from = ["mindroom.matrix.room_history_reads"]

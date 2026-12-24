@@ -792,17 +792,11 @@ class ApprovalManager:
         """Return the worker pinned to the client of one card's sender; without a card, one that only walks the outbox."""
         if self.cards is None:
             raise ToolApprovalTransportError(RUNTIME_NOT_READY_REASON)
-        send, resolve_delivered, device_id = await self.transport.pinned_delivery(delivery_id)
+        send, resolve_delivered = await self.transport.pinned_delivery(delivery_id)
         return MatrixDeliveryWorker(
             store=self.cards,
             send=send,
             event_type=_EVENT_TYPE,
-            resend_after_reconciliation_miss=lambda delivery: (
-                delivery.payload is not None
-                and delivery.payload.get("status") == "approved"
-                and delivery.payload.get("approvable") is False
-            ),
-            sending_device_id=device_id,
             resolve_delivered=resolve_delivered,
             delivery_locks=self._delivery_locks,
         )

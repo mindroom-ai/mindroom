@@ -650,29 +650,12 @@ class MatrixDeliveryView(_MembershipEpochView):
         *,
         delivery_id: str,
         stage: DeliveryStage,
-        sending_device_id: str | None = None,
     ) -> MatrixDelivery | None:
-        """Freeze one delivery before network I/O and return the row as it stood."""
+        """Freeze one delivery before network I/O and return it."""
         return await self._write(
             outbox.claim,
             delivery_id=delivery_id,
             stage=stage,
-            sending_device_id=sending_device_id,
-        )
-
-    async def record_matrix_delivery_device(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        device_id: str | None,
-    ) -> None:
-        """Record the device namespace this delivery is about to send under."""
-        await self._write(
-            outbox.record_matrix_delivery_device,
-            delivery_id=delivery_id,
-            stage=stage,
-            device_id=device_id,
         )
 
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
