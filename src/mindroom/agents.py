@@ -1319,6 +1319,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
+    inline_approval = inline_approval or (supports_native_tool_approval and not room_tools)
     detached = get_detached_requester_context()
     headless_workflow = (
         detached is not None
@@ -1450,7 +1451,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             config,
             tools=agent_tools.tools,
             registered_tool_name=tool_name,
-            resumable=supports_native_tool_approval,
+            resumable=supports_native_tool_approval and room_tools,
             inline_approval=inline_approval,
             approvals_as_jobs=toolkit_calls_as_jobs,
             agent_name=agent_name,
@@ -1592,7 +1593,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             config,
             tools=agent_tools.tools,
             registered_tool_name=peer_tools.name,
-            resumable=supports_native_tool_approval,
+            resumable=supports_native_tool_approval and room_tools,
             inline_approval=inline_approval,
             approvals_as_jobs=False,
             agent_name=agent_name,

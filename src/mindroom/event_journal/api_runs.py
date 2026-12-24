@@ -215,18 +215,18 @@ class ApiRunStore:
         """Commit an entire pause, publishing only the calls that policy left undecided."""
         count = sum(call.decision is None for call, _ in calls)
 
-        def write(tx: Transaction) -> int:
+        def write(tx: Transaction) -> int | None:
             row = tx.fetchone(
                 """UPDATE api_runs SET state=?, last_event=last_event+?
                    WHERE id=? AND owner=? AND state='running' AND NOT cancel_requested RETURNING last_event""",
                 ("waiting" if count else "running", count, run_id, owner),
             )
             if row is None:
-                raise asyncio.CancelledError
+                return None
             number = row["last_event"] - count
             for call, arguments in calls:
                 key = approval_calls.CallKey.detached(run_id, call.tool_call_id)
-                # The table's CHECK uses 'job' for detached runs of this kind; actual tool jobs use prefixed IDs.
+                # The table's CHECK has no API-run kind; real tool jobs use prefixed IDs.
                 inserted = approval_calls.insert_detached(
                     tx,
                     approver,
@@ -242,19 +242,14 @@ class ApiRunStore:
                 assert inserted, "an API pause ID must be new"
                 if call.decision is None:
                     number += 1
-                    _insert_event(
-                        tx,
-                        run_id,
-                        number,
-                        "approval_requested",
-                        {
-                            "approval_id": call.tool_call_id,
-                            "tool": call.tool_name,
-                            "agent": call.invoking_agent,
-                            "arguments": arguments,
-                            "expires_at": datetime.fromtimestamp(call.expires_at_ns / 1e9, UTC).isoformat(),
-                        },
-                    )
+                    data = {
+                        "approval_id": call.tool_call_id,
+                        "tool": call.tool_name,
+                        "agent": call.invoking_agent,
+                        "arguments": arguments,
+                        "expires_at": datetime.fromtimestamp(call.expires_at_ns / 1e9, UTC).isoformat(),
+                    }
+                    _insert_event(tx, run_id, number, "approval_requested", data)
                 else:
                     tx.execute(
                         "UPDATE approval_calls SET decision=?, reason=? WHERE owner_id=? AND generation=0 AND tool_call_id=?",
@@ -262,7 +257,9 @@ class ApiRunStore:
                     )
             return number
 
-        return await self.backend.write(write)
+        if (number := await self.backend.write(write)) is None:
+            raise asyncio.CancelledError
+        return number
 
     async def decide(
         self,
@@ -320,17 +317,8 @@ class ApiRunStore:
             number = fenced["last_event"]
             if not approval_calls.undecided_tool_call_ids(tx, approval_id=run_id, generation=0):
                 tx.execute("UPDATE api_runs SET state='running' WHERE id=?", (run_id,))
-            _insert_event(
-                tx,
-                run_id,
-                number,
-                "approval_decided",
-                {
-                    "approval_id": approval_id,
-                    "decision": saved.status,
-                    "reason": saved.reason,
-                },
-            )
+            data = {"approval_id": approval_id, "decision": saved.status, "reason": saved.reason}
+            _insert_event(tx, run_id, number, "approval_decided", data)
             return ("accepted" if saved.status == status else "conflict"), number
 
         return await self.backend.write(write)

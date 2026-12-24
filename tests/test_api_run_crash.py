@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import pytest
 
 from mindroom import run_storage
+from mindroom.api import run_approvals
 from mindroom.api.run_service import RunService
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
@@ -25,7 +26,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.runtime_fakes import openai_compat_app
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import IDENTITY, run_config, wait_ended
+from tests.test_api_run_service import IDENTITY, PERSON, gated_run_config, run_config, wait_approvals, wait_ended
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -58,7 +59,7 @@ class _AppendTool(Toolkit):
             stream.write(text + "\n")
         if text == "second" and self.hold_second:
             self.inside_second.set()
-            if self.mode == "during" or self.mode in _CHILD_MODES - {"child_cancel"}:
+            if self.mode in {"during", "approval_running"} or self.mode in _CHILD_MODES - {"child_cancel"}:
                 await _hold()
             else:
                 await asyncio.Event().wait()
@@ -187,22 +188,37 @@ async def _launch(root: Path, mode: str, stage: str) -> asyncio.subprocess.Proce
     )
 
 
+async def _kill_at_barrier(root: Path, mode: str, stage: str) -> None:
+    process = await _launch(root, mode, stage)
+    try:
+        assert process.stdout is not None
+        logs = []
+        while (line := await process.stdout.readline()) != b"ready to kill\n":
+            assert line, b"".join(logs).decode()
+            logs.append(line)
+    finally:
+        if process.returncode is None:
+            if mode == "child_term":
+                process.terminate()
+            else:
+                process.kill()
+        assert await process.wait() == (0 if mode == "child_term" else -signal.SIGKILL)
+
+
+async def _finish_process(root: Path, mode: str) -> None:
+    process = await _launch(root, mode, "restart")
+    try:
+        log, _ = await process.communicate()
+        assert process.returncode == 0, log.decode()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+
+
 async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
     async with asyncio.timeout(90):
-        first = await _launch(tmp_path, mode, "start")
-        try:
-            assert first.stdout is not None
-            logs = []
-            while (line := await first.stdout.readline()) != b"ready to kill\n":
-                assert line, b"".join(logs).decode()
-                logs.append(line)
-        finally:
-            if first.returncode is None:
-                if mode == "child_term":
-                    first.terminate()
-                else:
-                    first.kill()
-            assert await first.wait() == (0 if mode == "child_term" else -signal.SIGKILL)
+        await _kill_at_barrier(tmp_path, mode, "start")
         if mode == "answer":
             # The next owner is over the idle restart limit, but the answer was already saved.
             journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
@@ -211,14 +227,7 @@ async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
                     await journal.api_runs.take_over("idle-owner")
             finally:
                 await journal.close()
-        second = await _launch(tmp_path, mode, "restart")
-        try:
-            log, _ = await second.communicate()
-            assert second.returncode == 0, log.decode()
-        finally:
-            if second.returncode is None:
-                second.kill()
-                await second.wait()
+        await _finish_process(tmp_path, mode)
 
 
 @pytest.mark.asyncio
@@ -284,5 +293,86 @@ async def test_cancel_while_a_subagent_works_reports_unknown_cost(tmp_path: Path
     await _child(tmp_path, "child_cancel", restart=False)
 
 
+async def _approval_child(root: Path, mode: str, stage: str) -> None:
+    paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
+    config = gated_run_config("append_line")
+    config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    config.agents["general"].tools = ["run_probe"]
+    app = openai_compat_app(paths)
+    publish_api_config(app, config)
+    journal = EventJournalStore.open_sqlite(root / "journal.sqlite3")
+    service = RunService(app, paths, journal.api_runs)
+    _AppendTool.path = root / "lines"
+    _AppendTool.hold_second = mode == "approval_running" and stage == "start"
+    _AppendTool.inside_second, _AppendTool.mode = asyncio.Event(), mode
+    turns = [calls(tool_call("append_line", "one", text="second"))] if stage == "start" else []
+    model = ScriptedModel([*turns, answer("Done")], identity=IDENTITY)
+
+    async def stop_before_call(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        await _hold()
+        raise AssertionError
+
+    try:
+        with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
+            install_model_providers(patch, {"default": model})
+            if mode == "approval_saved" and stage != "restart":
+                patch.setattr(run_approvals, "required_approval_tool_names", stop_before_call)
+            await service.start()
+            if stage == "start":
+                row, _ = await service.submit(PERSON, PERSON, "key", "general", "Append a line")
+                (root / "id").write_text(row.id)
+            else:
+                row = await service.store.get((root / "id").read_text(), PERSON)
+                assert row is not None
+            if stage == "start" or mode == "approval_waiting":
+                (approval,) = await wait_approvals(service.store, row)
+                if mode == "approval_waiting" and stage == "start":
+                    await _hold()
+                assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(service.store, row)
+            assert ended.output == "Done", ended.error
+            assert len(model.requests) == 1
+    finally:
+        await service.close()
+        await journal.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "restarts"),
+    [("approval_waiting", 0), ("approval_saved", 2), ("approval_running", 1)],
+)
+async def test_exact_approval_survives_sigkill(tmp_path: Path, mode: str, restarts: int) -> None:
+    """One saved answer runs once; a call in flight at a crash stays unknown instead of being replayed."""
+    async with asyncio.timeout(90):
+        await _kill_at_barrier(tmp_path, mode, "start")
+        if mode == "approval_saved":
+            assert not (tmp_path / "lines").exists()
+            await _kill_at_barrier(tmp_path, mode, "again")
+            assert not (tmp_path / "lines").exists()
+        await _finish_process(tmp_path, mode)
+    assert (tmp_path / "lines").read_text().splitlines() == ["second"]
+    journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    try:
+        row = await journal.api_runs.get((tmp_path / "id").read_text(), PERSON)
+        assert row is not None
+        assert (row.state, row.restarts) == ("completed", restarts)
+        events = await journal.api_runs.events(row.id, 0)
+        assert [e.kind for e in events if e.kind.startswith("approval_")] == ["approval_requested", "approval_decided"]
+        assert [e.kind for e in events if e.kind.startswith("tool_")] == (
+            ["tool_started"] if mode == "approval_running" else ["tool_started", "tool_finished"]
+        )
+        assert [call["tool"] for call in await journal.api_runs.unknown_calls(row)] == (
+            ["append_line"] if mode == "approval_running" else []
+        )
+    finally:
+        await journal.close()
+
+
 if __name__ == "__main__":
-    asyncio.run(_child(Path(sys.argv[1]), sys.argv[2], restart=sys.argv[3] == "restart"))
+    root, mode, stage = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    asyncio.run(
+        _approval_child(root, mode, stage)
+        if mode.startswith("approval_")
+        else _child(root, mode, restart=stage == "restart"),
+    )

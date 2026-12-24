@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
+from mindroom.api.app_state import app_state
 from mindroom.api.run_service import RunService
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -347,7 +349,7 @@ async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pyte
         if mode == "empty_delta":
             live = first.live(row.id)
             assert live is not None
-            await live.prose(TextDelta(""))
+            await live._prose(TextDelta(""))
         if mode == "restart_empty":
             await asyncio.wait_for(held.wait(), 8)
             await first.close()
@@ -408,3 +410,132 @@ async def test_a_cancel_during_the_restart_event_does_not_repeat_it(
         ended = await asyncio.wait_for(service.cancel(row), 8)
         assert ended.state == "cancelled"
         assert [event.kind for event in await journal.api_runs.events(row.id, 0)] == ["restarted", "ended"]
+
+
+PERSON = "@caller:example.org"
+
+
+def gated_run_config(tool: str | list[str] = "read_file", *, timeout_days: float = 1) -> Config:
+    """A run configuration with one approval rule."""
+    config = run_config()
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match=tool, action="require_approval", timeout_days=timeout_days)],
+    )
+    return config
+
+
+async def wait_approvals(store: ApiRunStore, row: ApiRun, *, after: int = 0) -> list[dict]:
+    """Observe the next durable pause or fail immediately if the run ended instead."""
+    async with asyncio.timeout(8):
+        while (saved := await store.get(row.id, row.caller)) is not None:
+            assert saved.ended_at is None, saved.error or saved.output
+            if saved.state == "waiting" and saved.last_event > after:
+                return await store.open_approvals(row.id)
+            await asyncio.sleep(0.01)
+    raise AssertionError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("jobs", "before"), [(False, None), (True, "Before.")])
+async def test_run_pauses_for_exact_calls_and_resumes_more_than_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    jobs: bool,
+    before: str | None,
+) -> None:
+    """Only gated calls wait; provider IDs need not be unique across turns, and final-only text is retained."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config()
+    config.background_tool_jobs.enabled = jobs
+    (tmp_path / "review.py").write_text("def check(tool_name, arguments, agent_name):\n    return False\n")
+    config.tool_approval.rules.insert(
+        0,
+        ApprovalRuleConfig(match="read_file", arguments={"path": "auto"}, script="review.py"),
+    )
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("read_file", "repeat", path="gated"),
+                tool_call("inspect", "free"),
+                tool_call("read_file", "policy", path="auto"),
+                content=before,
+                metrics=usage(100, 20),
+            ),
+            calls(
+                tool_call("read_file", "repeat", path="deny"),
+                tool_call("read_file", "also", path="allow"),
+                metrics=usage(200, 30),
+            ),
+            [
+                TurnCompleted(
+                    message=Message(role="assistant", content="Done.", metrics=usage(300, 40)),
+                    stop_reason="end",
+                ),
+            ],
+        ],
+        identity=IDENTITY,
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, config=config) as (app, _, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Work")
+            (first,) = await wait_approvals(service.store, row)
+            assert first["arguments"] == {"path": "gated"}
+            assert not app_state(app).openai_responses
+            assert len(model.requests) == 1
+            first_cursor = (await service.store.events(row.id, 0))[-1].number
+            assert await service.decide(row, first["approval_id"], "approved", None) == "accepted"
+            deny, allow = await wait_approvals(service.store, row, after=first_cursor + 1)
+            assert deny["approval_id"] != first["approval_id"]
+            assert await service.decide(row, deny["approval_id"], "denied", "Not today") == "accepted"
+            assert await service.store.open_approvals(row.id) == [allow]
+            assert len(model.requests) == 2
+            assert await service.decide(row, allow["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(service.store, row)
+            assert ended.state == "completed", ended.error
+            assert ended.output == ("Before.\n\nDone." if before else "Done.")
+            assert ended.cost_usd == pytest.approx(0.00078)
+            assert any("Not today" in m.get_content_string() for m in model.requests[-1].messages if m.role == "tool")
+            events = await service.store.events(row.id, 0)
+            starts = [e for e in events if e.kind == "tool_started"]
+            assert sorted(e.data["tool"] for e in starts) == ["inspect", "read_file", "read_file", "read_file"]
+            assert {
+                word for word in ("gated", "auto", "allow") if any(word in (e.data["arguments"] or "") for e in starts)
+            } == {
+                "gated",
+                "auto",
+                "allow",
+            }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gated", [False, True])
+async def test_run_delegates_inline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gated: bool) -> None:
+    """Delegation itself can pause, but a call needing approval inside the child is still hidden."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    config = gated_run_config(["run_subagent", "read_file"] if gated else "read_file")
+    config.agents["general"].delegate_to = ["child"]
+    config.agents["child"] = AgentConfig(display_name="Child", tools=[PROBE_TOOL])
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", agent_name="child", task="Check the note")),
+            answer("Child done."),
+            answer("Lead done."),
+        ],
+        identity=IDENTITY,
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, config=config) as (_, _, service):
+        with registered_probe_tools():
+            await service.start()
+            row, _ = await service.submit(PERSON, PERSON, None, "general", "Delegate")
+            if gated:
+                (call,) = await wait_approvals(service.store, row)
+                assert await service.decide(row, call["approval_id"], "approved", None) == "accepted"
+            ended = await wait_ended(service.store, row)
+            assert ended.output == "Lead done.", ended.error
+            assert len(model.requests) == 3
+            assert "read_file" not in {tool.name for tool in model.requests[1].tools}
+            events = await service.store.events(row.id, 0)
+            assert [e.data["tool"] for e in events if e.kind == "tool_started"] == ["run_subagent"]

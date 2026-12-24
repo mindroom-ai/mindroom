@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from contextlib import aclosing
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import httpx
@@ -19,10 +20,11 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.provider import TextDelta
 from tests.api.conftest import publish_api_config
-from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.runtime_fakes import openai_compat_app
+from tests.scripted_agent_helpers import registered_probe_tools
 from tests.support.turn_mocks import install_model_providers
-from tests.test_api_run_service import api_run_runtime, run_config, wait_ended
+from tests.test_api_run_service import PERSON, api_run_runtime, gated_run_config, run_config, wait_approvals, wait_ended
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -239,3 +241,130 @@ async def test_http_rejects_a_future_event_cursor(tmp_path: Path, monkeypatch: p
             async with asyncio.timeout(2):
                 events = await client.get(f"/v1/runs/{started.json()['id']}/events?after=1")
             assert events.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("mode", ["answer", "oversized", "expiry", "cancel", "access"])
+async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """The same caller can answer only a live reviewable request, if they still have access."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "first,second",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": f'{{"first":"{PERSON}","second":"@other:example.org"}}',
+        },
+    )
+    config = gated_run_config(timeout_days=0.000025 if mode == "expiry" else 1)
+    config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
+    secret = "sk-" + "Ab3Z" * 6
+    model = ScriptedModel(
+        [calls(tool_call("read_file", "a", path="x" * 2_000_001 if mode == "oversized" else secret)), answer("Done")],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, config=config) as (app, journal, service):
+        app.include_router(router)
+        app.include_router(activity_router)
+        app_state(app).run_service = service
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"Authorization": "Bearer first"},
+        ) as client:
+            with registered_probe_tools():
+                await service.start()
+                started = await client.post("/v1/runs", json={"agent": "general", "input": "Read the note"})
+                assert started.status_code == 202
+                run_id = started.json()["id"]
+                path = f"/v1/runs/{run_id}"
+                row = await journal.api_runs.get(run_id, PERSON)
+                assert row is not None
+                (call,) = await wait_approvals(journal.api_runs, row)
+                approval = f"{path}/approvals/{call['approval_id']}"
+                shown = await client.get(path)
+                assert shown.json()["approvals"] == [call]
+                assert set(call) == {"approval_id", "tool", "agent", "arguments", "expires_at"}
+                assert (call["tool"], call["agent"]) == ("read_file", "general")
+                assert datetime.fromisoformat(call["expires_at"]).tzinfo is not None
+                assert call["arguments"] == (None if mode == "oversized" else {"path": "⟦secret-1⟧"})
+                assert (await client.get("/api/responses/activity")).json()["active_openai_requests"] == 0
+                approve, deny = {"decision": "approved"}, {"decision": "denied", "reason": "Not today"}
+                if mode == "answer":
+                    assert (
+                        await client.post(approval, headers={"Authorization": "Bearer second"}, json=approve)
+                    ).status_code == 404
+                    assert (await client.post(f"{path}/approvals/missing", json=approve)).status_code == 404
+                    assert (await client.post(approval, json=approve)).status_code == 200
+                    assert (await client.post(approval, json=approve)).status_code == 200
+                    assert (await client.post(approval, json=deny)).status_code == 409
+                elif mode == "oversized":
+                    assert (await client.post(approval, json=approve)).status_code == 409
+                    assert (await client.post(approval, json=deny)).status_code == 200
+                elif mode == "access":
+                    config.agents["general"].access = ResponderAccessConfig(users=["@other:example.org"])
+                    assert (await client.post(approval, json=approve)).status_code == 403
+                    await service.cancel(row)
+                else:
+                    if mode == "cancel":
+                        assert (await client.post(f"{path}/cancel")).json()["state"] == "cancelled"
+                    else:
+                        ended = await wait_ended(journal.api_runs, row)
+                        assert ended.output == "Done"
+                    assert (await client.post(approval, json=deny)).status_code == 409
+                await wait_ended(journal.api_runs, row)
+                assert (await client.get(path)).json()["approvals"] == []
+                events = await journal.api_runs.events(run_id, 0)
+                assert len([e for e in events if e.kind == "tool_started"]) == (1 if mode == "answer" else 0)
+                if mode == "expiry":
+                    assert [e.data["decision"] for e in events if e.kind == "approval_decided"] == ["expired"]
+
+
+@pytest.mark.asyncio
+async def test_run_approval_tools_are_hidden_for_unmapped_keys_and_chat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmapped run key or chat completions cannot present a gated tool to the model."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={
+            "OPENAI_COMPAT_API_KEYS": "unmapped,mapped",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": f'{{"mapped":"{PERSON}"}}',
+        },
+    )
+    model = ScriptedModel([answer("Run done"), answer("Chat done")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with api_run_runtime(tmp_path, paths, config=gated_run_config()) as (app, _, service):
+        app.include_router(router)
+        app_state(app).run_service = service
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            with registered_probe_tools():
+                await service.start()
+                started = await client.post(
+                    "/v1/runs",
+                    headers={"Authorization": "Bearer unmapped"},
+                    json={"agent": "general", "input": "Read"},
+                )
+                row = await service.store.get(started.json()["id"], hashlib.sha256(b"unmapped").hexdigest())
+                assert row is not None
+                await wait_ended(service.store, row)
+                chat = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer mapped"},
+                    json={
+                        "model": "general",
+                        "messages": [{"role": "user", "content": "Read"}],
+                    },
+                )
+                assert chat.status_code == 200
+    assert len(model.requests) == 2
+    for request in model.requests:
+        tools = {tool.name for tool in request.tools}
+        assert "inspect" in tools
+        assert "read_file" not in tools
