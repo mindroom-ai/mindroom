@@ -9,7 +9,6 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from mindroom.approval.receipt_readers import approval_receipt_call_ids
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
@@ -42,7 +41,6 @@ from mindroom.delegation.sessions import subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_VETOED_KEY,
     DelegationChild,
-    child_call_id,
     child_execution_identity,
 )
 from mindroom.delegation.steering import steering_channel
@@ -132,10 +130,8 @@ async def _run_child(
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
-    ``approval_calls`` are the decided calls a paused child resumes with, or None when no approval answers it; they
-    name the child's calls by its own ids, as ``child_call_id`` gives them, and so does a bound approval receipt within
-    the scope. ``prompt`` is what a fresh child's first response is sent in place of its task, and ``carried_cost`` what
-    its turn starts from having received.
+    ``approval_calls`` names the paused child's calls by its own IDs. When it is None, a fresh run receives
+    ``prompt`` or the child's task. ``carried_cost`` is the spend inherited from before this job started.
     """
     async with child_run_context(
         child,
@@ -156,7 +152,7 @@ async def _run_child(
                 check_config(live)
             # Compaction can select a new config snapshot between provider requests in the same turn.
             guard = summary_config_guard(child.session_id, check_config)
-        with guard, approval_receipt_call_ids(partial(child_call_id, child.delegation_id)):
+        with guard:
             response = await _execute_child(
                 child,
                 observation=observation,
@@ -235,13 +231,10 @@ async def _execute_child(
         ),
     )
     persisted = evidence.value
-    if persisted is None:
-        msg = "Delegated run was interrupted before retaining an outcome"
+    if persisted is None or persisted.status is not RunStatus.paused:
+        msg = "Delegated run no longer has its paused approval checkpoint"
         raise RuntimeError(msg)
-    # The attempt goes on collecting from what the turn's earlier attempts, before its pauses, received.
     observation.subagent_cost.add_stored(persisted.metadata)
-    if persisted.status != RunStatus.paused:
-        return _ChildOutcome(persisted, {})
     if child.worker_sandbox is not None and (
         (active_placement := placement_for_session(child.session_id)) is None
         or active_placement.subagent_id != child.subagent_id

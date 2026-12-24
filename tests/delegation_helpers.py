@@ -96,7 +96,6 @@ def default_delegation_executor() -> DelegationExecutor:
     """Supply the normal runtime callbacks for tests that build and run delegation tools directly."""
     return DelegationExecutor(
         run_child=ai.run_delegated_child_response,
-        run_direct_child=ai.run_delegated_child_response,
         build_job=delegation_call_job,
     )
 

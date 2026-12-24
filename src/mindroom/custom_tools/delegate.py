@@ -626,7 +626,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return ToolOutcome(content=prepared, is_error=True)
         executor = self._delegation_executor
         if executor is None:
-            msg = "Direct delegation requires a direct child response runner"
+            msg = "Direct delegation requires a child response runner"
             raise RuntimeError(msg)
         child, config, parent_run_id, fork = prepared
         try:
@@ -639,7 +639,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 config=config,
                 runtime_paths=self._runtime_paths,
                 refresh_scheduler=self._refresh_scheduler,
-                run_child=executor.run_direct_child,
+                run_child=executor.run_child,
             )
         except (SessionForkError, SubagentSessionError) as error:
             return ToolOutcome(content=str(error), is_error=True)

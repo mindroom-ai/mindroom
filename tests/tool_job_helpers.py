@@ -1088,7 +1088,6 @@ class DelegatingLeader:
         executor = replace(
             executor,
             run_child=run_child or self.run_child or executor.run_child,
-            run_direct_child=run_child or self.run_child or executor.run_direct_child,
         )
         set_consumption_storage(lambda: self.store)
         self.agents.models["leader"] = ScriptedModel(list(turns))

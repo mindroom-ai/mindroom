@@ -1,7 +1,7 @@
-"""Which runs read the bound approval receipt, under which ids it names their calls: the binding a continuation sets.
+"""Bind a trusted approval receipt to the runs authorized to read it.
 
-It imports nothing of the model loop, so the work the loop starts, such as a background job, can leave it.
-``mindroom.approval.receipt`` renders the receipt and adds it to a reader's messages before its first request.
+Background jobs can clear the binding without importing the model loop. ``mindroom.approval.receipt`` renders it
+before a reader's first request.
 """
 
 from __future__ import annotations
@@ -19,13 +19,10 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class _ApprovalReceiptContext:
-    """One approval continuation's receipt: its decided calls and, by run id, the runs that read it and those that did.
-
-    ``calls`` name each call by the id the runs of this scope give it; each reader keeps the calls under its own ids.
-    """
+    """A continuation's decided calls and the run IDs allowed to read them once."""
 
     calls: tuple[ApprovalCall, ...]
-    readers: dict[str, tuple[ApprovalCall, ...]]
+    readers: set[str]
     sent: set[str] = field(default_factory=set)
 
 
@@ -35,27 +32,18 @@ _context: ContextVar[_ApprovalReceiptContext | None] = ContextVar(
 )
 
 
-def _renamed(calls: tuple[ApprovalCall, ...], call_id: Callable[[str], str]) -> tuple[ApprovalCall, ...]:
-    return tuple(replace(call, tool_call_id=call_id(call.tool_call_id)) for call in calls)
-
-
 @contextmanager
 def approval_receipt_context(calls: tuple[ApprovalCall, ...], *, run_id: str) -> Generator[None]:
-    """Bind an approval continuation's trusted receipt around it, for the paused run ``run_id`` it resumes.
+    """Bind all decisions for this reply in pause order; reject any call still awaiting a decision.
 
-    The receipt records the decided ``calls`` of every approval in the response so far, under their approval cards'
-    ids, in pause order; a pending call fails the binding before anything runs. That run reads it, and so does every
-    run that ``add_approval_receipt_reader`` names: one whose own paused calls the latest approval decided, one that
-    continues with the result of a delegation call whose card or child's calls it decided, or a recovered CLI call's
-    follow-up. Each gets it once, before its first request as a reader, and keeps it for the rest of the run. No
-    other run reads it, such as a run the continuation starts, a run of a background job it starts, or a member it
-    continues with the result of a delegation the latest approval did not decide.
+    The resumed run and any explicitly registered readers, such as resumed team members or a recovered CLI call's
+    follow-up, read the receipt once before their first request. Newly started children and jobs do not inherit it.
     """
     pending = next((call for call in calls if call.decision is None), None)
     if pending is not None:
         msg = f"Cannot build trusted receipt for pending approval call {pending.tool_call_id!r}"
         raise ValueError(msg)
-    token = _context.set(_ApprovalReceiptContext(calls=calls, readers={run_id: calls}))
+    token = _context.set(_ApprovalReceiptContext(calls=calls, readers={run_id}))
     try:
         yield
     finally:
@@ -66,22 +54,7 @@ def add_approval_receipt_reader(run_id: str) -> None:
     """Have run ``run_id`` read the bound approval receipt, if any."""
     receipt = _context.get()
     if receipt is not None:
-        receipt.readers.setdefault(run_id, receipt.calls)
-
-
-@contextmanager
-def approval_receipt_call_ids(call_id: Callable[[str], str]) -> Generator[None]:
-    """Have the runs of this scope, such as a delegated child's, read each bound call under the id ``call_id`` gives it.
-
-    ``call_id`` maps the id the enclosing scope gives a call, so nested scopes compose. Who reads, and who already
-    did, stays the continuation's.
-    """
-    receipt = _context.get()
-    token = _context.set(None if receipt is None else replace(receipt, calls=_renamed(receipt.calls, call_id)))
-    try:
-        yield
-    finally:
-        _context.reset(token)
+        receipt.readers.add(run_id)
 
 
 @contextmanager
@@ -106,12 +79,11 @@ def take_unsent_receipt(run_id: str, call_id: Callable[[str], str]) -> tuple[App
     if receipt is None or run_id not in receipt.readers or run_id in receipt.sent:
         return None
     receipt.sent.add(run_id)
-    return _renamed(receipt.readers[run_id], call_id)
+    return tuple(replace(call, tool_call_id=call_id(call.tool_call_id)) for call in receipt.calls)
 
 
 __all__ = [
     "add_approval_receipt_reader",
-    "approval_receipt_call_ids",
     "approval_receipt_context",
     "take_unsent_receipt",
     "without_approval_receipt",
