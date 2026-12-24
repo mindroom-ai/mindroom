@@ -35,7 +35,7 @@ from mindroom.delegation.recovery import settle_detached_subagents
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal.api_runs import recorded_calls, storable_run_text
 from mindroom.failure_text import failure_text
-from mindroom.history.interrupted_replay import render_stopped_attempt
+from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.types import HistoryScope
@@ -106,18 +106,17 @@ async def _wait_for_agent_access(
         return "Room membership did not resolve for this requester"
 
 
-def _call_account(calls: list[tuple[dict, dict | None]]) -> str:
-    completed, interrupted = [], []
-    for info, result in calls:
-        entry = ToolTraceEntry(
+def _recorded_trace(calls: list[tuple[dict, dict | None]]) -> list[ToolTraceEntry]:
+    return [
+        ToolTraceEntry(
             "tool_call_started" if result is None else "tool_call_completed",
             info["tool"],
             args_preview=info["arguments"],
             result_preview=result["result"] if result else None,
             is_error=bool(result and result["failed"]),
         )
-        (interrupted if result is None else completed).append(entry)
-    return render_stopped_attempt(partial_text="", completed_tools=completed, interrupted_tools=interrupted)
+        for info, result in calls
+    ]
 
 
 @dataclass(slots=True)
@@ -517,11 +516,11 @@ class RunService:
         if paused:
             return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, paused=paused)
         attempt = recovered.attempt
-        account = _call_account(calls)
+        account: tuple[str, ...] = stopped_attempt_account(_recorded_trace(calls), partial_text="")
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
-            account = f"{account}\n\n{handles}"
-        if account:
+            account = (*account, handles)
+        if any(account):
             base = "Continue from the compacted history." if attempt.prompt_folded else prompt
             prompt = continuation_prompt(base, account, config)
         metadata.update({keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **recovered.receipts.to_metadata()})

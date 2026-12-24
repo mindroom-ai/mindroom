@@ -193,6 +193,9 @@ async def test_service_shutdown_leaves_run_and_restart_carries_cost(
             ]
             assert events[3].data == {"unknown_calls": []}
             assert joined_texts([event.data["text"] for event in events if event.kind == "message"]) == ended.output
+            prompt = next_model.requests[0].messages[-1].get_content_string()
+            assert "do not call a finished tool with side effects again" in prompt
+            assert "a read-only call whose shortened result is not enough may run again" in prompt
         await resumed.close()
 
 

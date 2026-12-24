@@ -40,7 +40,7 @@ from mindroom.delegation.state import (
     interrupted_by_restart,
 )
 from mindroom.delegation.workers import validate_sandbox_child
-from mindroom.history.interrupted_replay import render_stopped_attempt
+from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
@@ -450,27 +450,24 @@ async def _continuation_prompt(
         return sent if child.workflow_run_id is None else None
     if not is_recovered_run(run):
         return None if run.tools else sent
-    account = _calls_account(run, config) if run.tools else ""
+    account = _calls_account(run, config) if run.tools else ()
     # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
     return continuation_prompt(sent, account, config, clip=child.workflow_run_id is None)
 
 
-def continuation_prompt(sent: str, account: str, config: Config, *, clip: bool = True) -> str:
+def continuation_prompt(sent: str, account: Sequence[str], config: Config, *, clip: bool = True) -> str:
     """Tell the agent to continue its original task with the account of the interrupted turn."""
     task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip and len(sent) > _MAX_TASK_CHARACTERS else sent
     note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
-    return "\n\n".join(part for part in (note, f"<interrupted_task>\n{task}\n</interrupted_task>", account) if part)
+    return "\n\n".join(part for part in (note, f"<interrupted_task>\n{task}\n</interrupted_task>", *account) if part)
 
 
-def _calls_account(run: RunRecord, config: Config) -> str:
-    """Render the cut-short run's calls as the bounded account a replayed reply's prompt gets of its stopped attempt.
-
-    The child's history replays the recovered run like any other turn, so its limits may leave the run's calls out;
-    the account names each call from its preview either way, and which ones were cut short.
-    """
+def _calls_account(run: RunRecord, config: Config) -> tuple[str, str]:
+    """Use the cut-short run's bounded tool previews even when the child's history limits leave its calls out."""
     preview_limits = config.defaults.tool_trace_preview.to_limits()
-    finished, cut_short = [], []
+    entries = []
     for tool in run.tools or ():
-        entry = replace(format_tool_completed_event(tool.call, preview_limits=preview_limits), call=None)
-        (cut_short if tool.result == INTERRUPTED_CALL_RESULT else finished).append(entry)
-    return render_stopped_attempt(partial_text="", completed_tools=finished, interrupted_tools=cut_short)
+        entry = format_tool_completed_event(tool.call, preview_limits=preview_limits)
+        kind = "tool_call_started" if tool.result == INTERRUPTED_CALL_RESULT else entry.type
+        entries.append(replace(entry, call=None, type=kind))
+    return stopped_attempt_account(entries, partial_text="")
