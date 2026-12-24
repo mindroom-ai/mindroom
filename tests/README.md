@@ -20,7 +20,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | Question | Helper | Test to copy |
 |---|---|---|
 | Is a message answered once when the process dies at a commit? | `runtime` fixture in the test's file, which wraps `DiesAfterNextWriteCommit` (`tests/support/outbox_crashes.py`) | `tests/test_event_journal_crash_matrix.py::TestCrashMatrix::test_six_after_the_handoff_before_the_claim_commits` |
-| What does the next reply read after a crash? | `crash_after_first_terminal_store`, `ProcessCrash` (`tests/scripted_agent_helpers.py`) | `tests/test_agent_turn_runtime.py::test_a_crash_after_a_reply_that_is_no_turn_leaves_nothing_the_next_prompt_replays` |
+| What does the next reply read after a crash in the middle of a tool call? | `_crash_mid_call`, `_recover` in the test's file | `tests/test_run_checkpoint.py::test_a_recovered_turn_replays_the_bytes_the_crashed_run_sent` |
 | What is left of a background job? | a second `tool_job_runtime` on the same path | `tests/test_background_subagents.py::test_restart_retains_result_and_marks_live_work_interrupted` |
 
 ## Matrix
@@ -40,7 +40,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | What does a client route answer to a signed-in person? | `matrix_http_client`, `matrix_identity` (`tests/support/matrix_http.py`) | `tests/reminders/test_api.py::test_create_list_patch_delete_and_foreign_404` |
 | Do a plugin's routes, tools and hooks work? | `load_plugin` (`src/mindroom/plugin_testing.py`) | `tests/test_plugin_testing.py::test_tool_call_answers_with_the_plugin_settings_and_the_gate_declines` |
 | Does MindRoom call a hook, and what does it do with the result? | `_reply` with `plugins` in the test's file, and `_hook_plugin` (`tests/bot_helpers.py`) | `tests/test_agent_turn_runtime.py::test_plugin_hooks_gate_and_observe_every_tool_call_and_the_call_is_recorded` |
-| Is this `config.yaml` accepted, and what does the error say? | `test_runtime_paths` (`tests/runtime_fixture_helpers.py`) | `tests/test_config_validation_helpers.py::test_config_source_rejects_thread_workers_on_scratch_only_kubernetes` |
+| Is this `config.yaml` accepted, and what does the error say? | `load_config_yaml` (`tests/support/config_reload.py`) | `tests/test_reasoning_levels.py::test_a_bare_yaml_off_says_to_quote_it` |
 | Does a config edit apply without a restart? | `orchestrator_runtime_paths` (`tests/support/config_reload.py`), `write_config_yaml` (`tests/support/plugins.py`) | `tests/test_model_config_reload.py::test_model_reload_updates_next_response_without_restarting_bots` |
 | Does the event journal do it on SQLite and Postgres? | `journal_store` fixture (`tests/pytest_fixtures/database.py`) | `tests/test_api_run_store.py::test_submit_is_idempotent_per_caller` |
 | Do stored conversations do it on both? | `conversation_database` fixture, same file | `tests/test_conversation_backends.py::test_full_conversation_round_trip` |
@@ -78,3 +78,4 @@ The Postgres half starts a container and is skipped on a machine without Docker,
 - Never run the whole suite on your machine; run the files above, and leave the rest to CI, which must pass before the work is done.
 - Never reach the real network: a test fails when `httpx` dials out, but `aiohttp`, `requests` and raw sockets are not caught, so fake those yourself (`aioresponse` fixture for `aiohttp`).
 - Never sleep for a guessed time: wait for an `asyncio.Event`, which a scripted model can hold or set with `Await`.
+  When there is no event to wait for, poll the condition under `asyncio.wait_for`.
