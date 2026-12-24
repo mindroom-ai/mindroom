@@ -1,11 +1,12 @@
 """Checkpoints of a running run, and the recovery of a run that ended without finishing.
 
-A run stores its terminal record once, when it ends. Its hooks also save its progress before follow-up requests
-and tool dispatch as a cancelled row, which history never replays until recovery.
+A run stores its terminal record once, when it ends. Its hooks also save its progress as a cancelled row before
+follow-up requests, before tool dispatch, and as calls in a batch finish. History never replays this row until recovery.
 Recovery turns such a row, or one a stop or a recoverable failure left, into a finished turn that holds the
-stored messages as the run sent them. Later requests replay them unchanged, so they extend the interrupted run's
-requests and a provider's prompt cache still matches them. A run a restart cut short is recovered once it produced
-prose or called a tool; a run its user stopped, once a response of it had begun.
+stored messages as the run sent them, moving any unsent media from the last batch's results to a following user message.
+Later requests replay the sent prefix unchanged, so they extend the interrupted run's requests and a provider's
+prompt cache still matches them. A run a restart cut short is recovered once it produced prose or called a tool;
+a run its user stopped, once a response of it had begun.
 """
 
 from __future__ import annotations
@@ -15,11 +16,11 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.agent_loop.tools import tool_result_message
+from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
+from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution, joined_texts
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.run_metadata_keys import (
@@ -36,7 +37,13 @@ from mindroom.usage.turn import merge_usage, turn_metrics_by_run
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
-    from mindroom.agent_loop.model_loop import BeforeDispatchHook, BeforeRequestHook, LoopState, RequestDecision
+    from mindroom.agent_loop.model_loop import (
+        AfterPartialDispatchHook,
+        BeforeDispatchHook,
+        BeforeRequestHook,
+        LoopState,
+        RequestDecision,
+    )
     from mindroom.agent_loop.tools import PlannedCall
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
@@ -63,10 +70,11 @@ _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while 
 
 
 class CheckpointHooks(NamedTuple):
-    """Checkpoint the accepted work before a request and the tool calls before dispatch."""
+    """Checkpoint the accepted work before a request and the tool calls before and during dispatch."""
 
     before_request: BeforeRequestHook
     before_dispatch: BeforeDispatchHook
+    after_partial_dispatch: AfterPartialDispatchHook
 
 
 async def save_run_checkpoint(store: ConversationStore, session: ConversationSession, run: AnyRunRecord) -> SaveOutcome:
@@ -91,18 +99,26 @@ def checkpoint_hooks(
 ) -> CheckpointHooks | None:
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
-    The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
-    each further request, so it holds settled usage, accepted prose and tool results, including a subagent's answer
-    the run paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
-    each checkpoint whose row is written.
+    The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, as the calls
+    of a batch finish, and before each further request, so it holds settled usage, accepted prose and tool results,
+    including a subagent's answer the run paused for. A failed save is logged and the reply can continue.
+    ``on_saved``, when given, runs after each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
         return None
     store, session = storage.store, storage.session
 
-    async def checkpoint(state: LoopState) -> None:
-        # The run's task waits here, so nothing changes the live record and messages the copy shares.
-        run = replace(state.record, messages=list(state.history_messages))
+    async def checkpoint(state: LoopState, results: Sequence[Message] = ()) -> None:
+        record = state.record
+        # The run's task waits here, so nothing changes the messages the copy shares. Siblings can still update
+        # their executions and append paused team members while the checkpoint is written.
+        run = replace(
+            record,
+            messages=[*state.history_messages, *results],
+            tools=[replace(tool) for tool in record.tools] if record.tools is not None else None,
+        )
+        if isinstance(run, TeamRunRecord):
+            run.member_responses = list(run.member_responses)
         try:
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:
@@ -124,7 +140,7 @@ def checkpoint_hooks(
     async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
-    return CheckpointHooks(before_request, before_dispatch)
+    return CheckpointHooks(before_request, before_dispatch, checkpoint)
 
 
 def is_recovered_run(run: AnyRunRecord) -> bool:
@@ -149,12 +165,13 @@ def recover_interrupted_run(
 ) -> bool:
     """Finish the cancelled top-level ``run`` of ``session`` as a turn history replays; return whether it is one now.
 
-    The turn keeps the run's stored messages exactly, reasoning included, so a later request replays what the run's
+    The turn keeps the run's sent messages exactly, reasoning included, so a later request replays what the run's
     own requests sent. Only what no request could follow changes: the usage a cut-off response left on a message
     without content goes (the run keeps its request's usage), and each call of the last batch that has no result
     message gets one, the result its execution recorded when a sibling finished before the stop, the denial of a call
-    its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that produced no prose and called no tool, not even
-    one a mid-turn fold took into the scope's summary, holds no work to keep. Recovery records the run's usage.
+    its approval denied, else ``INTERRUPTED_CALL_RESULT``. Unsent media on the last batch's results moves to a following
+    user message. A run that produced no prose and called no tool, not even one a mid-turn fold took into the scope's
+    summary, holds no work to keep. Recovery records the run's usage.
     """
     if run.status is not RunStatus.cancelled or run.parent_run_id is not None:
         return False
@@ -193,7 +210,7 @@ def _recover_run_tail(
     tools = list(run.tools or ())
     # A provider may reuse a call id within one run; the last batch's executions are the last recorded.
     places = {tool.tool_call_id: place for place, tool in enumerate(tools)}
-    results = []
+    results = [replace(message) for message in messages[start:end]]
     for call in () if calling is None else messages[calling].tool_calls or ():
         call_id = call["id"]
         if call_id in answered:
@@ -213,13 +230,14 @@ def _recover_run_tail(
                 external_execution_required=None,
             )
         results.append(tool_result_message(execution))
+    follow_up = [media] if (media := media_follow_up(results)) is not None else []
     ending = []
     if ending_note is not None:
         shown = "".join(message.meta.cut_off_text or "" for message in reversed(cut_off))
         ending = [Message(role="assistant", content=joined_texts((shown, ending_note)))]
     recovered = replace(
         run,
-        messages=[*messages[:end], *results, *messages[end:], *ending],
+        messages=[*messages[:start], *results, *follow_up, *messages[end:], *ending],
         tools=tools,
         status=RunStatus.completed,
         error=None,

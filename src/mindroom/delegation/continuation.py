@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["continued_subagent_job"]
+__all__ = ["continuation_prompt", "continued_subagent_job"]
 
 # How many of a job's continuations its saved adapter counts, so the count survives further restarts.
 _CONTINUATIONS_KEY = "restart_continuations"
@@ -414,13 +414,16 @@ async def _continuation_prompt(
         return sent if child.workflow_run_id is None else None
     if not is_recovered_run(run):
         return None if run.tools else sent
-    # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
-    clip = len(sent) > _MAX_TASK_CHARACTERS and child.workflow_run_id is None
-    task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip else sent
-    note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
     account = _calls_account(run, config) if run.tools else ""
-    parts = (note, f"<interrupted_task>\n{task}\n</interrupted_task>", account)
-    return "\n\n".join(part for part in parts if part)
+    # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
+    return continuation_prompt(sent, account, config, clip=child.workflow_run_id is None)
+
+
+def continuation_prompt(sent: str, account: str, config: Config, *, clip: bool = True) -> str:
+    """Tell the agent to continue its original task with the account of the interrupted turn."""
+    task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip and len(sent) > _MAX_TASK_CHARACTERS else sent
+    note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
+    return "\n\n".join(part for part in (note, f"<interrupted_task>\n{task}\n</interrupted_task>", account) if part)
 
 
 def _calls_account(run: RunRecord, config: Config) -> str:

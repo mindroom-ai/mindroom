@@ -355,7 +355,7 @@ def test_list_models_keeps_auth_runtime_bound_across_runtime_swap(test_config: C
         return openai_compat._AuthenticatedCaller(session_namespace="old-key-namespace", requester_id=None)
 
     with (
-        patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
+        patch("mindroom.api.openai_compat.authenticate_request", side_effect=_authenticate_and_swap),
         _openai_client(test_config, runtime_a) as client,
     ):
         response = client.get("/v1/models", headers={"authorization": "Bearer old-key"})
@@ -617,7 +617,7 @@ def test_chat_completions_keeps_auth_runtime_bound_across_runtime_swap(test_conf
 
     completion = AsyncMock(return_value=OpenAIJSONResponse({"ok": True}))
     with (
-        patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
+        patch("mindroom.api.openai_compat.authenticate_request", side_effect=_authenticate_and_swap),
         patch("mindroom.api.openai_compat._non_stream_completion", new=completion),
         _openai_client(test_config, runtime_a) as client,
     ):
@@ -5784,3 +5784,25 @@ def test_response_activity_releases_cancelled_openai_request(
         assert len(state.openai_responses) == 0
 
     asyncio.run(check())
+
+
+@pytest.mark.asyncio
+async def test_detached_agent_turn_setup_keeps_execution_identity(app_client: TestClient, test_config: Config) -> None:
+    """A detached caller supplies the turn's session and requester and gets the configured model."""
+    paths = _runtime_paths({})
+    runtime = app_state(app_client.app).runtime
+    identity = build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name="general",
+        session_id="detached",
+        runtime_paths=paths,
+        requester_id=None,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+    turn = await openai_compat.prepare_agent_turn(identity, test_config, paths, "Do this", runtime)
+    assert turn.execution_identity is identity
+    assert turn.session_id == "detached"
+    assert turn.prompt == "Do this"
+    assert turn.active_model_name == test_config.agents["general"].model

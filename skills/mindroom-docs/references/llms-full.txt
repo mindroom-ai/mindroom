@@ -26446,6 +26446,7 @@ Each request runs the selected agent or team with its configured tools, instruct
 Agents can recall configured memories, and [session history](#session-continuity) works without Matrix.
 Automatic Mem0 extraction and skill review run only on Matrix turns.
 To run an agent from a Python program without `mindroom run`, use [headless runs](https://docs.mindroom.chat/headless/) instead.
+For runs that continue after the client disconnects or the server restarts, use the [Run API](https://docs.mindroom.chat/run-api/).
 
 ## Setup
 
@@ -26645,6 +26646,43 @@ A final `finish_reason: stop` and `[DONE]` mark the end of the stream, not proof
 | 400 | `unsupported_worker_scope` | See [Model selection](#model-selection) |
 | 400 | `no_suitable_responder` | See [Auto-routing](#auto-routing) |
 | 503 | `Invalid API requester configuration` | Make `OPENAI_COMPAT_API_KEY_REQUESTERS` a JSON object mapping keys to full Matrix user IDs |
+
+# Run API
+
+Use the Run API to start one agent without a Matrix room and follow its work from a separate connection.
+Start `mindroom run --no-matrix` if you do not have a Matrix server, and use the same [bearer keys and requester mappings](https://docs.mindroom.chat/openai-api/) as for chat completions.
+Choose an agent offered by `/v1/models`; teams and `auto` are not supported.
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/runs` with `{"agent":"general","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
+| `GET /v1/runs/{id}` | Returns the state, answer or error, known cost in USD, restart count, and last event number. |
+| `GET /v1/runs/{id}/events` | Replays stored events and follows new ones until the run ends. |
+| `POST /v1/runs/{id}/cancel` | Stops further work on the run; repeating it is safe and does not change an ended run. |
+
+Supply `Idempotency-Key` on submit to retry safely: the same caller, key, agent, and input return the original run with `200 OK`, even after a restart, and reusing the key with different input or agent returns `409 Conflict`.
+Keys longer than 255 characters return `400 Bad Request`.
+A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
+A run is `running`, then ends as `completed`, `failed`, or `cancelled`.
+Submission is unavailable while the runtime starts or stops.
+Ended runs are kept for 30 days, then removed when another run is submitted, but the agent's conversation stays in its session store.
+An `Idempotency-Key` stops matching 30 days after its run ended, so a retry after that starts a new run.
+Removing a bearer key does not stop the runs it started; cancel them first.
+
+## Follow events
+
+The server-sent event stream uses consecutive IDs for `tool_started`, `tool_finished`, `message`, `restarted`, and `ended` events.
+Reconnect with `?after=N` or `Last-Event-ID: N` to resume after the last stored event you received.
+Unfinished prose arrives as `text` events without IDs, starting with the full unfinished text for a new follower; the next `message` replaces that text.
+Closing the connection does not stop the run.
+If the server stops, the stream can close without an `ended` event; reconnect from the last numbered event you received.
+
+## After a restart
+
+MindRoom continues an interrupted run without automatically repeating tool calls and keeps an answer that had already finished.
+A call cut off while it ran may have worked: `restarted` and the run's `unknown_calls` identify those calls, and the agent decides whether to check the result or do more work.
+Cancellation does not undo effects that already happened.
+The run fails after more than five consecutive restarts in which no tool call finished, or if its agent or access is no longer available.
 
 # Headless Runs
 
@@ -27442,13 +27480,15 @@ Each option links to the page with its setup steps.
 | [Approved Egress](https://docs.mindroom.chat/deployment/approved-egress/) | Require static allowlists or human approval before Kubernetes workers reach external hostnames |
 | [Trusted upstream browser auth](https://docs.mindroom.chat/deployment/trusted-upstream-auth/) | Hosted multi-user private agents behind an authenticated access layer |
 
+If clients only need the API, see [running without Matrix](https://docs.mindroom.chat/cli/#api-without-matrix).
+
 ## Required Configuration
 
 The full stack needs only a model provider key in its `.env`; see [Full Stack Docker Compose](https://docs.mindroom.chat/getting-started/#full-stack-docker-compose).
 
 Direct and single-container deployments need:
 
-1. **Matrix homeserver** - Set `MATRIX_HOMESERVER` and give MindRoom a way to create agent accounts (see [Matrix account provisioning](https://docs.mindroom.chat/getting-started/#matrix-account-provisioning)).
+1. **Matrix homeserver**, except with `--no-matrix` - Set `MATRIX_HOMESERVER` and give MindRoom a way to create agent accounts (see [Matrix account provisioning](https://docs.mindroom.chat/getting-started/#matrix-account-provisioning)).
 2. **Model credentials** - Configure credentials for the selected provider, using an API key or a supported CLI login (see [Model Configuration](https://docs.mindroom.chat/configuration/models/#environment-variables)); containers must mount or provide the matching auth state.
 3. **Persistent storage** - Mount the storage directory (`mindroom_data/` by default) so agent state survives restarts (see [Data Storage](https://docs.mindroom.chat/deployment/storage/#data-persistence)).
 
@@ -32127,6 +32167,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  background at login (see --service).
  MindRoom then creates the agent accounts and rooms from config.yaml, keeps room
  memberships in sync, and starts the dashboard and API (disable with --no-api).
+ Use --no-matrix to skip Matrix setup and run the API without bots or rooms.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --provider                       TEXT  Model provider preset for the starter config    │
@@ -32142,6 +32183,8 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                                        ERROR)                                          │
 │                                        [env var: LOG_LEVEL]                            │
 │                                        [default: INFO]                                 │
+│ --no-matrix                            Serve the API without Matrix pairing, bots, or  │
+│                                        rooms                                           │
 │ --help       -h                        Show this message and exit.                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Paths ────────────────────────────────────────────────────────────────────────────────╮
@@ -32177,6 +32220,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  mindroom run --provider anthropic  Skip the provider question on first run
  mindroom run --service             Run in the background at login
  mindroom run --no-api              Start without the dashboard
+ mindroom run --no-matrix           Serve only API turns, without Matrix
 
 
 
@@ -32187,6 +32231,12 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
 When it generates a [dashboard API key](https://docs.mindroom.chat/configuration/#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
 If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=` in `.env`.
+
+### API without Matrix
+
+Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](https://docs.mindroom.chat/configuration/#dashboard-and-api) without pairing, bot accounts, or rooms.
+Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
+This mode requires the API and cannot be installed with `--service`.
 
 ### Debug logging
 
@@ -32633,7 +32683,7 @@ The snapshot reports these counts:
 | Field | Counts |
 | --- | --- |
 | `active_matrix_operations` | Admitted Matrix work, including planning and waits for a response lock; nested work counts separately, so this is not a count of unique responses. |
-| `active_openai_requests` | OpenAI-compatible chat completion requests until their response body finishes. |
+| `active_openai_requests` | OpenAI-compatible chat completions until their response body finishes, plus active [Run API](https://docs.mindroom.chat/run-api/) tasks. |
 | `active_calls` | [Voice calls](https://docs.mindroom.chat/voice-calls/) an agent has joined or is joining; a restart, or a reload that restarts the call agent, drops the agent from the call. |
 | `interruptible_script_runs` | Unfinished [background script runs](https://docs.mindroom.chat/tools/background-scripts/) that a restart would interrupt. |
 | `recoverable_script_runs` | Script runs that survive a restart; they do not make the runtime busy, but treat them as busy before a change that [interrupts them](https://docs.mindroom.chat/tools/background-scripts/#lifecycle-and-failure-semantics). |

@@ -9,6 +9,7 @@ Each request runs the selected agent or team with its configured tools, instruct
 Agents can recall configured memories, and [session history](#session-continuity) works without Matrix.
 Automatic Mem0 extraction and skill review run only on Matrix turns.
 To run an agent from a Python program without `mindroom run`, use [headless runs](headless.md) instead.
+For runs that continue after the client disconnects or the server restarts, use the [Run API](run-api.md).
 
 ## Setup
 

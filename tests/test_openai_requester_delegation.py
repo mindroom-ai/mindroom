@@ -450,7 +450,7 @@ def test_invalid_mapping_is_generic_configuration_error(tmp_path: Path, mapping:
         process_env={"OPENAI_COMPAT_API_KEYS": "key", "OPENAI_COMPAT_API_KEY_REQUESTERS": mapping},
     )
     request = Request({"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []})
-    response = openai_compat._authenticate_request(request, "Bearer key", runtime_paths)
+    response = openai_compat.authenticate_request(request, "Bearer key", runtime_paths)
     assert isinstance(response, JSONResponse)
     assert response.status_code == 503
     assert json.loads(response.body)["error"]["message"] == "Invalid API requester configuration"
