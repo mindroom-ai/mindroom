@@ -140,6 +140,22 @@ async def test_malformed_answers(answers: object) -> None:
 
 
 @pytest.mark.asyncio
+async def test_safety_block_fails_without_exposing_provider_details() -> None:
+    """Gemini reports blocked input as a permanent HTTP 400, not an answer."""
+
+    def block(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"code": 400, "message": "Blocked for safety: private input"}})
+
+    client = JudgmentClient(api_key="synthetic-key", wire=GEMINI_DECISIONS, transport=httpx.MockTransport(block))
+    result = await client.judge(_REQUEST, owner="trigger", allow_network=True)
+    assert result.decision is None
+    assert result.failure == "http_error"
+    assert not result.retryable
+    assert "synthetic-key" not in repr(result)
+    assert "private input" not in repr(result)
+
+
+@pytest.mark.asyncio
 async def test_credentials_and_provider_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Named credentials replace rather than supplement Google credentials, and calls identify the backend."""
     paths = test_runtime_paths(tmp_path)
