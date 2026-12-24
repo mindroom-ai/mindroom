@@ -53,7 +53,7 @@ from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay
+from mindroom.llm.provider import Capabilities, DeferredTools, ModelRequest, NativeCompactionReplay
 from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
@@ -1004,14 +1004,14 @@ async def test_only_new_assistant_messages_can_carry_tool_calls(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["claude", "responses"])
-@pytest.mark.parametrize("change", ["append", "prefix", "no-checkpoint"])
+@pytest.mark.parametrize("change", ["append", "prefix", "no-checkpoint", "edit-reset"])
 async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
     tmp_path: Path,
     route: str,
     change: str,
 ) -> None:
     """A tail addition keeps native replay; a changed covered message sends the full rewritten history."""
-    model = ScriptedModel([answer("Done")])
+    model = ScriptedModel([answer("Done")], capabilities=Capabilities(replay_reset_scope="fixture-scope"))
     native = NativeCompactionReplay(route="fixture-route", threshold=900)
     checkpoint = (
         {"type": "compaction", "content": "stored-checkpoint"}
@@ -1029,10 +1029,29 @@ async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
                 ),
             ),
         )
+    if change == "edit-reset":
+        messages.extend(
+            [
+                Message(role="user", content="Try again"),
+                Message(
+                    role="assistant",
+                    content="Reset answer",
+                    meta=MessageMeta(encrypted_replay_reset="fixture-scope"),
+                ),
+            ],
+        )
     messages.append(Message(role="user", content="Next request"))
 
     @hook("turn:before_request")
     async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        if change == "edit-reset":
+            return tuple(
+                replace(
+                    m,
+                    text={"Covered prompt": "Rewritten prompt", "Reset answer": "Rewritten reset"}.get(m.text, m.text),
+                )
+                for m in ctx.messages
+            )
         if change == "prefix":
             return replace(ctx.messages[0], text="Rewritten prompt"), *ctx.messages[1:]
         return *ctx.messages, RequestMessage(role="user", text="Plugin tail")
@@ -1044,12 +1063,12 @@ async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
         request_template=ModelRequest(messages=(), native_compaction=native),
     )
     [request] = model.requests
-    assert request.native_compaction is (None if change == "prefix" else native)
+    assert request.native_compaction is (None if change in {"prefix", "edit-reset"} else native)
     wire_text = _render_request(route, request)
     assert ("stored-checkpoint" in wire_text) is (change == "append")
     assert ("Covered prompt" in wire_text) is (change == "no-checkpoint")
-    assert ("Rewritten prompt" in wire_text) is (change == "prefix")
-    assert ("Covered answer" in wire_text) is (change == "prefix")
+    assert ("Rewritten prompt" in wire_text) is (change in {"prefix", "edit-reset"})
+    assert ("Covered answer" in wire_text) is (change in {"prefix", "edit-reset"})
     assert "Next request" in wire_text
 
 

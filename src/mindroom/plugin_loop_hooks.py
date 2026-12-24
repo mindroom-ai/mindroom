@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.model_loop import ContinueText, PassText, StopText
@@ -121,14 +122,15 @@ def _native_after_rewrite(
     native = request.native_compaction
     if native is None:
         return None
-    replay = native_replay(
-        request.messages,
-        native.route,
+    project = partial(
+        native_replay,
+        route=native.route,
         reset_scope=model.capabilities.replay_reset_scope,
         stripped=request.strip_encrypted_replay,
     )
+    replay = project(request.messages)
     if replay.route is None:
-        return native
+        return native if project(rewritten).route is None else None
     prefix = (message for message in request.messages[: replay.boundary + 1] if message.role != "system")
     new = (message for message in rewritten if message.role != "system")
     return native if all(message is next(new, None) for message in prefix) else None
