@@ -7,8 +7,9 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 
 | Question | Helper | Test to copy |
 |---|---|---|
-| What does an agent answer, and what did the model get? | `ScriptedModel` (`tests/fakes/scripted_model.py`), installed by `install_model_providers` (`tests/support/turn_mocks.py`) | `tests/test_empty_response_guard.py::test_ai_response_retries_once_after_empty_completed_run` |
-| How does a tool call wait for approval and go on? | `respond`, `approval_calls_for`, `resume` (`tests/delegation_helpers.py`) | `tests/test_approval_resume_model.py::test_an_agent_approval_resume_runs_its_tools_on_the_agent_s_model` |
+| What does an agent answer, and what did the model get? | `_reply`, `_stream` in the test's file, around `ScriptedModel` (`tests/fakes/scripted_model.py`) and `install_model_providers` (`tests/support/turn_mocks.py`) | `tests/test_agent_turn_runtime.py::test_a_streamed_reply_runs_its_tool_calls_and_stores_one_completed_run` |
+| Does a tool call wait for approval before it runs? | `_reply` with `approval_rules` in the test's file | `tests/test_agent_turn_runtime.py::test_an_approval_gated_call_pauses_the_run_before_it_executes` |
+| How does an approved call go on? | `respond`, `approval_calls_for`, `resume` (`tests/delegation_helpers.py`) | `tests/test_approval_resume_model.py::test_an_agent_approval_resume_runs_its_tools_on_the_agent_s_model` |
 | The same through a bot, its saved approval and its Matrix messages? | `setup_turn`, `install_approval_store`, `approve_call` (`tests/streaming_metadata_helpers.py`) | `tests/test_streaming_live_usage.py::test_approval_pause_and_resume_carry_live_usage` |
 | How does a background job run, and how is it read? | `tool_job_runtime`, `start_job` (`tests/tool_job_helpers.py`) | `tests/test_job_tools.py::test_job_wait_waits_and_restores_rich_result` |
 | What does a subagent do inside its parent's reply? | `ScriptedAgents`, `native_delegation_config` (`tests/delegation_helpers.py`) | `tests/test_delegation_history_scrub.py::test_delegating_run_is_stored_without_replayed_history` |
@@ -27,7 +28,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | Question | Helper | Test to copy |
 |---|---|---|
 | What did a tool send to the room? | `make_chat_ui_context` (`tests/chat_ui_contract_fixture.py`), then `context.client.room_send` | `tests/test_react_tool.py::test_react_sends_annotation` |
-| What did a reply send to the room? | `setup_turn` (`tests/streaming_metadata_helpers.py`), then `turn.homeserver.writes` | `tests/test_streaming_live_usage.py::test_approval_pause_and_resume_carry_live_usage` |
+| What did a reply send to the room? | `setup_turn` (`tests/streaming_metadata_helpers.py`), then `turn.homeserver.writes` | `tests/test_streaming_model_metadata.py::test_agent_placeholder_streaming_and_final_metadata_lifecycle` |
 | What happens when a person edits a message? | `_harness` in the test's file | `tests/test_edit_regenerator.py::test_simple_edit_regenerates_and_records_new_response` |
 | What happens when a person deletes a message? | `_streaming_bot`, `_blocked_stream` in the test's file | `tests/test_reply_records_turns.py::test_deleting_the_prompt_mid_stream_removes_its_reply` |
 
@@ -38,7 +39,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | What does a dashboard route answer? | `test_client` fixture (`tests/api/conftest.py`, so only under `tests/api/`) | `tests/api/test_api.py::test_get_tools` |
 | What does a client route answer to a signed-in person? | `matrix_http_client`, `matrix_identity` (`tests/support/matrix_http.py`) | `tests/reminders/test_api.py::test_create_list_patch_delete_and_foreign_404` |
 | Do a plugin's routes, tools and hooks work? | `load_plugin` (`src/mindroom/plugin_testing.py`) | `tests/test_plugin_testing.py::test_tool_call_answers_with_the_plugin_settings_and_the_gate_declines` |
-| Does MindRoom call a hook, and what does it do with the result? | `publish_hook_plugin` (`tests/support/plugins.py`) | `tests/test_tool_before_batch.py::test_planners_compose_in_priority_order_with_detached_arguments` |
+| Does MindRoom call a hook, and what does it do with the result? | `_reply` with `plugins` in the test's file, and `_hook_plugin` (`tests/bot_helpers.py`) | `tests/test_agent_turn_runtime.py::test_plugin_hooks_gate_and_observe_every_tool_call_and_the_call_is_recorded` |
 | Is this `config.yaml` accepted, and what does the error say? | `test_runtime_paths` (`tests/runtime_fixture_helpers.py`) | `tests/test_config_validation_helpers.py::test_config_source_rejects_thread_workers_on_scratch_only_kubernetes` |
 | Does a config edit apply without a restart? | `orchestrator_runtime_paths` (`tests/support/config_reload.py`), `write_config_yaml` (`tests/support/plugins.py`) | `tests/test_model_config_reload.py::test_model_reload_updates_next_response_without_restarting_bots` |
 | Does the event journal do it on SQLite and Postgres? | `journal_store` fixture (`tests/pytest_fixtures/database.py`) | `tests/test_api_run_store.py::test_submit_is_idempotent_per_caller` |
