@@ -137,6 +137,7 @@ from tests.bot_helpers import (
     _mock_managed_bot,
     _run_orchestrator_start_until_ready,
     _runtime_bound_config,
+    make_test_agent_bot,
 )
 from tests.listener_helpers import record_listener_sockets, record_probe_sockets
 from tests.matrix_state_helpers import save_matrix_state
@@ -2991,6 +2992,70 @@ class TestMultiAgentOrchestrator:
         assert not orchestrator.running
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["delayed-sync", "timeout", "already-invited"])
+    async def test_setup_joins_after_a_new_invite_reaches_sync(self, tmp_path: Path, case: str) -> None:
+        """Only a new invite can delay setup, and a timeout still permits joining."""
+        room_id, user_id = "!room:localhost", "@mindroom_general:localhost"
+        config = _runtime_bound_config(
+            Config(agents={"general": AgentConfig(display_name="General", rooms=["lobby"])}),
+            tmp_path,
+        )
+        paths = runtime_paths_for(config)
+        state = MatrixState.load(runtime_paths=paths)
+        state.add_room("lobby", room_id, "#lobby:localhost", "Lobby")
+        save_matrix_state(state, paths)
+        orchestrator = _MultiAgentOrchestrator(runtime_paths=paths, config=config)
+        setup = orchestrator._rooms
+        owner = make_matrix_client_mock(user_id="@owner:localhost")
+        owner.room_invite = AsyncMock(return_value=nio.RoomInviteResponse())
+        bot = make_test_agent_bot(
+            AgentMatrixUser("general", user_id, "General", TEST_PASSWORD),
+            config,
+            paths,
+        )
+        bot.client = make_matrix_client_mock(user_id=user_id)
+        bot.client.rooms = {}
+        progress = bot._ingestion_admission_progress
+        wait_for_progress = progress.wait
+        invite_seen_on_join = []
+
+        async def sync_progress() -> bool:
+            if case == "delayed-sync":
+                bot.client.invited_rooms[room_id] = nio.MatrixInvitedRoom(room_id, user_id)
+                progress.set()
+            return await wait_for_progress()
+
+        async def join_rooms() -> None:
+            invite_seen_on_join.append(room_id in bot.client.invited_rooms)
+
+        bot.ensure_rooms = AsyncMock(side_effect=join_rooms)
+        members = {"@mindroom_router:localhost"}
+        if case == "already-invited":
+            members.add(user_id)
+        with (
+            patch.object(setup, "owner_client", return_value=owner),
+            patch.object(setup, "ensure_rooms_exist", new=AsyncMock(return_value={"lobby": room_id})),
+            patch.object(setup, "link_root_space", new=AsyncMock()),
+            patch.object(setup, "ensure_server_emoji_room", new=AsyncMock()),
+            patch.object(setup, "refresh_agent_reply_memberships", new=AsyncMock()),
+            patch.object(setup, "publish_room_state", new=AsyncMock()),
+            patch("mindroom.orchestration.rooms.reconcile_managed_rooms", new=AsyncMock(return_value={})),
+            patch("mindroom.orchestration.rooms.get_joined_rooms", new=AsyncMock(return_value=[room_id])),
+            patch("mindroom.orchestration.rooms.get_room_members", new=AsyncMock(return_value=members)),
+            patch("mindroom.bot._ROOM_SETUP_INVITE_WAIT_SECONDS", 0 if case == "timeout" else 2),
+            patch.object(progress, "wait", side_effect=sync_progress) as wait,
+        ):
+            await setup.setup([bot])
+
+        assert invite_seen_on_join == [case == "delayed-sync"]
+        if case == "already-invited":
+            owner.room_invite.assert_not_awaited()
+            wait.assert_not_awaited()
+        else:
+            owner.room_invite.assert_awaited_once_with(room_id, user_id, reason=None)
+            wait.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_ensure_room_invitations_invites_authorized_users(self, tmp_path: Path) -> None:
         """Default and room-specific invite users should be invited to managed rooms."""
         config = _runtime_bound_config(
@@ -3375,7 +3440,7 @@ class TestMultiAgentOrchestrator:
 
         with (
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
             patch.object(
                 orchestrator,
                 "refresh_agent_reply_memberships",
@@ -3425,7 +3490,11 @@ class TestMultiAgentOrchestrator:
 
         with (
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()) as mock_invitations,
+            patch.object(
+                orchestrator._rooms,
+                "_ensure_room_invitations",
+                new=AsyncMock(return_value={}),
+            ) as mock_invitations,
             patch("mindroom.orchestration.rooms.get_rooms_for_entity", return_value=["lobby"]),
             patch("mindroom.orchestration.rooms.resolve_room_aliases", return_value=["!room1:localhost"]),
             patch(
@@ -3493,7 +3562,7 @@ class TestMultiAgentOrchestrator:
             patch.object(orchestrator._rooms, "link_root_space", new=AsyncMock()),
             patch.object(orchestrator._rooms, "ensure_server_emoji_room", new=AsyncMock()),
             patch("mindroom.orchestration.rooms.reconcile_managed_rooms", new=record_room_reconciliation),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
             patch("mindroom.orchestration.rooms.get_rooms_for_entity", return_value=["lobby"]),
             patch("mindroom.orchestration.rooms.resolve_room_aliases", return_value=["!room1:localhost"]),
             patch(
@@ -6103,7 +6172,7 @@ class TestMultiAgentOrchestrator:
             patch.object(orchestrator.fleet, "schedule_retries") as mock_schedule_retry,
             patch.object(orchestrator._memory_auto_flush, "sync", new=AsyncMock()),
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
         ):
             updated = await orchestrator.config_reload._update_config()
 
@@ -6192,7 +6261,7 @@ class TestMultiAgentOrchestrator:
             patch.object(orchestrator.fleet, "schedule_retries") as mock_schedule_retry,
             patch.object(orchestrator._memory_auto_flush, "sync", new=AsyncMock()),
             patch.object(orchestrator._rooms, "ensure_rooms_exist", new=AsyncMock()),
-            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+            patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
         ):
             updated = await orchestrator.config_reload._update_config()
 

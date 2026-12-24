@@ -955,7 +955,7 @@ async def test_setup_rooms_and_memberships_reconciles_root_space_once(tmp_path) 
         ),
         patch.object(orchestrator._rooms, "link_root_space", new=AsyncMock()) as mock_root_space,
         patch.object(orchestrator._rooms, "ensure_server_emoji_room", new=AsyncMock()) as mock_emoji_room,
-        patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock()),
+        patch.object(orchestrator._rooms, "_ensure_room_invitations", new=AsyncMock(return_value={})),
         patch("mindroom.orchestration.rooms.get_rooms_for_entity", return_value=["lobby"]),
         patch("mindroom.orchestration.rooms.resolve_room_aliases", return_value=["!room1:localhost"]),
         patch("mindroom.orchestration.rooms.load_rooms", return_value={"lobby": MagicMock(room_id="!room1:localhost")}),
