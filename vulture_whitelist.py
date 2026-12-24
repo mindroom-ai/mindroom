@@ -499,5 +499,4 @@ _._update_tools
 _.pts  # aiortc's encoder reads the PyAV media clock.
 _.time_base  # aiortc's encoder reads the PyAV media clock.
 _.is_context  # Public RequestMessage field (src/mindroom/hooks/context.py)
-_.token_limit  # Public BeforeRequestContext field (src/mindroom/hooks/context.py)
 _.continue_with  # Public AfterAnswerContext method (src/mindroom/hooks/context.py)
