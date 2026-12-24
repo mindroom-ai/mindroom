@@ -51,6 +51,7 @@ __all__ = [
     "is_delegate_toolkit_function",
     "is_delegation_function",
     "member_slot_id",
+    "subagent_starter",
 ]
 
 DELEGATION_VETOED_KEY = "delegation_vetoed"
@@ -378,6 +379,11 @@ def interrupted_by_restart(child: DelegationChild) -> bool:
         RESTART_INTERRUPTION_REASON,
         _LEGACY_RESTART_INTERRUPTION_REASON,
     )
+
+
+def subagent_starter(session_id: str | None, depth: int) -> str:
+    """Return the starter's stable ID from its delegation session, or chat at the root."""
+    return session_id.rsplit(":", 1)[-1] if depth and session_id else "chat"
 
 
 def child_execution_identity(child: DelegationChild) -> ToolExecutionIdentity:

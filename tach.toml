@@ -15069,7 +15069,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.delegation.steering"
-depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing"]
+depends_on = ["mindroom.redaction", "mindroom.tool_system.worker_routing", "mindroom.delegation.state"]
 
 [[modules]]
 path = "mindroom.delegation.storage"
@@ -16522,6 +16522,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.delegation.steering",
     "mindroom.active_runs",
     "mindroom.workflow_constants",
     "mindroom.delegation.parent_updates",
@@ -16547,6 +16548,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.execution",
     "mindroom.tool_jobs.follow_ups",
@@ -17375,6 +17377,7 @@ depends_on = [
 path = "mindroom.tool_jobs.background_after"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.execution",
 ]
@@ -23113,6 +23116,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.subagent_parent"
 depends_on = [
+    "mindroom.delegation.steering",
+    "mindroom.tool_jobs.background_after",
+    "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.authoring",

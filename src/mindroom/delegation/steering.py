@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.delegation.state import subagent_starter
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 
@@ -32,6 +34,7 @@ __all__ = [
     "find_owned_steering_channel",
     "format_steering_message",
     "steering_channel",
+    "valid_steering_id",
 ]
 
 MAX_STEERING_CHARS = 4_000
@@ -48,14 +51,21 @@ def _canonical_steering_owner(identity: ToolExecutionIdentity) -> dict[str, obje
     return serialize_tool_execution_identity(replace(identity, thread_id=identity.resolved_thread_id))
 
 
+def valid_steering_id(value: str) -> bool:
+    """Whether a subagent ID or prefix is well formed."""
+    return _STEERING_ID_PATTERN.fullmatch(value) is not None
+
+
 @dataclass(frozen=True, slots=True)
 class SteeringNote:
-    """A redacted parent message addressed to one live turn."""
+    """A redacted message addressed to one live turn."""
 
     seq: int
     message: str
     caller_agent_name: str
     created_at: str
+    sender_id: str = ""
+    sender_title: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,35 +85,43 @@ type _Rejection = Literal["closed", "full", "limit"]
 class SteeringMailbox[Note]:
     """A bounded, ordered mailbox whose enqueue and close are mutually exclusive."""
 
-    _pending: deque[Note] = field(default_factory=deque, init=False)
+    _pending: deque[tuple[str, Note]] = field(default_factory=deque, init=False)
+    _sent: Counter[str] = field(default_factory=Counter, init=False)
     _next_seq: int = field(default=1, init=False)
     _closed: bool = field(default=False, init=False)
     _lock: Lock = field(default_factory=Lock, init=False)
 
-    def enqueue_note(self, message: str, make_note: Callable[[int, str], Note]) -> tuple[int, int] | _Rejection:
+    def enqueue_note(
+        self,
+        message: str,
+        make_note: Callable[[int, str], Note],
+        *,
+        sender: str = "",
+    ) -> tuple[int, int] | _Rejection:
         """Queue a redacted note and return its sequence and pending count, or the refusal."""
         with self._lock:
             if self._closed:
                 return "closed"
-            if len(self._pending) >= MAX_PENDING_STEERS:
+            if sum(key == sender for key, _ in self._pending) >= MAX_PENDING_STEERS:
                 return "full"
-            if self._next_seq > MAX_TOTAL_STEERS_PER_TURN:
+            if self._sent[sender] >= MAX_TOTAL_STEERS_PER_TURN:
                 return "limit"
             seq = self._next_seq
-            self._pending.append(make_note(seq, redact_sensitive_text(message.strip())))
+            self._pending.append((sender, make_note(seq, redact_sensitive_text(message.strip()))))
+            self._sent[sender] += 1
             self._next_seq += 1
             return seq, len(self._pending)
 
     def peek(self) -> tuple[Note, ...]:
         """Snapshot unread notes without acknowledging them."""
         with self._lock:
-            return tuple(self._pending)
+            return tuple(note for _, note in self._pending)
 
     def drain(self, count: int | None = None) -> tuple[Note, ...]:
         """Take the oldest notes, or all of them when no count is given."""
         with self._lock:
             size = len(self._pending)
-            return tuple(self._pending.popleft() for _ in range(size if count is None else min(count, size)))
+            return tuple(self._pending.popleft()[1] for _ in range(size if count is None else min(count, size)))
 
     @property
     def has_pending(self) -> bool:
@@ -134,7 +152,7 @@ class SteeringMailbox[Note]:
         """Stop accepting steering and collect undelivered notes."""
         with self._lock:
             self._closed = True
-            notes = tuple(self._pending)
+            notes = tuple(note for _, note in self._pending)
             self._pending.clear()
             return notes
 
@@ -143,6 +161,7 @@ class SteeringMailbox[Note]:
 class SteeringChannel(SteeringMailbox[SteeringNote]):
     """A steering mailbox registered to a managed subagent and its owner."""
 
+    storage_root: Path
     subagent_id: str
     child_agent_name: str
     caller_agent_name: str
@@ -151,19 +170,45 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     storage_bindings: dict[str, dict[str, object]]
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
+    started_by: str = "chat"
+    waits: int = field(default=0, init=False)
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
-    def enqueue(self, message: str) -> SteeringReceipt | _Rejection:
-        """Queue a note and return its receipt to the subagent's owner."""
+    def enqueue(
+        self,
+        message: str,
+        *,
+        sender_id: str = "",
+        sender_agent: str = "",
+        sender_title: str = "",
+    ) -> SteeringReceipt | _Rejection:
+        """Queue a note and return its receipt to the sender."""
         admitted = self.enqueue_note(
             message,
-            lambda seq, text: SteeringNote(seq, text, self.caller_agent_name, datetime.now(UTC).isoformat()),
+            lambda seq, text: SteeringNote(
+                seq,
+                text,
+                sender_agent or self.caller_agent_name,
+                datetime.now(UTC).isoformat(),
+                sender_id,
+                sender_title,
+            ),
+            sender=sender_id or self.started_by,
         )
         if isinstance(admitted, str):
             return admitted
         self.released.set()
         seq, pending = admitted
         return SteeringReceipt(self.subagent_id, seq, pending, self.child_status)
+
+    @contextmanager
+    def waiting(self) -> Iterator[None]:
+        """Mark the channel waiting while a tool waits for a peer or job."""
+        self.waits += 1
+        try:
+            yield
+        finally:
+            self.waits -= 1
 
     @property
     def child_status(self) -> _ChildStatus:
@@ -196,6 +241,7 @@ def steering_channel(
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
     channel = SteeringChannel(
+        key[0],
         subagent_id,
         child_agent_name,
         caller_agent_name,
@@ -204,6 +250,7 @@ def steering_channel(
         storage_bindings,
         status_provider,
         model_provider,
+        subagent_starter(owner.session_id, caller_depth),
     )
     with _registry_lock:
         _channels[key] = channel
@@ -224,7 +271,7 @@ def find_owned_steering_channel(
     caller_depth: int,
 ) -> SteeringChannel | tuple[str, ...] | None:
     """Resolve a full ID or unique prefix among this caller's active children only."""
-    if not _STEERING_ID_PATTERN.fullmatch(subagent_id):
+    if not valid_steering_id(subagent_id):
         return None
     root, canonical = storage_root.resolve(), _canonical_steering_owner(owner)
     with _registry_lock:
@@ -242,4 +289,12 @@ def find_owned_steering_channel(
 
 def format_steering_message(notes: Sequence[SteeringNote]) -> str:
     """Wrap the queued messages as an attributed input for the child."""
-    return "\n\n".join(f"[PARENT STEERING UPDATE from {note.caller_agent_name}]\n{note.message}" for note in notes)
+    return "\n\n".join(
+        (
+            f"[MESSAGE from {note.caller_agent_name} {note.sender_id}, {json.dumps(note.sender_title, ensure_ascii=False)}]"
+            if note.sender_id
+            else f"[PARENT STEERING UPDATE from {note.caller_agent_name}]"
+        )
+        + f"\n{note.message}"
+        for note in notes
+    )

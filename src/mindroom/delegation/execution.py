@@ -144,6 +144,7 @@ async def _run_child(
             carried_cost=carried_cost,
             resume=approval_calls is not None,
             steering=steering,
+            peer_runtime=runtime if steering is not None and child.worker_sandbox is None else None,
             job_turn=job_turn,
             release_start_slot=release_start_slot,
         ) as observation,

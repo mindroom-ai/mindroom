@@ -243,6 +243,7 @@ class ChildRunObservation:
     parent: ChildRunObservation | None = None
     job_turn: ChildJobTurn | None = None
     steering: SteeringChannel | None = None
+    peer_runtime: ToolJobRuntime | None = None
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
     retained_attachment_ids: tuple[str, ...] = ()
     tool_context: ToolRuntimeContext | None = None
@@ -1118,6 +1119,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     carried_cost: SubagentCost | None = None,
     resume: bool = False,
     steering: SteeringChannel | None = None,
+    peer_runtime: ToolJobRuntime | None = None,
     job_turn: ChildJobTurn | None = None,
     release_start_slot: Callable[[], None] | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
@@ -1155,6 +1157,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         audit,
         parent=parent,
         steering=steering,
+        peer_runtime=peer_runtime,
         job_turn=job_turn,
         previews=previews,
         subagent_cost=received,

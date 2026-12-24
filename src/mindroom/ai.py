@@ -1154,6 +1154,17 @@ async def _prepare_agent_and_prompt(
             ),
             {},
         )
+    peer_context = (
+        (
+            Message(
+                role="user",
+                content=f"Subagent ID: {child.child.subagent_id}; started by: {child.steering.started_by}.",
+                is_turn_context=True,
+            ),
+        )
+        if child is not None and child.steering is not None and "list_peers" in build.spec.functions
+        else ()
+    )
     # Outside Matrix the agent answers from no account.
     account = (
         None if ctx.outside_matrix else entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
@@ -1171,6 +1182,7 @@ async def _prepare_agent_and_prompt(
         transient_context_messages=(
             *owner_effects.context_messages(),
             *transient_turn_messages(ctx, transient_turn_context),
+            *peer_context,
         ),
         response_sender_id=account.full_id if account is not None else None,
         config=config,
