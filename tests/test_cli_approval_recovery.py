@@ -36,6 +36,7 @@ from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
 from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
+from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig, ModelPricing, ModelPricingTier
@@ -101,16 +102,19 @@ from mindroom.turn_restrictions import NO_TOOLS_DENIAL_MESSAGE, TurnRestrictions
 from mindroom.usage.turn import with_prior_usage
 from mindroom.workers import named
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_responder_access
 from tests.approval_continuation_helpers import (
     RECEIPT_CALLS,
     RECEIPT_TEXT,
     approval_continuation,
     carries_approval_receipt,
     claim_continuation,
+    decided_calls,
     receipts,
     resumed_approval,
 )
 from tests.bot_helpers import make_test_agent_bot
+from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.goal_helpers import goal_context
@@ -138,6 +142,8 @@ from tests.support.turn_deps import install_runtime_journal_support, unwrap_extr
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
+from tests.test_agent_cli_standard_mode import _call_and_wait
 from tests.test_named_workers import _FakeBackend, _retired, _route_through, _static_worker_manager_lease
 from tests.turn_model_helpers import turn_model
 
@@ -2188,6 +2194,149 @@ async def test_an_approved_call_of_an_implied_toolkit_runs_after_its_bash_stoppe
     assert "Exact saved tool attachments.attachment decision/result:" in text
     assert [entry.toolkit_name for entry in result.tool_trace] == ["attachments"]
     assert '"status": "ok"' in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True], ids=["live", "recovered"])
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "denied"])
+async def test_minimal_cli_approves_the_delegation_call_itself(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    recover: bool,
+    approved: bool,
+) -> None:
+    """`mindroom-agent` waits on the delegate call, not a call of a child that has already started."""
+    runtime = _helper_runtime(tmp_path, cli_registry=running_api, tools=["shell"], delegate_to=["code"])
+    config, paths = runtime.config, runtime.runtime_paths
+    config.memory.backend = "none"
+    config.agents["code"] = AgentConfig(display_name="Code", tools=[])
+    with_responder_access(config, "code", users=[runtime.requester_id])
+    config.tool_approval = ToolApprovalConfig(
+        rules=[ApprovalRuleConfig(match="run_subagent", action="require_approval")],
+    )
+    persist_entity_accounts(config, paths)
+    call_id = str(uuid4())
+    arguments = {"agent_name": "code", "task": "Read the report", "title": "Read report"}
+    bash = _call_and_wait(call_id, "delegate", "run_subagent", arguments)
+    parent = ScriptedModel([calls(tool_call("bash", "parent-bash", command=bash)), answer("Done")])
+    child = ScriptedModel([answer("The child read the report.")])
+    ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
+    decisions: list[ApprovalCall] = []
+
+    async def decide(paused: PausedAttempt) -> tuple[RunRequirement, ...]:
+        assert not child.requests
+        assert paused.cli_call is not None
+        assert (paused.cli_call["call_id"], paused.cli_call["parent_bash_call_id"]) == (call_id, "parent-bash")
+        plan = await plan_approval_calls(
+            identify_approval_tools(paused, default_agent_name="helper"),
+            config=config,
+            runtime_paths=paths,
+            requester_id=runtime.requester_id,
+            toolkit_owners=paused.toolkit_owners,
+            room_id=runtime.room_id,
+            thread_id=runtime.thread_id,
+        )
+        [card] = plan.calls
+        [tool] = plan.tools
+        assert (card.tool_call_id, card.toolkit_name, card.tool_name, card.invoking_agent) == (
+            call_id,
+            "delegate",
+            "run_subagent",
+            "helper",
+        )
+        assert card.human_approval_required
+        assert card.decision is None
+        assert tool.tool_args == arguments
+        decisions.extend(decided_calls((card,), {call_id: approved}, {call_id: "Not this time"}))
+        if recover:
+            error = ResponsePausedForApproval(paused)
+            emit_cli_suspension(error)
+            raise error
+        return tuple(apply_exact_approval_decisions(paused.requirements, tuple(decisions)))
+
+    turn = replace(
+        _turn_context(),
+        agent_mode="minimal",
+        run_id=None,
+        prompt="Ask the child",
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
+    )
+    live = replace(runtime, cli_approval_handler=decide)
+    if recover:
+        with tool_runtime_context(live), pytest.raises(ResponsePausedForApproval) as raised:
+            await ai.ai_response(turn, paths, config)
+        paused = raised.value.paused
+        assert len(parent.requests) == 1
+        assert not child.requests
+        assert not running_api._owners
+        payload_path = tmp_path / "cli-approval.json"
+        payload_path.write_text(json.dumps(paused.cli_call))
+        continuation = approval_continuation(
+            state="claimed",
+            run_id=paused.run_id,
+            session_id=runtime.session_id,
+            entity_name="helper",
+            room_id=runtime.room_id,
+            thread_id=runtime.resolved_thread_id,
+            requester_id=runtime.requester_id,
+            calls=tuple(decisions),
+            cli_call=json.loads(payload_path.read_text()),
+        )
+        replacement = ScriptedModel([answer("Done")])
+        ScriptedAgents({"helper": replacement, "code": child}).install(monkeypatch)
+        runtime = replace(
+            runtime,
+            orchestrator=SimpleNamespace(config=config, agent_cli_registry=TurnToolRegistry(), budgets=None),
+        )
+        user = AgentMatrixUser(
+            agent_name="helper",
+            user_id="@mindroom_helper:example.test",
+            display_name="Helper",
+            password=TEST_PASSWORD,
+        )
+        bot = make_test_agent_bot(user, config, paths)
+        execution = unwrap_extracted_collaborator(bot._response_runner).approvals._approval_execution
+        with tool_runtime_context(runtime):
+            result = await execution.continue_run(
+                continuation,
+                paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+                tool_context=runtime,
+                quiet=False,
+                progress=None,
+                system_enrichment_items=(),
+            )
+        assert isinstance(result, CompletedApprovalRun)
+        assert result.response_text.endswith("Done")
+        [request] = replacement.requests
+        assert len(parent.requests) == 1
+        assert not any(message.tool_calls for message in request.messages)
+        received = "\n".join(message.get_content_string() for message in request.messages)
+        assert "Exact saved tool delegate.run_subagent decision/result:" in received
+        [completed] = [entry for entry in result.tool_trace if entry.type == "tool_call_completed"]
+        assert (completed.tool_call_id, completed.parent_bash_call_id, completed.is_error) == (
+            call_id,
+            "parent-bash",
+            not approved,
+        ), received
+    else:
+        with tool_runtime_context(live):
+            assert (await ai.ai_response(turn, paths, config)).text.endswith("Done")
+        _, request = parent.requests
+        [output] = [
+            message.get_content_string() for message in request.messages if message.tool_call_id == "parent-bash"
+        ]
+        [*_, receipt] = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+        assert (receipt["call_id"], receipt["status"]) == (call_id, "completed" if approved else "failed")
+        received = str(receipt["outcome"])
+
+    assert len(decisions) == 1
+    assert len(child.requests) == int(approved)
+    assert ("The child read the report." if approved else "Not this time") in received
+    records = list(paths.storage_root.glob("agents/code/workspace/.mindroom/delegations/*/*/run.json"))
+    assert len(records) == int(approved)
 
 
 @pytest.mark.asyncio
