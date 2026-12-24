@@ -60,11 +60,7 @@ class TransactionBackend(Protocol):
 
 
 class Backend(TransactionBackend, Protocol):
-    """A durable journal with runtime ownership and independent recovery reads."""
-
-    async def recovery_read[T](self, operation: Operation[T]) -> T:
-        """Run one shutdown handoff read independently of ordinary backlog."""
-        ...
+    """A durable journal with runtime ownership."""
 
     async def hold_exclusively(self, identity: str) -> bool:
         """Claim the journal named ``identity`` for this runtime until close; ``False`` when another runtime holds it."""
