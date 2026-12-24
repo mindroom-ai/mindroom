@@ -1744,6 +1744,38 @@ async def test_gemini_empty_output_limit_does_not_retry_after_hosted_tool_work(t
 
 
 @pytest.mark.asyncio
+async def test_gemini_replays_media_processing_without_search_only_on_its_own_route(tmp_path: Path) -> None:
+    """Helium returns signed video navigation even without a server-side tool invocation request."""
+    helium = {**GEMINI, "id": "gemini-helium"}
+    question = Message(role="user", content="What happens in the video?")
+    answer = {"text": "It rains."}
+    response = gemini_sse(
+        _gemini_chunk({"toolCall": {"toolType": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMQ=="}, finish=None),
+        _gemini_chunk({"toolResponse": {"toolType": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMg=="}, answer),
+    )
+    _, events = await run_adapter(helium, _request(question), tmp_path, response)
+    reply = Message.from_dict(_completed(events).message.to_dict())
+    follow_up = _request(question, reply, Message(role="user", content="When?"))
+
+    expected = [
+        {"toolCall": {"tool_type": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMQ=="},
+        {"toolResponse": {"tool_type": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMg=="},
+        answer,
+    ]
+    for config, request, replay in [
+        (helium, follow_up, True),
+        (helium, replace(follow_up, tools=(WEATHER,), tool_choice="none"), True),
+        (helium, replace(follow_up, fallback_model="backup"), False),
+        (GEMINI_VERTEX, follow_up, False),
+    ]:
+        sent, _ = await run_adapter(config, request, tmp_path, gemini_sse(_gemini_chunk({"text": "At noon."})))
+        assert sent["body"]["contents"][1]["parts"] == (expected if replay else [answer])
+
+    ollama, _ = await run_adapter(OLLAMA, follow_up, tmp_path, ollama_ndjson(_ollama_done()))
+    assert ollama["body"]["messages"][1] == {"role": "assistant", "content": "It rains."}
+
+
+@pytest.mark.asyncio
 async def test_gemini_stores_server_side_search_parts_even_unsigned(tmp_path: Path) -> None:
     """Only a reply of nothing but unsigned text replays from its content alone."""
     response = gemini_sse(

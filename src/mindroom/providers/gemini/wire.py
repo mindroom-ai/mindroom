@@ -120,8 +120,7 @@ async def format_contents(
     Local media is read off the event loop; a file or video URL goes for Gemini to fetch, and the pipeline downloaded
     every other URL (``Capabilities.url_media``). Media that cannot be sent raises ``InvalidRequest``, so the media
     fallback replaces it with its note instead of the model never seeing it. ``server_tool_parts`` says whether the
-    request asks for the server-side tool parts (``include_server_side_tool_invocations``), the only request that
-    takes stored ones back.
+    request asks for server-side tool invocations. The Gemini API returns video navigation even without that flag.
     """
     contents: list[dict[str, Any]] = []
     # LEGACY_COMPAT: Tool results stored without their tool's name.
@@ -143,7 +142,13 @@ async def format_contents(
         if message.role == "tool" and message.tool_name is None and message.tool_call_id in call_names:
             message = replace(message, tool_name=call_names[message.tool_call_id])  # noqa: PLW2901
         role = _ROLE_MAP.get(message.role, message.role)
-        parts = _message_parts(message, role, server_tool_parts=server_tool_parts, fallback_model=fallback_model)
+        parts = _message_parts(
+            message,
+            role,
+            server_tool_parts=server_tool_parts,
+            media_tool_parts=route.upload is not None,
+            fallback_model=fallback_model,
+        )
         if role == "user" and message.tool_calls is None and not _is_tool_result(message):
             parts = await _with_media(message, parts, route)
         # Gemini rejects consecutive contents with the same role.
@@ -167,13 +172,14 @@ def gemini_request_parts(
     *,
     tools: Sequence[Mapping[str, Any]],
     server_tool_parts: bool,
+    media_tool_parts: bool,
     static: bool,
     fallback_model: str | None = None,
 ) -> None:
     """Add what the contents a request sends for ``messages`` give the model, and with ``static`` its system and tools.
 
     The system instruction and text parts count as the model reads them, without the escaping JSON adds; function
-    calls, function responses, and the server-side tool parts it replays with ``server_tool_parts`` count as
+    calls, function responses, and all replayed server-side tool parts (including video navigation) count as
     serialized. Gemini bills a replayed thought signature about as the reasoning its reply reported, so each reply that
     replays one adds its reasoning tokens. Only the wire formatter adds the synthetic skip signature.
     """
@@ -187,6 +193,7 @@ def gemini_request_parts(
             message,
             role,
             server_tool_parts=server_tool_parts,
+            media_tool_parts=media_tool_parts,
             fallback_model=fallback_model,
         )
         if any("thought_signature" in part for part in message_parts):
@@ -219,12 +226,13 @@ def _message_parts(
     role: str,
     *,
     server_tool_parts: bool,
+    media_tool_parts: bool,
     fallback_model: str | None,
 ) -> list[dict[str, Any]]:
-    """Return the text, function call, and function response parts of one message.
+    """Return the parts of one message.
 
     A model message that stored its parts (``reply_provider_data``) replays them in their order, each text part with
-    its own signature, and its server-side tool parts when ``server_tool_parts`` is set, if replaying on its own route.
+    its own signature. Signatures and server-side tool parts stay on their original route.
     """
     content = message.content
     keep_signatures = message.meta.fallback_model == fallback_model
@@ -234,6 +242,7 @@ def _message_parts(
             stored,
             message.tool_calls or [],
             server_tool_parts=server_tool_parts,
+            media_tool_parts=media_tool_parts,
             keep_signatures=keep_signatures,
         )
     provider_data = message.provider_data if keep_signatures else None
@@ -266,12 +275,13 @@ def _stored_parts(
     tool_calls: Sequence[Mapping[str, Any]],
     *,
     server_tool_parts: bool,
+    media_tool_parts: bool,
     keep_signatures: bool,
 ) -> list[dict[str, Any]]:
     """Return a stored reply's parts in order; a call the parts do not name follows them.
 
-    Server-side tool parts go back only to a request that asks for them: Gemini requires each one back as given there
-    (https://ai.google.dev/gemini-api/docs/generate-content/tool-combination), and Vertex AI rejects them.
+    The Gemini API needs video navigation back to keep a video in agentic mode. Other server-side tool parts
+    go back only when requested. Vertex AI rejects both.
     """
     calls = {call.get("id"): call for call in tool_calls}
     parts: list[dict[str, Any]] = []
@@ -282,8 +292,11 @@ def _stored_parts(
                 parts.append(part)
         elif isinstance(entry, dict) and (call := calls.pop(entry.get("function_call_id"), None)) is not None:
             parts.append(_function_call_part(call, keep_signatures=keep_signatures))
-        elif isinstance(entry, dict) and server_tool_parts and keep_signatures and entry.keys() & _SERVER_TOOL_FIELDS:
-            parts.append(_server_tool_part(entry))
+        elif isinstance(entry, dict) and keep_signatures and (fields := entry.keys() & _SERVER_TOOL_FIELDS):
+            if server_tool_parts or (
+                media_tool_parts and all(entry[key].get("tool_type") == "MEDIA_PROCESSING" for key in fields)
+            ):
+                parts.append(_server_tool_part(entry))
     parts.extend(_function_call_part(call, keep_signatures=keep_signatures) for call in calls.values())
     return parts
 
