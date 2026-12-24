@@ -10,13 +10,14 @@ import os
 import shutil
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 import nio
 from pydantic import BaseModel, Field
 
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.config.resolution import resolve_agent
 from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import (
@@ -31,6 +32,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.appservice import login_appservice_credentials
 from mindroom.matrix.client_session import create_matrix_http_client
 from mindroom.matrix.owner_device_client import OwnerDeviceClient, OwnerDeviceRevoked, check_device_response
+from mindroom.matrix.owner_device_keys import read_megolm_export
 from mindroom.matrix.user_masquerade import user_appservice_token
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
 
@@ -158,6 +160,8 @@ class OwnerDevices:
         device = self._devices.get(agent)
         if device is None and _directory_name(agent) in self._unavailable:
             return OwnerDeviceStatus(False, reason or "The Matrix device store is unavailable.", "error")
+        if device is not None and device.record.off and (device.directory / _CRYPTO).exists():
+            return OwnerDeviceStatus(reason is None, reason or "The Matrix device is being removed.", "error")
         if reason or device is None or device.record.off or instance is None or instance.user_id != device.record.owner:
             return OwnerDeviceStatus(reason is None, reason, "off")
         if device.fingerprint is None or device.error:
@@ -203,15 +207,13 @@ class OwnerDevices:
             release_file_lock(lock)
         self._unavailable.add(record_path.parent.name)
 
-    async def turn_on(self, agent: str) -> OwnerDeviceStatus:
+    async def turn_on(self, agent: str, owner: str) -> OwnerDeviceStatus:
         """Persist a chosen ID before login, then wait for the first keys upload attempt."""
         async with self._lock:
-            owner = self._config.personal_agent_instance(agent) if self._config is not None else None
-            if reason := self._allowed_reason(agent, owner.user_id if owner is not None else None):
+            if reason := self._allowed_reason(agent, owner):
                 raise OwnerDeviceError(reason)
-            assert owner is not None
             device = self._devices.get(agent)
-            if device is not None and (device.record.off or device.record.owner != owner.user_id):
+            if device is not None and (device.record.off or device.record.owner != owner):
                 msg = "The previous Matrix device is still being removed."
                 raise OwnerDeviceError(msg)
             if device is None:
@@ -224,7 +226,7 @@ class OwnerDevices:
                         release_file_lock(lock)
                     msg = "The Matrix device store is unavailable."
                     raise OwnerDeviceError(msg)
-                record = _Record(agent=agent, owner=owner.user_id, device_id=uuid4().hex)
+                record = _Record(agent=agent, owner=owner, device_id=uuid4().hex)
                 device = _Device(directory, lock, record)
                 try:
                     device.save(record)
@@ -244,10 +246,17 @@ class OwnerDevices:
             raise OwnerDeviceError(msg)
         return status
 
-    async def turn_off(self, agent: str) -> OwnerDeviceStatus:
+    async def turn_off(self, agent: str, owner: str) -> OwnerDeviceStatus:
         """Forget the encryption store now and schedule logout, even when the server is offline."""
         async with self._lock:
-            if (device := self._devices.get(agent)) is not None and not device.record.off:
+            if not self.owns(agent, owner):
+                msg = "Only the personal agent's owner can turn off its device."
+                raise OwnerDeviceError(msg)
+            if (
+                (device := self._devices.get(agent)) is not None
+                and not device.record.off
+                and device.record.owner == owner
+            ):
                 await run_coroutine_until_complete(self._turn_off(device))
             return self.status(agent)
 
@@ -256,6 +265,34 @@ class OwnerDevices:
         await self._stop(device)
         _erase_crypto(device)
         self._start(device)
+
+    async def import_keys(self, agent: str, owner: str, file_text: str, passphrase: str) -> int:
+        """Import keys for the signed-in owner and report only the number newly stored."""
+        if reason := self._allowed_reason(agent, owner):
+            raise OwnerDeviceError(reason)
+        device = self._devices.get(agent)
+        client = None if device is None or device.record.off or device.record.owner != owner else device.client
+        if client is None or device is None or device.fingerprint is None:
+            msg = "Turn on the Matrix device before importing keys."
+            raise OwnerDeviceError(msg)
+        try:
+            sessions = await run_blocking_until_complete(partial(read_megolm_export, file_text, passphrase))
+        except ValueError as exc:
+            raise OwnerDeviceError(str(exc)) from None
+        if client is not device.client or device.record.off or self._allowed_reason(agent, owner):
+            msg = "The Matrix device was turned off."
+            raise OwnerDeviceError(msg)
+        assert client.olm is not None
+        assert client.store is not None
+        imported = 0
+        for session in sessions:
+            known = client.olm.inbound_group_store.get(session.room_id, session.sender_key, session.id)
+            if (
+                known is None or session.first_known_index < known.first_known_index
+            ) and client.olm.inbound_group_store.add(session):
+                client.store.save_inbound_group_session(session)
+                imported += 1
+        return imported
 
     @asynccontextmanager
     async def client(self, agent: str, owner: str) -> AsyncIterator[OwnerDeviceClient | None]:

@@ -7,12 +7,14 @@ import base64
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import nio
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from nio.store import SqliteMemoryStore
 
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
-from tests.matrix_user_helpers import AGENT, OWNER, TOKEN, owner_config, owner_runtime_paths
+from tests.matrix_user_helpers import AGENT, OWNER, ROOM, TOKEN, owner_config, owner_runtime_paths
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -108,11 +110,11 @@ async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Se
     first, second = OwnerDevices(paths), OwnerDevices(paths)
     try:
         await first.sync(config)
-        on = await first.turn_on(AGENT)
+        on = await first.turn_on(AGENT, OWNER)
         assert on.state == "on"
         assert on.device_id is not None
         assert on.fingerprint == server.fingerprints[on.device_id]
-        assert await first.turn_on(AGENT) == on
+        assert await first.turn_on(AGENT, OWNER) == on
         assert server.ids == [on.device_id]
         async with first.client(AGENT, "@other:example.com") as client:
             assert client is None
@@ -120,7 +122,7 @@ async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Se
         assert second.status(AGENT).state == "error"
         await first.close()
         await second.sync(config)
-        assert await second.turn_on(AGENT) == on
+        assert await second.turn_on(AGENT, OWNER) == on
         assert server.ids == [on.device_id]
         server.removed = True
         server.wake_sync.set()
@@ -142,15 +144,15 @@ async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server
         server.fail_login_after_creating = True
         await first.sync(config)
         with pytest.raises(OwnerDeviceError):
-            await first.turn_on(AGENT)
+            await first.turn_on(AGENT, OWNER)
         await first.close()
         server.fail_login_after_creating = False
         await second.sync(config)
-        on = await second.turn_on(AGENT)
+        on = await second.turn_on(AGENT, OWNER)
         assert len(server.ids) >= 2
         assert set(server.ids) == {on.device_id}
         server.logout_offline = True
-        assert (await second.turn_off(AGENT)).state == "off"
+        assert (await second.turn_off(AGENT, OWNER)).state == "off"
         assert not list(paths.storage_root.rglob("*.db"))
         assert not server.logged_out.is_set()
         await second.close()
@@ -163,3 +165,58 @@ async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server
         await first.close()
         await second.close()
         await third.close()
+
+
+@pytest.mark.asyncio
+async def test_import_counts_only_saved_keys_without_leaving_a_file(tmp_path: Path, server: _Server) -> None:
+    """Import a real encrypted export, refuse the wrong passphrase, and count newly kept keys."""
+    config, paths = _setup(tmp_path, server)
+    source = nio.AsyncClient(server.url, OWNER, config=nio.AsyncClientConfig(store=SqliteMemoryStore))
+    source.restore_login(OWNER, "source", _ACCESS)
+    assert source.olm is not None
+    source.olm.create_outbound_group_session(ROOM)
+    export = tmp_path / "export"
+    await source.export_keys(str(export), "test-passphrase", count=50)
+    text = export.read_text()
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        with pytest.raises(OwnerDeviceError, match="passphrase"):
+            await devices.import_keys(AGENT, OWNER, text, "wrong-passphrase")
+        assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 1
+        assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 0
+        assert not list(paths.storage_root.rglob("*.keys"))
+    finally:
+        await source.close()
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_removal_ends_an_active_loan(tmp_path: Path, server: _Server) -> None:
+    """A reload that removes matrix_user revokes a running call and erases its keys before returning."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    entered = asyncio.Event()
+
+    async def borrow() -> None:
+        async with devices.client(AGENT, OWNER) as client:
+            assert client is not None
+            entered.set()
+            await asyncio.Future()
+
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(borrow())
+            await entered.wait()
+            changed = config.model_copy(deep=True)
+            changed.agents[AGENT].tools = []
+            await devices.sync(changed)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert devices.status(AGENT).state == "off"
+        assert not list(paths.storage_root.rglob("*.db"))
+    finally:
+        await devices.close()
