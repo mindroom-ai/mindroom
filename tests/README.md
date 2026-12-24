@@ -18,7 +18,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 
 | Question | Helper | Test to copy |
 |---|---|---|
-| Is a message answered once when the process dies at a commit? | `DiesAfterNextWriteCommit` (`tests/support/outbox_crashes.py`) | `tests/test_event_journal_crash_matrix.py::TestCrashMatrix::test_six_after_the_handoff_before_the_claim_commits` |
+| Is a message answered once when the process dies at a commit? | `runtime` fixture in the test's file, which wraps `DiesAfterNextWriteCommit` (`tests/support/outbox_crashes.py`) | `tests/test_event_journal_crash_matrix.py::TestCrashMatrix::test_six_after_the_handoff_before_the_claim_commits` |
 | What does the next reply read after a crash? | `crash_after_first_terminal_store`, `ProcessCrash` (`tests/scripted_agent_helpers.py`) | `tests/test_agent_turn_runtime.py::test_a_crash_after_a_reply_that_is_no_turn_leaves_nothing_the_next_prompt_replays` |
 | What is left of a background job? | a second `tool_job_runtime` on the same path | `tests/test_background_subagents.py::test_restart_retains_result_and_marks_live_work_interrupted` |
 
@@ -29,7 +29,7 @@ Which seam a new test belongs at is in `AGENTS.md`, Step 4.
 | What did a tool send to the room? | `make_chat_ui_context` (`tests/chat_ui_contract_fixture.py`), then `context.client.room_send` | `tests/test_react_tool.py::test_react_sends_annotation` |
 | What did a reply send to the room? | `setup_turn` (`tests/streaming_metadata_helpers.py`), then `turn.homeserver.writes` | `tests/test_streaming_live_usage.py::test_approval_pause_and_resume_carry_live_usage` |
 | What happens when a person edits a message? | `_harness` in the test's file | `tests/test_edit_regenerator.py::test_simple_edit_regenerates_and_records_new_response` |
-| What happens when a person deletes a message? | `admit_dispatch_event` (`tests/journal_helpers.py`) | `tests/test_response_redaction_recovery.py::test_a_redaction_admitted_during_an_interrupted_reply_releases_its_source` |
+| What happens when a person deletes a message? | `_streaming_bot`, `_blocked_stream` in the test's file | `tests/test_reply_records_turns.py::test_deleting_the_prompt_mid_stream_removes_its_reply` |
 
 ## API, plugins, config, databases
 
@@ -49,11 +49,13 @@ The Postgres half starts a container and is skipped on a machine without Docker,
 
 ## Which files to run
 
-- For a change in `src/mindroom/tool_jobs/consumption.py`, run what this lists: `git grep -lE 'mindroom\.tool_jobs(\.| import )consumption' tests`.
-  It finds imports and patches by text; when it lists a helper, also run the tests that import the helper.
+- For a change in `src/mindroom/tool_jobs/consumption.py`, run what this lists: `git grep -lE 'mindroom\.tool_jobs(\.consumption| import .*\bconsumption)\b' tests`.
+  It finds imports and patches by text, except a module on its own line of an import in parentheses.
+  When it lists a helper, also run the tests that import the helper.
+  When the list is long, search for the function or class you changed instead, and leave the rest to CI.
 - For a moved module or a new import, also run `tests/test_import_graph.py`, `tests/test_package_boundaries.py` and `tests/test_reexport_ratchet.py`.
-  They scan the whole tree, so on a slow machine add `--timeout 600`.
-- For a change in a prompt, a tool schema or a provider request, regenerate the goldens as `tests/fixtures/agno_parity/README.md` says and read the diff.
+  They are slow, so on a slow machine add `--timeout 600`.
+- For a change in a prompt, a tool schema or a provider request, run `python -m tests.agno_parity.regenerate_goldens` and read the diff; `tests/fixtures/agno_parity/README.md` explains the files.
 - `pytest` uses all cores by default; pass `-n 0` for a few tests.
 
 ## What CI checks beyond the tests
