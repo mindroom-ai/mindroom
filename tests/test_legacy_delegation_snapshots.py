@@ -23,10 +23,9 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths, subagent_ses
 from mindroom.delegation import legacy_snapshots
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
 from mindroom.delegation.sessions import update_subagent_turn
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationState, SubagentPersona
-from mindroom.history.types import HistoryScope
+from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.orchestration import storage_preparation
-from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
+from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
 from mindroom.session_storage.schema import LOG_VERSION, TableNames
 from mindroom.storage_format import finalize_storage_format
@@ -126,13 +125,6 @@ def _session_children(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
     }
 
 
-def _run_state(paths: RuntimePaths) -> dict[str, Any]:
-    run = create_session_storage("leader", _CONFIG, paths, _OWNER).get_run("parent-run")
-    assert run is not None
-    assert run.metadata is not None
-    return run.metadata[DELEGATION_STATE_KEY]
-
-
 def _view(child: DelegationChild) -> dict[str, Any]:
     """Every value a reader takes from ``child``, as the fixtures' views record it."""
     seen = asdict(child)
@@ -144,14 +136,7 @@ def _view(child: DelegationChild) -> dict[str, Any]:
 
 
 def _views(paths: RuntimePaths) -> dict[str, Any]:
-    state = DelegationState.from_metadata({DELEGATION_STATE_KEY: _run_state(paths)})
-    return {
-        "subagent_sessions": {
-            name: _view(DelegationChild.from_dict(child)) for name, child in _session_children(paths).items()
-        },
-        "run_children": [_view(child) for child in state.children],
-        "run_pending_sources": {call_id: _view(source.child) for call_id, source in state.pending_tool_sources.items()},
-    }
+    return {key: _view(DelegationChild.from_dict(child)) for key, child in _session_children(paths).items()}
 
 
 def _stored(paths: RuntimePaths) -> tuple[dict[str, bytes], str]:
@@ -178,7 +163,10 @@ async def test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the
     if swept:
         await migrate_conversation_storage(paths)
 
-    assert _views(paths) == _fixture(release)["views"]
+    expected = _fixture(release)["views"]["subagent_sessions"]
+    for child in expected.values():
+        child.pop("parent_requirement_id", None)
+    assert _views(paths) == expected
 
 
 @pytest.mark.asyncio
@@ -189,15 +177,10 @@ async def test_a_rewritten_snapshot_holds_every_field_the_current_writer_writes(
 
     await _start(paths)
 
-    state = _run_state(paths)
-    children = [
-        *_session_children(paths).values(),
-        *state["children"],
-        *(source["child"] for source in state["pending_tool_sources"].values()),
-    ]
-    assert len(children) == 7
+    children = list(_session_children(paths).values())
+    assert len(children) == 3
     for child in children:
-        assert set(child) == _CHILD_FIELDS
+        assert set(child) - {"parent_requirement_id"} == _CHILD_FIELDS
         assert isinstance(child["requested_model_name"], str)
         assert child["persona"] is None or set(child["persona"]) == _PERSONA_FIELDS
 
@@ -208,11 +191,9 @@ async def test_a_second_start_changes_nothing(release: str, tmp_path: Path) -> N
     """The rewrite runs once: a later start, or a later store open, leaves every file and row as the first left them."""
     paths = _restore(release, tmp_path)
     await _start(paths)
-    _run_state(paths)
     first = _stored(paths)
 
     await _start(paths)
-    _run_state(paths)
 
     assert _stored(paths) == first
     [(version,)] = _query(_database(paths), 'SELECT version FROM "leader_sessions_log_meta"')
@@ -226,9 +207,6 @@ async def test_a_snapshot_in_the_current_shape_is_left_as_stored(tmp_path: Path)
     await _start(paths)
     for child in _session_children(paths).values():
         await update_subagent_turn(DelegationChild.from_dict(child), paths)
-    state = DelegationState.from_metadata({DELEGATION_STATE_KEY: _run_state(paths)})
-    store = create_session_storage("leader", _CONFIG, paths, _OWNER)
-    assert store.patch_run_metadata("parent-session", "parent-run", {DELEGATION_STATE_KEY: state.to_dict()})
     written = _stored(paths)
     with closing(sqlite3.connect(_database(paths))) as connection, connection:
         connection.execute('UPDATE "leader_sessions_log_meta" SET version = 4')
@@ -236,43 +214,6 @@ async def test_a_snapshot_in_the_current_shape_is_left_as_stored(tmp_path: Path)
     await _start(paths)
 
     assert _stored(paths) == written
-
-
-@pytest.mark.asyncio
-async def test_the_step_from_version_4_takes_no_backup(tmp_path: Path) -> None:
-    """A release at layout version 4 reads what the step to version 5 leaves, so the step backs nothing up."""
-    paths = _restore("v2026.10.683", tmp_path)
-    before = sorted(path.name for path in _database(paths).parent.iterdir())
-
-    await _start(paths)
-
-    assert sorted(path.name for path in _database(paths).parent.iterdir()) == before
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        "not json",
-        json.dumps({DELEGATION_STATE_KEY: ["not", "an", "object"]}),
-        json.dumps({DELEGATION_STATE_KEY: {"children": [{"model_name": "default"}], "gates": {}}}),
-        json.dumps(
-            {DELEGATION_STATE_KEY: {"children": "none", "pending_tool_sources": {"call": {"tool_call_id": "c"}}}},
-        ),
-    ],
-    ids=["undecodable", "state_not_an_object", "child_the_reader_rejects", "no_children"],
-)
-async def test_a_snapshot_the_reader_rejects_stays_as_stored(metadata: str, tmp_path: Path) -> None:
-    """Worker code can write conversation databases, so a state the current reader cannot take is left for it to reject."""
-    paths = _restore("v2026.10.683", tmp_path)
-    database = _database(paths)
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute('UPDATE "leader_sessions_log_runs" SET metadata = ?', (metadata,))
-
-    await _start(paths)
-
-    assert _query(database, 'SELECT metadata FROM "leader_sessions_log_runs"') == [(metadata,)]
-    assert _query(database, 'SELECT version FROM "leader_sessions_log_meta"') == [(LOG_VERSION,)]
 
 
 @pytest.mark.asyncio
@@ -294,7 +235,7 @@ async def test_an_unreadable_session_file_neither_stops_startup_nor_changes(tmp_
         json.loads(path.read_text())["child"] for path in sessions.glob("*.json") if path.name not in unreadable
     ]
     assert len(rewritten) == 3
-    assert all(set(child) == _CHILD_FIELDS for child in rewritten)
+    assert all(set(child) - {"parent_requirement_id"} == _CHILD_FIELDS for child in rewritten)
 
 
 @pytest.mark.asyncio
@@ -310,31 +251,6 @@ async def test_a_session_file_the_reader_rejects_stays_as_stored(tmp_path: Path)
     await migrate_subagent_sessions(paths)
 
     assert path.read_bytes() == stored
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("version", [4, 5])
-async def test_the_startup_sweep_takes_a_team_databases_owner_from_its_meta_row(
-    version: int,
-    tmp_path: Path,
-) -> None:
-    """A team database at version 4 or 5, whose rows no longer name the team, converts at startup without a warning."""
-    paths = _paths(tmp_path)
-    scope = HistoryScope(kind="team", scope_id="crew")
-    names = TableNames.of_team(scope)
-    team_root = paths.storage_root / "teams" / names.storage_name
-    create_state_storage(names.storage_name, team_root, scope)
-    database = names.database_path(team_root)
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(f'UPDATE "{names.log_meta}" SET version = ?', (version,))  # noqa: S608
-
-    with capture_logs() as logs:
-        await migrate_conversation_storage(paths)
-
-    assert [entry for entry in logs if entry["event"] == "conversation_conversion_skipped_store"] == []
-    assert _query(database, f'SELECT version, owner_kind, owner_id FROM "{names.log_meta}"') == [  # noqa: S608
-        (LOG_VERSION, "team", "crew"),
-    ]
 
 
 def _store_paused_notice(database: Path) -> None:
@@ -381,7 +297,10 @@ async def test_a_database_from_any_older_layout_takes_the_paused_run_rewrite_too
         await migrate_conversation_storage(paths)
 
     assert _parent_content(paths) is None
-    assert _views(paths) == _fixture(release)["views"]
+    expected = _fixture(release)["views"]["subagent_sessions"]
+    for child in expected.values():
+        child.pop("parent_requirement_id", None)
+    assert _views(paths) == expected
     first = _stored(paths)
     await _start(paths)
     assert _stored(paths) == first
@@ -401,9 +320,6 @@ async def test_a_database_at_version_5_takes_only_the_paused_run_rewrite(tmp_pat
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute('UPDATE "leader_sessions_log_meta" SET version = 5')
     metadata = [json.loads(text) for (text,) in _query(database, 'SELECT metadata FROM "leader_sessions_log_runs"')]
-    for run_metadata in metadata:
-        del run_metadata[DELEGATION_STATE_KEY]["pending_requirements"]
-
     await migrate_conversation_storage(paths)
 
     stored = _query(database, 'SELECT metadata FROM "leader_sessions_log_runs"')
@@ -587,7 +503,7 @@ async def test_an_unreadable_sessions_directory_withholds_the_receipt_until_read
     await migrate_subagent_sessions(paths)
 
     assert receipt.is_file()
-    assert all(set(child) == _CHILD_FIELDS for child in _session_children(paths).values())
+    assert all(set(child) - {"parent_requirement_id"} == _CHILD_FIELDS for child in _session_children(paths).values())
 
 
 @pytest.mark.asyncio

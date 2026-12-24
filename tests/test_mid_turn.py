@@ -35,7 +35,6 @@ from mindroom.history.request_messages import build_resume_request
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
-from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
@@ -61,9 +60,8 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_origin import SenderKind, TurnIntent
-from tests.agent_loop.helpers import collect, context, external, gated, spec, toolkit
+from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.cpu_budget_helpers import cpu_budget
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
@@ -154,7 +152,6 @@ async def _resume_turn(
     model: ScriptedModel,
     paused: RunRecord,
     *toolkits: AdaptedToolkit,
-    external_results: Mapping[str, str],
     approved: Sequence[ApprovalCall] = (),
     hooks: LoopHooks = _NOTICE_HOOKS,
 ) -> RunRecord:
@@ -166,7 +163,6 @@ async def _resume_turn(
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             approved=approved,
             denied={},
-            external_results=external_results,
             context=lambda run_id: context(run_id=run_id),
             hooks=hooks,
             persist=None,
@@ -941,99 +937,6 @@ async def test_existing_tool_checkpoint_survives_judgment_and_cancellation(*, ca
     assert "Completed action" in [message.get_content_string() for message in record.messages]
     assert len(model.requests) == (1 if cancel else 2)
     assert _has_notice(model.requests[-1].messages) is (not cancel)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("interrupt", [False, True])
-@pytest.mark.parametrize("media", [False, True])
-async def test_batch_with_paused_delegation_follows_the_judgment(*, interrupt: bool, media: bool) -> None:
-    """A delegation paused beside other calls must not request a wrap-up the judge did not ask for."""
-    state = _Conversation()
-    judgments: list[JudgmentRequest] = []
-
-    def work() -> ToolValue:
-        """Do the work."""
-        state.add_waiting_human_message("$new", text="Thanks")
-        images = (Image(content=b"image", mime_type="image/png"),) if media else ()
-        return ToolValue(content="Completed action", images=images)
-
-    def delegate() -> str:
-        """Hand the subtask to a child."""
-        return "Child result"
-
-    async def evaluate(request: JudgmentRequest) -> bool | None:
-        judgments.append(request)
-        return not interrupt
-
-    tools = (toolkit(work), external(delegate))
-    model = ScriptedModel([calls(tool_call("work", "work"), tool_call("delegate", "child")), answer("Done")])
-    with queued_message_signal_context(
-        state,
-        mid_turn_gate=MidTurnGate(active_text="Do the task", evaluate=evaluate),
-    ):
-        # The loop runs the ordinary call and pauses the delegation for its external driver.
-        paused = await _run_turn(model, *tools)
-        assert paused.status == RunStatus.paused
-        assert len(model.requests) == 1
-        assert judgments == []
-        assert not any(_has_notice([message]) for message in paused.messages)
-        # Generated media follow the ordinary call's result as a user-role message.
-        assert (paused.messages[-1].role == "user") is media
-        # The driver resumes the run with the child's result, completing the batch for the judge.
-        await _resume_turn(model, paused, *tools, external_results={"child": "Child result"})
-    assert len(judgments) == 1
-    assert _has_notice(model.requests[-1].messages) is interrupt
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["judge", "defer_reaction"])
-@pytest.mark.parametrize("resumed", [False, True])
-async def test_a_failing_judge_or_defer_reaction_costs_no_reply(*, failure: str, resumed: bool) -> None:
-    """A judge that errors wraps the turn up and a defer reaction Matrix refuses is skipped; the reply finishes.
-
-    The judgment runs after a completed tool batch, or, when the batch paused for a delegation, once the resume
-    completes it.
-    """
-    state = _Conversation()
-    reactions: list[str] = []
-    judgments: list[JudgmentRequest] = []
-
-    def work() -> str:
-        """Do the work."""
-        state.add_waiting_human_message("$new", text="Thanks")
-        return "Completed action"
-
-    def delegate() -> str:
-        """Hand the subtask to a child."""
-        return "Child result"
-
-    async def evaluate(request: JudgmentRequest) -> bool | None:
-        judgments.append(request)
-        if failure == "judge":
-            msg = "judgment backend unavailable"
-            raise RuntimeError(msg)
-        return True
-
-    async def react(event_id: str) -> None:
-        reactions.append(event_id)
-        msg = "Matrix unavailable"
-        raise RuntimeError(msg)
-
-    tools = (toolkit(work), external(delegate))
-    batch = (tool_call("work", "work"), *((tool_call("delegate", "child"),) if resumed else ()))
-    model = ScriptedModel([calls(*batch), answer("Done")])
-    gate = MidTurnGate(active_text="Do the task", evaluate=evaluate, on_defer=react)
-    with queued_message_signal_context(state, mid_turn_gate=gate):
-        record = await _run_turn(model, *tools)
-        if resumed:
-            assert record.status == RunStatus.paused
-            record = await _resume_turn(model, record, *tools, external_results={"child": "Child result"})
-    assert record.status == RunStatus.completed
-    assert record.content == "Done"
-    assert len(judgments) == 1
-    assert reactions == ([] if failure == "judge" else ["$new"])
-    # A failed judgment wraps the turn up; a decision to finish stands when only its reaction failed.
-    assert _has_notice(model.requests[-1].messages) is (failure == "judge")
 
 
 @pytest.mark.asyncio
@@ -3154,7 +3057,7 @@ async def test_unresolved_batch_is_not_steered_before_resume(pause: str, reason:
         """Hand the subtask to a child, or run once approved."""
         return "Child result"
 
-    held = external(child) if pause == "delegation" else gated(child)
+    held = gated(child)
     model = ScriptedModel([calls(tool_call("work", "work"), tool_call("child", "child")), answer("Never requested")])
     with queued_message_signal_context(queue, mid_turn_gate=queue.mid_turn_gate):
         paused = await _run_turn(model, toolkit(work), held, hooks=_STEERING_HOOKS)
@@ -3176,7 +3079,6 @@ async def test_unresolved_batch_is_not_steered_before_resume(pause: str, reason:
             paused,
             toolkit(work),
             held,
-            external_results={"child": "Child result"} if pause == "delegation" else {},
             approved=approved if pause == "approval" else (),
             hooks=_STEERING_HOOKS,
         )
@@ -3187,77 +3089,3 @@ async def test_unresolved_batch_is_not_steered_before_resume(pause: str, reason:
     assert len(judgments) == (1 if reason == "cannot_wait" else 0)
     assert [message.event_id for message in queue.pending_message_snapshot()] == ["$new"]
     assert QueuedHumanNoticeReservation(queue, "$new").stopped_reply
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("change", "ends", "judged"),
-    [("none", True, 1), ("appended", True, 1), ("edited", False, 2), ("deleted", False, 1)],
-)
-async def test_owner_ends_at_its_batch_for_a_verdict_its_child_paused_for(
-    change: str,
-    *,
-    ends: bool,
-    judged: int,
-) -> None:
-    """A "cannot wait" a delegated child got the pause notice for still ends the owning parent at its resumed batch.
-
-    The child keeps its notice and wraps up; the parent, once its batch records the child's result, ends on the same
-    cached verdict without another judgment, notice, or request, and the correction keeps its mark. A message
-    appended meanwhile leaves the verdict standing; an edit or a deletion takes it away, so the parent goes on.
-    """
-    queue = _Conversation()
-    queue.bind_active_requester(_REQUESTER)
-    judgments: list[JudgmentRequest] = []
-
-    async def evaluate(request: JudgmentRequest) -> bool | None:
-        judgments.append(request)
-        # The judge says the correction cannot wait, and that its edit can.
-        return len(judgments) > 1
-
-    queue.mid_turn_gate = MidTurnGate(
-        active_text="Do the task",
-        evaluate=evaluate,
-        requester_id=_REQUESTER,
-        on_stop=queue.mark_stopped_reply,
-    )
-
-    def child_work() -> str:
-        """Do the child's part."""
-        queue.add_waiting_human_message("$stop", text="Stop, wrong file", requester_id=_REQUESTER)
-        return "Child work"
-
-    def delegate() -> str:
-        """Hand the subtask to a child."""
-        return "Child result"
-
-    parent_model = ScriptedModel([calls(tool_call("delegate", "child")), answer("Parent went on")])
-    child_model = ScriptedModel([calls(tool_call("child_work", "work")), answer("Child paused")])
-    with queued_message_signal_context(queue, mid_turn_gate=queue.mid_turn_gate):
-        paused = await _run_turn(parent_model, external(delegate), hooks=_STEERING_HOOKS)
-        assert paused.status == RunStatus.paused
-        # The delegated child runs with the notice behavior it always had.
-        child = await _run_turn(child_model, toolkit(child_work))
-        assert child.status == RunStatus.completed
-        assert _has_notice(child_model.requests[-1].messages)
-        stop = QueuedHumanNoticeReservation(queue, "$stop")
-        assert stop.stopped_reply
-        if change == "appended":
-            queue.add_waiting_human_message("$bob", text="Lunch anyone?", requester_id=_OTHER, mentions_nobody=True)
-        elif change == "edited":
-            queue.update_waiting_human_message("$stop", text="Never mind, keep going", mentions_nobody=False)
-        elif change == "deleted":
-            queue.consume_waiting_human_message("$stop")
-        record = await _resume_turn(
-            parent_model,
-            paused,
-            external(delegate),
-            external_results={"child": "Child paused"},
-            hooks=_STEERING_HOOKS,
-        )
-    assert record.status == RunStatus.completed
-    assert answer_of(record, "child").content == "Child paused"
-    assert len(parent_model.requests) == (1 if ends else 2)
-    assert not any(_has_notice(request.messages) for request in parent_model.requests)
-    assert len(judgments) == judged
-    assert stop.stopped_reply is ends

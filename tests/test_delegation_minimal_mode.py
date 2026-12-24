@@ -1039,6 +1039,7 @@ async def test_child_snapshot_without_mode_continues_in_standard_mode(
         handle = next((paths.storage_root / "subagent_sessions").glob("*.json"))
         payload = json.loads(handle.read_text())
         del payload["child"]["agent_mode"]
+        payload["child"]["parent_requirement_id"] = "retired-parent-wait"
         handle.write_text(json.dumps(payload))
         await migrate_subagent_sessions(paths)
         assert json.loads(handle.read_text())["child"]["agent_mode"] == "standard"

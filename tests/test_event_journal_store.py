@@ -6627,7 +6627,6 @@ class TestApprovalContinuations:
             entity_kind="team",
             show_tool_calls=False,
             origin=replace(base.origin, _human_authored=True, restrictions=TurnRestrictions(no_tools=True)),
-            delegation_storage_bindings={"helper": {"route": ["local"]}},
             runtime_model_name="large",
             budget_fallback_from="small",
             routing_metadata={"route": ["large"]},

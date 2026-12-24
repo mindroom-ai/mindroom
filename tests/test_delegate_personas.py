@@ -3,26 +3,20 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from mindroom import ai as ai_module
 from mindroom.config.agent import AgentConfig
-from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.lifecycle import prepare_child_turn
-from mindroom.delegation.personas import _inline_persona, follow_up_refusal
-from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
-from mindroom.delegation.state import DelegationState, SubagentPersona
-from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
+from mindroom.delegation.personas import follow_up_refusal
+from mindroom.delegation.state import SubagentPersona
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
-from mindroom.llm.runs import RunStatus, ToolExecution
-from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.llm.runs import RunStatus
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.agent_tool_helpers import toolkit_offers
@@ -30,15 +24,11 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
-    approval_executor,
     authored_prompts,
     default_delegation_executor,
     direct_failure_text,
     native_delegation_config,
-    offered_tools,
     respond,
-    resume,
     stored_run,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -47,13 +37,11 @@ from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest
 from tests.test_delegation_direct_audit import _identity
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable
     from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _CRITIC = """---
 description: Finds the biggest risk.
@@ -383,164 +371,6 @@ async def test_persona_naming_a_function_its_caller_lacks_never_runs(
 
 
 @pytest.mark.asyncio
-async def test_native_team_member_authors_persona_for_itself(tmp_path: Path) -> None:
-    """On the native path the caller is the requirement's own member, so its persona is for itself."""
-    config = _config()
-    paths = _runtime_paths(tmp_path)
-    member_identity = replace(_identity(), agent_name="child")
-    tool = ToolExecution(
-        tool_call_id="call-run_subagent",
-        tool_name="run_subagent",
-        tool_args={"task": "Check", "system_prompt": "Member prompt"},
-    )
-
-    target = await resolve_delegation_target(
-        tool,
-        None,
-        caller_identity=member_identity,
-        config=config,
-        runtime_paths=paths,
-        depth=0,
-    )
-    refused = await resolve_delegation_target(
-        ToolExecution(
-            tool_call_id="call-run_subagent",
-            tool_name="run_subagent",
-            tool_args={"task": "Check", "agent_name": "leader", "system_prompt": "Member prompt"},
-        ),
-        None,
-        caller_identity=member_identity,
-        config=config,
-        runtime_paths=paths,
-        depth=0,
-    )
-
-    assert not isinstance(target, str)
-    assert target.agent_name == "child"
-    assert target.persona == SubagentPersona(source_kind="inline", source_name="", system_prompt="Member prompt")
-    assert (
-        refused
-        == "Cannot author a subagent for 'leader': system_prompt, tools, skills, knowledge, and profile apply only to yourself."
-    )
-
-
-@pytest.mark.asyncio
-async def test_native_resume_uses_frozen_persona_after_profile_delete(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A profile child paused for approval resumes with its frozen persona and knowledge after the file is deleted."""
-    profile = _write_profile(
-        tmp_path,
-        "adder",
-        "---\ndescription: Adds numbers.\ntools: [calculator]\nknowledge: [docs]\n---\nYou add numbers.\n",
-    )
-    config = _config(tools=("calculator", "filesystem"), approval=True, knowledge_bases=("docs", "faq"))
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    identity = _identity()
-    model = ScriptedModel([calls(tool_call("calculate", "approved-add", action="add", a=1, b=2)), answer("Sum is 3.")])
-    parent = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "delegate", task="Add 1 and 2", profile="adder")),
-            answer("Parent finished."),
-        ],
-    )
-    ScriptedAgents({"leader": model}, by_session={identity.session_id: parent}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
-    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
-    assert isinstance(paused, PausedAttempt)
-    state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
-    profile.unlink()
-    approvals = _saved_approval_calls(state)
-
-    resumed_knowledge: list[object] = []
-    resolve = resolve_agent_knowledge_access_async
-
-    async def recording_resolve(*args: object, **kwargs: object) -> object:
-        # The resumed parent resolves its own knowledge too; only the child's resolution is the persona's.
-        execution_identity = cast("ToolExecutionIdentity", kwargs["execution_identity"])
-        if execution_identity.session_id != identity.session_id:
-            resumed_knowledge.append(kwargs.get("only"))
-        return await resolve(*args, **kwargs)
-
-    monkeypatch.setattr(ai_module, "resolve_agent_knowledge_access_async", recording_resolve)
-    result = await resume(
-        approval_executor(config, paths),
-        paused,
-        approvals,
-        agent_name="leader",
-        **options,
-        decisions={call.tool_call_id: True for call in approvals},
-    )
-
-    assert isinstance(result, CompletedApprovalRun)
-    completed = stored_run("leader", "parent-run", **options)
-    assert completed.status is RunStatus.completed
-    assert authored_prompts(model) == ["You add numbers.", "You add numbers."]
-    assert resumed_knowledge == [("docs",)]
-    offered = offered_tools(model)
-    assert len(offered) == 2
-    assert all("calculate" in names and "read_file" not in names for names in offered)
-    assert DelegationState.from_metadata(completed.metadata).children[0].persona == SubagentPersona(
-        source_kind="profile",
-        source_name="adder",
-        system_prompt="You add numbers.",
-        tools=("calculator",),
-        skills=(),
-        knowledge=("docs",),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("running_api")
-async def test_persona_resumes_approval_without_its_cli_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A CLI-only calculator is reachable at admission, not required again when the approved sleep resumes."""
-    config = _config(tools=("shell", {"calculator": {"defer": "code_mode"}}, "sleep"))
-    config.tool_approval.rules = [ApprovalRuleConfig(match="sleep", action="require_approval")]
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    identity = _identity()
-    child = ScriptedModel([calls(tool_call("sleep", "approved-sleep", seconds=0)), answer("Child finished.")])
-    parent = ScriptedModel(
-        [
-            calls(
-                tool_call(
-                    "run_subagent",
-                    "delegate",
-                    task="Wait.",
-                    system_prompt="Wait for approval.",
-                    tools=["shell", "calculator", "sleep"],
-                ),
-            ),
-            answer("Parent finished."),
-        ],
-    )
-    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
-    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
-    assert isinstance(paused, PausedAttempt)
-    assert [tool.tool_name for tool in paused.tools] == ["sleep"]
-    assert "calculate" not in offered_tools(child)[0]
-    state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
-    approvals = _saved_approval_calls(state)
-    result = await resume(
-        approval_executor(config, paths),
-        paused,
-        approvals,
-        agent_name="leader",
-        **options,
-        decisions={call.tool_call_id: True for call in approvals},
-    )
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert any("Child finished." in text for text in _last_tool_results(parent))
-    assert any("Slept for 0 seconds" in text for text in _last_tool_results(child))
-
-
-@pytest.mark.asyncio
 async def test_persona_refuses_a_pruned_scheduler_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A hidden scheduler cannot offer scheduled approvals in a child that has no CLI runner."""
     pytest.importorskip("pydantic_monty")
@@ -616,122 +446,6 @@ async def test_copy_at_max_depth_inherits_tools_without_delegate(
     ]
     grandchild = next(record for record in records if record["persona"]["system_prompt"] == "Q")
     assert grandchild["persona"]["tools"] == ["filesystem"]
-
-
-@pytest.mark.asyncio
-async def test_native_copy_at_max_depth_inherits_tools_without_delegate(tmp_path: Path) -> None:
-    """On the native path a copy started at the maximum depth inherits its parent's tools except delegate."""
-    config = _config(tools=("filesystem", "calculator"))
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    identity = _identity()
-    context = replace(
-        _delegate_runtime_context(config, paths, execution_identity=identity),
-        persona=SubagentPersona(
-            source_kind="inline",
-            source_name="",
-            system_prompt="P",
-            tools=("delegate", "filesystem"),
-        ),
-    )
-
-    with tool_runtime_context(context):
-        target = await resolve_delegation_target(
-            ToolExecution(
-                tool_call_id="call-run_subagent",
-                tool_name="run_subagent",
-                tool_args={"task": "Read.", "system_prompt": "Q"},
-            ),
-            None,
-            caller_identity=identity,
-            config=config,
-            runtime_paths=paths,
-            depth=MAX_DELEGATION_DEPTH - 1,
-        )
-
-    assert not isinstance(target, str), target
-    assert target.persona is not None
-    assert target.persona.tools == ("filesystem",)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("arguments", "refusal"),
-    [
-        ({"tools": ["filesystem"]}, "Cannot delegate: unknown tool 'filesystem'. Your tools: none."),
-        ({"knowledge": ["docs"]}, "Cannot delegate: unknown knowledge base 'docs'. Your knowledge bases: none."),
-    ],
-)
-async def test_native_authoring_after_the_caller_is_removed_is_refused(
-    tmp_path: Path,
-    arguments: dict[str, object],
-    refusal: str,
-) -> None:
-    """A reload that removes the caller mid-response refuses its authored subagent instead of failing the response."""
-    config = _config(tools=("filesystem",))
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    identity = _identity()
-    without_caller = config.model_copy(update={"agents": {"child": config.agents["child"]}})
-
-    with tool_runtime_context(_delegate_runtime_context(without_caller, paths, execution_identity=identity)):
-        result = await resolve_delegation_target(
-            ToolExecution(
-                tool_call_id="call-run_subagent",
-                tool_name="run_subagent",
-                tool_args={"task": "Read.", "system_prompt": "Q", **arguments},
-            ),
-            None,
-            caller_identity=identity,
-            config=config,
-            runtime_paths=paths,
-            depth=0,
-        )
-
-    assert result == refusal
-
-
-@pytest.mark.asyncio
-async def test_native_follow_up_checks_the_current_config(tmp_path: Path) -> None:
-    """A native follow-up refuses once the caller's current config lost a persona tool."""
-    paths = _runtime_paths(tmp_path)
-    with_file = _config()
-    without_file = _config(tools=())
-    identity = _identity()
-    child = prepare_child_turn(
-        "leader",
-        "leader",
-        "Read.",
-        owner=identity,
-        config=with_file,
-        runtime_paths=paths,
-        depth=0,
-        budget_monitor=None,
-        persona=SubagentPersona(source_kind="inline", source_name="", system_prompt="P", tools=("filesystem",)),
-        model=None,
-        agent_mode="standard",
-        previous=None,
-    )
-    await reserve_subagent_turn(child, owner=identity, runtime_paths=paths)
-    child.status = "completed"
-    await update_subagent_turn(child, paths)
-    follow_up = ToolExecution(
-        tool_call_id="call-continue_subagent",
-        tool_name="continue_subagent",
-        tool_args={"subagent_id": child.subagent_id, "message": "Again"},
-    )
-
-    with tool_runtime_context(_delegate_runtime_context(without_file, paths, execution_identity=identity)):
-        result = await resolve_delegation_target(
-            follow_up,
-            None,
-            caller_identity=identity,
-            config=with_file,
-            runtime_paths=paths,
-            depth=0,
-        )
-
-    assert result == "Subagent tool 'filesystem' is no longer available to you; start a new subagent."
 
 
 @pytest.mark.asyncio
@@ -845,69 +559,6 @@ def _knowledge_config() -> Config:
     config.knowledge_bases["notes"] = KnowledgeBaseConfig(path="./notes", mode="files")
     config.agents["leader"].knowledge_bases.append("notes")
     return config
-
-
-def _native_resolver(
-    tmp_path: Path,
-    config: Config,
-) -> tuple[ToolRuntimeContext, Callable[..., Awaitable[DelegationTarget | str]]]:
-    """Return the caller's tool context and a resolver for its native run_subagent calls with system_prompt Q."""
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    identity = _identity()
-
-    async def resolve(context: ToolRuntimeContext, **arguments: object) -> DelegationTarget | str:
-        with tool_runtime_context(context):
-            return await resolve_delegation_target(
-                ToolExecution(
-                    tool_call_id="call-run_subagent",
-                    tool_name="run_subagent",
-                    tool_args={"task": "Read.", "system_prompt": "Q", **arguments},
-                ),
-                None,
-                caller_identity=identity,
-                config=config,
-                runtime_paths=paths,
-                depth=0,
-            )
-
-    return _delegate_runtime_context(config, paths, execution_identity=identity), resolve
-
-
-@pytest.mark.asyncio
-async def test_native_authoring_checks_and_inherits_skills(tmp_path: Path) -> None:
-    """The native path checks named skills against the caller's own, and a copy without skills inherits its parent's."""
-    _write_skill(tmp_path, "research")
-    _write_skill(tmp_path, "writing")
-    base, resolve = _native_resolver(tmp_path, _config())
-
-    refused = await resolve(base, skills=["absent"])
-    inherited = await resolve(replace(base, persona=_inline_persona("P", None, ["writing"], None)))
-
-    assert refused == "Cannot delegate: unknown skill 'absent'. Your skills: research, writing."
-    assert not isinstance(inherited, str)
-    assert inherited.persona is not None
-    assert inherited.persona.skills == ("writing",)
-
-
-@pytest.mark.asyncio
-async def test_native_authoring_checks_names_and_inherits_knowledge(tmp_path: Path) -> None:
-    """The native path checks named knowledge bases against the caller's own and keeps them, and a copy inherits its parent's."""
-    base, resolve = _native_resolver(tmp_path, _knowledge_config())
-
-    refused = await resolve(base, knowledge=["wiki"])
-    refused_files = await resolve(base, knowledge=["notes"])
-    named = await resolve(base, knowledge=["faq"])
-    inherited = await resolve(replace(base, persona=_inline_persona("P", None, None, ["docs"])))
-
-    assert refused == "Cannot delegate: unknown knowledge base 'wiki'. Your knowledge bases: docs, faq."
-    assert refused_files == "Cannot delegate: unknown knowledge base 'notes'. Your knowledge bases: docs, faq."
-    assert not isinstance(named, str)
-    assert named.persona is not None
-    assert named.persona.knowledge == ("faq",)
-    assert not isinstance(inherited, str)
-    assert inherited.persona is not None
-    assert inherited.persona.knowledge == ("docs",)
 
 
 @pytest.mark.asyncio

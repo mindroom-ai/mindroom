@@ -29,7 +29,7 @@ from mindroom.teams.runtime import MemberEvent
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.tool_function import ToolGate
-from tests.agent_loop.helpers import echo, external, gated, toolkit
+from tests.agent_loop.helpers import echo, gated, toolkit
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.llm.agno_dict_helpers import stored_requirement, with_requirements
 from tests.run_record_helpers import PRODUCT, approved_call, reply, result, resumed, run_metrics, settled, waiting_call
@@ -558,68 +558,6 @@ async def test_a_leader_level_approval_whose_call_stops_the_run_sends_the_leader
     assert len(leader.requests) == 1
 
 
-@pytest.mark.parametrize(
-    ("checker_text", "handed_over"),
-    [("42", "42"), ("", "Helper says 42")],
-    ids=["text", "no-text"],
-)
-async def test_an_external_result_resumes_the_member_that_waits_for_it(checker_text: str, handed_over: str) -> None:
-    """The checker resumes with its delegation's result, and the leader reads what the checker hands over.
-
-    A resumed member that writes no text hands over its tool results, as a member that never paused does.
-    """
-
-    def run_subagent(agent_name: str, task: str) -> str:
-        """Delegate a task to another agent.
-
-        Args:
-            agent_name: The agent to run.
-            task: What it should do.
-
-        """
-        msg = f"{agent_name} runs outside the loop: {task}"
-        raise AssertionError(msg)
-
-    leader = scripted(
-        "leader-model",
-        calls(
-            tool_call("delegate_task_to_member", "call-team-sub", member_id="checker", task="Ask the helper"),
-            metrics=usage(10, 2),
-        ),
-        answer("The helper found 42.", usage(10, 2)),
-    )
-    checker = scripted(
-        "checker-model",
-        calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Multiply"), metrics=usage(5, 1)),
-        answer(checker_text, usage(5, 1)),
-    )
-    team = squad(leader, scripted("writer-model"), checker, checker_toolkits=(external(run_subagent),))
-    _, paused = await collect(
-        start_team(team, prompt("hi"), ctx=run_context("r", SQUAD)),
-    )
-
-    store = Store()
-    _, record = await collect(
-        resume_team(
-            team,
-            paused,
-            _resume_request(paused),
-            external_results={("checker", "call-sub"): "Helper says 42"},
-            context=lambda run_id: run_context(run_id, SQUAD),
-            persist=store,
-        ),
-    )
-
-    assert (record.status, record.content) == (RunStatus.completed, "The helper found 42.")
-    assert record.tools is not None
-    assert record.tools[0].result == handed_over
-    [member] = store.members
-    [answered] = [tool for tool in member.tools or () if tool.tool_call_id == "call-sub"]
-    assert answered.result == "Helper says 42"
-    assert checker.requests[-1].messages[-1].content == "Helper says 42"
-    assert record.requirements == []
-
-
 async def test_refusals_leave_the_paused_run_untouched_and_run_nothing() -> None:
     paused = _paused_team_approved()
     before = paused.to_dict()
@@ -755,82 +693,6 @@ async def test_a_collaborate_resume_routes_each_approval_to_the_member_that_wait
     assert record.tools is not None
     assert record.tools[0].result == "Agent Writer: Writer: 42\n\nAgent Checker: Checker: 42"
     assert leader.requests[-1].messages[-1].content == record.tools[0].result
-    assert record.requirements == []
-
-
-@pytest.mark.parametrize("both_pause", [True, False], ids=["both-paused", "one-paused"])
-async def test_a_coordinate_resume_answers_each_waiting_delegation_with_its_member_s_result(
-    both_pause: bool,
-) -> None:
-    """Two delegations of one leader response: each paused member resumes on its own call.
-
-    Each delegation that waited on a member names the member's paused run and reads that member's result; one whose
-    member completed before the pause keeps that member's own answer.
-    """
-    leader = scripted(
-        "leader-model",
-        calls(
-            tool_call("delegate_task_to_member", "call-w", member_id="writer", task="Multiply 6 by 7."),
-            tool_call("delegate_task_to_member", "call-c", member_id="checker", task="Multiply 7 by 6."),
-            metrics=usage(10, 2),
-        ),
-        answer("Both say 42.", usage(10, 2)),
-    )
-    writer_turns = [answer("Writer: 42", usage(5, 1))]
-    if both_pause:
-        writer_turns.insert(0, calls(tool_call("multiply", "call-mul", a=6, b=7), metrics=usage(5, 1)))
-    writer = scripted("writer-model", *writer_turns)
-    checker = scripted(
-        "checker-model",
-        calls(tool_call("multiply", "call-mul", a=7, b=6), metrics=usage(5, 1)),
-        answer("Checker: 42", usage(5, 1)),
-    )
-    team = squad(leader, writer, checker, writer_toolkits=(calculator(gate_multiply=True),))
-    _, paused = await collect(
-        start_team(team, prompt("hi"), ctx=run_context("r", SQUAD)),
-    )
-    assert paused.status is RunStatus.paused
-    waiting = sorted((r.member_agent_id, r.tool_execution.tool_call_id) for r in paused.requirements)
-    assert waiting == ([("checker", "call-mul"), ("writer", "call-mul")] if both_pause else [("checker", "call-mul")])
-    assert paused.tools is not None
-    paused_runs = {member.agent_id: member.run_id for member in paused.member_responses}
-    assert [(tool.tool_call_id, tool.result, tool.child_run_id) for tool in paused.tools] == [
-        (
-            "call-w",
-            _MEMBER_PAUSED_RESULT.format(name="Writer") if both_pause else "Writer: 42",
-            paused_runs.get("writer"),
-        ),
-        ("call-c", _MEMBER_PAUSED_RESULT.format(name="Checker"), paused_runs["checker"]),
-    ]
-    approved = {("checker", "call-mul"): approval("call-mul", "multiply", {"a": 7, "b": 6}, agent="checker")}
-    if both_pause:
-        approved[("writer", "call-mul")] = approval("call-mul", "multiply", {"a": 6, "b": 7}, agent="writer")
-
-    store = Store()
-    _, record = await collect(
-        resume_team(
-            team,
-            paused,
-            _resume_request(paused),
-            approved=approved,
-            context=lambda run_id: run_context(run_id, SQUAD),
-            persist=store,
-        ),
-    )
-
-    assert (record.status, record.content) == (RunStatus.completed, "Both say 42.")
-    # The members resume concurrently, so they store in the order they finish.
-    assert sorted(member.agent_id for member in store.members) == (["checker", "writer"] if both_pause else ["checker"])
-    assert (len(writer.requests), len(checker.requests)) == ((2, 2) if both_pause else (1, 2))
-    assert record.tools is not None
-    assert {tool.tool_call_id: tool.result for tool in record.tools} == {
-        "call-w": "Writer: 42",
-        "call-c": "Checker: 42",
-    }
-    assert [message.content for message in leader.requests[-1].messages if message.role == "tool"] == [
-        "Writer: 42",
-        "Checker: 42",
-    ]
     assert record.requirements == []
 
 

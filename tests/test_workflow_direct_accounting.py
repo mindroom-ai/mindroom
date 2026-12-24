@@ -21,7 +21,7 @@ from mindroom.config.models import ModelPricing
 from mindroom.constants import primary_records_dir
 from mindroom.delegation.background import child_snapshot, delegation_child
 from mindroom.delegation.recovery import read_child_evidence, read_child_run
-from mindroom.delegation.state import DELEGATION_STATE_KEY, SPENT_RUNS_KEY, DelegationChild, DelegationState
+from mindroom.delegation.state import SPENT_RUNS_KEY, DelegationChild
 from mindroom.delegation.storage import delegation_storage_config
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import (
@@ -333,7 +333,11 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
     assert await stack.result("@0", "agent", {"prompt": "Use a collaborator."}) == "Finished."
     record = await _stored_child_run(turn, stack.node_job("@0"))
     assert record.metadata is not None
-    [worker] = DelegationState.from_metadata(record.metadata).children
+    [worker] = [
+        DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        for path in (turn.bot.runtime_paths.storage_root / "subagent_sessions").glob("*.json")
+        if json.loads(path.read_text())["child"]["child_agent_name"] == "writer"
+    ]
     assert worker.delegation_id in record.metadata[RECEIVED_DELEGATIONS_KEY]
     assert worker.workflow_run_id is None
     child_record = await read_child_run(worker, turn.bot.config, turn.bot.runtime_paths)
@@ -580,11 +584,9 @@ async def test_count_each_tool_execution_when_a_run_reuses_a_call_id(direct: tup
 
 
 @pytest.mark.parametrize("legacy_owner", [False, True], ids=["new-scope", "legacy-owner"])
-@pytest.mark.parametrize("metadata_key", [DIRECT_CHILD_RUNS_KEY, DELEGATION_STATE_KEY])
 async def test_workflow_reads_missing_child_telemetry_without_materializing_it(
     direct: tuple[_Turn, WorkflowStack],
     legacy_owner: bool,
-    metadata_key: str,
 ) -> None:
     """Untrusted references in a stored run do not grant authority to create a private instance."""
     _, stack = direct
@@ -614,15 +616,7 @@ async def test_workflow_reads_missing_child_telemetry_without_materializing_it(
         "storage_bindings": child.storage_bindings,
         "execution_identity": child.execution_identity,
     }
-    metadata = (
-        {DIRECT_CHILD_RUNS_KEY: {"call": ref}}
-        if metadata_key == DIRECT_CHILD_RUNS_KEY
-        else {
-            DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict(),
-            RECEIVED_DELEGATIONS_KEY: [child.delegation_id],
-        }
-    )
-    parent = RunRecord(run_id="parent", metadata=metadata)
+    parent = RunRecord(run_id="parent", metadata={DIRECT_CHILD_RUNS_KEY: {"call": ref}})
     runtime = agent_nodes.AgentRuntime(stack.jobs, config, paths)
 
     assert await agent_nodes._received_runs(parent, runtime, {parent.run_id}, {}) == []
@@ -717,7 +711,6 @@ async def test_minimal_workflow_agent_accounts_for_its_direct_cli_delegation(
     assert await stack.result("@0", "agent", {"prompt": "Delegate work.", "minimal": True}) == "Finished."
     record = await _stored_child_run(turn, stack.node_job("@0"))
     assert record.metadata is not None
-    assert DelegationState.from_metadata(record.metadata).children == []
     (receipt,) = receipts
     assert receipt["status"] == "completed", receipt
     assert len(leaf.requests) == 1

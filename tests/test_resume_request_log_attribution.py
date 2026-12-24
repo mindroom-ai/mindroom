@@ -20,7 +20,6 @@ from mindroom.approval.resume import with_resumed_turn_log_context
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DebugConfig, DefaultsConfig
-from mindroom.delegation.state import DelegationState
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.llm.request_context import REQUEST_ATTRIBUTION_FIELDS, RequestAttribution
@@ -34,7 +33,6 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
     approval_calls_for,
     approval_executor,
     registered_report_tool,
@@ -42,7 +40,6 @@ from tests.delegation_helpers import (
     respond_team,
     resume,
     resume_team,
-    stored_run,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
@@ -186,54 +183,6 @@ async def test_an_approval_resume_attributes_its_requests_to_the_paused_turn(
     # The fresh turn's requests, then the resumed ones: a team's leader and member requests all carry the team.
     requests = 4 if team else 2
     expected = [_turn(entity, "session")] * requests
-    assert _logged_attributions(log_dir, logs) == (expected, expected, expected)
-
-
-async def test_a_resumed_delegated_child_attributes_its_requests_to_the_child_turn(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A child resumed by its parent's approval logs its own agent and session, as its fresh requests did."""
-    paths = _runtime_paths(tmp_path)
-    config = _config(paths)
-    identity = _identity("leader", "parent")
-    log_dir = tmp_path / "llm-requests"
-    leader = ScriptedModel(
-        [
-            calls(
-                tool_call("run_subagent", "delegate-0", agent_name="code", task="Write the report"),
-                metrics=_billed(),
-            ),
-            answer("Parent done.", _billed()),
-        ],
-    )
-    code = ScriptedModel(
-        [calls(tool_call("write_report", "call-1"), metrics=_billed()), answer("Child done.", _billed())],
-    )
-    ScriptedAgents({"leader": _logged(leader, log_dir), "code": _logged(code, log_dir)}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity}
-
-    with registered_report_tool(), capture_logs() as logs:
-        paused = await respond("leader", "Delegate", **options, run_id="parent-run", correlation_id=CORRELATION)
-        assert isinstance(paused, PausedAttempt)
-        state = DelegationState.from_metadata(stored_run("leader", "parent-run", **options).metadata)
-        [child] = state.children
-        approvals = _saved_approval_calls(state)
-        result = await resume(
-            approval_executor(config, paths),
-            paused,
-            approvals,
-            agent_name="leader",
-            **options,
-            decisions={call.tool_call_id: True for call in approvals},
-            correlation_id=CORRELATION,
-        )
-
-    assert isinstance(result, CompletedApprovalRun)
-    parent_turn = _turn("leader", "parent")
-    child_turn = _turn("code", child.session_id)
-    # The parent's request, the child's until its pause, the child's resumed request, and the parent's continuation.
-    expected = [parent_turn, child_turn, child_turn, parent_turn]
     assert _logged_attributions(log_dir, logs) == (expected, expected, expected)
 
 

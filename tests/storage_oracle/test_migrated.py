@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.delegation.state import DELEGATION_FUNCTIONS, DELEGATION_STATE_KEY
+from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message, is_queued_notice_message
@@ -227,8 +227,6 @@ _END_STATES_STORED_REQUIREMENTS = (
     "generated/5",
     "generated/6",
     "generated/7",
-    "named/cli_delegate_then_complete",
-    "named/delegation_state_after_continuation",
     "named/stale_paused_copy",
     "named/team_pause_advanced",
 )
@@ -550,13 +548,13 @@ def _paused_calls_stored_once(recorded: dict[str, Any], observed: dict[str, Any]
     """Show each recorded run's paused calls stored once: a delegation call takes its requirement's id, no copy stays."""
     for run in _runs(observed):
         assert "requirements" not in run, run["run_id"]
-        assert "pending_requirements" not in ((run.get("metadata") or {}).get(DELEGATION_STATE_KEY) or {})
+        assert "pending_requirements" not in ((run.get("metadata") or {}).get("mindroom_delegation") or {})
     runs = _runs(recorded)
     ids = _paused_call_ids(runs)
     for run in runs:
         if run.pop("requirements", None) is not None:
             used.add("paused_calls_stored_once")
-        state = (run.get("metadata") or {}).get(DELEGATION_STATE_KEY)
+        state = (run.get("metadata") or {}).get("mindroom_delegation")
         if isinstance(state, dict) and state.pop("pending_requirements", None) is not None:
             used.add("paused_calls_stored_once")
         unclaimed = {key: list(named) for key, named in ids.items() if key[0] == run["run_id"]}

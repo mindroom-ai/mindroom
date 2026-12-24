@@ -52,7 +52,6 @@ from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_
 from mindroom.providers.identity import model_identity
 from mindroom.reactive_triggers.store import ReactiveTriggerStoreError
 from mindroom.response_sources import ResponseSources
-from mindroom.response_turn import pending_approval_requirements
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage import store as conversation_store
 from mindroom.tool_jobs.client_cancel import cancel_stopped_reply_jobs, conversation_jobs
@@ -2082,7 +2081,7 @@ async def test_a_subagent_call_an_approval_rule_gates_pauses_the_reply_for_its_o
     try:
         record = await conversation.reply(_delegate("gated"), answer("Never"))
         assert record.status is RunStatus.paused
-        [asked] = [requirement.tool_execution for requirement in pending_approval_requirements(record)]
+        [asked] = [requirement.tool_execution for requirement in record.requirements]
         assert (asked.tool_name, asked.tool_args, asked.requires_confirmation, asked.approval_type) == (
             "run_subagent",
             {"task": "Report", "agent_name": "code"},

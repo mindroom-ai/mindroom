@@ -26,7 +26,6 @@ _SHARED_WEIGHTS = {
     "end": 3,
     "crash_after_fold": 1,
     "link": 2,
-    "delegation_state": 1,
     "interrupted": 2,
     "discard": 1,
     "stale_save": 2,
@@ -36,7 +35,7 @@ _SHARED_WEIGHTS = {
     "reopen": 1,
 }
 KIND_WEIGHTS: dict[ScenarioKind, dict[str, int]] = {
-    "agent": {**_SHARED_WEIGHTS, "checkpoint": 2, "cli_delegate": 1},
+    "agent": {**_SHARED_WEIGHTS, "checkpoint": 2},
     "team": {**_SHARED_WEIGHTS, "member_late": 1, "team_pause_advanced": 1},
 }
 # Kinds that only start a conversation: they need a database without a session row.
@@ -178,26 +177,7 @@ NAMED: dict[str, Scenario] = {
         Action("add"),
     ),
     # A minimal-mode turn whose Bash call delegates, then completes.
-    "cli_delegate_then_complete": _scenario(
-        "agent",
-        Action("add"),
-        Action("checkpoint"),
-        Action("cli_delegate"),
-        Action("checkpoint"),
-        Action("end", index=0),
-        Action("add"),
-    ),
     # A paused run's delegation state is saved, and saved again after the run continued and a summary covered it.
-    "delegation_state_after_continuation": _scenario(
-        "agent",
-        Action("pause"),
-        Action("delegation_state", index=0),
-        Action("resume"),
-        Action("delegation_state", index=1),
-        Action("compact", count=2),
-        Action("delegation_state", index=1),
-        Action("add"),
-    ),
     # A stale paused copy of a run that completed is saved again.
     "stale_paused_copy": _scenario(
         "agent",

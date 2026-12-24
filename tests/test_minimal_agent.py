@@ -121,7 +121,6 @@ async def _attempt(
         response_context=_turn_context(),
         context_documents=minimal_context_documents(build),
         delegation_depth=0,
-        refresh_scheduler=None,
     )
     return spec, hooks, run
 

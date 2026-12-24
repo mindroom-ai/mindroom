@@ -47,12 +47,11 @@ from mindroom.delegation.sessions import (
     subagent_liveness,
     subagent_recovery_lock,
 )
-from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationState, child_card_id
+from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, child_card_id
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.response_turn import pending_approval_requirements
 from mindroom.tool_jobs.control import (
     JobControl,
     job_control_context,
@@ -154,7 +153,7 @@ async def _waiting_card(child: DelegationChild, config: Config, paths: RuntimePa
     """Return the card id of the one call the child's stored run waits on, which names that pause of the call."""
     run = await read_child_run(child, config, paths)
     assert run is not None
-    [waiting] = pending_approval_requirements(run)
+    [waiting] = run.requirements
     call = waiting.tool_execution
     assert call.pause_id is not None
     return child_card_id(child.delegation_id, f"{call.pause_id}:{call.tool_call_id}")
@@ -163,66 +162,6 @@ async def _waiting_card(child: DelegationChild, config: Config, paths: RuntimePa
 async def _unused_child(*_args: object, **_kwargs: object) -> str:
     msg = "This delegation must never start a child"
     raise AssertionError(msg)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("restored", [False, True])
-@pytest.mark.parametrize(
-    ("tool_name", "budget", "depth", "excluded"),
-    [
-        ("run_subagent", 0, 1, False),
-        ("run_subagent", 0, 0, True),
-        ("run_subagent", None, 0, True),
-        ("continue_subagent", 0, 0, True),
-    ],
-)
-async def test_invalid_native_wait_resolves_exact_requirement_without_child_execution(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    restored: bool,
-    tool_name: str,
-    budget: object,
-    depth: int,
-    excluded: bool,
-) -> None:
-    """Fresh and restored external requirements return correctable tool failures before admission."""
-    paths = _runtime_paths(tmp_path)
-    config = delegating_config()
-    owner = _identity()
-    if excluded:
-        config.background_tool_jobs.exclude_toolkits.append("delegate")
-    runtime = await tool_job_runtime(tmp_path)
-    pin_background_tool_jobs(config, paths)
-    register_background_runtime(paths, runtime)
-    agents = ScriptedAgents({})
-    agents.install(monkeypatch)
-    leader = DelegatingLeader(config, paths, owner, agents, depth=depth)
-    arguments = {"task": "must-not-run", "agent_name": "code", "background_after": budget}
-    if tool_name == "continue_subagent":
-        arguments = {"subagent_id": "missing", "message": "must-not-run", "background_after": budget}
-
-    try:
-        async with execution_resources():
-            with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
-                paused = await leader.turn(calls(tool_call(tool_name, "invalid", **arguments)), answer("corrected"))
-                assert paused.status is RunStatus.paused
-                if restored:
-                    paused = RunRecord.from_dict(paused.to_dict())
-                response = await asyncio.wait_for(leader.drive(paused, _unused_child), JOB_TEST_TIMEOUT)
-        assert response.status is RunStatus.completed
-        assert response.content == "corrected"
-        rejected = next(tool for tool in response.tools or [] if tool.tool_call_id == "invalid")
-        assert rejected.is_error
-        assert "background_after" in str(rejected.result)
-        assert rejected.tool_args == arguments
-        assert any(
-            message.tool_call_id == "invalid" and "background_after" in str(message.content)
-            for message in leader.model.requests[-1].messages
-        )
-        assert DelegationState.from_metadata(response.metadata).children == []
-        assert await runtime.list_jobs(owner=owner, depth=0) == []
-    finally:
-        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
@@ -509,7 +448,6 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
                     assert handle["tool"] == "code"
                     assert handle["status"] == "running"
                     assert job.status == "running"
-                    assert DelegationState.from_metadata(result.metadata).children == []
                     if human:
                         listed = json.loads(await JobTools(paths).job("list"))
                         assert [item["status"] for item in listed if item["job_id"] == job.job_id] == ["running"]
@@ -1081,58 +1019,6 @@ async def test_early_child_failure_retains_liveness_through_settlement(
         assert acquired
 
 
-@pytest.mark.asyncio
-async def test_inline_child_failure_retains_liveness_through_settlement(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A foreground child that fails stays claimed until its failure is durably settled."""
-    paths = _runtime_paths(tmp_path)
-    config = delegating_config(jobs=False)
-    owner = _identity()
-    agents = ScriptedAgents({})
-    agents.install(monkeypatch)
-    leader = DelegatingLeader(config, paths, owner, agents)
-    children: list[DelegationChild] = []
-    settling, release = asyncio.Event(), asyncio.Event()
-    original_interrupt = interrupt_child
-
-    async def interrupt(
-        retained: DelegationChild,
-        *,
-        config: Config,
-        runtime_paths: RuntimePaths,
-        reason: str,
-        status: Literal["cancelled", "failed"] = "cancelled",
-    ) -> None:
-        settling.set()
-        await release.wait()
-        await original_interrupt(retained, config=config, runtime_paths=runtime_paths, reason=reason, status=status)
-
-    async def run_child(child: DelegationChild, **_kwargs: object) -> str:
-        children.append(child)
-        msg = "startup failed"
-        raise RuntimeError(msg)
-
-    monkeypatch.setattr(delegation_execution, "interrupt_child", interrupt)
-    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
-        paused = await leader.turn(
-            calls(tool_call("run_subagent", "failing", agent_name="code", task="Research")),
-            answer("Parent done"),
-        )
-        pending = asyncio.create_task(leader.drive(paused, run_child))
-        try:
-            await asyncio.wait_for(settling.wait(), JOB_TEST_TIMEOUT)
-            with subagent_recovery_lock(children[0].subagent_id, paths) as acquired:
-                assert not acquired, "Failure settlement released its exact live child too early"
-        finally:
-            release.set()
-        response = await asyncio.wait_for(pending, JOB_TEST_TIMEOUT)
-    assert response.status is RunStatus.completed
-    with subagent_recovery_lock(children[0].subagent_id, paths) as acquired:
-        assert acquired
-
-
 _BACKGROUND_PARENT = _identity()
 
 
@@ -1309,7 +1195,6 @@ async def test_revoked_child_wait_becomes_the_parent_call_result(
         {"agent_name": "code", "task": "Research"},
         ToolOutcome(content="Tool job is not available in this conversation.", is_error=True),
     )
-    assert DelegationState.from_metadata(response.metadata).children == []
 
 
 @pytest.mark.asyncio
@@ -1486,11 +1371,11 @@ async def _drive_inline_child(
     agents.install(monkeypatch)
     leader = DelegatingLeader(config, paths, _BACKGROUND_PARENT, agents)
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=_BACKGROUND_PARENT)):
-        paused = await leader.turn(
+        return await leader.reply(
             calls(tool_call("run_subagent", "waiting", agent_name="code", task="Research")),
             answer("Parent done"),
+            run_child=run_child,
         )
-        return await leader.drive(paused, run_child)
 
 
 @pytest.mark.asyncio

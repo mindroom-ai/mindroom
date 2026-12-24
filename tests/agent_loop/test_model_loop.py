@@ -87,7 +87,6 @@ from tests.agent_loop.helpers import (
     collect,
     context,
     echo,
-    external,
     gated,
     run_loop,
     run_record,
@@ -841,7 +840,6 @@ async def test_nested_calls_share_the_native_budget_through_an_approval_resume(g
             build_resume_request(paused=stored.messages, summary=None, history=[]),
             approved=approved,
             denied={},
-            external_results={},
             context=context,
             hooks=NO_HOOKS,
             persist=None,
@@ -1353,7 +1351,7 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
             answer("never sent"),
         ],
     )
-    agent = spec(model, toolkit(boom), external(echo))
+    agent = spec(model, toolkit(boom), gated(echo))
     record = run_record()
     record.failing_tools = {"boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES, last_error="bad", refusals=1)}
     messages = _prompt()
@@ -1381,34 +1379,6 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
     assert [entry["event"] for entry in logs if entry["event"].startswith("failing_tool_")] == [
         "failing_tool_ended_run",
     ]
-
-
-async def test_the_calls_a_resume_answers_count_toward_their_tools_failures() -> None:
-    # The paused batch counted none of them, and a delegation's result resumes its parent without anyone deciding.
-    model = ScriptedModel([answer("done")])
-    approved = ToolExecution(tool_call_id="c1", tool_name="boom", tool_args={"reason": "still broken"})
-    approved.requires_confirmation = True
-    failed = ToolExecution(tool_call_id="d1", tool_name="delegate_task", tool_args={}, is_error=True)
-    failed.external_execution_required = True
-    succeeded = ToolExecution(tool_call_id="d2", tool_name="ask_agent", tool_args={}, is_error=False)
-    succeeded.external_execution_required = True
-    requirements = [RunRequirement(approved), RunRequirement(failed), RunRequirement(succeeded)]
-    requirements[0].confirm()
-    requirements[1].set_external_execution_result("the child failed")
-    requirements[2].set_external_execution_result("the child answered")
-    record = run_record()
-    record.tools = [approved, failed, succeeded]
-    record.failing_tools = {
-        "boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES - 1, last_error="bad"),
-        "ask_agent": FailingTool(failures=3, last_error="earlier"),
-    }
-
-    _, record = await run_loop(spec(model, gated(boom)), _prompt(), record=record, resumed=requirements)
-
-    assert record.failing_tools == {
-        "boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES, last_error="still broken"),
-        "delegate_task": FailingTool(failures=1, last_error="the child failed"),
-    }
 
 
 async def test_a_batch_that_stops_the_run_skips_the_batch_hooks() -> None:
@@ -1664,18 +1634,6 @@ async def test_a_resume_that_leaves_the_record_waiting_ends_paused_before_any_re
 
     assert events == [LoopEnded(paused=True)]
     assert model.requests == []
-
-
-async def test_a_delegation_pause_waits_for_the_external_result() -> None:
-    model = ScriptedModel([calls(tool_call("echo", "c1", text="task"), metrics=usage(1, 1))])
-
-    events, record = await run_loop(spec(model, external(echo)), _prompt())
-
-    assert events[-1] == LoopEnded(paused=True)
-    assert record.tools is not None
-    [paused] = record.tools
-    assert (paused.external_execution_required, paused.requires_confirmation) == (True, None)
-    assert record.requirements[0].needs_external_execution
 
 
 # --- hooks -----------------------------------------------------------------------------------------------------------

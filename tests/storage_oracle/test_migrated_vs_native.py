@@ -44,7 +44,6 @@ _STORED_DIFFERENTLY = frozenset(
         "fold_stores_cancelled_row",
         "first_stored_by_fold_sorts_at_fold",
         "minimal_mode_delegation_patches_checkpoint",
-        "delegation_state_is_a_key_patch",
         "folded_calls_go_with_their_run",
         "force_request_only_in_metadata",
         "queued_notices_stored_once",
@@ -55,7 +54,6 @@ _APART = frozenset(
     {
         *(f"generated/{seed}" for seed in (2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 25)),
         *(f"generated/{seed}" for seed in (27, 28, 29, 31, 32, 34, 35, 36, 37, 38, 39)),
-        "named/delegation_state_after_continuation",
         "named/interrupted_after_fold",
         "named/interrupted_voice_playout",
         "named/linked_covered_run_redacted",

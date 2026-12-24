@@ -49,8 +49,8 @@ from mindroom.delegation.lifecycle import (
     reserve_child_turn,
     start_child_turn,
 )
-from mindroom.delegation.state import DelegationChild, DelegationState, SubagentPersona, child_execution_identity
-from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target, resolve_fresh_target
+from mindroom.delegation.state import DelegationChild, SubagentPersona, child_execution_identity
+from mindroom.delegation.targets import DelegationTarget, resolve_fresh_target
 from mindroom.delegation.workers import (
     _SandboxedSubagentUnavailableError,
     _validate_sandbox_execution,
@@ -60,7 +60,7 @@ from mindroom.delegation.workers import (
 )
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import system_text
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import Decoded
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponseTurnContext
@@ -72,13 +72,12 @@ from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definiti
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
-from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.sandbox_proxy import (
     _build_execute_request,
     _ensure_route_worker,
@@ -120,7 +119,6 @@ from tests.access_schema_support import with_responder_access
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
-    _saved_approval_calls,
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
@@ -140,7 +138,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
-    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workers.protocol import ExecuteRequest
     from tests.workflow_helpers import WorkflowStack
 
@@ -1248,7 +1245,6 @@ async def test_minimal_sandbox_mints_zero_cli_token_and_omits_mindroom_agent(tmp
                 response_context=response_ctx,
                 context_documents=turn.context_documents,
                 delegation_depth=1,
-                refresh_scheduler=None,
             )
             assert lifetime.owner is not None
             assert lifetime.owner.shell_env is None
@@ -1263,7 +1259,6 @@ async def test_minimal_sandbox_mints_zero_cli_token_and_omits_mindroom_agent(tmp
                 context={},
                 output_file_policy=build.surface.output_file_policy,
                 delegation_depth=1,
-                refresh_scheduler=None,
                 sandbox_only=False,
             )
             with pytest.raises(RuntimeError, match="Minimal Bash has no CLI environment"):
@@ -2030,131 +2025,6 @@ async def test_workflow_engine_close_retires_spawn_sandbox_pod_surviving_gc(
 
 
 @pytest.mark.asyncio
-async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_allowing_standard_sandbox(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Non-Matrix/detached DelegateTools hides minimal, refuses minimal=True before creating a child, and allows standard sandbox."""
-    paths = _paths(tmp_path, _K8S_ENV)
-    cfg = _config(paths)
-    ws = agent_workspace_root_path(paths.storage_root, "leader")
-    (ws / "subagents").mkdir(parents=True, exist_ok=True)
-    (ws / "subagents" / "min_only.md").write_text(
-        "---\ndescription: minimal sandbox profile\nmode: minimal\ntools: [shell]\n---\nRun bash.\n",
-    )
-
-    def offered_fn(identity: ToolExecutionIdentity | None) -> ToolFunction:
-        toolkit = DelegateTools("leader", paths, cfg, ws, identity, delegation_depth=0)
-        return next(fn for fn in adapt_toolkit(toolkit, key="delegate").functions if fn.name == "run_subagent")
-
-    # Sandbox minimal mode is available to Matrix callers even without regular minimal targets.
-    matrix_fn = offered_fn(_identity("leader"))
-    matrix_properties = matrix_fn.parameters["properties"]
-    assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= matrix_properties.keys()
-    assert "sandbox=true: Bash-only sandbox" in matrix_properties["minimal"]["description"]
-
-    # Non-Matrix (OpenAI-compat) and identity-less DelegateTools hide minimal, while still advertising sandbox.
-    openai_identity = replace(
-        _identity("leader"),
-        channel="openai_compat",
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
-    for caller_identity in (openai_identity, None):
-        fn = offered_fn(caller_identity)
-        assert "minimal" not in fn.parameters["properties"]
-        assert "minimal=true" not in (fn.description or "")
-        assert {"sandbox", "mount_dir", "mount_read_only"} <= fn.parameters["properties"].keys()
-
-    # Detached / OpenAI-compat execution refuses minimal=True and mode:minimal profiles BEFORE creating any child.
-    helper_model = ScriptedModel([answer("standard sandbox ok")])
-    ScriptedAgents({"leader": ScriptedModel([]), "helper": helper_model}).install(monkeypatch)
-    detached_tools = DelegateTools(
-        "leader",
-        paths,
-        cfg,
-        ws,
-        openai_identity,
-        delegation_depth=0,
-        delegation_executor=default_delegation_executor(),
-    )
-    sessions_dir = paths.storage_root / "subagent_sessions"
-
-    authority = DetachedRequesterContext(
-        requester_id="@alice:example.org",
-        config=cfg,
-        runtime_paths=paths,
-        agent_reply_memberships=AgentReplyMembershipIndex(),
-        config_provider=lambda: cfg,
-        budget_monitor=None,
-    )
-    with detached_requester_context(authority), detached_tool_scope(openai_identity):
-        refused_explicit = await detached_tools.run_subagent(
-            task="Try minimal",
-            agent_name="helper",
-            sandbox=True,
-            minimal=True,
-        )
-        refusal = "Cannot delegate: minimal mode requires an active Matrix conversation context"
-        assert refusal in direct_failure_text(refused_explicit)
-
-        refused_profile = await detached_tools.run_subagent(
-            task="Try minimal profile",
-            sandbox=True,
-            profile="min_only",
-        )
-        assert refusal in direct_failure_text(refused_profile)
-
-        native_refused = await resolve_delegation_target(
-            ToolExecution(
-                tool_call_id="c1",
-                tool_name="run_subagent",
-                tool_args={"task": "Try minimal", "agent_name": "helper", "sandbox": True, "minimal": True},
-            ),
-            retained=None,
-            caller_identity=openai_identity,
-            config=cfg,
-            runtime_paths=paths,
-            depth=0,
-        )
-        assert isinstance(native_refused, str)
-        assert "minimal mode requires an active Matrix conversation context" in native_refused
-
-        # Zero child sessions or model turns were created by any minimal refusal.
-        assert not sessions_dir.exists() or list(sessions_dir.glob("*.json")) == []
-        assert helper_model.requests == []
-
-        # Standard (minimal=False) sandbox=True subagent STILL works cleanly on OpenAI-compat!
-        ok_result = await detached_tools.run_subagent(
-            task="Run standard sandbox",
-            agent_name="helper",
-            sandbox=True,
-        )
-        assert isinstance(ok_result, str)
-        assert "standard sandbox ok" in ok_result
-        assert len(helper_model.requests) == 1
-
-    # Even a Matrix-channel identity running in detached_tool_scope (get_tool_runtime_context() is None) is refused.
-    matrix_identity = _identity("leader")
-    with detached_tool_scope(matrix_identity):
-        refused_detached_matrix = await resolve_delegation_target(
-            ToolExecution(
-                tool_call_id="c2",
-                tool_name="run_subagent",
-                tool_args={"task": "Try minimal detached", "agent_name": "helper", "sandbox": True, "minimal": True},
-            ),
-            retained=None,
-            caller_identity=matrix_identity,
-            config=cfg,
-            runtime_paths=paths,
-            depth=0,
-        )
-        assert isinstance(refused_detached_matrix, str)
-        assert "minimal mode requires an active Matrix conversation context" in refused_detached_matrix
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "settlement",
     [
@@ -2811,96 +2681,6 @@ async def test_off_cluster_model_delegation_does_not_coerce_mount_requests_to_lo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("switch_backend", "placement", "refusal"),
-    [
-        pytest.param(False, {}, None, id="same-placement"),
-        pytest.param(True, {}, "no worker-routed sandbox tools", id="switch-to-pvc"),
-        pytest.param(True, {"sandbox": False}, "require empty scratch", id="contradictory-placement"),
-    ],
-)
-async def test_off_cluster_queued_sibling_keeps_its_sandbox_requirement(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    switch_backend: bool,
-    placement: dict[str, bool],
-    refusal: str | None,
-) -> None:
-    """A child approval cannot let its not-yet-admitted sibling lose the requested isolation on restart."""
-    paths = _paths(tmp_path, _SCRATCH_ENV)
-    cfg = _config(
-        paths,
-        background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
-        tool_approval={"rules": [{"match": "run_shell_command", "action": "require_approval"}]},
-    )
-    for name in ("leader", "helper"):
-        cfg.agents[name].worker_tools = []
-    cfg.defaults.allow_shell_without_worker = True
-    entity_ids(cfg, paths)
-    identity = _identity()
-    parent = ScriptedModel(
-        [
-            calls(
-                tool_call("run_subagent", "first", agent_name="helper", task="Write a report"),
-                tool_call(
-                    "run_subagent",
-                    "second",
-                    agent_name="helper",
-                    task="Check status",
-                    dedicated_worker=True,
-                    **placement,
-                ),
-            ),
-            answer("Done"),
-        ],
-    )
-    child = ScriptedModel(
-        [
-            calls(tool_call("run_shell_command", "write", args="printf report")),
-            answer("Report done"),
-            answer("Scratch done"),
-        ],
-    )
-    ScriptedAgents({"leader": parent, "helper": child}).install(monkeypatch)
-
-    paused = await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=identity)
-    assert isinstance(paused, PausedAttempt), [
-        message.content for message in parent.requests[-1].messages if message.role == "tool"
-    ]
-    record = stored_run("leader", paused.run_id, config=cfg, runtime_paths=paths, identity=identity)
-    state = DelegationState.from_metadata(record.metadata)
-    assert len(state.children) == len(child.requests) == 1
-    [card] = _saved_approval_calls(state)
-    assert card.tool_name == "run_shell_command"
-
-    next_paths = _paths(tmp_path, _K8S_ENV) if switch_backend else paths
-    next_cfg = bind_runtime_paths(cfg.model_copy(deep=True), next_paths)
-    result = await resume(
-        approval_executor(next_cfg, next_paths),
-        paused,
-        [card],
-        agent_name="leader",
-        identity=identity,
-        config=next_cfg,
-        runtime_paths=next_paths,
-        decisions={card.tool_call_id: True},
-    )
-    assert isinstance(result, CompletedApprovalRun)
-    assert any(message.role == "tool" and message.content == "report" for message in child.requests[1].messages)
-
-    [second] = [message for message in parent.requests[-1].messages if message.tool_call_id == "second"]
-    if refusal is not None:
-        assert len(child.requests) == 2
-        assert refusal in str(second.content)
-    else:
-        assert len(child.requests) == 3
-        assert "Scratch done" in str(second.content)
-        record = stored_run("leader", paused.run_id, config=next_cfg, runtime_paths=next_paths, identity=identity)
-        _, scratch = DelegationState.from_metadata(record.metadata).children
-        assert scratch.worker_sandbox == WorkerSandboxConfig()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("managed", [False, True], ids=["delegation-gate", "tool-policy-gate"])
 @pytest.mark.parametrize("switch_backend", [False, True], ids=["same-placement", "switch-to-pvc"])
 async def test_off_cluster_pending_delegation_approval_binds_placement(
@@ -2935,8 +2715,7 @@ async def test_off_cluster_pending_delegation_approval_binds_placement(
     ScriptedAgents({"leader": parent, "helper": child}).install(monkeypatch)
     paused = await respond("leader", "Delegate", config=cfg, runtime_paths=paths, identity=identity)
     assert isinstance(paused, PausedAttempt)
-    record = stored_run("leader", paused.run_id, config=cfg, runtime_paths=paths, identity=identity)
-    assert bool(DelegationState.from_metadata(record.metadata).pending_tools) is not managed
+    stored_run("leader", paused.run_id, config=cfg, runtime_paths=paths, identity=identity)
     plan = await plan_approval_calls(
         identify_approval_tools(paused, default_agent_name="leader"),
         config=cfg,
@@ -2972,8 +2751,9 @@ async def test_off_cluster_pending_delegation_approval_binds_placement(
         assert "worker" not in shell.parameters["properties"]
         assert "run_unsandboxed_shell_command" not in {tool.name for tool in child.requests[0].tools}
         if not managed:
-            record = stored_run("leader", paused.run_id, config=next_cfg, runtime_paths=next_paths, identity=identity)
-            [retained] = DelegationState.from_metadata(record.metadata).children
+            stored_run("leader", paused.run_id, config=next_cfg, runtime_paths=next_paths, identity=identity)
+            [handle] = (next_paths.storage_root / "subagent_sessions").glob("*.json")
+            retained = DelegationChild.from_dict(json.loads(handle.read_text())["child"])
             assert child_placement(retained, next_cfg, next_paths) == DedicatedWorkerPlacement(
                 retained.subagent_id,
                 None,

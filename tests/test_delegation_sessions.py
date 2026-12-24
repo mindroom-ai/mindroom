@@ -22,7 +22,7 @@ from mindroom.delegation.sessions import (
     subagent_liveness,
     update_subagent_turn,
 )
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationState, SubagentPersona
+from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.delegation_helpers import _runtime_paths
@@ -192,36 +192,6 @@ def test_persona_snapshot_with_malformed_names_is_rejected(field: str, value: ob
 
     with pytest.raises(TypeError, match="Invalid subagent persona snapshot"):
         SubagentPersona.from_dict(snapshot)
-
-
-@pytest.mark.asyncio
-async def test_persona_round_trips_through_session_record(tmp_path: Path) -> None:
-    """A retained handle rebuilds the exact authored persona after a reload."""
-    paths = _runtime_paths(tmp_path)
-    config = Config(agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])})
-    owner = _identity()
-    persona = SubagentPersona(
-        source_kind="profile",
-        source_name="critic",
-        system_prompt="You are a critic {x}.",
-        tools=("file",),
-        skills=("research",),
-        knowledge=("docs",),
-    )
-    child = _self_child(config, owner, persona)
-    await reserve_subagent_turn(child, owner=owner, runtime_paths=paths)
-    child.status = "completed"
-    await update_subagent_turn(child, paths)
-
-    restored = await load_subagent(child.delegation_id, owner=owner, config=config, runtime_paths=paths, depth=0)
-
-    assert restored.persona == persona
-    assert restored == child
-    assert DelegationState.from_metadata(
-        {DELEGATION_STATE_KEY: DelegationState(children=[child]).to_dict()},
-    ).children == [
-        child,
-    ]
 
 
 async def _save_handle(

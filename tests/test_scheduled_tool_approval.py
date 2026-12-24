@@ -2798,7 +2798,6 @@ async def test_an_expired_scheduled_matrix_send_can_be_approved_at_firing(
                     [],
                     approved=ready.calls,
                     denied={},
-                    external_results={},
                     context=loop.context,
                     hooks=NO_HOOKS,
                     persist=None,

@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-from mindroom import ai
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
@@ -27,7 +26,6 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.delegation.background import delegation_child, delegation_job, reconcile_delegation
-from mindroom.delegation.execution import _drive_delegations
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal.approval_calls import (
@@ -79,7 +77,6 @@ from tests.fakes.scripted_model import ScriptedModel
 from tests.identity_helpers import entity_ids
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.approvals import FakeApprovalTransport
-from tests.support.session_continuation import SessionContinuation
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -609,7 +606,6 @@ async def resume_job_turn(
         build_resume_request(paused=paused.messages, summary=None, history=[]),
         approved=approved,
         denied={},
-        external_results={},
         context=lambda run_id: RunContext(run_id=run_id, session=session),
         hooks=hooks,
         persist=persist,
@@ -1089,7 +1085,11 @@ class DelegatingLeader:
         run acknowledges.
         """
         executor = default_delegation_executor()
-        executor = replace(executor, run_child=run_child or self.run_child or executor.run_child)
+        executor = replace(
+            executor,
+            run_child=run_child or self.run_child or executor.run_child,
+            run_direct_child=run_child or self.run_child or executor.run_direct_child,
+        )
         set_consumption_storage(lambda: self.store)
         self.agents.models["leader"] = ScriptedModel(list(turns))
         self.build = build = create_agent(
@@ -1131,34 +1131,11 @@ class DelegatingLeader:
         finished = [event.record async for event in events if isinstance(event, RunFinished)]
         return finished[-1]
 
-    async def drive(self, record: RunRecord, run_child: ChildResponseRunner) -> RunRecord:
-        """Advance ``record``'s delegations with ``run_child`` and continue the leader with their results."""
-        assert self.build is not None
-        runner = SessionContinuation(
-            build=self.build,
-            config=self.config,
-            runtime_paths=self.paths,
-            model_name="default",
-            storage=RunStorage(self.store, self.session, _LEADER_SCOPE),
-            user_id=self.identity.requester_id,
-        )
-        return await _drive_delegations(
-            record,
-            continue_parent=runner,
-            agent_name="leader",
-            run_child=run_child,
-            config=self.config,
-            runtime_paths=self.paths,
-            execution_identity=self.identity,
-            delegation_depth=self.depth,
-        )
-
     async def reply(
         self,
         *turns: Sequence[ScriptStep],
         run_child: ChildResponseRunner | None = None,
         run_id: str = "parent-run",
     ) -> RunRecord:
-        """Run one leader reply; the native driver runs the delegations it pauses on with ``run_child``."""
-        runner = run_child or self.run_child or ai.run_delegated_child_response
-        return await self.drive(await self.turn(*turns, run_child=runner, run_id=run_id), runner)
+        """Run one leader reply, optionally substituting its child response runner."""
+        return await self.turn(*turns, run_child=run_child, run_id=run_id)

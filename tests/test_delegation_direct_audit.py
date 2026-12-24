@@ -720,58 +720,6 @@ async def test_direct_delegation_preserves_completed_outcome_after_envelope_erro
 
 
 @pytest.mark.asyncio
-async def test_native_delegation_leaves_record_ownership_to_driver(tmp_path: Path) -> None:
-    """Starting a second record from the native execution envelope must fail this test."""
-    _toolkit, config, runtime_paths = _tools(tmp_path)
-    context = _delegate_runtime_context(config, runtime_paths, execution_identity=_identity())
-
-    with (
-        tool_runtime_context(context),
-        patch(
-            "mindroom.ai.ai_response",
-            new_callable=AsyncMock,
-            return_value=TurnResult("native child answer"),
-        ) as response,
-    ):
-        child = prepare_child_turn(
-            "leader",
-            "child",
-            "Do the work",
-            owner=_identity(),
-            config=config,
-            runtime_paths=runtime_paths,
-            depth=0,
-            budget_monitor=None,
-            model=None,
-            agent_mode="standard",
-            previous=None,
-            persona=None,
-        )
-        # The driver starts the child's record and runs the envelope inside the child's run.
-        await start_child_turn(
-            child,
-            parent_run_id=None,
-            config=config,
-            runtime_paths=runtime_paths,
-            caller_execution_identity=_identity(),
-        )
-        async with child_run_context(child, config=config, runtime_paths=runtime_paths):
-            result = await run_delegated_child_response(
-                child,
-                prompt=child.task,
-                config=config,
-                runtime_paths=runtime_paths,
-                refresh_scheduler=None,
-                supports_native_tool_approval=True,
-            )
-
-    assert result == "native child answer"
-    response.assert_awaited_once()
-    # The driver's record is the only one.
-    _only_run(tmp_path)
-
-
-@pytest.mark.asyncio
 async def test_a_delegated_child_runs_its_tools_as_itself(tmp_path: Path) -> None:
     """Workflow participants run through this envelope too, so the child's identity, not its caller's, is current."""
     _toolkit, config, runtime_paths = _tools(tmp_path)

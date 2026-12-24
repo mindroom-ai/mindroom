@@ -15,7 +15,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
-from mindroom.delegation.execution import _persist_delegation_state
 from mindroom.history.interrupted_replay import persist_interrupted_replay_snapshot
 from mindroom.history.storage import (
     append_compaction_chunk,
@@ -57,7 +56,6 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
     from pathlib import Path
 
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
@@ -265,25 +263,6 @@ class StoreBackend(Driver):
     def scrub_notices(self, session: ConversationSession) -> object:
         # Nor does a reply opening its scope recover a notice a crashed reply left: both markers replay alike.
         return "unchanged"
-
-    @override
-    def persist_delegation(self, session: ConversationSession, record: AnyRunRecord, state: DelegationState) -> object:
-        self._persist_delegation(session, record, state)
-        return None
-
-    def _persist_delegation(
-        self,
-        session: ConversationSession,
-        record: AnyRunRecord,
-        state: DelegationState,
-    ) -> SaveOutcome | bool:
-        """Run ``_persist_delegation_state``; return its last write's result: a full save's outcome or whether P2 hit."""
-        writes = _Writes(self.store)
-        asyncio.run(_persist_delegation_state(cast("ConversationStore", writes), session, record, state))
-        saved, result = writes.results[-1]
-        if result == "written" and saved is not None:
-            self._written(saved)
-        return result
 
     @override
     def save_interrupted(

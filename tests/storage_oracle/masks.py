@@ -24,7 +24,6 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, override
 
-from mindroom.delegation.state import DELEGATION_STATE_KEY
 from mindroom.history.storage import has_queued_force_compaction
 from mindroom.llm.messages import Message, is_queued_notice_message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -50,7 +49,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
@@ -73,8 +71,6 @@ MASKS: dict[str, str] = {
     "first_stored_by_fold_sorts_at_fold": "spec v4 3.15, row 8",
     "minimal_mode_delegation_patches_checkpoint": "spec v4 3.15, row 10",
     "stored_copy_hides_folded_messages": "spec v4 3.15, row 11",
-    "delegation_state_is_a_key_patch": "spec v4 3.6 and 3.7 (v4 change 2): a record that is not paused, or is final, "
-    "gets only its delegation key; 3.15 lists only the minimal-mode case",
     "folded_calls_go_with_their_run": "not in spec v4: a discarded or retired fold owner's folded calls go with its "
     "message rows, while its fold row stays",
     "force_request_only_in_metadata": "decision 5 (W9): a manual compaction request is only the metadata flag, with no "
@@ -596,49 +592,6 @@ class MaskedBackend(StoreBackend):
         return self._old_notice_rewrite(notice_rewrites.recover(self._old_view_runs(session.runs)))
 
     @override
-    def persist_delegation(self, session: ConversationSession, record: AnyRunRecord, state: DelegationState) -> object:
-        run_id, paused = record.run_id, record.status is RunStatus.paused
-        stored = self.store.get_run(run_id)
-        key_before = (stored.metadata or {}).get(DELEGATION_STATE_KEY, _MISSING) if stored is not None else _MISSING
-        covered, fenced = self._covered(run_id), self._fenced(record)
-        result = self._persist_delegation(session, record, state)
-        if result == "written":
-            self._wrote(record)
-            return None
-        if result == "removed" or fenced:
-            return None
-        if covered:
-            # The old store refused the whole save as frozen; the v2 store patched the key onto the final run.
-            patched = self.store.get_run(run_id)
-            assert patched is not None
-            assert (patched.metadata or {})[DELEGATION_STATE_KEY] == state.to_dict()
-            self.delegation_only.setdefault(run_id, key_before)
-            self.used.add("delegation_state_is_a_key_patch")
-            return None
-        reason = f"the Agno-layout store saved {run_id}'s delegation record whole over what it held"
-        if paused:
-            # P1 refused a paused copy of a visible run, which the old store wrote over it.
-            self._diverge("visible_run_is_final", reason)
-        elif record.status is RunStatus.running:
-            # The checkpoint row keeps its status and messages, and gains the delegation key.
-            checkpoint = self.store.get_run(run_id)
-            assert checkpoint is not None
-            assert checkpoint.status is not RunStatus.running
-            assert (checkpoint.metadata or {})[DELEGATION_STATE_KEY] == state.to_dict()
-            self._diverge(
-                "minimal_mode_delegation_patches_checkpoint",
-                f"the live record of {run_id} replaced its checkpoint row in the Agno-layout store",
-            )
-        elif not result:
-            self._diverge("delegation_state_is_a_key_patch", f"the Agno-layout store stored {run_id} again")
-        else:
-            written = {**record.to_dict(), "messages": _old_kept(_dicts(record), record.status.value)}
-            if self._old_list_entry(run_id) != self._old_requirements(written):
-                self._diverge("delegation_state_is_a_key_patch", reason)
-            self.used.add("delegation_state_is_a_key_patch")
-        return None
-
-    @override
     def save_interrupted(
         self,
         session: ConversationSession,
@@ -818,9 +771,9 @@ class MaskedBackend(StoreBackend):
         if run_id in self.delegation_only and isinstance(metadata, dict):
             old_key = self.delegation_only[run_id]
             if old_key is _MISSING:
-                metadata.pop(DELEGATION_STATE_KEY, None)
+                metadata.pop("mindroom_delegation", None)
             else:
-                metadata[DELEGATION_STATE_KEY] = old_key
+                metadata["mindroom_delegation"] = old_key
         return self._old_requirements(data)
 
     def _old_requirements(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -831,7 +784,7 @@ class MaskedBackend(StoreBackend):
         member, approved once the team run no longer waits. The old store's delegation state listed its pending
         calls a second time, and the driver's states list none.
         """
-        state = (data.get("metadata") or {}).get(DELEGATION_STATE_KEY)
+        state = (data.get("metadata") or {}).get("mindroom_delegation")
         if isinstance(state, dict) and "pending_requirements" not in state:
             assert state["pending_tools"] == []
             state["pending_requirements"] = []

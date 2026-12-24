@@ -39,7 +39,7 @@ from mindroom.redaction import REDACTED, REDACTION_FAILED, redact_sensitive_text
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT, ToolCall, ToolNext
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.tool_function import ToolValue
-from tests.agent_loop.helpers import add, boom, context, echo, external, gated, spec, toolkit
+from tests.agent_loop.helpers import add, boom, context, echo, gated, spec, toolkit
 from tests.agent_tool_helpers import pause_final_progress
 from tests.fakes.scripted_model import ScriptedModel, raw_tool_call, tool_call
 
@@ -370,7 +370,7 @@ def test_empty_list_arguments_plan_as_no_arguments() -> None:
 
 
 def test_paused_calls_carry_their_pause_flags_and_the_batch_pauses() -> None:
-    functions = spec(ScriptedModel([]), toolkit(add), gated(echo), external(boom)).functions
+    functions = spec(ScriptedModel([]), toolkit(add), gated(echo), toolkit(boom, name="extra")).functions
 
     batch = plan_tool_batch(
         [tool_call("add", "c1", a=1, b=2), tool_call("echo", "c2", text="x"), tool_call("boom", "c3", reason="r")],

@@ -1361,7 +1361,6 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=[approval],
                 denied={},
-                external_results={},
                 context=lambda run_id: loop_context(run_id=run_id),
                 hooks=LoopHooks(
                     before_request=(approval_receipt_hook, _before_each_request(force), hook),

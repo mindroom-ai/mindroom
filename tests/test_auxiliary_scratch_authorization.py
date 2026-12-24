@@ -12,7 +12,6 @@ import httpx
 import nio
 import pytest
 
-from mindroom.agent_cli.delegation import approval_calls_for_cli_pause
 from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
@@ -58,7 +57,7 @@ from tests.access_schema_support import (
     member_event,
     with_responder_access,
 )
-from tests.approval_continuation_helpers import approval_continuation
+from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     _room_granted_reply,
     _shell,
@@ -68,7 +67,7 @@ from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     build_agent,
     route_scratch,
 )
-from tests.delegation_helpers import approval_executor
+from tests.delegation_helpers import approval_calls_for, approval_executor
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import (  # noqa: F401 - pytest fixture
@@ -562,11 +561,13 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 state="claimed",
                 origin=origin,
                 cli_call=paused.cli_call,
-                calls=approval_calls_for_cli_pause(
-                    paused,
-                    "code",
-                    tuple(RunRequirement(replace(wait.tool_execution, confirmed=True)) for wait in paused.requirements),
-                    paths,
+                calls=decided_calls(
+                    approval_calls_for(
+                        paused,
+                        default_agent="code",
+                        toolkit_names={tool.tool_name: "shell" for tool in paused.tools},
+                    ),
+                    {tool.tool_call_id: True for tool in paused.tools},
                 ),
             )
             journal = EventJournalStore.open_sqlite(tmp_path / "approval.sqlite3")

@@ -462,7 +462,7 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     add = call_functions["calculate"]
     assert add.gate is None
     # Chat runs a subagent call as its job with jobs on, else pauses for the native driver; a call runs it directly.
-    assert chat_functions["run_subagent"].gate is (None if jobs else ToolGate.DELEGATION)
+    assert chat_functions["run_subagent"].gate is None
     assert call_functions["run_subagent"].gate is None
 
     started: list[str] = []

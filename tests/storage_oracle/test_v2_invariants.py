@@ -32,7 +32,6 @@ from tests.storage_oracle.determinism import deterministic
 from tests.storage_oracle.store_backend import StoreBackend
 
 if TYPE_CHECKING:
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import SaveOutcome
@@ -210,19 +209,6 @@ class _InvariantBackend(StoreBackend):
         if outcome == ["written"]:
             self._placed(record.run_id, record.parent_run_id, before, record.status.value)
         return outcome
-
-    @override
-    def _persist_delegation(
-        self,
-        session: ConversationSession,
-        record: AnyRunRecord,
-        state: DelegationState,
-    ) -> SaveOutcome | bool:
-        before = self._stored_status(record.run_id)
-        result = super()._persist_delegation(session, record, state)
-        if result == "written":
-            self._placed(record.run_id, record.parent_run_id, before, record.status.value)
-        return result
 
     @override
     def _save_interrupted(
@@ -474,7 +460,6 @@ def _drive(scenario: Scenario) -> list[object]:
     # Neither an interrupted record nor a stale copy lands on a running CLI turn's row, which its fold then moves.
     scenario=Scenario("agent", (Action("checkpoint"), Action("interrupted"), Action("fold"))),
 )
-@example(scenario=Scenario("agent", (Action("cli_delegate"), Action("stale_save", index=3), Action("fold"))))
 @example(
     # A legacy summary in force retires at the third row; redacting the paused turn before it then cuts the second row
     # and keeps the barrier, whose through now sits above the row left before it.
@@ -529,7 +514,7 @@ def test_a_late_copy_of_a_crashed_cli_turns_live_record_writes_nothing() -> None
             "agent",
             (
                 Action("fold_first_turn", index=2),
-                Action("cli_delegate"),
+                Action("checkpoint"),
                 Action("add"),
                 Action("add"),
                 Action("checkpoint"),

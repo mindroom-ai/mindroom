@@ -47,7 +47,7 @@ from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.agent_loop.helpers import add, boom, collect, context, echo, external, gated, spec, toolkit
+from tests.agent_loop.helpers import add, boom, collect, context, echo, gated, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.llm.agno_dict_helpers import stored_requirement, with_requirements
 from tests.run_record_helpers import (
@@ -126,7 +126,6 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             approved=[_approval("c1", "add", {"a": 1, "b": 2})],
             denied={},
-            external_results={},
             context=lambda run_id: context(run_id=run_id, session_id="session-1"),
             hooks=hooks,
             persist=store,
@@ -292,7 +291,7 @@ async def test_a_silent_external_pause_has_no_content() -> None:
     model = ScriptedModel([calls(tool_call("echo", "c1", text="task"), metrics=usage(1, 1))])
 
     _, record = await collect(
-        run_agent(spec(model, external(echo)), _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
+        run_agent(spec(model, gated(echo)), _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
     )
 
     assert (record.status, record.content) == (RunStatus.paused, None)
@@ -700,21 +699,6 @@ def _gated_calculator(gate: ToolGate = ToolGate.POLICY) -> AdaptedToolkit:
     )
 
 
-def _delegate() -> AdaptedToolkit:
-    def run_subagent(agent_name: str, task: str) -> str:
-        """Delegate a task to another agent.
-
-        Args:
-            agent_name: The agent to run.
-            task: What it should do.
-
-        """
-        msg = f"{agent_name} must run outside the loop: {task}"
-        raise AssertionError(msg)
-
-    return external(run_subagent)
-
-
 def _approval(call_id: str, name: str, arguments: dict[str, Any], *, agent: str = "code") -> ApprovalCall:
     return ApprovalCall(
         tool_call_id=call_id,
@@ -749,7 +733,6 @@ async def _resume(
     *,
     approved: Sequence[ApprovalCall] = (),
     denied: dict[str, str | None] | None = None,
-    external_results: dict[str, str] | None = None,
     hooks: LoopHooks = NO_HOOKS,
 ) -> tuple[list[Any], RunRecord, _Store]:
     store = _Store()
@@ -760,7 +743,6 @@ async def _resume(
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             approved=approved,
             denied=denied or {},
-            external_results=external_results or {},
             context=lambda run_id: context(run_id=run_id, session_id=paused.session_id or "session"),
             hooks=hooks,
             persist=store,
@@ -926,34 +908,6 @@ async def test_a_team_member_s_approved_call_resumes_into_the_member_s_completed
         ),
     )
     assert record.parent_run_id == "team-paused"
-
-
-@pytest.mark.asyncio
-async def test_an_external_result_resumes_into_a_completed_run_that_answers_the_call_with_it() -> None:
-    paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$delegation", "run-paused-delegation"))
-    answered = ("The helper found 42.", usage(330, 6, time_to_first_token=0.25))
-    model = _model("code-model", answer(*answered))
-    helper_result = "42\n\nSubagent ID: 0123"
-
-    events, record, _ = await _resume(
-        _agent(model, [_delegate()]),
-        paused,
-        external_results={"call-delegate": helper_result},
-    )
-
-    call, waiting = waiting_call(paused)
-    # An externally executed call's result answers it as is, never as a failure.
-    executed = replace(waiting, result=helper_result, external_execution_required=False)
-    assert settled(record) == settled(
-        resumed(
-            paused,
-            decided=executed,
-            added=[result(call, helper_result, is_error=None)],
-            answered=answered,
-            model_calls=2,
-        ),
-    )
-    assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
 
 
 @pytest.mark.asyncio
@@ -1434,7 +1388,6 @@ async def test_a_resume_adds_its_time_to_the_paused_runs_duration_as_it_adds_its
         build_resume_request(paused=paused.messages, summary=None, history=[]),
         approved=[_approval("c1", "add", {"a": 1, "b": 2})],
         denied={},
-        external_results={},
         context=lambda run_id: context(run_id=run_id, session_id="session-1"),
         hooks=NO_HOOKS,
         persist=store,
@@ -1796,7 +1749,6 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
         build_resume_request(paused=paused.messages, summary=None, history=[]),
         approved=[_approval("c1", "add", {"a": 1, "b": 2})],
         denied={},
-        external_results={},
         context=lambda _run_id: run,
         hooks=LoopHooks(on_run_start=carry_live_compaction_request, on_loop_end=settle_compaction_at_loop_end),
         persist=store,

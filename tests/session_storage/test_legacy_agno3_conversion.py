@@ -410,7 +410,7 @@ def test_a_paused_team_runs_embedded_members_become_its_member_rows(tmp_path: Pa
 def test_an_embedded_member_s_own_requirement_folds_into_its_call(tmp_path: Path) -> None:
     """A paused team row's embedded member's delegation call keeps the id its own requirement stored, with no team copy."""
     database = _agno_database(tmp_path, (_SESSION, "team", "squad"))
-    tool = ToolExecution(tool_call_id="call", tool_name="run_subagent", external_execution_required=True)
+    tool = ToolExecution(tool_call_id="call", tool_name="run_subagent", requires_confirmation=True)
     embedded = _run("member", status=RunStatus.paused, parent_run_id="team", tools=[tool])
     team_run = TeamRunRecord(
         run_id="team",

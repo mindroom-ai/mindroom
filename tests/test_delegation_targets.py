@@ -79,45 +79,6 @@ async def test_a_follow_up_with_arguments_of_the_wrong_type_is_refused(
     assert result == "Cannot continue: subagent_id and message must be strings."
 
 
-@pytest.mark.asyncio
-async def test_a_resumed_follow_up_keeps_its_child_after_the_caller_lost_a_persona_tool(tmp_path: Path) -> None:
-    """The follow-up refusal is for a fresh follow-up; a resumed call continues the child it already started."""
-    paths = _runtime_paths(tmp_path)
-    retained = _retained(paths)
-    without_file = _config(())
-    without_file.agents["leader"].default_subagent_model = "default"
-
-    with tool_runtime_context(_delegate_runtime_context(without_file, paths, execution_identity=_identity())):
-        target = await resolve_follow_up_target(
-            {"subagent_id": retained.subagent_id, "message": "Again"},
-            retained=retained,
-            owner=_identity(),
-            config=without_file,
-            runtime_paths=paths,
-            depth=0,
-        )
-
-    assert not isinstance(target, str), target
-    assert (target.agent_name, target.task, target.previous_child) == ("leader", "Again", retained)
-    assert target.model is None
-
-
-@pytest.mark.asyncio
-async def test_a_resumed_follow_up_naming_another_subagent_fails(tmp_path: Path) -> None:
-    """A stored call that names another subagent than the child it started is a corrupted wait, not a refusal."""
-    paths = _runtime_paths(tmp_path)
-
-    with pytest.raises(RuntimeError, match="no longer matches its retained requirement"):
-        await resolve_follow_up_target(
-            {"subagent_id": "b" * 32, "message": "Again"},
-            retained=_retained(paths),
-            owner=_identity(),
-            config=_config(("file",)),
-            runtime_paths=paths,
-            depth=0,
-        )
-
-
 @pytest.mark.parametrize(
     ("args", "refusal"),
     [
@@ -195,9 +156,6 @@ def test_only_fresh_self_copies_use_the_live_default_after_explicit_and_profile_
             target = resolve({"task": "Edit.", **args})
             assert not isinstance(target, str)
             assert target.model == expected
-        retained = resolve({"task": "Edit."}, retained=_retained(paths))
-        assert not isinstance(retained, str)
-        assert retained.model is None
 
 
 def test_matrix_delegation_refuses_a_toolkit_removed_by_plugin_reload(tmp_path: Path) -> None:
@@ -253,12 +211,6 @@ async def test_follow_up_target_resolves_unique_prefix_once_to_full_id(tmp_path:
     assert not isinstance(target, str)
     assert target.previous_child is not None
     assert target.previous_child.subagent_id == retained.subagent_id
-
-    resumed = await resolve_follow_up_target({"subagent_id": prefix, "message": "Again"}, retained=retained, **common)
-    assert not isinstance(resumed, str)
-    assert resumed.previous_child == retained
-    with pytest.raises(RuntimeError, match="no longer matches its retained requirement"):
-        await resolve_follow_up_target({"subagent_id": "b" * 8, "message": "Again"}, retained=retained, **common)
 
     capture = MagicMock(return_value="captured")
     toolkit = DelegateTools(

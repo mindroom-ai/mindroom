@@ -376,7 +376,6 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=(approved,),
                 denied={},
-                external_results={},
                 context=context,
                 hooks=NO_HOOKS,
                 persist=persist,

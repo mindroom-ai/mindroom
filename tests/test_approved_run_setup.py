@@ -23,12 +23,12 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop import model_loop
 from mindroom.agent_loop import run as loop_run
-from mindroom.agent_loop.tools import dispatch_tool_calls
 from mindroom.approval.execution import AgentApprovalExecution
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.models import CompactionConfig, ModelConfig
-from mindroom.delegation.state import DelegationState, child_execution_identity
+from mindroom.constants import subagent_sessions_dir
+from mindroom.delegation.state import DelegationChild, child_execution_identity
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
@@ -83,7 +83,6 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState
     from mindroom.bot import AgentBot
-    from mindroom.delegation.state import DelegationChild
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.reply_lifecycle import Reply
     from mindroom.session_storage.store import ConversationStore
@@ -204,10 +203,9 @@ class _Chat:
         return [run for run in runs if isinstance(run, RunRecord)]
 
     def only_child(self) -> DelegationChild:
-        """Return the only child of the only reply run."""
-        [parent] = self.rows()
-        [child] = DelegationState.from_metadata(parent.metadata).children
-        return child
+        """Return the saved handle for the only child of the reply."""
+        [handle] = subagent_sessions_dir(self.bot.runtime_paths).glob("*.json")
+        return DelegationChild.from_dict(json.loads(handle.read_text())["child"])
 
     def last_request_text(self) -> str:
         """Return the last request's conversation, without its system prompt."""
@@ -592,59 +590,6 @@ async def test_a_shutdown_in_an_approved_run_stores_only_the_run_s_own_cancelled
         assert (row.run_id, row.status) == (paused.run_id, RunStatus.cancelled)
         assert [tool.result for tool in row.tools or ()] == ["published notes"]
         assert await chat.bot.journal_principal().is_pending("$event")
-
-
-async def test_a_subagent_s_run_stays_stored_as_paused_while_its_approved_call_runs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A subagent the reply waits for keeps its paused row, as the reply's own run does; only a job's checkpoints."""
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper published.")) as chat:
-        helper = _add_helper(chat, _publish(), answer("Published."))
-        await chat.say()
-        during: list[RunStatus] = []
-
-        async def read_rows() -> None:
-            during.extend(row.status for row in _helper_rows(chat))
-
-        monkeypatch.setattr(_DeskTools, "during", read_rows)
-        await chat.decide(one=True)
-
-        assert _DeskTools.ran == ["published notes"]
-        assert during == [RunStatus.paused]
-        paused, resumed = helper.requests
-        assert resumed.messages[: len(paused.messages)] == paused.messages
-        [row] = _helper_rows(chat)
-        assert (row.status, row.content) == (RunStatus.completed, "Publishing.\n\nPublished.")
-        assert (await chat.shown()).body.endswith("The helper published.")
-
-
-async def test_a_failed_approved_child_keeps_each_tool_outcome_in_the_parent_trace(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The call that finished keeps its result, and the call the failed run cut short gets the reason."""
-
-    def dispatch(planned, **kwargs):  # noqa: ANN001, ANN202, ANN003
-        if any(item.execution.tool_call_id == "two" and item.execution.confirmed for item in planned):
-            msg = "Tool dispatch stopped."
-            raise RuntimeError(msg)
-        return dispatch_tool_calls(planned, **kwargs)
-
-    monkeypatch.setattr(model_loop, "dispatch_tool_calls", dispatch)
-    batch = calls(tool_call("publish", "one", title="notes"), tool_call("announce", "two", title="notes"))
-    async with _chat(tmp_path, monkeypatch, _delegate(), answer("The helper stopped.")) as chat:
-        _add_helper(chat, batch)
-        await chat.say()
-        await chat.decide(one=True, two=True)
-
-        assert _DeskTools.ran == ["published notes"]
-        trace = {(entry.tool_call_id or "").rpartition(":")[2]: entry for entry in await chat.trace()}
-        assert trace["one"].type == trace["two"].type == "tool_call_completed"
-        assert trace["one"].is_error is False
-        assert trace["two"].is_error is True
-        assert "published notes" in (trace["one"].result_preview or "")
-        assert "Tool dispatch stopped." in (trace["two"].result_preview or "")
 
 
 @pytest.mark.parametrize("subagent", [False, True], ids=["reply", "subagent"])
@@ -1439,10 +1384,11 @@ async def test_a_switch_after_an_approval_keeps_its_child_settled(
         assert (await chat.shown()).body.endswith("All done.")
         assert chat.raised == []
         spent, final = chat.rows()
-        [child] = DelegationState.from_metadata(spent.metadata).children
-        [carried] = DelegationState.from_metadata(final.metadata).children
-        assert carried.child_agent_name == child.child_agent_name
-        assert carried.status == child.status == "completed"
+        child = chat.only_child()
+        assert child.child_agent_name == "helper"
+        assert child.status == "completed"
+        assert "Published." in str(spent.tools)
+        assert final.status is RunStatus.completed
 
 
 def _helper_usage(store: ConversationStore) -> list[str]:

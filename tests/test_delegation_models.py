@@ -343,12 +343,12 @@ async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switche
 
 
 @pytest.mark.asyncio
-async def test_native_delegation_prepares_inherited_model_with_live_config(
+async def test_inline_delegation_prepares_inherited_model_with_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
 ) -> None:
-    """A parked parent runs its native child on the model the live policy actually authorized."""
+    """An inline child selects its inherited model from the live config."""
     config, paths = restricted_config, _runtime_paths(tmp_path)
     config.agents["worker"].model = "default@high"
     child = ScriptedModel([answer("From fast")])
@@ -361,14 +361,16 @@ async def test_native_delegation_prepares_inherited_model_with_live_config(
     )
     leader = DelegatingLeader(config, paths, context.execution_identity, providers)
     with tool_runtime_context(context):
-        paused = await leader.turn(
-            calls(tool_call("run_subagent", "report", task="Report", agent_name="worker")),
+
+        async def reload() -> None:
+            nonlocal live
+            live = config.model_copy(deep=True)
+            live.agents["worker"].model = "fast"
+
+        run = await leader.reply(
+            [Await(reload), *calls(tool_call("run_subagent", "report", task="Report", agent_name="worker"))],
             answer("Done"),
         )
-        assert paused.status is RunStatus.paused
-        live = config.model_copy(deep=True)
-        live.agents["worker"].model = "fast"
-        run = await leader.drive(paused, run_delegated_child_response)
     assert "From fast" in str(answer_of(run, "report").content)
     assert providers.built_models[-1] == "fast"
     assert len(child.requests) == 1

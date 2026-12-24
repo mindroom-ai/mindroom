@@ -15,16 +15,15 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom import ai, run_storage
-from mindroom.approval.resume import ResumeDecisions, forward_resume
+from mindroom.approval.resume import ResumeDecisions
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
-from mindroom.delegation.state import DELEGATION_STATE_KEY
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history import session_context
+from mindroom.llm.events import RunFinished
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
-from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, delete_runs_in_transaction, persist_to
 from mindroom.session_storage.types import ConversationSession
@@ -43,7 +42,7 @@ from tests.team_turn_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.agent_loop.run import Persist
@@ -254,11 +253,11 @@ async def test_an_approval_resume_leaves_its_loaded_session_as_the_store_holds_i
         assert session is not None
 
         runner = replace(paused.runner, storage=replace(paused.runner.storage, session=session))
-        record = await forward_resume(
-            runner.events(paused.record, _approved(paused.record)),
-            None,
-            paused=paused.record,
-        )
+        [record] = [
+            event.record
+            async for event in runner.events(paused.record, _approved(paused.record))
+            if isinstance(event, RunFinished)
+        ]
 
     assert record.status is RunStatus.completed
     assert [run.run_id for run in session.runs] == ["run-later", paused.record.run_id]
@@ -293,7 +292,8 @@ async def test_an_approval_resume_whose_run_a_cut_removed_leaves_it_out_of_its_l
         assert [run.run_id for run in session.runs] == ["parent-run"]
 
         runner = replace(paused.runner, storage=replace(paused.runner.storage, session=session))
-        await forward_resume(runner.events(paused.record, _approved(paused.record)), None, paused=paused.record)
+        async for _event in runner.events(paused.record, _approved(paused.record)):
+            pass
 
     assert session.runs == []
     assert _as_stored(session) == _reloaded(paused.store)
@@ -428,7 +428,7 @@ async def test_a_delegating_turn_leaves_its_parent_run_in_its_loaded_session_as_
 
     session = _loaded_session(opened_scopes, "leader")
     assert [run.run_id for run in session.runs] == ["run-0", "parent-run"]
-    assert DELEGATION_STATE_KEY in (session.runs[1].metadata or {})
+    assert session.runs[1].status is RunStatus.completed
     assert _as_stored(session) == _reloaded(store)
     [child_scope] = [scope_context for scope_context in opened_scopes if scope_context.scope.scope_id == "code"]
     assert child_scope.session is None
@@ -436,66 +436,3 @@ async def test_a_delegating_turn_leaves_its_parent_run_in_its_loaded_session_as_
     assert child.session_id == child_scope.session_id
     assert [run.content for run in child.runs] == ["Report written."]
     assert _as_stored(child) == _reloaded(_store("code", config, paths), child.session_id)
-
-
-async def test_a_delegating_turns_last_state_save_patches_a_parent_a_summary_covered(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    opened_scopes: list[ScopeSessionContext],
-) -> None:
-    """A compaction covering the finished parent before the driver's last state save leaves the key patched onto it.
-
-    The save patches only the delegation key, so readers by id see the latest state, and the session's copy of the
-    parent is the patched row.
-    """
-    paths = _runtime_paths(tmp_path)
-    config = _config(paths)
-    _delegating_leader(monkeypatch)
-    store = _store("leader", config, paths)
-    _seed(store, "leader", _completed("run-0", "leader", "Earlier."))
-    original_patch = ConversationStore.patch_run_metadata
-    patched: list[Mapping[str, Any]] = []
-
-    def cover_then_patch(
-        self: ConversationStore,
-        session_id: str,
-        run_id: str,
-        changes: Mapping[str, Any],
-        **kwargs: Any,  # noqa: ANN401
-    ) -> bool:
-        stored = self.get_run(run_id)
-        if stored is not None and stored.status is RunStatus.completed and DELEGATION_STATE_KEY in changes:
-            # Stands in for a compaction that summarized the finished parent just before the driver's state save.
-            run0 = self.get_run("run-0")
-            assert run0 is not None
-            proof = summary_rows.read_prefix_proof(
-                self,
-                session=ConversationSession(session_id=session_id, kind="agent", owner_id="leader"),
-                runs=[run0, stored],
-                previous_summary=None,
-            )
-            assert proof is not None
-            assert summary_rows.append_summary(
-                self,
-                session_id=session_id,
-                scope_key="agent:leader",
-                proof=proof,
-                summary="Summary.",
-            )
-            # Marks the patch, so its write shows in the stored row and in the session's copy.
-            changes = {**changes, "patched_after_summary": True}
-            patched.append(changes)
-        return original_patch(self, session_id, run_id, changes, **kwargs)
-
-    monkeypatch.setattr(ConversationStore, "patch_run_metadata", cover_then_patch)
-
-    assert "Parent done." in str(await _respond("leader", config, paths, run_id="parent-run"))
-
-    [changes] = patched
-    stored = store.get_run("parent-run")
-    assert stored is not None
-    assert {key: (stored.metadata or {}).get(key) for key in changes} == changes
-    session = _loaded_session(opened_scopes, "leader")
-    assert [run.run_id for run in session.runs] == ["run-0", "parent-run"]
-    assert session.runs[1].to_dict() == stored.to_dict()
-    assert _reloaded(store) == []
