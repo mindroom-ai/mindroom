@@ -1305,6 +1305,7 @@ depends_on = [
 visibility = [
     "mindroom.budgets.monitor",
     "mindroom.headless",
+    "mindroom.detached_run",
     "mindroom.history.manual",
     "mindroom.usage.stats_storage",
 
@@ -1842,7 +1843,6 @@ visibility = ["mindroom.ai", "mindroom.teams"]
 [[modules]]
 path = "mindroom.loop_hooks"
 depends_on = [
-    "mindroom.run_metadata_keys",
     "mindroom.approval.placement",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai_policy",
@@ -3456,7 +3456,7 @@ depends_on = [
     "mindroom.delegation.recovery",
     "mindroom.history.interrupted_replay",
     "mindroom.history.run_checkpoint",
-    "mindroom.history.session_context",
+    "mindroom.session_storage.agent_storage",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.session_storage.lanes",
@@ -15159,7 +15159,6 @@ depends_on = [
     "mindroom.background_tasks",
 ]
 visibility = [
-    "mindroom.detached_run",
     "mindroom.headless",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.approval.continuation_runner",

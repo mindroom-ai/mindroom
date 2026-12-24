@@ -23,6 +23,7 @@ from uuid import uuid4
 from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
 
 from mindroom import detached_run
+from mindroom import run_metadata_keys as keys
 from mindroom._headless_approvals import (
     ApprovalHandler,
     HeadlessApprovalDecision,
@@ -109,12 +110,6 @@ from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
-from mindroom.run_metadata_keys import (
-    AI_RUN_METADATA_KEY,
-    HEADLESS_PROMPT_DIGEST_METADATA_KEY,
-    HEADLESS_RESULT_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
-)
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
 from mindroom.session_storage.codec import source_event_ids
@@ -512,7 +507,7 @@ async def _headless_mcp_scope(
     if not servers:
         yield None
         return
-    from mindroom.mcp.manager import MCPServerManager  # noqa: PLC0415 - optional MCP startup
+    from mindroom.mcp.manager import MCPServerManager  # noqa: PLC0415 - keep the SDK transports out of ordinary runs.
 
     subset = config.model_copy(update={"mcp_servers": servers})
     manager = MCPServerManager(runtime_paths)
@@ -776,14 +771,11 @@ class _TurnControl:
         run_id = self.turn_recorder.run_id
         if jobs.session.runtime is None or run_id is None or not (changes := self.subagent_cost.to_metadata()):
             return
-        identity = jobs.session.lead
-        session_id = identity.session_id
-        assert session_id is not None
         await detached_run.with_agent_store(
-            identity,
+            jobs.session.lead,
             self.config,
             paths,
-            lambda store: store.patch_run_metadata(session_id, run_id, changes),
+            lambda store, session_id: store.patch_run_metadata(session_id, run_id, changes),
         )
 
     async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
@@ -824,27 +816,22 @@ def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[Non
             _OPEN_CONVERSATIONS.remove(key)
 
 
-async def _recover_send(
+def _recover_send(
+    store: ConversationStore,
+    session_id: str,
     key: str,
     digest: str,
-    opened: _OpenSession,
+    identity: ToolExecutionIdentity,
 ) -> tuple[detached_run.Recovered, dict | None]:
-    identity, authority = opened.identity, opened.authority
-    session_id = identity.session_id
-    assert session_id is not None
-
-    def read(store: ConversationStore) -> tuple[detached_run.Recovered, dict | None]:
-        saved = None
-        for record in store.list_runs(session_id):
-            metadata = record.metadata or {}
-            if record.parent_run_id is None and key in source_event_ids(metadata):
-                if metadata.get(HEADLESS_PROMPT_DIGEST_METADATA_KEY) != digest:
-                    msg = f"Send key {key!r} already has a different prompt"
-                    raise ValueError(msg)
-                saved = metadata.get(HEADLESS_RESULT_METADATA_KEY, saved)
-        return detached_run.recover(store, key, identity), saved
-
-    return await detached_run.with_agent_store(identity, authority.config, authority.runtime_paths, read)
+    saved = None
+    for record in store.list_runs(session_id):
+        metadata = record.metadata or {}
+        if record.parent_run_id is None and key in source_event_ids(metadata):
+            if metadata.get(keys.HEADLESS_PROMPT_DIGEST_METADATA_KEY) != digest:
+                msg = f"Send key {key!r} already has a different prompt"
+                raise ValueError(msg)
+            saved = metadata.get(keys.HEADLESS_RESULT_METADATA_KEY, saved)
+    return detached_run.recover(store, session_id, key, identity), saved
 
 
 async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
@@ -1096,13 +1083,13 @@ class HeadlessSession:
         _validate_goal(goal)
         _validate_model_call_limit(max_model_calls)
         _validate_approval(on_approval, approval_timeout, minimal=minimal)
-        self._keyed = key is not None
         if key is not None:
             if storage is None or session_id is not None:
                 msg = "A conversation key requires explicit storage and excludes session_id"
                 raise ValueError(msg)
             session_id = f"headless:{sha256(key.encode()).hexdigest()[:32]}"
         self._session_id = _session_id(session_id)
+        self._keyed = key is not None
         self._storage = storage
         self._on_approval = on_approval
         self._approval_timeout = approval_timeout
@@ -1311,6 +1298,7 @@ class HeadlessSession:
     ) -> HeadlessResult:
         """Answer a prompt, optionally observing live events and validating the final text against a schema.
 
+        In a keyed session, pass the same send key and prompt to resume work after a crash or return the saved answer.
         The observer runs in stream order and may be sync or async. Its errors abort the turn and propagate.
         Reasoning text is opt-in; the returned result is authoritative, not a concatenation of all events.
         A send's cost limit counts only this send and never overrides a tighter session limit.
@@ -1344,7 +1332,7 @@ class HeadlessSession:
             structured=structured,
         )
 
-    async def _send(  # noqa: C901, PLR0912, PLR0915 - Keep recovery and settlement inside the active send scope.
+    async def _send(  # noqa: C901, PLR0915 - Keep recovery and settlement inside the active send scope.
         self,
         opened: _OpenSession,
         prompt: str,
@@ -1381,7 +1369,8 @@ class HeadlessSession:
             recovered_calls = 0
             if key is not None:
                 digest = sha256(prompt.encode()).hexdigest()
-                recovered, saved = await _recover_send(key, digest, opened)
+                read = partial(_recover_send, key=key, digest=digest, identity=identity)
+                recovered, saved = await detached_run.with_agent_store(identity, config, paths, read)
                 control.restore_spend(recovered)
                 if saved is not None:
                     reply = _SAVED_RESULT.validate_python(saved["reply"])
@@ -1390,20 +1379,20 @@ class HeadlessSession:
                         if structured is None
                         else structured.validate(reply, final_text_at_cost_limit=saved.get("final_text_at_cost_limit"))
                     )
-                turn_metadata = {
-                    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [key],
-                    HEADLESS_PROMPT_DIGEST_METADATA_KEY: digest,
-                }
                 recovered_calls = recovered.attempt.model_calls
                 calls = [call for run in recovered.records for call in checkpoint_tool_trace(run, config)]
-                if calls or recovered.attempt.prompt_folded:
-                    prompt, carry = await detached_run.continuation(recovered, prompt, calls, identity, config, paths)
-                    if structured is not None:
-                        structured = replace(structured, model_prompt=schema_prompt(prompt, structured.schema))
-                else:
-                    carry = recovered.attempt.continuation_metadata(recovered.receipts)
-                if recovered.records:
-                    turn_metadata.update(carry)
+                prompt, turn_metadata = await detached_run.continuation(
+                    recovered,
+                    prompt,
+                    calls,
+                    identity,
+                    config,
+                    paths,
+                )
+                turn_metadata[keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY] = [key]
+                turn_metadata[keys.HEADLESS_PROMPT_DIGEST_METADATA_KEY] = digest
+                if structured is not None:
+                    structured = replace(structured, model_prompt=schema_prompt(prompt, structured.schema))
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
             if cost_budget is not None:
                 _warn_if_unpriced(config, model.model_name, cost_budget)
@@ -1487,7 +1476,7 @@ class HeadlessSession:
                         text=result.text,
                         completed=not failed,
                         failed=failed,
-                        tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                        tool_calls=metadata.get(keys.AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
                         run_metadata=metadata
                         if cost_budget is None
                         else {**metadata, "run_cost_budget": cost_budget.format_budget_status()},
@@ -1500,7 +1489,7 @@ class HeadlessSession:
                         reply = structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
                     if key is not None and reply.completed and (run_id := control.turn_recorder.run_id) is not None:
                         changes = {
-                            HEADLESS_RESULT_METADATA_KEY: {
+                            keys.HEADLESS_RESULT_METADATA_KEY: {
                                 "reply": _SAVED_RESULT.dump_python(reply, mode="json", exclude={"parsed"}),
                                 "final_text_at_cost_limit": control.final_text_at_cost_limit,
                             },
@@ -1509,7 +1498,7 @@ class HeadlessSession:
                             identity,
                             config,
                             paths,
-                            lambda store: store.patch_run_metadata(self.session_id, run_id, changes),
+                            lambda store, session_id: store.patch_run_metadata(session_id, run_id, changes),
                         )
                     if on_result is not None:
                         on_result(reply)
@@ -1850,7 +1839,7 @@ async def run_team(
                 text=turn.text,
                 completed=turn.error is None,
                 failed=turn.error is not None,
-                tool_calls=turn.metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
+                tool_calls=turn.metadata.get(keys.AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
                 run_metadata=turn.metadata,
                 stop_reason=turn.stop_reason,
                 model_calls=turn.model_calls,

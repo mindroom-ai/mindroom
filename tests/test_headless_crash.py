@@ -30,6 +30,7 @@ _MODULE = "tests.test_headless_crash"
 _PROMPT = "Append two lines"
 _KEY = "write-lines"
 _ANSWER = "Both lines written."
+_PROSE = "I will append two lines."
 _IDENTITY = ModelIdentity(id="test-model", provider="Ollama")
 _MODEL = {"id": "test-model", "provider": "ollama", "pricing": {"input": 1, "output": 2}}
 
@@ -81,9 +82,12 @@ def _script(  # noqa: C901, PLR0911 - script each crash boundary explicitly
             return []
         if mode in {"during", "steps"}:
             return [final]
-        if mode == "goal":
-            return [second, calls(tool_call("complete_goal", "goal"), metrics=usage(100, 20)), final]
+        if mode in {"goal", "prose"}:
+            finish = calls(tool_call("complete_goal", "goal"), metrics=usage(100, 20))
+            return [first, second, finish, final] if mode == "prose" else [second, finish, final]
         return [first, second, final] if mode == "before" else [second, final]
+    if mode == "prose":
+        return [answer(_PROSE, usage(100, 20)), [Await(hold_for_kill)]]
     if mode in {"before", "lock"}:
         return [[Await(hold_for_kill)]]
     if mode in {"between", "sigint", "budget", "mismatch", "goal"}:
@@ -187,7 +191,7 @@ class _Scenario:
                 storage=storage,
                 key=_KEY,
                 toolkits=[_AppendTool()],
-                goal=mode == "goal",
+                goal=mode in {"goal", "prose"},
                 max_cost_usd=0.0001 if self.restarting and mode == "budget" else 1,
                 on_approval=self.approve if mode == "approval" else None,
             )
@@ -227,10 +231,11 @@ async def _restart(root: Path, mode: str, sig: signal.Signals = signal.SIGKILL) 
         ("before", 3, 3, 0.00078),
         ("between", 2, 3, 0.00078),
         ("during", 1, 3, 0.00078),
-        ("approval", 3, 4, 0.00092),
+        ("approval", 3, 3, 0.00078),
         ("answer", 0, 3, 0.00078),
         ("sigint", 2, 4, 0.00078),
         ("goal", 3, 4, 0.00092),
+        ("prose", 4, 5, 0.00106),
     ],
 )
 async def test_keyed_send_recovers_at_crash_boundaries(
@@ -252,6 +257,9 @@ async def test_keyed_send_recovers_at_crash_boundaries(
         assert "Wrote first" in prompt
         if mode == "during":
             assert "outcome is unknown" in prompt
+    if mode == "prose":
+        assert _PROSE in report["messages"][0]
+        assert any("<interrupted_task>" in message for message in report["messages"][0])
     if mode == "approval":
         assert (tmp_path / "approvals").read_text().splitlines() == ["asked"] * 3
 

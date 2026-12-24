@@ -60,7 +60,6 @@ from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
 from mindroom.plugin_loop_hooks import answer_plugins, plugin_loop_context, request_rewriter
 from mindroom.providers import registry as provider_registry
-from mindroom.run_metadata_keys import HEADLESS_PROMPT_DIGEST_METADATA_KEY
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
@@ -210,12 +209,6 @@ def agent_loop_hooks(
         plugin_plan = hooks.plan_tool_batch
 
         async def plan_inline(state: LoopState, batch: ToolBatch) -> ToolBatch:
-            if hooks.before_dispatch is not None and HEADLESS_PROMPT_DIGEST_METADATA_KEY in (
-                state.record.metadata or {}
-            ):
-                # A keyed caller may die waiting for consent. Save the billed request, but not the calls that cannot run yet.
-                pending = replace(state.messages[-1], tool_calls=None)
-                await hooks.before_dispatch(replace(state, messages=[*state.messages[:-1], pending]), ())
             if plugin_plan is not None:
                 batch = await plugin_plan(state, batch)
             return await resolve(agent_name, state, batch)

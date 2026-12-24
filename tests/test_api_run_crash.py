@@ -85,8 +85,16 @@ def _model(mode: str, restart: bool) -> ScriptedModel:
         child = [second] if mode in _CHILD_MODES else [answer("Child completed.", usage(200, 30)), [Await(_hold)]]
         return ScriptedModel([delegate, *child], identity=IDENTITY)
     if restart:
-        scripts = {"between": [second, final], "during": [final], "answer": [], "cancel": []}
+        scripts = {
+            "before": [first, second, final],
+            "between": [second, final],
+            "during": [final],
+            "answer": [],
+            "cancel": [],
+        }
         return ScriptedModel(scripts[mode], identity=IDENTITY)
+    if mode == "before":
+        return ScriptedModel([[Await(_hold)]], identity=IDENTITY)
     return ScriptedModel([first, [Await(_hold)] if mode == "between" else second, final], identity=IDENTITY)
 
 
@@ -104,7 +112,7 @@ def _pause_after_session_answer(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(run_storage, "persist_to", persist)
 
 
-async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901, PLR0915 - explicit crash barriers
+async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901, PLR0912, PLR0915 - explicit crash barriers
     paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
     config = run_config()
     config.agents["general"].tools = ["run_probe"]
@@ -151,6 +159,10 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901
                     assert "Continue one with continue_subagent" in prompt
                     status = "cancelled" if mode == "child_term" else "failed"
                     assert f'"status":"{status}"' in handle.read_text().replace(" ", "")
+                if mode == "before":
+                    prompt = model.requests[0].messages[-1].get_content_string()
+                    assert "Append two lines" in prompt
+                    assert "<interrupted_task>" not in prompt
                 if mode in {"between", "during"}:
                     messages = model.requests[0].messages
                     assert any(m.role == "tool" and "Wrote first" in m.get_content_string() for m in messages)
@@ -198,7 +210,7 @@ async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["between", "during", "answer", "cancel"])
+@pytest.mark.parametrize("mode", ["before", "between", "during", "answer", "cancel"])
 async def test_a_fresh_process_recovers_the_run_after_sigkill(tmp_path: Path, mode: str) -> None:
     """Recovery consumes no already-run tool, preserves cost, and leaves an unbroken replay cursor."""
     await _crash_and_restart(tmp_path, mode)
