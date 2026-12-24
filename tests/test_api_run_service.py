@@ -220,11 +220,14 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
         run_id: str,
         owner: str,
         state: EndState,
-        **_kwargs: str | float | None,
+        *,
+        output: str | None = None,
+        error: str | None = None,
+        cost_usd: float | None = None,
     ) -> int | None:
         if state == "completed":
             raise ValueError
-        return await end(self, run_id, owner, state)
+        return await end(self, run_id, owner, state, output=output, error=error, cost_usd=cost_usd)
 
     monkeypatch.setattr(ApiRunStore, "end", refuse_completion)
     try:
