@@ -1058,6 +1058,7 @@ depends_on = [
     "mindroom.usage.turn",
     "mindroom.config.resolution",
     "mindroom.entity_resolution",
+    "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.execution",
 ]
 
@@ -16550,6 +16551,7 @@ path = "mindroom.tool_jobs.control"
 depends_on = []
 visibility = [
     "mindroom.owner_run_options",
+    "mindroom.ai",
     "mindroom.agents",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.custom_tools.workflow",

@@ -934,7 +934,7 @@ async def test_deferred_mcp_catalog_is_only_a_collision_veto(tmp_path: Path, cac
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("switch_model", [False, True])
 @pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
-async def test_real_response_requests_only_bash_after_deferred_call_and_history(
+async def test_real_response_keeps_configured_tools_behind_bash_after_deferred_call_and_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     switch_model: bool,
@@ -1022,7 +1022,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     assert len(minimal_requests) == 2
     assert len(models["other"].requests) == (1 if switch_model else 0)
     for request in minimal_requests:
-        assert offered_tools(request) == ["bash"]
+        assert offered_tools(request) == ["bash", "start_goal"]
         assert "optional long role" not in str(request.messages)
         assert "actual current request" in str(request.messages)
     store = owners[0].catalog.store
