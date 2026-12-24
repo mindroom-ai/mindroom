@@ -439,6 +439,8 @@ class ConversationPage:
     messages: tuple[VisibleMessage, ...]
     refresh_pending: tuple[RefreshRequest, ...]
     next_cursor: ConversationCursor | None
+    # Read alongside the messages: a later, wider walk cannot certify this page.
+    hydration_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -104,7 +104,6 @@ def _conversation_reader(*messages: VisibleMessage) -> ConversationReader:
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(return_value=page),
             read_strict=AsyncMock(return_value=page),
         ),
@@ -222,8 +221,8 @@ async def test_dispatch_repairs_pending_refresh_before_counting_participants(con
         if incomplete == "refresh"
         else (),
         next_cursor=ConversationCursor(500, "$older") if incomplete == "cursor" else None,
+        hydration_truncated=incomplete == "truncated",
     )
-    reader.hydration_was_truncated.return_value = incomplete == "truncated"  # type: ignore[attr-defined]
     resolver = _resolver(config, conversation_reader=reader)
 
     context = await resolver.extract_dispatch_context(_room(), _threaded_event(), thread_id=_THREAD_ROOT)
@@ -1153,7 +1152,6 @@ def _per_thread_reader(pages: dict[str, tuple[VisibleMessage, ...]]) -> Conversa
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(side_effect=read),
             read_strict=AsyncMock(side_effect=read),
         ),
@@ -1318,7 +1316,6 @@ def _room_aware_reader(pages: dict[tuple[str, str], tuple[VisibleMessage, ...]])
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(side_effect=read),
             read_strict=AsyncMock(side_effect=read),
         ),

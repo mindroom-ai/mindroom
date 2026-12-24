@@ -216,6 +216,12 @@ def read_conversation(
         messages=tuple(reversed(messages)),
         refresh_pending=tuple(refresh_pending),
         next_cursor=next_cursor,
+        hydration_truncated=conversation_hydration_was_truncated(
+            transaction,
+            principal_id,
+            room_id=room_id,
+            thread_id=thread_id,
+        ),
     )
 
 

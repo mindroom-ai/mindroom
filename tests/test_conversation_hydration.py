@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
     from nio.api import RelationshipType
 
-    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.models import ConversationPage, RefreshRequest
     from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
@@ -1136,6 +1136,36 @@ class TestCompletenessRequirement:
             walked = client.relation_calls
             await hydrator(alice, client).ensure_hydrated(room_id=ROOM, thread_id="$root")
             assert client.relation_calls == walked
+
+    async def test_a_wider_walk_cannot_certify_a_page_read_before_it_finished(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Do not count participants from a partial snapshot using the next snapshot's marker."""
+        client = edited_thread(answers=4, edits=1)
+        client.endless_history = True
+        await record_room_history_recovery(alice, ROOM)
+        await hydrator(alice, client, max_requests=1).ensure_hydrated(room_id=ROOM, thread_id=None)
+        await hydrator(alice, client, prompt_window_messages=2).ensure_hydrated(room_id=ROOM, thread_id="$root")
+        reader = conversation_reader(alice, client)
+        read = ConversationReader.read_strict
+
+        async def read_then_finish_walk(
+            self: ConversationReader,
+            *,
+            room_id: str,
+            thread_id: str,
+            limit: int,
+        ) -> ConversationPage:
+            page = await read(self, room_id=room_id, thread_id=thread_id, limit=limit)
+            await self.hydrator.rewalk(room_id=room_id, thread_id=thread_id, unreadable_is_missing=False)
+            return page
+
+        monkeypatch.setattr(ConversationReader, "read_strict", read_then_finish_walk)
+        history = await complete_thread_history(reader, ROOM, "$root")
+        assert not history.is_full_history
+        assert not await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$root")
 
     async def test_a_walk_started_before_a_gap_cannot_certify_a_later_partial_thread(
         self,

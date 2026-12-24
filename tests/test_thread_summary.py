@@ -4945,8 +4945,13 @@ class TestTruncatedHistoryIsNotCounted:
         model = _summary_model(_title("a title"))
         install_model_providers(monkeypatch, {"default": model})
         reader = make_conversation_reader_mock()
-        serve_conversation_reader(reader, _make_thread_history(12), room_id=_ROOM, thread_id=_THREAD)
-        reader.hydration_was_truncated.return_value = truncated
+        serve_conversation_reader(
+            reader,
+            _make_thread_history(12),
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            hydration_truncated=truncated,
+        )
         client = make_matrix_client_mock()
         await _summary_pass(client, _mock_config(), _runtime_paths(tmp_path), reader)
         return model
