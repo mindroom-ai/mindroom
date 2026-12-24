@@ -8,8 +8,10 @@ from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 import nio
+from aiohttp import ClientResponse
 from nio.store import SqliteStore
 from nio.store.models import MegolmInboundSessions
+from peewee import OP, Expression
 
 from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context, single_attempt_transport
 from mindroom.matrix.marked_client import MarkedMatrixClient
@@ -51,9 +53,10 @@ def check_device_response(response: nio.Response) -> None:
         and not response.soft_logout
     ):
         raise OwnerDeviceRevoked
+    transport = response.transport_response
     if (
         isinstance(response, nio.ErrorResponse)
-        or (response.transport_response is not None and response.transport_response.status >= 400)
+        or (isinstance(transport, ClientResponse) and transport.status >= 400)
         or (isinstance(response, (nio.KeysQueryResponse, nio.KeysClaimResponse)) and response.failures)
     ):
         msg = "The Matrix device request failed."
@@ -128,7 +131,7 @@ class OwnerDeviceClient(MarkedMatrixClient):
                         MegolmInboundSessions.session_id,
                         MegolmInboundSessions.room_id,
                         MegolmInboundSessions.sender_key,
-                    ).where(MegolmInboundSessions.session_id.in_([session.id for session in batch]))
+                    ).where(Expression(MegolmInboundSessions.session_id, OP.IN, [session.id for session in batch]))
                     owners = {sid: (room, sender) for sid, room, sender in rows.tuples().execute(self.store.database)}
                     for session in batch:
                         scope = session.room_id, session.sender_key
