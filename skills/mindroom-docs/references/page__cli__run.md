@@ -36,6 +36,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  background at login (see --service).
  MindRoom then creates the agent accounts and rooms from config.yaml, keeps room
  memberships in sync, and starts the dashboard and API (disable with --no-api).
+ Use --no-matrix to skip Matrix setup and run the API without bots or rooms.
 
 ╭─ Options ──────────────────────────────────────────────────────────────────────────────╮
 │ --provider                       TEXT  Model provider preset for the starter config    │
@@ -51,6 +52,8 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 │                                        ERROR)                                          │
 │                                        [env var: LOG_LEVEL]                            │
 │                                        [default: INFO]                                 │
+│ --no-matrix                            Serve the API without Matrix pairing, bots, or  │
+│                                        rooms                                           │
 │ --help       -h                        Show this message and exit.                     │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ Paths ────────────────────────────────────────────────────────────────────────────────╮
@@ -86,6 +89,7 @@ On a hosted install, the dashboard becomes available after pairing is approved.
  mindroom run --provider anthropic  Skip the provider question on first run
  mindroom run --service             Run in the background at login
  mindroom run --no-api              Start without the dashboard
+ mindroom run --no-matrix           Serve only API turns, without Matrix
 
 
 
@@ -96,6 +100,12 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
 When it generates a [dashboard API key](https://docs.mindroom.chat/configuration/#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
 If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=` in `.env`.
+
+### API without Matrix
+
+Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](https://docs.mindroom.chat/configuration/#dashboard-and-api) without pairing, bot accounts, or rooms.
+Use a separate `--storage-path` if your usual storage holds Matrix accounts.
+This mode requires the API and cannot be installed with `--service`.
 
 ### Debug logging
 

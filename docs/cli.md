@@ -628,7 +628,7 @@ The snapshot reports these counts:
 | Field | Counts |
 | --- | --- |
 | `active_matrix_operations` | Admitted Matrix work, including planning and waits for a response lock; nested work counts separately, so this is not a count of unique responses. |
-| `active_openai_requests` | OpenAI-compatible chat completion requests until their response body finishes. |
+| `active_openai_requests` | OpenAI-compatible chat completions until their response body finishes, plus active [Run API](run-api.md) tasks. |
 | `active_calls` | [Voice calls](voice-calls.md) an agent has joined or is joining; a restart, or a reload that restarts the call agent, drops the agent from the call. |
 | `interruptible_script_runs` | Unfinished [background script runs](tools/background-scripts.md) that a restart would interrupt. |
 | `recoverable_script_runs` | Script runs that survive a restart; they do not make the runtime busy, but treat them as busy before a change that [interrupts them](tools/background-scripts.md#lifecycle-and-failure-semantics). |

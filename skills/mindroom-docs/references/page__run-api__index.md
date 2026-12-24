@@ -14,7 +14,8 @@ Choose an agent offered by `/v1/models`; teams and `auto` are not supported.
 Supply `Idempotency-Key` on submit to retry safely: the same caller, key, agent, and input return the original run with `200 OK`, even after a restart, and reusing the key with different input or agent returns `409 Conflict`.
 A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
 A run is `running`, then ends as `completed`, `failed`, or `cancelled`.
-Submission is unavailable while the runtime starts or stops, and ended runs are kept for 30 days.
+Submission is unavailable while the runtime starts or stops.
+Ended runs disappear after 30 days, but the agent’s conversation stays in its session store.
 
 ## Follow events
 
