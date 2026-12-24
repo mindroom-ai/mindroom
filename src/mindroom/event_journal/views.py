@@ -344,9 +344,9 @@ class ConversationReadView(_HydrationMarkerView):
         """Return whether a walk ran for this conversation and stopped at a ceiling."""
         return await self._read(reads.conversation_hydration_was_truncated, room_id=room_id, thread_id=thread_id)
 
-    async def conversation_is_complete(self, *, room_id: str, thread_id: str | None) -> bool:
-        """Return whether this conversation's hydration walk reached its end."""
-        return await self._read(reads.conversation_is_complete, room_id=room_id, thread_id=thread_id)
+    async def conversation_walk_stopped_early(self, *, room_id: str, thread_id: str | None) -> bool:
+        """Return whether messages are missing from this conversation, so a turn cannot be planned from it."""
+        return await self._read(reads.conversation_walk_stopped_early, room_id=room_id, thread_id=thread_id)
 
 
 class HydrationView(_MembershipEpochView, _HydrationMarkerView):
@@ -510,6 +510,10 @@ class ExportProjectionView(ConversationReadView, HydrationView):
     """
 
     __slots__ = ()
+
+    async def conversation_is_complete(self, *, room_id: str, thread_id: str | None) -> bool:
+        """Return whether this conversation's hydration walk reached its end."""
+        return await self._read(reads.conversation_is_complete, room_id=room_id, thread_id=thread_id)
 
     async def thread_fingerprint(self, *, room_id: str, thread_id: str) -> reads.ThreadFingerprint | None:
         """Return what a strict read of one thread depends on: its hydration marker and rows, or None without a marker."""

@@ -39,6 +39,7 @@ __all__ = [
     "conversation_hydration_was_truncated",
     "conversation_is_complete",
     "conversation_is_hydrated",
+    "conversation_walk_stopped_early",
     "later_message_exists",
     "latest_room_cursor",
     "latest_visible_event_id",
@@ -80,8 +81,8 @@ PAGE_CONTENT_BUDGET_BYTES = 16 * 1024 * 1024
 # Native poll starts are visible history. Walk rooms and threads again once
 # so markers from walks that skipped polls cannot certify complete context.
 #
-# Thread walk 4 fetches nothing new. A thread marker now says whether its page
-# is cut short even in a room whose recovery was truncated, and an older marker
+# Thread walk 4 fetches nothing new. A thread marker now says whether its walk
+# stopped early even in a room whose recovery was truncated, and an older marker
 # there may come from before the gap.
 _THREAD_WALK_VERSION = 4
 _ROOM_WALK_VERSION = 2
@@ -775,9 +776,7 @@ def conversation_is_complete(
     conversation and nothing else distinguishes the two.
 
     A truncated recovery interval keeps this answer false even when its
-    hydration marker would otherwise report a complete conversation. That holds
-    for a thread walked since, too: its walk finds every message the gap
-    skipped, but not a redaction, whose message stays projected.
+    hydration marker would otherwise report a complete conversation.
     """
     row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
     return row is not None and bool(row["complete"]) and row["recovery_state"] is None
@@ -873,15 +872,29 @@ def conversation_hydration_was_truncated(
     correctness is recency, asks this and accepts everything except a proven
     truncation.
 
-    A truncated recovery obligation is likewise a proven suffix of the room
-    conversation, even when the hydration marker's own walk reached its end. A
-    thread answers from its own walk: settling the obligation dropped every
-    thread's marker, so one that stands was earned since.
+    A truncated recovery obligation is likewise a proven suffix, even when the
+    hydration marker's own walk reached its end.
     """
     row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
-    if row is None:
-        return False
-    return not bool(row["complete"]) or (thread_id is None and row["recovery_state"] is not None)
+    return row is not None and (not bool(row["complete"]) or row["recovery_state"] is not None)
+
+
+def conversation_walk_stopped_early(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    room_id: str,
+    thread_id: str | None,
+) -> bool:
+    """Return whether messages are missing from this conversation, so a turn cannot be planned from it.
+
+    Unlike `conversation_hydration_was_truncated`, a thread answers from its own walk even while the room's recovery
+    is truncated: settling that recovery dropped every thread's marker, so one that stands was earned since. Such a
+    walk finds every message the gap skipped, but not a redaction, whose message stays projected. So whatever copies
+    or republishes a thread asks the stricter question.
+    """
+    row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
+    return row is not None and (not bool(row["complete"]) or (thread_id is None and row["recovery_state"] is not None))
 
 
 def mark_conversation_hydrated(

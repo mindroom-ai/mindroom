@@ -65,7 +65,8 @@ async def _thread_history_for_root_proof(
     """Return a candidate root's thread, walked on the server again when nothing in it proves a reply.
 
     A projected reply proves the root at once. Its absence proves nothing
-    unless this thread's own walk read everything, and sync may not have
+    unless this thread's own walk read everything: the projection's
+    completeness also folds in room-wide recovery, and sync may not have
     delivered a reply another runtime just sent.
     """
     history = await complete_thread_history(reader, room_id, thread_id)

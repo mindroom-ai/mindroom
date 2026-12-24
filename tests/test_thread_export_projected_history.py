@@ -22,6 +22,7 @@ from nio.crypto.attachments import encrypt_attachment
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.main import Config
+from mindroom.conversation_resolver import ConversationResolver
 from mindroom.event_journal import journal, views
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, HydrationPolicy
@@ -1096,8 +1097,8 @@ async def test_a_thread_that_fits_the_window_is_complete_and_exports(router: Pri
     assert bodies(messages) == ["root", "message-0", "message-1", "message-2", "message-3", "message-4"]
 
 
-async def test_a_thread_read_after_a_truncated_room_recovery_is_whole(router: PrincipalStore) -> None:
-    """A room whose recovery hit its ceiling must not make every thread in it look cut short.
+async def test_a_truncated_room_recovery_stops_exports_but_not_replies(router: PrincipalStore) -> None:
+    """A room whose recovery hit its ceiling must not make a turn think every thread in it is cut short.
 
     An agent leaves an untagged message in a thread it cannot read whole to nobody, so one capped recovery
     would silence it in all of the room's threads, those started after the gap included.
@@ -1115,11 +1116,17 @@ async def test_a_thread_read_after_a_truncated_room_recovery_is_whole(router: Pr
         expected_membership_epoch=await router.membership_epoch(ROOM),
     )
 
-    history = await complete_thread_history(reader, ROOM, ROOT)
-
+    resolver = ConversationResolver(deps=Mock(conversation_reader=reader))
+    assert (await resolver.fetch_thread_history(ROOM, ROOT, include_cross_room_forks=False)).is_full_history
+    # Settling dropped the thread's marker, so that read walked the thread again; this one is served by its marker.
+    homeserver.reset_counts()
+    history = await resolver.fetch_thread_history(ROOM, ROOT, include_cross_room_forks=False)
     assert history.is_full_history
     assert bodies(list(history)) == ["root", "reply"]
+    assert homeserver.history_calls == 0
+
     # The gap may also have skipped a redaction, which this walk cannot see, so nothing may copy the thread out.
+    assert not (await complete_thread_history(reader, ROOM, ROOT)).is_full_history
     with pytest.raises(_ThreadExportIncompleteError):
         await export(reader_for(router, homeserver))
 

@@ -863,7 +863,7 @@ async def test_recording_retracts_completeness_for_the_room_and_all_threads(
         assert not await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
 
 
-async def test_a_thread_walked_after_a_truncated_recovery_is_not_cut_short(principal: PrincipalStore) -> None:
+async def test_a_thread_walked_after_a_truncated_recovery_did_not_stop_early(principal: PrincipalStore) -> None:
     """A thread's own walk finds every message in it, though it cannot see a redaction the gap skipped."""
     recovery = await record_room_history_recovery(principal, ROOM)
     await principal.settle_room_history_recovery(
@@ -876,8 +876,10 @@ async def test_a_thread_walked_after_a_truncated_recovery_is_not_cut_short(princ
 
     await mark_complete(principal, "$thread")
 
-    assert not await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$thread")
+    assert not await principal.conversation_walk_stopped_early(room_id=ROOM, thread_id="$thread")
+    assert await principal.conversation_walk_stopped_early(room_id=ROOM, thread_id=None)
     assert not await principal.conversation_is_complete(room_id=ROOM, thread_id="$thread")
+    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$thread")
     assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
 
 

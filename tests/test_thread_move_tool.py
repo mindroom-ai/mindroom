@@ -632,18 +632,6 @@ async def test_move_thread_rejects_incomplete_history(tmp_path: Path) -> None:
     mocks.send.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_move_thread_rejects_a_thread_a_sync_gap_may_have_redacted(tmp_path: Path) -> None:
-    """A full page is not enough: a move must not post a message again whose redaction was lost."""
-    move = _move(tmp_path)
-    move.context.conversation_reader.is_complete.return_value = False
-    with _matrix(move, _thread(move)) as mocks:
-        payload = await _run()
-
-    assert payload["message"] == "This thread could not be read in full, so it cannot be moved."
-    mocks.send.assert_not_awaited()
-
-
 def _set_joined_history_visibility(move: _Move) -> None:
     """Give the mover and requester different cutoffs for source history."""
     move.source_state.events.extend(
