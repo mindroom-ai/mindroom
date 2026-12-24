@@ -11,6 +11,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A scoped fold adds a summary row to the scope, and a run-local fold changes only its own run (see [Where the summary replays](#where-the-summary-replays)).
 - **Cut**: the removal of stored history that an edit or redaction causes.
 - **Barrier**: a summary row without text, which only retires the summaries before it.
+- **Replay window**: the model's context window, or `replay_window_tokens` when that is smaller.
 - **Limit**: the replay window minus `reserve_tokens`, which no request should exceed.
 - **Trigger**: the configured compaction threshold, never above the limit.
 - **Client-triggered native route**: a provider route that writes a native checkpoint only when MindRoom asks for one, such as the direct Anthropic API with on-demand compaction.
@@ -44,8 +45,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 
 ### Cuts
 
-- An edit or redaction deletes the earliest matching element and everything after it, because later output may build on it.
-  An edit matches what a run answered, and a redaction also what it read or wrote.
+- An edit or redaction deletes the earliest run or summary row that matches it (see [Guarantees](#guarantees)) and everything after it, because later output may build on it.
 - Barriers survive cuts, so retired summaries never replay again.
 - A cut removes a run whole: when a removed run folded into an earlier summary row, the cut starts at that row.
   The running run of every removed fold row is fenced: a turn still running after the cut stores nothing more.
@@ -61,7 +61,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A compaction clears only the request it read, so a newer one queued meanwhile stays.
   A failed request is cleared too, because it would otherwise retry on every reply.
   If the conversation changed before any summary was stored, the request stays, so the next reply compacts the new state; once a part is stored, the request counts as done.
-- Inside a running turn, `compact_context` compacts before the scope's next model request, even when automatic compaction is off.
+- Inside a running turn, `compact_context` compacts before the scope's next model request, whatever the request's size and even when automatic compaction is off.
   It never runs as a background job, because it acts on the enclosing model loop.
 
 ## The summary request
@@ -75,7 +75,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - The fork's prompt asks for only the conversation and tool activity, because the resumed agent already receives the system prompt, tools, and standing context again.
 - A fork that is ineligible, refused, calls a tool, or fails falls back to a tool-less XML summary request.
   After a failed fork, backup summary models go before the original one, because its route just failed.
-  Some failures end the compaction instead: a cancellation, an AI policy or data loss prevention block, a Codex send that was not permitted, an authentication failure or used-up Codex allowance without an eligible backup, and any failure after a hosted tool started work that a retry would repeat.
+  A failure ends the compaction instead when policy forbids another request, when no route is left that could succeed, or when a retry would repeat work a hosted tool already started.
   Idle compaction never falls back, because it exists to use the cache while it is warm.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.
 - On the Claude routes, the XML request leaves out the authored `thinking` setting, and on GitHub Copilot the `reasoning_effort`, because thinking spends the output budget the summary needs.
@@ -89,14 +89,14 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 ## Where the summary replays
 
 - The summary is the first history message instead of part of the system prompt, so adding it changes neither the system prompt nor the tools, and minimal agents with a string system message see it too.
-  A compaction can still end a held system prompt or a kept `MEMORY.md` copy, and then instruction or memory edits made since enter the system prompt.
-- After a fold it follows that turn's durable prompt and standing turn context instead, in the rewritten request, its resume, and later turns while that run replays first.
+  While the prompt cache is warm, a conversation can keep sending an older system prompt or `MEMORY.md` copy; a compaction can end that, and then instruction or memory edits made since enter the system prompt.
+- After a fold, the summary follows that turn's durable prompt and standing turn context instead, in the rewritten request, its resume, and later turns while that run replays first.
   A fast model that reads the prompt last restarts the request even when the summary records it finished (evidence in `docs/dev/2026-10-10-compaction-unification-design.md`).
   Approval resumes and later turns reproduce that prefix byte for byte.
 - The scope's summary is marked as history, so it is never stored in a run, and an approval resume rebuilds it with the rest of its history.
 - A fold is run-local when its run may not replay stored history (team members, workflow participants, scheduled tasks with `history_limit: 0`), or when its run stores in no scope (listening turns).
-  A conversation's first turn has no stored history yet, but still folds into its scope.
-  Its summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
+  A run-local summary is an ordinary message of its own run, covers any history the request did replay, and is saved only when that run is.
+  A conversation's first turn has no stored history yet, but its fold is still scoped.
 
 ## Sizing
 
@@ -131,10 +131,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - The row keeps the event ids the running run had answered and read at the fold, so a cut finds what the fold summarized even after that run's row is gone.
 - A scoped fold's in-memory effects and its success notice happen together with its commit, even when the turn is cancelled meanwhile, so a stopped reply never reports a stored fold as failed.
 - An interrupted record leaves out exactly the calls the stored summary holds.
-  The folded rows name only the attempt that folded them, so the turn recorder's set covers the turn's earlier attempts, and the rows cover paths without a recorder, such as a restarted CLI approval recovery.
-- An automatic fold that is refused or fails stops automatic folds for the reply, unless it only lost to a concurrent change of the conversation.
-  Any fold, automatic or manual, that leaves the request over the limit stops them too, because folding again would only summarize each new tool result before the model saw it.
-  A config reload, an approval resume, or a manual fold that brings the request under the limit allows them again.
+- An automatic fold that is refused or fails pauses automatic folds during the reply, unless it only lost to a concurrent change of the conversation.
+  Any fold, automatic or manual, that leaves the request over the limit pauses them too, because folding again would only summarize each new tool result before the model saw it.
 - Keeping a refused summary only in the current request was rejected, because the turn's folded tool calls and results would be stored nowhere.
   Storing it with the run was rejected too, because it would replay beside the raw runs it covers.
 - A run-local summary has no later reply to protect, so it only has to fit the model's own window; an automatic one that does not fit fails the reply.
