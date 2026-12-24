@@ -1030,7 +1030,7 @@ class ToolJobRuntime:
 
     @asynccontextmanager
     async def child_start_slot(self) -> AsyncIterator[Callable[[], None]]:
-        """Limit concurrent child builds until released or the attempt exits."""
+        """Limit concurrent child setup until released or the attempt exits."""
         with ExitStack() as slot:
             await self._child_start_slots.acquire()
             slot.callback(self._child_start_slots.release)

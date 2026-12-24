@@ -1096,6 +1096,8 @@ async def _prepare_agent_and_prompt(
             prompt_branches_serial_reason=serial_reason,
         )
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
+    if (child := running_child_run()) is not None and child.release_start_slot is not None:
+        child.release_start_slot()  # Memory recall can wait on a network request.
     if parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
@@ -1130,9 +1132,6 @@ async def _prepare_agent_and_prompt(
         _mark_pipeline_timing(pipeline_timing, "agent_build_start")
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
-
-    if (child := running_child_run()) is not None and child.release_start_slot is not None:
-        child.release_start_slot()  # Neither compaction nor a slow model may hold up other subagents' starts.
 
     if build.surface.mode == "minimal":
         minimal = minimal_turn(

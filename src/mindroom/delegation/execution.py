@@ -134,8 +134,9 @@ async def _run_child(
     ``approval_calls`` names the paused child's calls by its own IDs. When it is None, a fresh run receives
     ``prompt`` or the child's task. ``carried_cost`` is the spend inherited from before this job started.
     """
+    needs_slot = approval_calls is None and child.workflow_run_id is None
     async with (
-        runtime.child_start_slot() if approval_calls is None else nullcontext() as release_start_slot,
+        runtime.child_start_slot() if needs_slot else nullcontext() as release_start_slot,
         child_run_context(
             child,
             config=config,

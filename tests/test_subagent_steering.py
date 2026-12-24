@@ -21,7 +21,6 @@ from mindroom.delegation.lifecycle import observe_child_event
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.steering import STEERING_UNAVAILABLE, steering_channel
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
-from mindroom.execution_preparation import prepare_execution_context
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
@@ -52,9 +51,9 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.delegation.audit import ChildAudit
     from mindroom.delegation.state import DelegationChild
-    from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
+    from mindroom.memory.functions import MemoryPromptParts
     from mindroom.response_turn import ResponseTurnContext
 
 
@@ -86,12 +85,12 @@ def _audit_events(root: Path) -> list[dict[str, Any]]:
 
 @pytest.mark.asyncio
 async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Queued jobs can be steered or stopped, and history preparation leaves room for more starts."""
+    """Queued jobs can be steered or stopped, and memory recall leaves room for more starts."""
     waiting: asyncio.Queue[str] = asyncio.Queue()
     starting: asyncio.Queue[str] = asyncio.Queue()
-    preparing_history: asyncio.Queue[None] = asyncio.Queue()
-    release_starts, release_history = asyncio.Event(), asyncio.Event()
-    run_child = execution._run_child
+    recalling: asyncio.Queue[None] = asyncio.Queue()
+    release_starts, release_memory = asyncio.Event(), asyncio.Event()
+    run_child, prepare_memory = execution._run_child, ai._prepare_turn_memory
 
     async def enter_attempt(child: DelegationChild, **kwargs: Any) -> execution._ChildOutcome:  # noqa: ANN401 - Forward the real attempt arguments.
         waiting.put_nowait(child.subagent_id)
@@ -102,12 +101,12 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
         await release_starts.wait()
         return await open_child_audit(child, **kwargs)
 
-    async def hold_history(ctx: ResponseTurnContext, **kwargs: Any) -> PreparedExecutionContext:  # noqa: ANN401 - Forward the real preparation arguments.
-        preparing_history.put_nowait(None)
-        await release_history.wait()
-        return await prepare_execution_context(ctx, **kwargs)
+    async def hold_memory(ctx: ResponseTurnContext, *args: Any) -> MemoryPromptParts:  # noqa: ANN401 - Forward the real memory arguments.
+        recalling.put_nowait(None)
+        await release_memory.wait()
+        return await prepare_memory(ctx, *args)
 
-    monkeypatch.setattr(ai, "prepare_execution_context", hold_history)
+    monkeypatch.setattr(ai, "_prepare_turn_memory", hold_memory)
     monkeypatch.setattr(execution, "_run_child", enter_attempt)
     monkeypatch.setattr(lifecycle, "open_child_audit", hold_start)
     conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
@@ -130,11 +129,11 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
             release_starts.set()
             assert [await starting.get(), await starting.get()] == [steered, last]
             for _ in range(6):
-                await preparing_history.get()
+                await recalling.get()
             extra_job, extra_child = await _start(conversation)
             assert await starting.get() == extra_child
-            await preparing_history.get()
-            release_history.set()
+            await recalling.get()
+            release_memory.set()
             for job_id in (*jobs, extra_job):
                 if job_id != by_child[stopped]:
                     await wait_for_status(conversation.runtime, job_id, "completed")
@@ -147,7 +146,7 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
             assert notes == [f"[PARENT STEERING UPDATE from leader]\n{note}"]
     finally:
         release_starts.set()
-        release_history.set()
+        release_memory.set()
         await conversation.close()
 
 
