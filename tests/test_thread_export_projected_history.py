@@ -33,7 +33,7 @@ from mindroom.matrix.conversation_hydration import (
     HYDRATED_PROMPT_WINDOW_MESSAGES,
     ConversationHydrator,
 )
-from mindroom.matrix.conversation_reads import ConversationReader
+from mindroom.matrix.conversation_reads import ConversationReader, complete_thread_history
 from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY, STREAM_STATUS_PENDING
@@ -47,6 +47,7 @@ from mindroom.thread_export.projected_history import (
 )
 from mindroom.thread_export.service import export_threads_to_sources
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content, tool_markers_out_of_text
+from tests.journal_helpers import record_room_history_recovery
 from tests.journal_membership_helpers import admit_room_membership
 from tests.runtime_fixture_helpers import (
     TEST_ACCESS_TOKEN,
@@ -1093,6 +1094,32 @@ async def test_a_thread_that_fits_the_window_is_complete_and_exports(router: Pri
     messages = await export(projection)
 
     assert bodies(messages) == ["root", "message-0", "message-1", "message-2", "message-3", "message-4"]
+
+
+async def test_a_thread_read_after_a_truncated_room_recovery_is_whole(router: PrincipalStore) -> None:
+    """A room whose recovery hit its ceiling must not make every thread in it look cut short.
+
+    An agent leaves an untagged message in a thread it cannot read whole to nobody, so one capped recovery
+    would silence it in all of the room's threads, those started after the gap included.
+    """
+    homeserver = FakeHomeserver()
+    serve_thread(homeserver, raw(ROOT, "root", ts=100), [raw("$b:example.org", "reply", ts=200, thread_id=ROOT)])
+    reader = prompt_reader_for(router, homeserver, window_messages=50)
+    await reader.read_strict(room_id=ROOM, thread_id=ROOT, limit=50)
+    recovery = await record_room_history_recovery(router, ROOM)
+    await router.settle_room_history_recovery(
+        recovery,
+        exhausted_server=False,
+        unreadable=False,
+        attempted_policy_rank=HydrationPolicy.EXPORT,
+        expected_membership_epoch=await router.membership_epoch(ROOM),
+    )
+
+    history = await complete_thread_history(reader, ROOM, ROOT)
+
+    assert history.is_full_history
+    assert bodies(list(history)) == ["root", "reply"]
+    assert bodies(await export(reader_for(router, homeserver))) == ["root", "reply"]
 
 
 async def test_a_thread_the_prompt_path_already_hydrated_still_exports_whole(

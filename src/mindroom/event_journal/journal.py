@@ -623,11 +623,10 @@ def settle_room_history_recovery(
     """Publish a recovery and settle its exact obligation in one transaction."""
     if not _claim_recovery(transaction, principal_id, recovery, expected_membership_epoch=expected_membership_epoch):
         return HistoryRecoveryOutcome.SUPERSEDED
-    if exhausted_server and unreadable:
-        # Repairing unmasks every marker the gap retracted, and one from before
-        # the gap cannot vouch for an event this walk could not read: it may be
-        # a reply in that very thread. A truncated obligation already withholds
-        # their completeness.
+    if unreadable or not exhausted_server:
+        # Settling unmasks every marker the gap retracted, and one from before
+        # the gap cannot vouch for an event this walk did not reach or could not
+        # read: it may be a reply in that very thread.
         reads.revoke_room_hydration(transaction, principal_id, room_id=recovery.room_id)
     reads.publish_conversation_hydration(
         transaction,

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -711,9 +712,13 @@ async def test_unavailable_thread_history_skips_with_multiple_responders(config:
     )
     assert context.planning_thread_history_unavailable
 
-    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+    with capture_logs() as logs:
+        plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
     assert plan.kind == "ignore"
+    assert [entry["thread_id"] for entry in logs if "thread history unavailable" in entry["event"]] == [
+        "$thread:localhost",
+    ]
 
 
 @pytest.mark.asyncio

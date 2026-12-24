@@ -857,12 +857,31 @@ async def test_recording_retracts_completeness_for_the_room_and_all_threads(
 
     assert outcome is HistoryRecoveryOutcome.TRUNCATED
     for thread_id in conversations:
-        assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
         assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
-        coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=thread_id)
-        assert coverage is not None
-        assert not coverage.reached_its_end
-        assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=thread_id)
+    assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=None)
+    for thread_id in conversations[1:]:
+        assert not await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
+
+
+async def test_a_thread_walked_after_a_truncated_recovery_is_complete(principal: PrincipalStore) -> None:
+    """A thread's own walk proves that thread whole, though the room walk never reached the start of the room."""
+    recovery = await record_room_history_recovery(principal, ROOM)
+    await principal.settle_room_history_recovery(
+        recovery,
+        exhausted_server=False,
+        unreadable=False,
+        attempted_policy_rank=3,
+        expected_membership_epoch=await principal.membership_epoch(ROOM),
+    )
+
+    await mark_complete(principal, "$thread")
+
+    assert await principal.conversation_is_complete(room_id=ROOM, thread_id="$thread")
+    assert not await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id="$thread")
+    coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id="$thread")
+    assert coverage is not None
+    assert coverage.reached_its_end
+    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
 
 
 async def test_truncated_obligation_leaves_bounded_context_readable_but_incomplete(
@@ -1011,26 +1030,6 @@ async def test_unreadable_room_repair_revokes_every_marker_in_the_room(principal
     assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=None)
     assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=None)
     assert not await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
-
-
-async def test_truncated_settlement_keeps_markers_despite_unreadable_events(principal: PrincipalStore) -> None:
-    """A truncated obligation already withholds completeness, so its bounded context stays readable."""
-    thread_id = "$thread"
-    await mark_complete(principal, thread_id)
-    recovery = await record_room_history_recovery(principal, ROOM)
-    assert recovery is not None
-
-    outcome = await principal.settle_room_history_recovery(
-        recovery,
-        exhausted_server=False,
-        unreadable=True,
-        attempted_policy_rank=1,
-        expected_membership_epoch=await principal.membership_epoch(ROOM),
-    )
-
-    assert outcome is HistoryRecoveryOutcome.TRUNCATED
-    assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
-    assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
 
 
 async def test_repeated_recovery_supersedes_an_in_flight_settlement(
