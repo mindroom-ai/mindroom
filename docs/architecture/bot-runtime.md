@@ -189,7 +189,7 @@ The user-visible history behavior is on [Conversation history](../configuration/
 - Approval creation and source-redaction admission serialize, so an approval cannot acquire a source that a deletion already settled.
 - Redacted replay can stay in local session storage until the next ordinary reply, manual compaction, or idle compaction in its history scope cuts it.
   An approval continuation blanks deleted message text in the stored runs without cutting the history, because a cut would also remove the waiting run.
-  Voice-call turns do not run the redaction check.
+  An approval waited for in place resumes no stored run, so its reply keeps what it read, and voice-call turns do not run the redaction check.
 - Semantic memory backends such as Mem0 keep their own lifecycle and are not changed by this cleanup.
 
 ## Approval Event Client Contract

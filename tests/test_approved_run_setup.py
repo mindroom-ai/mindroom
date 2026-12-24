@@ -1016,13 +1016,15 @@ async def test_approval_keeps_the_selection_after_its_question_is_deleted(
         assert resumed.messages[paused.messages.index(prompt)] == prompt
 
 
+@pytest.mark.parametrize("caption", ["Photo to delete.", "[message deleted]"])
 async def test_approval_blanks_a_coalesced_message_and_drops_its_media(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caption: str,
 ) -> None:
-    """Deleting the older source leaves the approval and the other source's words intact."""
+    """Deleting the older source leaves the approval and the other source's words intact, whatever its caption said."""
     photo = Image(url="https://example.test/photo.png")
-    older = render_msg_tag(sender=_USER, body="Photo to delete.", event_id="$photo")
+    older = render_msg_tag(sender=_USER, body=caption, event_id="$photo")
     latest = render_msg_tag(sender=_USER, body="Keep my words.", event_id="$event")
     async with _chat(tmp_path, monkeypatch, _publish(), answer("Done.")) as chat:
         sources = ("$event", "$photo")
@@ -1042,7 +1044,7 @@ async def test_approval_blanks_a_coalesced_message_and_drops_its_media(
         assert prompt.images == (photo,)
         assert resumed.messages[paused.messages.index(prompt)] == replace(
             prompt,
-            content=prompt.get_content_string().replace("Photo to delete.", "[message deleted]"),
+            content=prompt.get_content_string().replace(caption, "[message deleted]"),
             images=None,
         )
         assert (await chat.shown()).state is ReplyState.COMPLETED

@@ -70,8 +70,8 @@ def _blanked(message: Message, deleted: set[str], *, whole: bool = False) -> Mes
     if message.role != "user" or not isinstance(message.content, str):
         return message
     # A rerun or an answered question can show the message under another event's ID.
-    content = blank_msg_tags(message.content, deleted) or (DELETED_MESSAGE_NOTE if whole else message.content)
-    if content == message.content:
+    content = blank_msg_tags(message.content, deleted) or (DELETED_MESSAGE_NOTE if whole else None)
+    if content is None:
         return message
     # Nothing records which media came with each event in a stored message, so drop it all.
     return replace(message, content=content, images=None, audio=None, videos=None, files=None)
