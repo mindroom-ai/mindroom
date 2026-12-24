@@ -159,7 +159,8 @@ def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) 
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-# Four concurrent starts leave enough processor time for other replies during a swarm.
+# Few, because a swarm whose subagents all start at once slows down everyone's replies; more than one, so that a slow
+# start doesn't hold up all others. The exact number matters little: 1 to 8 all did far better than no limit.
 _SUBAGENT_START_SLOTS = 4
 
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
