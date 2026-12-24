@@ -460,9 +460,10 @@ def _from_rows(
         msg = f"Approval continuation {row['approval_id']!r} has a non-object context"
         raise TypeError(msg)
     stored = cast("dict[str, Any]", context)
-    # LEGACY_COMPAT: Approval context JSON from the native driver could hold `delegation_storage_bindings`.
+    # LEGACY_COMPAT: Retired subagent storage bindings in approval contexts.
+    # Legacy format: `delegation_storage_bindings` in approval context JSON when a reply waited on a subagent.
     # Last legacy release: v2026.12.646 at removal; the replacement does not write it.
-    # Handling: the context allowlist ignores the retired key; normal approvals still restore their bindings.
+    # Handling: read only current context fields and ignore the retired key.
     # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_delegation_bindings_are_ignored
     # The paused span and its reply own the run's room, thread, event, entity, sources, and visibility.
     span_id = cast("str | None", row["span_id"])

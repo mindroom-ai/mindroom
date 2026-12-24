@@ -850,7 +850,6 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 runtime_paths=paths,
                 refresh_scheduler=None,
                 approval_calls=(),
-                fresh=False,
                 prompt=None,
                 carried_cost=None,
             )
@@ -875,7 +874,6 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 runtime_paths=paths,
                 refresh_scheduler=None,
                 approval_calls=(),
-                fresh=False,
                 prompt=None,
                 carried_cost=None,
             )
@@ -896,7 +894,6 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 runtime_paths=paths,
                 refresh_scheduler=None,
                 approval_calls=(),
-                fresh=False,
                 prompt=None,
                 carried_cost=None,
             )

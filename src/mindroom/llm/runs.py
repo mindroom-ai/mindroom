@@ -95,11 +95,7 @@ _STORED_TOOL_KEYS = {"is_error": "tool_call_error", "stop_after_call": "stop_aft
 
 @dataclass(kw_only=True)
 class ToolExecution:
-    """One tool call the model requested, with its outcome, or its pause state and the decision a resume runs it by.
-
-    A paused call is stored only here: ``confirmed`` and ``confirmation_note`` hold the requester's decision, and
-    ``result`` an externally executed call's answer, until the resumed loop answers the call with them.
-    """
+    """A tool call with its outcome or the confirmation state a resume uses to answer it."""
 
     tool_call_id: str
     tool_name: str
@@ -118,11 +114,8 @@ class ToolExecution:
     approval_type: str | None = None
     # Internal proof that this native dispatch was bound to an owner-run completion tool.
     owner_run_option: str | None = None
-    # The id that names this one pause, since a provider may reuse a call id within one run: a background child's
-    # approval card belongs to it, and a delegation call's child and hooks are kept under it. A call that waits for a
-    # confirmation gets it when it is made, a delegation call when the driver first advances it
-    # (``_advance_delegation_call``), or from its requirement when an earlier release paused it
-    # (``legacy_run_requirements``). None for any other call, and for a confirmation an earlier release paused.
+    # A confirmation gets a pause ID when the call is planned, so a child job can distinguish approval cards even
+    # if a provider reuses a call ID. Older pauses may lack this field.
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
@@ -518,10 +511,6 @@ def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
     return decode_provider_calls({"provider_calls": value}).value or None
 
 
-class _ThreadWorkerPlacementChangedError(ValueError):
-    """A paused run cannot continue on a different automatic thread route."""
-
-
 @dataclass(kw_only=True)
 class RunRecord(_RunRecordCommon):
     """A persisted agent run; a team member run carries the team run as ``parent_run_id``."""
@@ -535,7 +524,7 @@ class RunRecord(_RunRecordCommon):
         """Refuse to continue a run on, off, or between automatic thread workers."""
         if self.thread_worker_key != current_key:
             msg = "The thread worker placement changed while this run was paused; retry the request."
-            raise _ThreadWorkerPlacementChangedError(msg)
+            raise ValueError(msg)
 
     @property
     def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:

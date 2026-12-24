@@ -235,7 +235,7 @@ class ChildRunObservation:
     ``response`` is the terminal record of the child's latest run: the record its stream ended with when it ran in
     this context, completed, paused, or failed, else the outcome the envelope returned without running it. A child
     that is cancelled leaves no record here: the loop stores its terminal row, which the interruption reads, and the
-    cancellation propagates to the driver.
+    cancellation propagates to the caller.
     """
 
     child: DelegationChild

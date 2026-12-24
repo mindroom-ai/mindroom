@@ -194,7 +194,7 @@ def _require_child_context(
             and authority.requester_id == identity.requester_id
         )
     if not matches:
-        msg = "Delegation requester context does not match its retained wait"
+        msg = "Delegation requester context does not match the child owner"
         raise RuntimeError(msg)
     return context
 
@@ -642,7 +642,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
         return status, _child_result_text(child), receipt
 
 
-def delegation_call_job(  # noqa: C901 - Native workflow file receipts and ordinary child results differ.
+def delegation_call_job(  # noqa: C901 - Workflow file receipts and ordinary child results differ.
     child: DelegationChild,
     *,
     job_id: str,

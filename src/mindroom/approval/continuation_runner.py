@@ -2016,9 +2016,8 @@ class ApprovalContinuationRunner:
     async def _settle(self, observed: ApprovalContinuation, failure: ApprovalFailure) -> bool:
         """Settle a failed paused reply: fence it, expire its cards and end its reply.
 
-        The fence names the state the step was decided from, unless the paused reply
-        already fails. The reply ends without a note when it is gone or its
-        final answer settled, and shows the failure's note otherwise.
+        Fence the observed state unless the reply is already failing. Write the failure note only if the reply
+        still exists and has no settled final answer.
         """
         current = await self.deps.approval_store.approval_continuation(observed.approval_id)
         if current is None:
@@ -2063,7 +2062,7 @@ class ApprovalContinuationRunner:
         continuation: ApprovalContinuation,
         failure: ApprovalFailure,
     ) -> ApprovalContinuation | None:
-        """Fence a continuation for failure, and expire its cards; ``None`` when that failed."""
+        """Fence the continuation and expire its cards, or return ``None`` if either step cannot finish."""
         manager = approval_manager.get_approval_store()
         return await prepare_approval_failure(
             continuation,

@@ -1,10 +1,4 @@
-"""Delegation child snapshots that earlier releases stored without a field a later release added, rewritten once.
-
-A child snapshot is ``dataclasses.asdict`` of a ``DelegationChild``. Its copies sit in the subagent's session file,
-which nothing deletes, and in a parent run's delegation state, among its children and behind its pending calls. Each
-copy is rewritten where it is stored before anything reads it, so the readers in ``state`` take only the current shape,
-except for the fields ``DelegationChild`` defaults itself because run metadata is rewritten only by a layout step.
-"""
+"""Add missing fields to child snapshots in subagent session files before any bot starts."""
 
 from __future__ import annotations
 
@@ -30,9 +24,8 @@ _RECEIPT_VERSION = 1
 
 
 # LEGACY_COMPAT: Delegation child snapshots stored without a field a later release added.
-# Legacy format: A child snapshot in a subagent session file (`subagent_sessions/<id>.json`) that lacks
-# `agent_mode`, `persona`, or
-# `requested_model_name`, holds a null `requested_model_name`, or holds a persona that lacks `skills` or `knowledge`.
+# Legacy format: A child snapshot in `subagent_sessions/<id>.json` with missing `agent_mode`, `persona`, or
+# `requested_model_name`, a null `requested_model_name`, or a persona missing `skills` or `knowledge`.
 # Last legacy release: v2026.10.18 without `agent_mode`, v2026.10.230 without `persona`, v2026.10.244 without
 # `requested_model_name`, v2026.10.245 without a persona's `skills`, and v2026.10.263 without its `knowledge`; the
 # release after each writes the field. Through v2026.10.693, a child read without a requested model was written back
@@ -40,20 +33,15 @@ _RECEIPT_VERSION = 1
 # `tool_jobs` table, first shipped in v2026.10.289, and each adapter there holds a child that release or a later one
 # prepared, with every field and its requested model; the jobs of v2026.9.165, reverted in v2026.9.166, lived in
 # `tool_jobs/` files nothing reads.
-# Handling: Before any bot starts, each session file is rewritten (`migrate_subagent_sessions`). Absent fields take the values
-# those releases ran with: standard mode, no persona (the configured agent's own prompt), the recorded model as the
-# requested one, no skills, and null knowledge, which follows the persona's tool list. A session file that does not
-# decode or holds no child is logged and left, and a snapshot the current reader rejects even so stays as stored, so
-# each fails only where it is read, as before. A clean pass over `subagent_sessions/` records a versioned receipt
-# (`subagent_snapshots_migrated.json`) in `tracking_dir` so later boots skip rescanning session files; any unreadable
-# directory, symlink, unreadable file, or rejected child withholds the receipt so repairing it lets the next boot
-# migrate it. Bump `_RECEIPT_VERSION` whenever the child snapshot shape changes so existing receipts re-run; restoring
-# legacy `subagent_sessions/` files without restoring `tracking/` requires deleting
-# `tracking/subagent_snapshots_migrated.json` so the next start rescans them. The rewrite has no removal date.
-# Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did,
-# tests/test_legacy_delegation_snapshots.py::test_a_second_start_changes_nothing,
-# tests/test_legacy_delegation_snapshots.py::test_a_snapshot_the_reader_rejects_stays_as_stored,
-# tests/test_legacy_delegation_snapshots.py::test_an_unreadable_session_file_neither_stops_startup_nor_changes,
+# Handling: `migrate_subagent_sessions` fills the original defaults before bots start: standard mode, no persona,
+# the recorded model as the requested one, no skills, and null knowledge (derive it from the persona's tools).
+# Unreadable files and snapshots the current reader still rejects are logged and left unchanged. A clean scan writes
+# `tracking/subagent_snapshots_migrated.json`; an unreadable directory, symlink, unreadable file, or rejected child
+# withholds that receipt so the next start retries. Bump `_RECEIPT_VERSION` when the snapshot shape changes. Delete
+# the receipt if restoring older `subagent_sessions/` files without restoring `tracking/`.
+# Coverage: tests/test_legacy_delegation_snapshots.py::test_a_second_start_changes_nothing
+# tests/test_legacy_delegation_snapshots.py::test_a_session_file_the_reader_rejects_stays_as_stored
+# tests/test_legacy_delegation_snapshots.py::test_an_unreadable_session_file_neither_stops_startup_nor_changes
 # tests/test_delegation_minimal_mode.py::test_child_snapshot_without_mode_continues_in_standard_mode.
 def _normalize_child(child: object) -> tuple[object, bool]:
     """Return ``(normalized_child, clean)`` for a stored child snapshot.

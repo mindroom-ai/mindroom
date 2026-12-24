@@ -648,7 +648,7 @@ def _admit_call(
     return None
 
 
-def structured_result_preview(text: str) -> str:
+def _structured_result_preview(text: str) -> str:
     """Bound only the trace's UTF-8 text, not the structured result going back to the caller."""
     limit = 4096
     prefix = text[:limit].encode("utf-8", errors="replace")
@@ -732,7 +732,7 @@ async def _execute_agent_tool_call(
                     outcome = model_tool_outcome(function, result)
                     structured = result if structured_result_requested() else None
                     if structured is not None:
-                        outcome = replace(outcome, content=structured_result_preview(outcome.content))
+                        outcome = replace(outcome, content=_structured_result_preview(outcome.content))
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
             yield AgentToolCallMedia(replace(outcome, structured_content=None))
         kind = "continuation_required" if outcome.stop_after_call else "completed"
@@ -760,5 +760,4 @@ __all__ = [
     "cli_dispatch_scope",
     "execute_agent_shell_call",
     "execute_agent_tool_call",
-    "structured_result_preview",
 ]

@@ -1,8 +1,4 @@
-"""Turn a ``run_subagent`` or ``continue_subagent`` call into the child it starts or continues, for both adapters.
-
-Job and inline calls both read
-a call's arguments the same way; authorizing the resolved target stays with each adapter.
-"""
+"""Resolve the child a subagent call starts or continues, before authorizing the turn."""
 
 from __future__ import annotations
 
@@ -54,7 +50,6 @@ __all__ = [
     "DelegationTarget",
     "lookup_follow_up_target",
     "minimal_mode_refusal",
-    "resolve_follow_up_target",
     "resolve_fresh_target",
     "resolve_run_subagent_target",
 ]
@@ -175,28 +170,6 @@ async def lookup_follow_up_target(
             sandbox=previous_child.worker_sandbox,
         ),
     )
-
-
-async def resolve_follow_up_target(
-    args: Mapping[str, object],
-    *,
-    owner: ToolExecutionIdentity,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    depth: int,
-) -> DelegationTarget | str:
-    """Resolve a follow-up to the child ``owner`` continues, which keeps its mode, persona, and sandbox."""
-    lookup = await lookup_follow_up_target(
-        args,
-        owner=owner,
-        config=config,
-        runtime_paths=runtime_paths,
-        depth=depth,
-    )
-    if lookup.target is not None:
-        return lookup.target
-    assert lookup.refusal is not None
-    return lookup.refusal
 
 
 async def resolve_run_subagent_target(  # noqa: C901, PLR0911

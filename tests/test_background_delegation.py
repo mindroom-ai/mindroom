@@ -113,7 +113,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.hooks import DelegationHookState
+    from mindroom.delegation.hooks import _DelegationHookState
     from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
@@ -1420,7 +1420,7 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
     original_before = before_delegation
     original_after = after_delegation
 
-    async def before(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401
+    async def before(**kwargs: Any) -> _DelegationHookState:  # noqa: ANN401
         state = await original_before(**kwargs)
         hooks.append(("before", job_owns_execution()))
         if blocked:

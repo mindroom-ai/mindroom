@@ -242,7 +242,6 @@ class _PreparedAgentRun:
     turn_input: TurnInput
     prompt_id: str | None
     prompt_text: str
-    request_template: ModelRequest
     cli_context: Mapping[str, ContextDocument]
     memory_copy: Path | None
     checkpoints: bool
@@ -445,9 +444,8 @@ def _is_empty_reply(state: _StreamingAttemptState, record: AnyRunRecord) -> bool
 
     A provider's final message can hold less than it streamed, and the user saw what streamed. A run whose events reach
     the attempt directly hands its record to its persist callback once they have passed the attempt, so the store
-    reads what the resolution reads; a queue between the run and the attempt, such as the agent CLI's merged stream,
-    can still hold the last of them, and then the record's content, which
-    holds every text an adapter finished with, decides.
+    sees the same text as the attempt. The agent CLI's merged stream can still have events queued when the record
+    is saved; the record's content then supplies the final text.
     """
     return is_empty_reply(record) and _stream_completed_without_visible_output(state, record)
 
@@ -1328,7 +1326,6 @@ async def _prepare_agent_run_context(
             ),
             prompt_id=execution.turn.prompt.id,
             prompt_text=execution.prompt_text,
-            request_template=template,
             cli_context=prompt.cli_context,
             memory_copy=prompt.memory_copy,
             checkpoints=not ctx.inline_tools,
@@ -1455,7 +1452,6 @@ async def _prepare_paused_agent_run(
             turn_input=turn_input,
             prompt_id=None,
             prompt_text=turn_input.prompt_text or "",
-            request_template=template,
             cli_context=minimal_context_documents(
                 build,
                 enrichment=[*ctx.system_enrichment_items, *ctx.transient_enrichment_items],

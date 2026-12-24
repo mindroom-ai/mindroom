@@ -37,7 +37,7 @@ from mindroom.delegation.steering import (
     find_owned_steering_channel,
 )
 from mindroom.delegation.storage import delegation_storage_matches
-from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_run_subagent_target
+from mindroom.delegation.targets import lookup_follow_up_target, minimal_mode_refusal, resolve_run_subagent_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
     resource_profiles_available,
@@ -519,13 +519,17 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     async def _target(self, function_name: str, arguments: Mapping[str, object]) -> DelegationTarget | str:
         """Resolve the child a call of ``function_name`` starts or continues, or return why it cannot."""
         if function_name == CONTINUE_SUBAGENT:
-            return await resolve_follow_up_target(
+            follow_up = await lookup_follow_up_target(
                 arguments,
                 owner=self._caller_identity(),
                 config=self._config,
                 runtime_paths=self._runtime_paths,
                 depth=self._delegation_depth,
             )
+            if follow_up.target is not None:
+                return follow_up.target
+            assert follow_up.refusal is not None
+            return follow_up.refusal
         return await resolve_run_subagent_target(
             arguments,
             caller_name=self._agent_name,

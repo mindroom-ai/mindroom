@@ -912,14 +912,11 @@ class LiveTurnTools(TurnToolBridge):
                     yield event
             if waiting is None:
                 return
-            if not waiting.needs_confirmation:
-                msg = "CLI approval contains an unsupported non-confirmation requirement"
-                raise RuntimeError(msg)
             runtime = self.catalog.runtime_context
             if runtime is None or (handler := runtime.cli_approval_handler) is None or parent is None:
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
-            # Native iterator has closed; no catalog mutation lock spans human time.
+            # The tool stream is closed; do not hold a catalog lock while waiting for the requester.
             with self.catalog.tool_scope():
                 freeze_worker_approval_options(
                     (waiting,),

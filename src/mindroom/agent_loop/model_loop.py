@@ -1054,11 +1054,9 @@ async def _answer_resumed(
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer the requirements a resume decided, in order, as the rest of the batch the run paused in.
 
-    Approved calls run from their stored arguments and announce themselves as tool events, unless the resumed turn
-    disables tools, in which case they report a refusal without dispatching. Denied calls were reported at run start
-    and answer with their note. Calls that ran count toward
-    their tools' failures as in any batch. The run then stops, pauses, or continues as after any batch: a member that
-    paused once more leaves the record waiting, so the loop sends no request.
+    Approved calls run from their stored arguments, emit tool events, and count toward the tool failure limit.
+    If the turn disables tools, approved calls report a refusal instead. Denied calls were reported at run start
+    and answer with their denial note.
     """
     results: list[Message] = []
     answered: list[ToolExecution] = []

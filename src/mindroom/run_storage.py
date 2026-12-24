@@ -92,9 +92,8 @@ class TerminalRecord[R: AnyRunRecord]:
     def collect(self, event: object) -> bool:
         """Keep the record a ``RunFinished`` carries; return whether ``event`` stops here instead of passing on.
 
-        A completed or paused record stops: whoever reads the stream ends it with the record, or drives the pause
-        on. A failed run's passes on to that reader's own readers, since only its failure follows it, so a reader
-        such as a delegated child's observer sees every record it can report, however many streams lie between.
+        The consumer handles completion or approval. An error record passes through so downstream observers
+        can capture the failed run before its exception propagates.
         """
         if isinstance(event, RunFinished):
             assert isinstance(event.record, self.kind)

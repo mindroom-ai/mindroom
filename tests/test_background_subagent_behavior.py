@@ -38,7 +38,7 @@ from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
-from mindroom.delegation.targets import resolve_follow_up_target
+from mindroom.delegation.targets import lookup_follow_up_target
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
@@ -105,9 +105,9 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.hooks import DelegationHookState
+    from mindroom.delegation.hooks import _DelegationHookState
     from mindroom.delegation.state import DelegationChild
-    from mindroom.delegation.targets import DelegationTarget
+    from mindroom.delegation.targets import _FollowUpLookup
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -1588,7 +1588,7 @@ async def test_fork_job_does_not_leave_history_if_it_cannot_start(
         monkeypatch.setattr(delegation_execution, "after_delegation", after)
         if veto:
 
-            async def block(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - forward the hook's argument map
+            async def block(**kwargs: Any) -> _DelegationHookState:  # noqa: ANN401 - forward the hook's argument map
                 state = await hooks_before_delegation(**kwargs)
                 state.blocked_result = "Fork vetoed."
                 return state
@@ -2163,7 +2163,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
     both_resolved, release, started = asyncio.Barrier(2), asyncio.Event(), asyncio.Event()
-    resolve = resolve_follow_up_target
+    resolve = lookup_follow_up_target
     reserve = reserve_child_turn
 
     async def resolve_together(
@@ -2173,13 +2173,13 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         config: Config,
         runtime_paths: RuntimePaths,
         depth: int,
-    ) -> DelegationTarget | str:
-        target = await resolve(arguments, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
-        if not isinstance(target, str):
+    ) -> _FollowUpLookup:
+        lookup = await resolve(arguments, owner=owner, config=config, runtime_paths=runtime_paths, depth=depth)
+        if lookup.target is not None:
             # A job registered before the other lookup would make that lookup return busy before reservation.
             async with asyncio.timeout(5):
                 await both_resolved.wait()
-        return target
+        return lookup
 
     async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
         if child.task == "Second continuation":
@@ -2200,7 +2200,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
         subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
-        monkeypatch.setattr(delegate_tools, "resolve_follow_up_target", resolve_together)
+        monkeypatch.setattr(delegate_tools, "lookup_follow_up_target", resolve_together)
         monkeypatch.setattr(delegation_execution, "reserve_child_turn", reserve_new)
         record = await conversation.reply(
             calls(
@@ -2478,7 +2478,7 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
         ]
         await wait_for_status(conversation.runtime, refused.job_id, "failed")
 
-    async def veto(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - Match the hook's keyword arguments.
+    async def veto(**kwargs: Any) -> _DelegationHookState:  # noqa: ANN401 - Match the hook's keyword arguments.
         state = await hooks_before_delegation(**kwargs)
         if kwargs["arguments"].get("task") == "Refuse this":
             await refuse.wait()

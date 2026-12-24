@@ -47,7 +47,6 @@ logger = get_logger(__name__)
 
 # The version whose agent rows name their agent (``legacy_agent_session_owners``).
 _AGENT_OWNERS_VERSION = 3
-# The version whose runs' delegation children have the current shape (``delegation.legacy_snapshots``).
 # The version the paused-run rewrite brings a database to (``legacy_paused_runs``).
 _PAUSED_RUNS_VERSION = 6
 # The suffix of the backup a database below layout version 4 gets before its conversion.
@@ -121,11 +120,9 @@ def upgrade_layout(
 def finish_layout(connection: sqlite3.Connection, names: TableNames, version: int) -> None:
     """Take a database's rows, already in version 4's shape, through the steps every conversion ends with.
 
-    ``version`` is the layout version the file started at, 2 or later, or 4 for an Agno database just converted. Each
-    step runs when it is below the step's:
-    the paused-run rewrite of version 6 (``rewrite_paused_runs``), the history metadata (``flatten_history_metadata``)
-    and pre-ledger usage (``add_pre_ledger_baselines``) of version 7, and the fold of paused calls stored twice of
-    version 8 (``fold_run_requirements``). The caller records the version.
+    ``version`` is the file's starting layout, or 4 for a freshly converted Agno database. Below version 6, rewrite
+    paused runs; below version 7, flatten history metadata and add pre-ledger usage baselines. Fold legacy paused
+    tool requirements regardless of the starting version. The caller records the new version.
     """
     if version < _PAUSED_RUNS_VERSION:
         rewrite_paused_runs(connection, names)

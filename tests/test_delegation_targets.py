@@ -18,7 +18,7 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import CONTINUE_SUBAGENT, DelegationExecutor, SubagentPersona
-from mindroom.delegation.targets import lookup_follow_up_target, resolve_follow_up_target, resolve_fresh_target
+from mindroom.delegation.targets import lookup_follow_up_target, resolve_fresh_target
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.support.plugins import publish_test_plugins, write_demo_tool_plugin
@@ -68,7 +68,7 @@ async def test_a_follow_up_with_arguments_of_the_wrong_type_is_refused(
     args: dict[str, object],
 ) -> None:
     """A stored call whose arguments are not strings resolves to a refusal, never to a session lookup."""
-    result = await resolve_follow_up_target(
+    lookup = await lookup_follow_up_target(
         args,
         owner=_identity(),
         config=_config(("file",)),
@@ -76,7 +76,7 @@ async def test_a_follow_up_with_arguments_of_the_wrong_type_is_refused(
         depth=0,
     )
 
-    assert result == "Cannot continue: subagent_id and message must be strings."
+    assert lookup.refusal == "Cannot continue: subagent_id and message must be strings."
 
 
 @pytest.mark.parametrize(
@@ -207,8 +207,9 @@ async def test_follow_up_target_resolves_unique_prefix_once_to_full_id(tmp_path:
         lookup.refusal == f'Subagent ID is not available in this conversation. Did you mean "{retained.subagent_id}"?'
     )
 
-    target = await resolve_follow_up_target({"subagent_id": prefix, "message": "Again"}, **common)
-    assert not isinstance(target, str)
+    lookup = await lookup_follow_up_target({"subagent_id": prefix, "message": "Again"}, **common)
+    target = lookup.target
+    assert target is not None
     assert target.previous_child is not None
     assert target.previous_child.subagent_id == retained.subagent_id
 

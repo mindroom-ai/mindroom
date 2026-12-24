@@ -399,7 +399,7 @@ def child_execution_identity(child: DelegationChild) -> ToolExecutionIdentity:
     """Validate the retained session and agent before resolving any child resource."""
     identity = parse_tool_execution_identity_payload(child.execution_identity)
     if identity.agent_name != child.child_agent_name or identity.session_id != child.session_id:
-        msg = "Delegation child execution identity does not match its retained wait"
+        msg = "Delegation child execution identity does not match its agent or session"
         raise RuntimeError(msg)
     return identity
 

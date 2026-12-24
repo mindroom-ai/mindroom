@@ -1098,7 +1098,10 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             invoking_agent="checker",
             toolkit_name="shell",
             arguments_digest=_approval_tool_digest(
-                "run_worker_command", args, team.runtime_paths, toolkit_name="shell"
+                "run_worker_command",
+                args,
+                team.runtime_paths,
+                toolkit_name="shell",
             ),
             expires_at_ns=2**62,
         )

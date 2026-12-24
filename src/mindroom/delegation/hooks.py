@@ -16,11 +16,11 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["DelegationHookState", "after_delegation", "before_delegation"]
+__all__ = ["after_delegation", "before_delegation"]
 
 
-@dataclass(frozen=True)
-class DelegationHookState:
+@dataclass
+class _DelegationHookState:
     """Inputs shared by a subagent job's before and after hooks."""
 
     execution_identity: ToolExecutionIdentity
@@ -37,7 +37,7 @@ async def before_delegation(
     tool_name: str,
     config: Config,
     runtime_paths: RuntimePaths,
-) -> DelegationHookState:
+) -> _DelegationHookState:
     """Run the plugin gate before child execution and retain its isolated inputs."""
     arguments = deepcopy(arguments)
     started_at = time.time()
@@ -49,11 +49,11 @@ async def before_delegation(
         arguments=arguments,
         before=True,
     )
-    return DelegationHookState(execution_identity, arguments, started_at, tool_name, blocked_result)
+    return _DelegationHookState(execution_identity, arguments, started_at, tool_name, blocked_result)
 
 
 async def after_delegation(
-    state: DelegationHookState,
+    state: _DelegationHookState,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
