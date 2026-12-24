@@ -163,7 +163,7 @@ Update that page in the same PR when a change alters the trust model or anything
 ### Step 4: Testing & Quality
 
 - Put per-turn context after the prompt, never in the system prompt or tool list; `tests/test_prompt_cache_prefix.py` checks this for ordinary turns.
-- **Find a Test to Copy**: `tests/README.md` names the helper and a test for each common question.
+- **Find a Test to Copy**: See `tests/README.md`.
 - **Test at the Owning Seam**: New behavior tests target the collaborator seam that owns the behavior (`ResponseRunner`, `DeliveryGateway`, `TurnPolicy`, `TurnIngress`, `TurnDispatcher`, `CoalescingGate`, `IngressValidator`, `EditRegenerator`), not the `AgentBot` facade.
   Fake collaborators through the test support seam installers (`install_generate_response_mock`, `install_send_response_mock`, `replace_edit_regenerator_deps`, and `install_model_providers` for models) or the `*Deps` dataclasses, never by assigning mocks onto bot attributes.
   A test needing more than 3 patches likely tests through the wrong seam.
@@ -186,7 +186,8 @@ Update that page in the same PR when a change alters the trust model or anything
 
 - **DO NOT** manually edit the CLI help messages in `README.md`. They are auto-generated.
 - **NEVER** use `git add .`.
-- **NEVER** claim a task is done before the `pytest` tests CI selected pass, or that the full core suite passes when CI ran only a part.
+- **NEVER** claim a task is done before the tests `tests/README.md` tells you to run pass and, on a PR, those CI selected.
+  Never say the full suite passes if only part ran.
 - **NEVER** run `sleep <guessed duration>` in a Bash tool call to wait for something.
   This rule is about how you drive your own terminal, not about MindRoom's runtime code: `asyncio.sleep` in `src/` is unaffected.
   A guessed duration is always wrong: too short and you read a half-written result, too long and you burn wall-clock doing nothing.
