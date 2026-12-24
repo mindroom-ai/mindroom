@@ -58,7 +58,7 @@ async def _public(service: RunService, row: ApiRun, status: int = 200) -> JSONRe
 
 
 @router.post("")
-async def submit(request: Request) -> JSONResponse:  # noqa: PLR0911 - ordered admission refusals
+async def submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - ordered admission refusals
     """Start one agent independently of the client's connection."""
     caller = _caller(request)
     if isinstance(caller, JSONResponse):
@@ -75,6 +75,10 @@ async def submit(request: Request) -> JSONResponse:  # noqa: PLR0911 - ordered a
     key = request.headers.get("Idempotency-Key")
     if not body.input.strip() or "\x00" in body.input or (key is not None and "\x00" in key):
         return error_response(400, "Invalid run input or idempotency key")
+    if key is not None and (existing := await service.store.replay(caller[0], key)) is not None:
+        if (existing.agent, existing.input) != (body.agent, body.input):
+            return error_response(409, "Idempotency key already names a different run")
+        return await _public(service, existing)
     if not agent_is_offered(body.agent, config):
         return error_response(404, "Agent is not offered on /v1", code="model_not_found")
     authority = requester_authority(request.app, caller[1], config, snapshot.runtime_paths)

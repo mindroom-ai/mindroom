@@ -101,6 +101,13 @@ class ApiRunStore:
         )
         return ApiRun(**row) if row is not None else None
 
+    async def replay(self, caller: str, key: str) -> ApiRun | None:
+        """Read a retained idempotency key before checking access for a new turn."""
+        cutoff = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        sql = "SELECT * FROM api_runs WHERE caller=? AND idempotency_key=? AND (ended_at IS NULL OR ended_at>=?)"
+        row = await self.backend.read(lambda tx: tx.fetchone(sql, (caller, key, cutoff)))
+        return ApiRun(**row) if row is not None else None
+
     async def take_over(self, owner: str) -> tuple[ApiRun, ...]:
         """Claim interrupted runs after the runtime acquired the journal."""
         rows = await self.backend.write(

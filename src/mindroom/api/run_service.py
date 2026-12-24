@@ -94,15 +94,12 @@ def _call_account(events: Sequence[ApiRunEvent]) -> str:
 class _LiveRun:
     row: ApiRun
     store: ApiRunStore
+    last_event: int
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     text: str = ""
-    last_event: int = field(init=False)
     done: bool = False
     task: asyncio.Task[None] = field(init=False)
     cancelling: bool = False
-
-    def __post_init__(self) -> None:
-        self.last_event = self.row.last_event
 
     async def emit(self, kind: str, data: dict) -> None:
         async with self.condition:
@@ -261,7 +258,7 @@ class RunService:
         return self._active.get(run_id)
 
     def _spawn(self, row: ApiRun) -> None:
-        live = _LiveRun(row, self.store)
+        live = _LiveRun(row, self.store, row.last_event)
         self._active[row.id] = live
         live.task = asyncio.create_task(self._drive(live), name=f"api-run:{row.id}")
 
@@ -398,6 +395,8 @@ class RunService:
                 )
         await live.flush()
         cost = reply_cost_usd(result.run_metadata, completed=result.completed is not None)
+        if (received := result.subagent_cost.usd) is not None:
+            cost = (cost or 0.0) + received
         if result.completed is not None:
             return _Ending("completed", output=result.text, cost=cost)
         error = (

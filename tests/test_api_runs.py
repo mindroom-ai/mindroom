@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+from contextlib import aclosing
 from typing import TYPE_CHECKING
 
 import httpx
@@ -10,11 +12,12 @@ import pytest
 
 from mindroom.api.app_state import app_state
 from mindroom.api.run_service import RunService
-from mindroom.api.runs import router
+from mindroom.api.runs import _follow, router
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.llm.provider import TextDelta
 from tests.api.conftest import publish_api_config
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.runtime_fakes import openai_compat_app
 from tests.support.turn_mocks import install_model_providers
 from tests.test_api_run_service import run_config
@@ -65,6 +68,8 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert repeated.json()["id"] == run_id
             conflict = await client.post("/v1/runs", json={**request, "input": "Another prompt"}, headers=headers)
             assert conflict.status_code == 409
+            conflict = await client.post("/v1/runs", json={**request, "agent": "other"}, headers=headers)
+            assert conflict.status_code == 409
             events = await client.get(f"{path}/events", headers=headers)
             assert events.headers["content-type"].startswith("text/event-stream")
             assert 'id: 1\nevent: message\ndata: {"text": "Done"}' in events.text
@@ -74,6 +79,49 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             run = (await client.get(path, headers=headers)).json()
             assert run["state"] == "completed"
             assert run == (await client.post(f"{path}/cancel", headers=headers)).json()
+    finally:
+        await service.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_followers_get_unfinished_text_then_the_numbered_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follower joining during a message gets its full prefix; disconnecting the first leaves the task alone."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    ready, release, midway, finish = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def begin() -> None:
+        ready.set()
+        await release.wait()
+
+    async def pause() -> None:
+        midway.set()
+        await finish.wait()
+
+    model = ScriptedModel([[Await(begin), TextDelta("Hel"), Await(pause), *answer("lo")]])
+    install_model_providers(monkeypatch, {"default": model})
+    app = openai_compat_app(paths)
+    publish_api_config(app, run_config())
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    try:
+        await service.start()
+        row, _ = await service.submit("caller", None, None, "general", "Greet me")
+        async with asyncio.timeout(8), aclosing(_follow(service, row, 0)) as first:
+            await ready.wait()
+            release.set()
+            assert await anext(first) == 'event: text\ndata: {"text": "Hel"}\n\n'
+            await midway.wait()
+            async with aclosing(_follow(service, row, 0)) as second:
+                assert await anext(second) == 'event: text\ndata: {"text": "Hel"}\n\n'
+                await first.aclose()
+                finish.set()
+                remaining = [frame async for frame in second]
+            assert 'id: 1\nevent: message\ndata: {"text": "Hello"}\n\n' in remaining
+            assert remaining[-1].startswith("id: 2\nevent: ended\n")
     finally:
         await service.close()
         await store.close()
