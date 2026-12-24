@@ -32,6 +32,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.job import JobTools
+from mindroom.delegation import direct
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
@@ -1014,6 +1015,57 @@ async def test_early_child_failure_retains_liveness_through_settlement(
     retained = await load_retained_subagent_turn(child, paths)
     assert retained.status == "failed"
     assert retained.delegation_id == child.delegation_id
+    with subagent_recovery_lock(child.subagent_id, paths) as acquired:
+        assert acquired
+
+
+@pytest.mark.asyncio
+async def test_inline_child_failure_retains_liveness_through_settlement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure inside the call retains its liveness claim until its terminal write."""
+    paths = _runtime_paths(tmp_path)
+    config = delegating_config(jobs=False)
+    owner = _identity()
+    agents = ScriptedAgents({})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, owner, agents)
+    settling, release = asyncio.Event(), asyncio.Event()
+    children: list[DelegationChild] = []
+    finish = direct.finish_child_turn
+
+    async def held_finish(child: DelegationChild, **kwargs: Any) -> str:  # noqa: ANN401
+        settling.set()
+        await release.wait()
+        return await finish(child, **kwargs)
+
+    async def fail(child: DelegationChild, **_kwargs: object) -> str:
+        children.append(child)
+        msg = "Child setup failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(direct, "finish_child_turn", held_finish)
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
+        async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+            replying = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "child", agent_name="code", task="Read")),
+                    answer("Parent done"),
+                    run_child=fail,
+                )
+            )
+            try:
+                await settling.wait()
+                [child] = children
+                with subagent_recovery_lock(child.subagent_id, paths) as acquired:
+                    assert not acquired
+            finally:
+                release.set()
+    result = answer_of(replying.result(), "child")
+    assert result.tool_call_error
+    assert "Child setup failed" in str(result.content)
+    assert (await load_retained_subagent_turn(child, paths)).status == "failed"
     with subagent_recovery_lock(child.subagent_id, paths) as acquired:
         assert acquired
 
