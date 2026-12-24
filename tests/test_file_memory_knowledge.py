@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
@@ -23,12 +24,13 @@ from mindroom.knowledge.indexing_config import (
     published_index_settings_compatible,
 )
 from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID
+from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.utils import _resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge.vector_store import KnowledgeCollection
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
-from tests.fakes.knowledge import RecordingRefreshScheduler, requester_identity
+from tests.fakes.knowledge import requester_identity
 from tests.knowledge_test_support import _FakeEmbedder
 from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
@@ -412,7 +414,11 @@ async def test_reply_preparation_gates_owned_overlay_refresh_without_gating_shar
 
     overlay = resolve_agent_file_memory_knowledge("alpha", config, runtime_paths, execution_identity=None)
     assert overlay is not None
-    scheduler = RecordingRefreshScheduler()
+    scheduler = Mock(spec=KnowledgeRefreshScheduler)
+    scheduler.is_refreshing.return_value = False
+    # Mocked before the cooldown, which would hide a base requested twice.
+    schedule_refresh = scheduler.schedule_refresh_after_cooldown
+    schedule_refresh.return_value = True
 
     resolution = (
         await resolve_agent_knowledge_access_async("alpha", config, runtime_paths, refresh_scheduler=scheduler)
@@ -426,7 +432,8 @@ async def test_reply_preparation_gates_owned_overlay_refresh_without_gating_shar
     expected_scheduled: list[tuple[str, str | None]] = [("docs", None)]
     if embedder_tags == ["local"]:
         expected_scheduled.append((overlay.base_id, "alpha"))
-    assert [(refresh.base_id, refresh.policy_agent) for refresh in scheduler.scheduled] == expected_scheduled
+    scheduled = [(call.args[0], call.kwargs["policy_agent"]) for call in schedule_refresh.call_args_list]
+    assert scheduled == expected_scheduled
 
 
 @pytest.mark.asyncio
