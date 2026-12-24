@@ -90,6 +90,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Sequence
 
+    from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.api.openai_request_parsing import ChatCompletionRequest
     from mindroom.api.openai_streaming_protocol import ToolStreamState
     from mindroom.budgets.monitor import BudgetMonitor
@@ -97,8 +98,9 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.teams.runtime import TeamRunEvent
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["chat_completions", "list_models", "router"]
+__all__ = ["chat_completions", "list_models", "prepare_agent_turn", "router"]
 
 logger = get_logger(__name__)
 
@@ -660,33 +662,14 @@ async def _chat_completions(
             team_completion = _stream_team_completion if req.stream else _non_stream_team_completion
             response = await team_completion(team_name, agent_name, events, config, cost)
         else:
-            # Resolve knowledge base for this agent
-            try:
-                knowledge_resolution = await resolve_agent_knowledge_access_async(
-                    agent_name,
-                    config,
-                    runtime_paths,
-                    refresh_scheduler=knowledge_refresh_scheduler,
-                    execution_identity=execution_identity,
-                )
-            except Exception:
-                logger.warning("Knowledge resolution failed, proceeding without knowledge", exc_info=True)
-                knowledge = None
-                enrichment = ()
-            else:
-                knowledge = knowledge_resolution.knowledge
-                enrichment = append_knowledge_availability_enrichment((), knowledge_resolution.unavailable)
-            turn = detached_turn_context(
-                agent_name,
-                session_id=session_id,
-                model_name=resolve_turn_model(config, runtime_paths, ModelScope(entity=agent_name), budget).model_name,
-                execution_identity=execution_identity,
-                prompt=prompt,
+            turn = await prepare_agent_turn(
+                execution_identity,
+                config,
+                runtime_paths,
+                prompt,
+                runtime,
                 thread_history=thread_history,
-                knowledge=knowledge,
-                refresh_scheduler=knowledge_refresh_scheduler,
             )
-            turn = replace(turn, transient_enrichment_items=enrichment)
             if req.stream:
                 response = await _stream_completion(turn, config, runtime_paths, cost)
             else:
@@ -703,6 +686,48 @@ async def _chat_completions(
         execution_identity.requester_id,
         cost,
     )
+
+
+async def prepare_agent_turn(
+    execution_identity: ToolExecutionIdentity,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    prompt: str,
+    runtime: EmbeddedRuntime,
+    *,
+    thread_history: Sequence[ResolvedVisibleMessage] | None = None,
+) -> ResponseTurnContext:
+    """Resolve the model and knowledge for a detached API turn."""
+    agent_name = execution_identity.agent_name
+    session_id = execution_identity.session_id
+    knowledge_refresh_scheduler = runtime.knowledge_refresh_scheduler
+    budget = TurnBudget(monitor=runtime.budget_monitor, requester_id=execution_identity.requester_id)
+    try:
+        knowledge_resolution = await resolve_agent_knowledge_access_async(
+            agent_name,
+            config,
+            runtime_paths,
+            refresh_scheduler=knowledge_refresh_scheduler,
+            execution_identity=execution_identity,
+        )
+    except Exception:
+        logger.warning("Knowledge resolution failed, proceeding without knowledge", exc_info=True)
+        knowledge = None
+        enrichment = ()
+    else:
+        knowledge = knowledge_resolution.knowledge
+        enrichment = append_knowledge_availability_enrichment((), knowledge_resolution.unavailable)
+    turn = detached_turn_context(
+        agent_name,
+        session_id=session_id,
+        model_name=resolve_turn_model(config, runtime_paths, ModelScope(entity=agent_name), budget).model_name,
+        execution_identity=execution_identity,
+        prompt=prompt,
+        thread_history=thread_history,
+        knowledge=knowledge,
+        refresh_scheduler=knowledge_refresh_scheduler,
+    )
+    return replace(turn, transient_enrichment_items=enrichment)
 
 
 # ---------------------------------------------------------------------------

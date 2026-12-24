@@ -5784,3 +5784,25 @@ def test_response_activity_releases_cancelled_openai_request(
         assert len(state.openai_responses) == 0
 
     asyncio.run(check())
+
+
+@pytest.mark.asyncio
+async def test_detached_agent_turn_setup_keeps_execution_identity(app_client: TestClient, test_config: Config) -> None:
+    """A detached caller supplies the turn's session and requester and gets the configured model."""
+    paths = _runtime_paths({})
+    runtime = app_state(app_client.app).runtime
+    identity = build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name="general",
+        session_id="detached",
+        runtime_paths=paths,
+        requester_id=None,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+    turn = await openai_compat.prepare_agent_turn(identity, test_config, paths, "Do this", runtime)
+    assert turn.execution_identity is identity
+    assert turn.session_id == "detached"
+    assert turn.prompt == "Do this"
+    assert turn.active_model_name == test_config.agents["general"].model
