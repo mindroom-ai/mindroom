@@ -1096,6 +1096,8 @@ async def _prepare_agent_and_prompt(
             prompt_branches_serial_reason=serial_reason,
         )
     current_turn_prompt = _compose_current_turn_prompt(raw_prompt=ctx.prompt, model_prompt=ctx.model_prompt)
+    if (child := running_child_run()) is not None and child.release_start_slot is not None:
+        child.release_start_slot()  # Memory recall can wait on a network request.
     if parallel_branches:
         _mark_pipeline_timing(pipeline_timing, "prompt_branches_start")
         with timed_block(
