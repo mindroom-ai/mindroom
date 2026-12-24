@@ -2,7 +2,7 @@ const imageClass = 'absolute inset-0 size-full object-cover'
 
 export function PaintedHouse() {
   return (
-    <div className="relative -mt-[40px] aspect-[1284/1437] [mask-image:linear-gradient(transparent,#000_9%)] sm:float-right sm:-mt-[24px] sm:h-[600px] sm:aspect-[3260/1610] lg:absolute lg:right-0 lg:bottom-0 lg:mt-0 lg:h-[min(100%,60vw)]">
+    <div className="relative -mt-[40px] aspect-[1284/1437] [mask-image:linear-gradient(transparent,#000_9%)] sm:float-right sm:-mt-[24px] sm:h-[600px] sm:aspect-[3260/1610] lg:absolute lg:right-0 lg:bottom-0 lg:mt-0 lg:h-[min(100%,55vw_+_1rem)]">
       <picture>
         <source media="(min-width: 40rem)" srcSet="/house/day.avif" />
         <img
