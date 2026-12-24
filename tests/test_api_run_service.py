@@ -967,7 +967,7 @@ async def test_restart_before_second_ask_preserves_denial_and_model_calls(
     )
     install_model_providers(monkeypatch, {"default": model})
     held = asyncio.Event()
-    ask = run_service.ask_for_approvals
+    ask = run_approvals.ask_for_approvals
 
     async def stop_at_second(
         live: LiveRun,
