@@ -134,7 +134,6 @@ class _WatchedOutbox:
         response_intent: Mapping[str, object] | None = None,
         result: Mapping[str, object] | None = None,
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> str | None:
         """Record intent, noting the stage on the timeline first."""
         self.timeline.append(f"enqueue:{stage.value}")
@@ -148,7 +147,6 @@ class _WatchedOutbox:
             response_intent=response_intent,
             result=result,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
         )
 
     async def enqueue_final_answer(
@@ -163,7 +161,6 @@ class _WatchedOutbox:
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> FinalAnswerEnqueue | None:
         """Record a FINAL answer and its handoff, noting the stage on the timeline first."""
         self.timeline.append(f"enqueue:{DeliveryStage.FINAL.value}")
@@ -177,7 +174,6 @@ class _WatchedOutbox:
             result=result,
             event_type=event_type,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
         )
 
     async def claim_matrix_delivery(

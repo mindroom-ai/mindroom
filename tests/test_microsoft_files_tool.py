@@ -12,17 +12,13 @@ import pytest
 
 from mindroom.custom_tools import microsoft_files
 from mindroom.custom_tools.microsoft_files import MicrosoftFilesTools
-from mindroom.oauth.microsoft import microsoft_oauth_provider
 from mindroom.tool_system.declarations import SetupType, ToolFileAccess
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.microsoft_graph_test_support import (
     FakeGraph,
     assert_refused_by_call_validation,
+    connected_toolkit,
     model_description,
-    publish_grant,
-    runtime_paths,
-    save_client_config,
-    worker_target,
 )
 
 if TYPE_CHECKING:
@@ -84,23 +80,19 @@ def _tools(
     write: bool = True,
     connected: bool = True,
 ) -> tuple[MicrosoftFilesTools, FakeGraph]:
-    graph = FakeGraph(handler).install(monkeypatch)
-    paths = runtime_paths(tmp_path)
-    manager = save_client_config(paths)
-    if connected:
-        publish_grant(microsoft_oauth_provider("microsoft_files"), manager)
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
-    tools = MicrosoftFilesTools(
-        runtime_paths=paths,
-        credentials_manager=manager,
-        worker_target=worker_target(),
-        runtime_config=None,
+    return connected_toolkit(
+        MicrosoftFilesTools,
+        "microsoft_files",
+        tmp_path,
+        monkeypatch,
+        handler,
+        connected=connected,
         tool_output_workspace_root=workspace,
         file_access="workspace",
         write=write,
     )
-    return tools, graph
 
 
 def _workspace_file(tmp_path: Path, relative: str, content: bytes) -> None:

@@ -11,18 +11,14 @@ import httpx
 import pytest
 
 from mindroom.custom_tools.microsoft_meetings import MicrosoftMeetingsTools
-from mindroom.oauth.microsoft import microsoft_oauth_provider
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolFileAccess
 from mindroom.tool_system.registry import builtin_tool_registry
 from tests.microsoft_graph_test_support import (
     MALFORMED_GRAPH_IDS,
     FakeGraph,
     assert_refused_by_call_validation,
+    connected_toolkit,
     model_description,
-    publish_grant,
-    runtime_paths,
-    save_client_config,
-    worker_target,
 )
 
 if TYPE_CHECKING:
@@ -126,17 +122,7 @@ def _tools(
     monkeypatch: pytest.MonkeyPatch,
     handler: Callable[[httpx.Request], httpx.Response],
 ) -> tuple[MicrosoftMeetingsTools, FakeGraph]:
-    graph = FakeGraph(handler).install(monkeypatch)
-    paths = runtime_paths(tmp_path)
-    manager = save_client_config(paths)
-    publish_grant(microsoft_oauth_provider("microsoft_meetings"), manager)
-    tools = MicrosoftMeetingsTools(
-        runtime_paths=paths,
-        credentials_manager=manager,
-        worker_target=worker_target(),
-        runtime_config=None,
-    )
-    return tools, graph
+    return connected_toolkit(MicrosoftMeetingsTools, "microsoft_meetings", tmp_path, monkeypatch, handler)
 
 
 def test_registered_metadata_declares_a_read_only_primary_runtime_tool() -> None:
