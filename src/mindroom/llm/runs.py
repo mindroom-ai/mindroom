@@ -119,9 +119,11 @@ class ToolExecution:
     approval_type: str | None = None
     # Internal proof that this native dispatch was bound to an owner-run completion tool.
     owner_run_option: str | None = None
-    # The id a delegation call's child and hooks are kept under, given by the driver the first time it advances the
-    # call (``_advance_delegation_call``), or kept from its requirement for a call an earlier release paused
-    # (``legacy_run_requirements``); a provider may reuse a call id within one run, so the call id cannot be it.
+    # The id that names this one pause, since a provider may reuse a call id within one run: a background child's
+    # approval card belongs to it, and a delegation call's child and hooks are kept under it. A call that waits for a
+    # confirmation gets it when it is made, a delegation call when the driver first advances it
+    # (``_advance_delegation_call``), or from its requirement when an earlier release paused it
+    # (``legacy_run_requirements``). None for any other call, and for a confirmation an earlier release paused.
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
