@@ -240,12 +240,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if self._background_jobs_available():
             instructions += "\n" + self._config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS")
+            if self._delegation_depth:
+                instructions += (
+                    " Your subagents run only while your turn is active. A message from your caller, a blocker from "
+                    'any subagent, or any unreported subagent ending can end a job(action="wait") call.'
+                )
         return instructions
 
     def _background_jobs_available(self) -> bool:
         return (
             self._calls_as_jobs
-            and self._delegation_depth == 0
             and self._execution_identity is not None
             and self._execution_identity.channel == "matrix"
             and get_background_runtime(self._runtime_paths) is not None

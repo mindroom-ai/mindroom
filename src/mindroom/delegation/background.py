@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationTerminalStatus
 
 __all__ = [
-    "DELEGATION_VETOED_KEY",
     "carried_job_cost",
     "child_snapshot",
     "delegation_child",
@@ -35,7 +34,6 @@ __all__ = [
     "reconcile_delegation",
 ]
 
-DELEGATION_VETOED_KEY = "delegation_vetoed"
 logger = get_logger(__name__)
 
 

@@ -170,6 +170,7 @@ def _delegate_runtime_context(
     requester_id = execution_identity.requester_id if execution_identity is not None else "@alice:example.org"
     context = make_test_tool_runtime_context(
         agent_name=agent_name,
+        transport_agent_name=agent_name if execution_identity is None else execution_identity.recipient,
         target=MessageTarget(
             room_id=room_id,
             source_thread_id=source_thread_id,
@@ -557,7 +558,7 @@ async def respond_team(
     runtime = _delegate_runtime_context(
         config,
         runtime_paths,
-        execution_identity=identity,
+        execution_identity=replace(identity, transport_agent_name=team_name),
         agent_name=team_name,
         correlation_id=correlation_id,
     )
@@ -615,7 +616,7 @@ async def resume_team(
     runtime = _delegate_runtime_context(
         config,
         runtime_paths,
-        execution_identity=identity,
+        execution_identity=replace(identity, transport_agent_name=team_name),
         agent_name=team_name,
         correlation_id=correlation_id,
     )

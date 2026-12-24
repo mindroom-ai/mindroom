@@ -15657,6 +15657,10 @@ depends_on = [
     "mindroom.usage.turn",
 ]
 visibility = [
+    "mindroom.custom_tools.job",
+    "mindroom.tool_jobs.conversation",
+    "mindroom.tool_jobs.execution",
+    "mindroom.tool_jobs.notices",
     "mindroom.custom_tools.polls",
     "mindroom.delegation.background",
     "mindroom.workflow_runs.peer_delivery",
@@ -16590,8 +16594,10 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.active_runs",
     "mindroom.workflow_constants",
     "mindroom.delegation.parent_updates",
+    "mindroom.delegation.state",
     "mindroom.tool_jobs.background_after",
     "mindroom.ai_runtime",
     "mindroom.approval.receipt_readers",
@@ -16867,6 +16873,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.active_runs",
@@ -16938,6 +16945,7 @@ expose = [
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [
+    "mindroom.delegation.state",
     "mindroom.budgets.run_budget",
     "mindroom.workflow_constants",
     "mindroom.delegation.lifecycle",
@@ -17209,6 +17217,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.job"
 depends_on = [
+    "mindroom.delegation.lifecycle",
     "mindroom.active_runs",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.control",
@@ -17303,6 +17312,8 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.tool_jobs.notices"
 depends_on = [
+    "mindroom.delegation.lifecycle",
+    "mindroom.delegation.state",
     "mindroom.delegation.parent_updates",
     "mindroom.hooks.enrichment",
     "mindroom.tool_jobs.conversation",
@@ -17367,6 +17378,8 @@ visibility = ["mindroom.tool_jobs.conversation"]
 [[modules]]
 path = "mindroom.tool_jobs.conversation"
 depends_on = [
+    "mindroom.delegation.lifecycle",
+    "mindroom.delegation.state",
     "mindroom.reply_lifecycle",
     "mindroom.reply_scope",
     "mindroom.tool_jobs.control",

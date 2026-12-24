@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
@@ -23,7 +24,12 @@ from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.state import STEER_SUBAGENT
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
+from mindroom.delegation.state import (
+    PARENT_DELEGATION_ID_KEY,
+    STEER_SUBAGENT,
+    is_delegation_function,
+)
 from mindroom.failure_text import failure_text
 from mindroom.llm.runs import denial_note_for
 from mindroom.logging_config import get_logger
@@ -41,7 +47,7 @@ from mindroom.tool_jobs.background_after import (
     service_schema,
 )
 from mindroom.tool_jobs.consumption import StagedConsumptions, consume_tool_job, job_outcome, session_state_delta
-from mindroom.tool_jobs.control import counted_tool_call, job_checkpoint, job_owns_execution
+from mindroom.tool_jobs.control import counted_tool_call, current_job_id, job_checkpoint, job_owns_execution
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout
 from mindroom.tool_jobs.detached import ManagedWorkflowToolkit, current_detached_job_turn
 from mindroom.tool_jobs.execution_authority import (
@@ -213,8 +219,10 @@ def wait_mode(
     # A call a CLI command makes returns to that command, whose own result is what the reply saves.
     if (
         inline_only
-        or job_owns_execution()
-        or depth > 0
+        or (
+            (job_owns_execution() or depth > 0)
+            and not (is_delegation_function(tool.function) and running_child_job_turn() is not None)
+        )
         or tool.function.controls_run
         or tool.function.require_explicit_approval
         or cli_dispatch_active()
@@ -588,7 +596,7 @@ def _wait_budget(call: ToolCall, *, mode: ToolWaitMode, depth: int, inline_only:
         raise ValueError(msg)
     background_after = read_background_after(
         call.arguments,
-        owned_execution=inline_only or job_owns_execution() or depth > 0,
+        owned_execution=mode == "inline" and (inline_only or job_owns_execution() or depth > 0),
     )
     if call.function.require_explicit_approval and background_after is not None:
         msg = f"{BACKGROUND_AFTER} is not supported for tools that require explicit approval"
@@ -768,7 +776,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     if not run_id or not call_id:
         msg = "Managed tool execution requires an exact run and tool-call identity"
         raise ValueError(msg)
-    legacy_id = legacy_call_job_id(owner, run_id, call_id)
+    # A nested call is not replayed: after a restart its lead continues in a new run.
+    legacy_id = legacy_call_job_id(owner, run_id, uuid4().hex if depth else call_id)
     job_id = legacy_id[:JOB_ID_LENGTH]
     detached = _detached(job_call)
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.
@@ -807,7 +816,13 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 reference = resources.acquire()
                 span = current_span()
                 # A workflow run's job is tied to no reply, so a later Stop of the reply that started it ends no run.
-                reply = None if span is None or job.kind == "workflow" else span
+                reply = None if span is None or job.kind == "workflow" or depth else span
+                reply_id = None if reply is None else reply.reply_id
+                stop_order = None if reply is None else reply.reply.stop_receipt_order
+                if depth and (lead := running_child_job_turn()) is not None:
+                    job.adapter[PARENT_DELEGATION_ID_KEY] = lead.child.delegation_id
+                    if (parent_id := current_job_id()) is not None and (parent := runtime.retained_job(parent_id)):
+                        reply_id, stop_order = parent.reply_id, parent.reply_stop_order
                 try:
                     _, claim = await runtime.start(
                         job_id,
@@ -825,9 +840,9 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         reattach=True,
                         # A Stop of the reply making the call refuses the job every later approval, and a stopped span
                         # starts none.
-                        reply_id=None if reply is None else reply.reply_id,
-                        reply_stop_order=None if reply is None else reply.reply.stop_receipt_order,
-                        span_stopped=stopped if turn is not None else None if span is None else span.stopped,
+                        reply_id=reply_id,
+                        reply_stop_order=stop_order,
+                        span_stopped=stopped if turn is not None else None if span is None or depth else span.stopped,
                         # Only the service default has no work allowance in which to evaluate the approval policy.
                         pre_execution_approval=service and background_after is None and job.pre_execution_approval,
                         progress_revision=job.progress_revision,
@@ -852,6 +867,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             assert job.handle is not None
             result = ToolReceiptText(job.handle(binding))
         else:
+            observation = running_child_run() if depth else None
+            steering = None if observation is None else observation.steering
             waited = await runtime.wait(
                 job_id,
                 owner=owner,
@@ -863,7 +880,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 if background_after is None
                 else None,
                 pause_on_human_wait=pause_current_active_run,
-                release=None if turn is None else turn.released,
+                release=turn.released if turn is not None else None if steering is None else steering.released,
             )
             if waited.claim is None:
                 if binding is not None and "workflow" not in binding.adapter:

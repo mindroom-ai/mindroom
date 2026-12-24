@@ -49,6 +49,7 @@ from mindroom.delegation.lifecycle import (
     observe_child_event,
     reauthorize_child,
     reload_stopped_child_result,
+    running_child_job_turn,
     running_child_run,
 )
 from mindroom.delegation.state import DelegationExecutor, child_execution_identity
@@ -1316,9 +1317,8 @@ async def _prepare_agent_run_context(
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:
         pipeline_timing.mark("ai_prepare_start", overwrite=True)
-    # Only a top-level standard reply can collect jobs, so only it hears which ended.
     if (
-        ctx.delegation_depth == 0
+        (ctx.delegation_depth == 0 or running_child_job_turn() is not None)
         and ctx.agent_mode != "minimal"
         and (job_messages := await turn_start_job_context_messages())
     ):

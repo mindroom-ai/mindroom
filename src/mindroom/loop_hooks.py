@@ -25,7 +25,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom import ai_runtime
-from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
+from mindroom.agent_loop.model_loop import LoopHooks, PassText, SendRequest, StopText, StreamSteerHook
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
@@ -38,6 +38,8 @@ from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
     child_steering_continue_hook,
     child_usage_hook,
+    remind_lead_about_jobs,
+    running_child_job_turn,
     running_child_run,
 )
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
@@ -80,6 +82,7 @@ if TYPE_CHECKING:
         ModelCallBudget,
         OptionalInputHook,
         PlanToolBatchHook,
+        TextContinuation,
         TurnLoopControl,
         TurnProgressHook,
     )
@@ -96,7 +99,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason, TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
@@ -182,9 +185,7 @@ def agent_loop_hooks(
         functions=build.spec.functions,
         participation=participation,
         job_definitions=jobs,
-        # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
-        # own jobs too: the notice reaches only the member whose account posts an ad hoc team's replies.
-        job_notices_for=jobs.name if jobs is not None and jobs.depth == 0 and not jobs.inline_only else None,
+        job_notices_for=jobs.name if jobs is not None and not jobs.inline_only else None,
         queued_notices=queued_notices,
         steering=steering,
         before_compaction=(child_steering_before_request_hook(),),
@@ -399,6 +400,15 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     )
     hook_agent = hook_agent_name or scope.scope_id
     after_answer, skip_goal = answer_plugins(turn, hook_agent, tool_hook_registry, check_queue)
+
+    async def remind(state: LoopState, answer: TurnCompleted) -> TextContinuation:
+        # Honor an explicit plugin stop without changing how pending steering is handled.
+        if isinstance(await skip_goal(state, answer), StopText):
+            return PassText()
+        return await remind_lead_about_jobs(state)
+
+    if running_child_job_turn() is not None:
+        continue_after_text = (remind, *continue_after_text)
     text_hooks = (*continue_after_text, skip_goal, *turn.continue_after_text)
     if check_queue is not None:
         text_hooks = tuple(map(check_queue, text_hooks))

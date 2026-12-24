@@ -71,7 +71,10 @@ def _live_jobs(runtime: ToolJobRuntime, *, agent_name: str, room_id: str) -> lis
     return [
         job
         for job in runtime.retained_jobs()
-        if job.status not in TERMINAL_STATUSES and job.owner.recipient == agent_name and job.owner.room_id == room_id
+        if job.depth == 0
+        and job.status not in TERMINAL_STATUSES
+        and job.owner.recipient == agent_name
+        and job.owner.room_id == room_id
     ]
 
 
@@ -133,6 +136,7 @@ def conversation_jobs(runtime: ToolJobRuntime, *, room_id: str, thread_id: str |
             job
             for job in runtime.retained_jobs()
             if job.status not in TERMINAL_STATUSES
+            and job.depth == 0
             and not is_workflow_node_job(job)
             and job.owner.room_id == room_id
             and thread_id in {None, job.owner.resolved_thread_id}

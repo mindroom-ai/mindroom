@@ -52,7 +52,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
@@ -1306,16 +1306,13 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     """
     config = agent_tools.config
     agent_name = agent_tools.agent_name
-    # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
-    # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
     sandboxed = worker_sandbox is not None
-    calls_as_jobs = (
-        background_tool_jobs_enabled(config, runtime_paths)
-        and delegation_depth == 0
-        and not minimal_mode
-        and not inline_tools
-        and not sandboxed
+    # A chat agent's calls can become jobs. A managed subagent can run only delegations as jobs.
+    jobs_available = (
+        background_tool_jobs_enabled(config, runtime_paths) and not minimal_mode and not inline_tools and not sandboxed
     )
+    calls_as_jobs = jobs_available and delegation_depth == 0
+    leads_jobs = jobs_available and running_child_job_turn() is not None
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
@@ -1406,7 +1403,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         tool_name = tool_entry.name
         authored_name = tool_entry.authored_name or tool_name
         toolkit_calls_as_jobs = (
-            calls_as_jobs
+            (calls_as_jobs or (tool_name == "delegate" and leads_jobs))
             and not headless_workflow
             and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
         )
@@ -1563,14 +1560,18 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     )
     if built_dynamic_tools is not None:
         entries.append(built_dynamic_tools)
-    # A build narrowed to an explicit tool list offers no job controls, which that list never names.
+    manages_children = (
+        leads_jobs
+        and not toolkit_is_background_excluded("delegate", config, runtime_paths)
+        and any(is_delegation_function(function) for entry in entries for function in entry.adapted.functions)
+    )
     controls = JobTools.build(
         {function.name for entry in entries for function in entry.adapted.functions},
         runtime_paths,
         execution_identity,
         depth=delegation_depth,
         enabled=not sandboxed
-        and narrowed_tools is None
+        and (manages_children if delegation_depth else narrowed_tools is None)
         and background_tool_jobs_enabled(config, runtime_paths)
         and (not headless_workflow or (calls_as_jobs and tool_function_filter is None)),
         output_file_policy=output_file_policy,
@@ -2830,6 +2831,7 @@ def create_agent(
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
             inline_only=not jobs_enabled
+            or (delegation_depth > 0 and "job" not in spec.functions)
             or (
                 execution_identity is not None
                 and execution_identity.channel == "headless"

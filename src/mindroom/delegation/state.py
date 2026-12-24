@@ -31,6 +31,8 @@ __all__ = [
     "DELEGATE_TOOLKIT_FUNCTIONS",
     "DELEGATION_FUNCTIONS",
     "DELEGATION_STATE_KEY",
+    "DELEGATION_VETOED_KEY",
+    "PARENT_DELEGATION_ID_KEY",
     "RESTART_INTERRUPTION_REASON",
     "RUN_SUBAGENT",
     "SPENT_RUNS_KEY",
@@ -63,6 +65,7 @@ __all__ = [
 ]
 
 DELEGATION_STATE_KEY = "mindroom_delegation"
+DELEGATION_VETOED_KEY = "delegation_vetoed"
 
 # The functions of the ``delegate`` toolkit, each of which runs one child turn.
 RUN_SUBAGENT = "run_subagent"
@@ -86,6 +89,7 @@ RESTART_INTERRUPTION_REASON = (
 _LEGACY_RESTART_INTERRUPTION_REASON = (
     "Subagent turn was interrupted by a restart. Send a follow-up to continue its history."
 )
+PARENT_DELEGATION_ID_KEY = "parent_delegation_id"
 DELEGATION_FUNCTIONS = (RUN_SUBAGENT, CONTINUE_SUBAGENT)
 STEER_SUBAGENT = "steer_subagent"
 DELEGATE_TOOLKIT_FUNCTIONS = (*DELEGATION_FUNCTIONS, STEER_SUBAGENT)
@@ -352,6 +356,10 @@ class DelegationChild:
     def cost_unknown(self) -> bool:
         """Whether this turn or one of its received children has incomplete spend."""
         return self.own_cost_unknown or self.subagents_cost_unknown
+
+    def has_job_cost(self, adapter: Mapping[str, object]) -> bool:
+        """A vetoed job has no cost unless it carries spend from an earlier attempt."""
+        return adapter.get(DELEGATION_VETOED_KEY) is not True or self.cost_usd is not None or self.cost_unknown
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:

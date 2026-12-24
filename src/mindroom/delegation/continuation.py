@@ -35,6 +35,7 @@ from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import (
     APPROVAL_TOOLKITS_KEY,
     CONTINUE_SUBAGENT,
+    PARENT_DELEGATION_ID_KEY,
     SPENT_RUNS_KEY,
     interrupted_by_restart,
 )
@@ -314,6 +315,7 @@ async def _continued_cost(
     if child.workflow_run_id is not None:
         return None
     cost = _retained_restart_cost(job)
+    await _add_interrupted_subagents(child, cost, config, runtime_paths, runtime)
     # A reserved turn cut short by restart may have dispatched work before its first checkpoint.
     own_unknown = child.own_cost_unknown or (run is None and interrupted_by_restart(child))
     if run is not None:
@@ -329,6 +331,40 @@ async def _continued_cost(
         cost.received.add(child.delegation_id)
     cost.unknown |= bool(cost.received)
     return cost
+
+
+async def _add_interrupted_subagents(
+    child: DelegationChild,
+    cost: SubagentCost,
+    config: Config,
+    paths: RuntimePaths,
+    runtime: ToolJobRuntime,
+) -> None:
+    """Recover this turn's unread spend after the journal settles jobs at every depth."""
+    by_parent: dict[str, list[BackgroundJob]] = {}
+    for job in runtime.retained_jobs():
+        parent = job.adapter.get(PARENT_DELEGATION_ID_KEY)
+        if isinstance(parent, str) and not job.consumed:
+            by_parent.setdefault(parent, []).append(job)
+
+    async def add(parent: DelegationChild, receipts: SubagentCost) -> None:
+        for job in by_parent.get(parent.delegation_id, ()):
+            child = delegation_child(job)
+            if not child.has_job_cost(job.adapter):
+                continue
+            usd, unknown = child.cost_usd, child.cost_unknown
+            if job.status == "interrupted" and child.delegation_id in by_parent:
+                # A finished child already includes all its descendants. A restart can cut off that settlement.
+                run = await read_child_run(child, config, paths)
+                earlier = SubagentCost.from_metadata(run.metadata if run is not None else None)
+                await add(child, earlier)
+                extra = (earlier.usd or 0.0) - (child.subagents_cost_usd or 0.0)
+                if extra > 0:
+                    usd = (usd or 0.0) + extra
+                unknown |= earlier.unknown
+            receipts.record_receipt(child.delegation_id, usd, unknown=unknown)
+
+    await add(child, cost)
 
 
 def _retained_restart_cost(job: BackgroundJob) -> SubagentCost:

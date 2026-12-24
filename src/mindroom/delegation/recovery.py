@@ -305,9 +305,14 @@ async def interrupt_child(  # noqa: C901 - persist the exact run before settling
     if retained is not None:
         child.adopt_retained_attempt(retained)
         # What the saved turn cost so far stands too; a settlement below adds only what it settles.
-        child.cost_usd, child.subagents_cost_usd = retained.cost_usd, retained.subagents_cost_usd
+        child.cost_usd = retained.cost_usd
+        if child.subagents_cost_usd is not None and child.subagents_cost_usd > (retained.subagents_cost_usd or 0.0):
+            # The live turn can drain its jobs after its last checkpoint, including at an approval pause.
+            child.cost_usd = (retained.retained_own_cost() or 0.0) + child.subagents_cost_usd
+        else:
+            child.subagents_cost_usd = retained.subagents_cost_usd
         child.own_cost_unknown = retained.own_cost_unknown
-        child.subagents_cost_unknown = retained.subagents_cost_unknown
+        child.subagents_cost_unknown |= retained.subagents_cost_unknown
         if retained.status in TERMINAL_CHILD_STATUSES:
             # A settlement saved before a crash stands; only finish projecting it.
             child.status, child.result = retained.status, retained.result

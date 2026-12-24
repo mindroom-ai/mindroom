@@ -30,7 +30,7 @@ Related tools documented elsewhere:
   <source src="https://github.com/user-attachments/assets/c7205856-98ff-4b11-a8ff-7dee91b04dc1" type="video/mp4">
 </video>
 
-`delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a fresh session and return its answer inside the same tool call.
+`delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a new or existing session and return its answer or a job handle.
 Use it when the caller needs a specialist's result before continuing; use [`matrix_message`](matrix-message.md#agent-conversations) for a conversation that should be visible in Matrix.
 With [background jobs](#background-jobs) enabled, managed calls accept `background_after`, a child that needs approval posts its own cards from its job, and detached children may overlap.
 Use `steer_subagent(subagent_id, message)` to queue a redirection or new context for a running child from the same caller, requester, and conversation.
@@ -107,12 +107,16 @@ Set `model` to an alias from `models:`, or `name@level` for one of its [reasonin
 A fresh child without `model` uses normal model selection.
 Set `minimal=True` to run the child in [minimal mode](agent-cli.md#minimal-subagents), which saves tokens when the child does not need its full system prompt.
 Set `dedicated_worker=True` to run the child's worker tools in a worker of its own; see [Dedicated Workers](#dedicated-workers).
-The caller waits for the child to finish and receives its answer, a stable `Subagent ID`, and an audit reference.
+A finished child returns its answer, a stable `Subagent ID`, and an audit reference.
 In MindRoom Chat, each running child also appears in the Sub-agents panel of its room or thread, with its text and tool calls as they happen, whether it is waiting for an approval, and its result when it ends; see [Live Updates](../streaming.md#live-updates).
 The panel needs [live updates](../streaming.md#live-updates), shows tool call details only when the caller's turn shows its tool calls, and loses a run when MindRoom restarts.
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
 When a child in a Matrix conversation calls a tool that needs approval, the approval card appears in the source room and thread, and the delegation continues after the decision.
-Subagent calls that run as [background jobs](#background-jobs) start at the same time when a parent makes several in one step; otherwise a parent in a Matrix conversation runs its subagents one at a time.
+Subagent calls that run as [background jobs](#background-jobs) start at the same time when a parent makes several in one step; inline delegations in Matrix run one at a time.
+A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
+These jobs run only until the subagent's turn ends, including while it waits for approval; the other tools of a subagent still run inline.
+Only the immediate caller's model receives the jobs' results and updates.
+This does not apply to minimal or sandboxed subagents, agents in workflows, or subagents running inline or outside Matrix.
 Delegated runs through the OpenAI-compatible API have fewer tools available; see [OpenAI-Compatible API](../openai-api.md).
 Both calls accept the standard `mindroom_output_path` argument described in [Execution & Coding](execution-and-coding.md#workspace-and-tool-output-files).
 
@@ -125,10 +129,11 @@ Pass `max_cost_usd` as a positive amount to either tool to limit known spend for
 MindRoom checks the limit between model requests, so a request can put spend over the limit.
 Omit it for no separate turn limit; any caller limits still apply, and a follow-up does not inherit the previous turn's limit.
 A follow-up sent while the child is still running or awaiting approval is refused; finish that turn first.
-If MindRoom restarts while a child works as a background job, the child continues on its own after the restart, from the work it had done and under the same job.
+If MindRoom restarts while a chat reply's child works as a background job, the child can continue on its own, from the work it had done and under the same job.
+Its own subagent jobs are interrupted; it hears which ones stopped and can continue them.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
 A call that finished just before a crash, before its result was saved, is reported to the child as one that may have partly run; the child is told to check before repeating it, and nothing enforces that.
-A child that was waiting for an approval, another decision of a person, or a subagent of its own, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
+A child that was waiting for an approval, another decision of a person, or an inline subagent, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
 So is a child whose parent reply was stopped: a Stop leaves a working child running, but no restart continues it.
 Its job's result then says that the user stopped it and tells the parent not to continue it unless the user asks.
 That is an instruction to the parent, not a guarantee: a follow-up the parent sends anyway is not refused.
@@ -386,7 +391,8 @@ An approval wait still shows up and notifies as usual. To check or stop a servic
 
 ### Seeing and cancelling jobs
 
-MindRoom Chat shows a jobs bar in the room or thread with each running job, a ✕ to cancel it, and **Stop all**.
+MindRoom Chat shows a jobs bar in the room or thread with the chat agent's running jobs, a ✕ to cancel a job, and **Stop all**.
+Jobs a subagent starts do not appear in the bar or `!jobs`, but their approval cards still appear in the thread.
 A call the reply still waits for joins the bar once it has run for 5 seconds, so the many calls that end sooner never appear; a job waiting for approval or being cancelled, or one its call left running in the background, appears at once.
 The bar lists an agent's jobs only in rooms where the agent may send the `io.mindroom.background_jobs` state event, which the rooms MindRoom creates allow; elsewhere, use `!jobs`.
 The bar lists only the newest of an agent's running jobs in a room that fit in 27,000 bytes of room state.
