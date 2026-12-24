@@ -248,7 +248,13 @@ class ConversationReader:
         """
         return not await self.store.conversation_is_hydrated(room_id=room_id, thread_id=thread_id)
 
-    async def hydration_was_truncated(self, *, room_id: str, thread_id: str | None) -> bool:
+    async def hydration_was_truncated(
+        self,
+        *,
+        room_id: str,
+        thread_id: str | None,
+        own_walk_only: bool = False,
+    ) -> bool:
         """Return whether a walk ran for this conversation and gave up early.
 
         A bounded walk that stopped at a ceiling installs a hydration marker
@@ -260,12 +266,13 @@ class ConversationReader:
         is not complete, but nothing is missing from it either -- there was
         never anything to walk, which is every brand-new room. Only a walk that
         ran and gave up proves the page is a suffix.
-        """
-        return await self.store.conversation_hydration_was_truncated(room_id=room_id, thread_id=thread_id)
 
-    async def walk_stopped_early(self, *, room_id: str, thread_id: str | None) -> bool:
-        """Return whether messages are missing from this conversation, so a turn cannot be planned from it."""
-        return await self.store.conversation_walk_stopped_early(room_id=room_id, thread_id=thread_id)
+        ``own_walk_only`` lets a thread answer from its own walk while the room's recovery is truncated. That proves
+        no message is missing, which is enough to plan a turn, but not that every redaction was seen.
+        """
+        if own_walk_only:
+            return await self.store.conversation_walk_stopped_early(room_id=room_id, thread_id=thread_id)
+        return await self.store.conversation_hydration_was_truncated(room_id=room_id, thread_id=thread_id)
 
     async def latest_thread_event_id(
         self,

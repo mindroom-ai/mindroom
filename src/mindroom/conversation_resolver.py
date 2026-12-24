@@ -493,8 +493,8 @@ class ConversationResolver:
                 thread_id=thread_id,
                 limit=HYDRATED_PROMPT_WINDOW_MESSAGES,
             )
-            stopped_early = await reader.walk_stopped_early(room_id=room_id, thread_id=thread_id)
-            return projected_thread_history(page, complete=not stopped_early)
+            truncated = await reader.hydration_was_truncated(room_id=room_id, thread_id=thread_id, own_walk_only=True)
+            return projected_thread_history(page, complete=not truncated)
         # A non-blocking read is still complete when the conversation was
         # already hydrated and nothing is pending -- completeness is a property
         # of what is known, not of how hard the caller was willing to work for
@@ -516,10 +516,14 @@ class ConversationResolver:
         # will not run again under this membership. Only the recorded flag
         # distinguishes a page that ends because the conversation does from one
         # that ends because the walk ran out of allowance.
-        stopped_early = await reader.walk_stopped_early(room_id=room_id, thread_id=thread_id)
+        hydration_truncated = await reader.hydration_was_truncated(
+            room_id=room_id,
+            thread_id=thread_id,
+            own_walk_only=True,
+        )
         return projected_thread_history(
             page,
-            complete=not stopped_early and not source_degraded,
+            complete=not hydration_truncated and not source_degraded,
             source_degraded=source_degraded,
         )
 
