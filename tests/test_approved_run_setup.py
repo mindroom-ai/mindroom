@@ -44,11 +44,14 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
+from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import decode_presentation
-from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.response_sources import ResponseSources
+from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, MATRIX_SOURCE_EVENT_IDS_METADATA_KEY
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.tool_system.authoring import Toolkit
@@ -913,7 +916,7 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """What changed while it waited stays out of it: its prompt, its model, its memories, and a deleted message.
+    """What changed while it waited stays out of it: its prompt, its model, and its memories.
 
     Its request extends the paused one unchanged, on a route that holds a conversation's system prompt too.
     """
@@ -927,18 +930,6 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
         chat.bot.config.agents["general"].role = "Someone else by now."
         chat.bot.config.agents["general"].model = "large"
         chat.providers["large"] = ScriptedModel([])
-        await chat.bot.journal_principal().admit(
-            _inbound("$deletion", EventKind.REDACTION, EventClass.CONTEXT_ONLY, redacts="$earlier"),
-            ProjectedEvent(
-                event_id="$deletion",
-                room_id=_target().room_id,
-                thread_id=None,
-                sender=_USER,
-                origin_server_ts=2,
-                content={},
-                redacts_event_id="$earlier",
-            ),
-        )
         await chat.decide(one=True)
 
         assert (await chat.shown()).state is ReplyState.COMPLETED
@@ -950,6 +941,131 @@ async def test_an_approved_run_goes_on_from_the_request_that_paused(
         # The held prompt is the paused request's: read, never replaced by the resumed run's.
         assert resumed.prompt_hold == paused.prompt_hold is not None
         assert (paused.prompt_hold_pin, resumed.prompt_hold_pin) == (None, [])
+
+
+async def _delete(chat: _Chat, event_id: str) -> None:
+    journal = chat.bot.journal_principal()
+    deletion = f"$deletion-{event_id}"
+    await journal.admit(
+        _inbound(deletion, EventKind.REDACTION, EventClass.CONTEXT_ONLY, redacts=event_id),
+        ProjectedEvent(
+            event_id=deletion,
+            room_id=_target().room_id,
+            thread_id=None,
+            sender=_USER,
+            origin_server_ts=2,
+            content={},
+            redacts_event_id=event_id,
+        ),
+    )
+
+
+async def test_approval_blanks_deleted_messages_without_cutting_until_the_next_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume keeps the paused request but blanks a deleted prompt and an event it only read."""
+    context = [
+        ResolvedVisibleMessage.synthetic(sender=_USER, body=body, event_id=event_id)
+        for event_id, body in [("$context", "Read, then deleted."), ("$kept", "Context that stays.")]
+    ]
+    turns = [answer("Earlier answer."), _publish(), answer("Done."), answer("Next.")]
+    async with _chat(tmp_path, monkeypatch, *turns) as chat:
+        await chat.say("$earlier", prompt="Answered, then deleted.")
+        await chat.say(thread_history=context)
+        await _delete(chat, "$earlier")
+        await _delete(chat, "$context")
+        await chat.decide(one=True)
+
+        _, paused, resumed = chat.model.requests
+        expected = [message.to_dict() for message in paused.messages]
+        for message in expected:
+            if message["role"] == "user" and isinstance(content := message.get("content"), str):
+                if 'event_id="$context"' in content:
+                    start, _, _ = content.partition("<![CDATA[")
+                    message["content"] = f"{start}<![CDATA[[message deleted]]]></msg>"
+                elif 'event_id="$earlier"' in content:
+                    message["content"] = content.replace("Answered, then deleted.", "[message deleted]")
+        assert sum(str(message.get("content", "")).count("[message deleted]") for message in expected) == 2
+        assert [message.to_dict() for message in resumed.messages[: len(expected)]] == expected
+        assert ("assistant", "Earlier answer.") in _sent(resumed)
+        assert "Context that stays." in chat.last_request_text()
+
+        await chat.say("$next")
+        assert "Earlier answer." not in chat.last_request_text()
+        assert "[message deleted]" not in chat.last_request_text()
+        assert len(chat.rows()) == 1
+
+
+async def test_approval_keeps_the_selection_after_its_question_is_deleted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The waiting prompt's tag names the question, not the person's selection."""
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Done.")) as chat:
+        envelope = _envelope(_target(reply_to_event_id="$question"), source_event_id="$event")
+        await chat.say(prompt="Use the larger print.", response_envelope=envelope)
+        [paused] = chat.model.requests
+        [prompt] = [message for message in paused.messages if 'event_id="$question"' in message.get_content_string()]
+        assert "Use the larger print." in prompt.get_content_string()
+        await _delete(chat, "$question")
+        await chat.decide(one=True)
+
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+        _, resumed = chat.model.requests
+        assert resumed.messages[paused.messages.index(prompt)] == prompt
+
+
+@pytest.mark.parametrize("caption", ["Photo to delete.", "[message deleted]"])
+async def test_approval_blanks_a_coalesced_message_and_drops_its_media(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caption: str,
+) -> None:
+    """Deleting the older source leaves the approval and the other source's words intact, whatever its caption said."""
+    photo = Image(url="https://example.test/photo.png")
+    older = render_msg_tag(sender=_USER, body=caption, event_id="$photo")
+    latest = render_msg_tag(sender=_USER, body="Keep my words.", event_id="$event")
+    async with _chat(tmp_path, monkeypatch, _publish(), answer("Done.")) as chat:
+        sources = ("$event", "$photo")
+        await chat.bot.journal_principal().admit(_inbound("$photo", EventKind.MESSAGE, EventClass.ACTIONABLE))
+        await chat.say(
+            prompt=f"{older}\n{latest}",
+            current_prompt_is_structured=True,
+            sources=ResponseSources(pending_event_ids=sources, logical_source_event_ids=sources),
+            matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: list(sources)},
+            media=MediaInputs(images=(photo,)),
+        )
+        await _delete(chat, "$photo")
+        await chat.decide(one=True)
+
+        paused, resumed = chat.model.requests
+        [prompt] = [message for message in paused.messages if message.images]
+        assert prompt.images == (photo,)
+        assert resumed.messages[paused.messages.index(prompt)] == replace(
+            prompt,
+            content=prompt.get_content_string().replace(caption, "[message deleted]"),
+            images=None,
+        )
+        assert (await chat.shown()).state is ReplyState.COMPLETED
+
+
+async def test_a_model_switch_after_approval_does_not_restore_deleted_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A switched model takes the blanked input from the store too."""
+    async with _chat(tmp_path, monkeypatch, _publish(), calls(_SWITCH), answer("Done.")) as chat:
+        chat.bot.config.agents["general"].tools = ["desk", PROBE_TOOL, "thread_model"]
+        context = ResolvedVisibleMessage.synthetic(sender=_USER, body="Delete these words.", event_id="$context")
+        await chat.say(thread_history=[context])
+        assert "Delete these words." in chat.last_request_text()
+        await _delete(chat, "$context")
+        await chat.decide(one=True)
+
+        assert len(chat.model.requests) == 3
+        assert "Delete these words." not in chat.last_request_text()
+        assert "[message deleted]" in chat.last_request_text()
 
 
 def _shell(call_id: str) -> list:
