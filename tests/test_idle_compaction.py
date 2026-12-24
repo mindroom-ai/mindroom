@@ -42,11 +42,7 @@ from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, native_checkpoint
-from mindroom.history.idle_compaction import (
-    fast_below_idle_threshold,
-    idle_compaction_window,
-    resolve_idle_prompt_cache_policy,
-)
+from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import (
     create_scope_session_storage,
@@ -1892,18 +1888,3 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
     assert not case.model.requests
     assert not case.xml.requests
     assert [run.run_id for run in _stored(store).runs] == ["warm"]
-
-
-@pytest.mark.parametrize(("mode", "anchors"), [("configured", True), ("scheduled", False)])
-def test_scheduled_replay_does_not_anchor_whole_history(
-    idle_compaction_env: _Environment,
-    mode: str,
-    anchors: bool,
-) -> None:
-    """A report from a capped request cannot prove the full conversation is below the idle threshold."""
-    case = idle_compaction_env
-    run = _run("warm", "Short answer", at=_T0)
-    run.model, run.model_provider = case.model.identity.id, case.model.identity.provider
-    run.messages[-1].metrics = usage(input_tokens=20, output_tokens=10)
-    run.metadata = {AI_RUN_METADATA_KEY: {"compaction": {"replay_plan": {"mode": mode}}}}
-    assert fast_below_idle_threshold([run], model_config=case.config.models["default"], idle_threshold=3000) is anchors

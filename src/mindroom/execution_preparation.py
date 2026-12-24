@@ -736,15 +736,19 @@ def prepared_history_with_scheduled_limit(
             replays_persisted_history=False,
         )
     plan = prepared_history.replay_plan
-    if plan is None or not plan.add_history_to_context or plan.num_history_runs == 0:
+    if plan is not None and plan.cut_to_fit:
+        plan = replace(plan, cut_to_fit=False)
+        prepared_history = replace(prepared_history, replay_plan=plan)
+    if plan is None or not plan.add_history_to_context or plan.mode == "disabled":
         return prepared_history
-    limit = plan.num_history_messages
+    if plan.num_history_messages is not None and plan.num_history_messages <= max_persisted_messages:
+        return prepared_history
     return replace(
         prepared_history,
         replay_plan=replace(
             plan,
-            mode="scheduled",
-            num_history_messages=max_persisted_messages if limit is None else min(max_persisted_messages, limit),
+            mode="limited",
+            num_history_messages=max_persisted_messages,
         ),
     )
 

@@ -164,7 +164,7 @@ def _latest_usage_anchor(
         return None
     # A reply that omitted history cannot anchor a whole-history replay.
     match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
-        case {"compaction": {"replay_plan": {"mode": "limited" | "disabled" | "scheduled"}}}:
+        case {"compaction": {"replay_plan": {"mode": "limited" | "disabled"}}}:
             return None
     last = next((msg for msg in reversed(run.messages) if msg.role == "assistant" and not msg.from_history), None)
     if last is None or answering_identity(last, identity) != identity:

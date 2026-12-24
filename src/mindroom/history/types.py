@@ -78,7 +78,7 @@ CompactionAvailabilityReason = Literal[
     "non_positive_summary_input_budget",
     "summary_input_budget_without_retry_headroom",
 ]
-_ReplayPlanMode = Literal["configured", "limited", "disabled", "scheduled"]
+_ReplayPlanMode = Literal["configured", "limited", "disabled"]
 
 
 class _HistoryScopeMetadata(TypedDict):
@@ -444,6 +444,7 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+    cut_to_fit: bool = False
 
 
 NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
