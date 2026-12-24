@@ -751,8 +751,9 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
             sent = _sent(continued)
             assert [call_id for role, _content, call_id in sent if role == "tool"] == []
             prompt = str(sent[-1][1])
-            assert SUBAGENT_RESTART_CONTINUATION_PROMPT in prompt
-            assert "and do not report it as succeeded unless verified." in prompt.split("\n\n", 1)[0]
+            instruction = prompt.split("\n\n", 1)[0]
+            assert f"{SUBAGENT_RESTART_CONTINUATION_PROMPT} The previous attempt made" in instruction
+            assert "and do not report it as succeeded unless verified." in instruction
             assert "The `read_file` tool finished with input preview" in prompt
             assert "The `run_shell_command` tool was still running with input preview" in prompt
             assert "check before repeating it" in prompt
@@ -792,7 +793,9 @@ def test_subagent_continuation_recovers_bounded_previews_for_retired_calls(targe
         ],
     )
 
-    account = _calls_account(run, config)
+    instruction, account = _calls_account(run, config)
+    assert "Failed calls did not complete successfully and may have had partial side effects" in instruction
+    assert "a read-only call whose shortened result is not enough may run again" in instruction
     assert f'finished with input preview "action=get_item" and output preview "{"x" * 63}…"' in account
     assert "failed with input preview" in account
     assert "stage_item" in account
@@ -866,9 +869,7 @@ async def test_a_continuation_stopped_before_its_first_call_is_sent_the_same_pro
             *_cut_short, first, second = conversation.agents.models["code"].requests
             prompt = str(_sent(second)[-1][1])
             assert prompt == str(_sent(first)[-1][1])
-            assert (
-                f"{SUBAGENT_RESTART_CONTINUATION_PROMPT}\n\n<interrupted_task>\nReport\n</interrupted_task>" in prompt
-            )
+            assert prompt.split("\n\n", 2)[1] == "<interrupted_task>\nReport\n</interrupted_task>"
             assert "The `read_file` tool finished with input preview" in prompt
             assert "The `run_shell_command` tool was still running with input preview" in prompt
             job = await conversation.job(job_id)
