@@ -216,7 +216,7 @@ class _Recovered(NamedTuple):
     model_cost: float | None
     cost: float | None
     unknown: bool
-    answer: tuple[str, int] | None
+    answer: tuple[str, int, bool] | None
     paused: RunRecord | None
 
 
@@ -255,8 +255,8 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: Run
         cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
         answer = None
         for record in reversed(records):
-            if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None:
-                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0)
+            if record.status is RunStatus.completed and record.content is not None:
+                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
                 break
         receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
         latest = records[-1] if records else None
@@ -508,26 +508,31 @@ class RunService:
         recovered = await _recover(row, config, self.paths)
         if row.cancel_requested:
             return _Ending("cancelled", cost=recovered.cost, budget_cost=recovered.model_cost)
-        if recovered.answer is not None:
-            text, after = recovered.answer
+        paused = recovered.paused
+        last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
+        # Any later event means the approved calls may have started, so their answers no longer apply.
+        asked = paused is not None and last in {"approval_requested", "approval_decided"}
+        if paused and asked:
+            ids = tuple(pending_approval_ids(paused))
+            asked = bool(ids) and len(await self.store.approval_answers(row.id, ids)) == len(ids)
+        if row.state == "waiting" and not asked:
+            return _Ending("failed", "Could not recover the run's approval pause", cost=recovered.cost)
+        if paused and not asked:
+            recovered = await _recover(row, config, self.paths, paused)
+        if not asked and recovered.answer is not None:
+            text, after, completed = recovered.answer
             text = storable_run_text(text).strip()
             for event in events:
                 if event.number > after and event.kind == "message":
                     text = text.removeprefix(event.data["text"].strip()).lstrip()
             if text:
                 await live.emit("message", {"text": text})
-            return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
+            if completed:
+                return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
-        last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
-        if (paused := recovered.paused) and last in {"approval_requested", "approval_decided"}:
-            ids = tuple(pending_approval_ids(paused))
-            if ids and len(await self.store.approval_answers(row.id, ids)) == len(ids):
-                return _Resumed(prompt, paused.metadata or {}, recovered.cost, recovered.unknown, paused=paused)
-        if row.state == "waiting":
-            return _Ending("failed", "Could not recover the run's approval pause", cost=recovered.cost)
-        if paused:
-            recovered = await _recover(row, config, self.paths, paused)
+        if paused and asked:
+            return _Resumed(prompt, paused.metadata or {}, recovered.cost, recovered.unknown, paused=paused)
         attempt = recovered.attempt
         account = _call_account(calls)
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):

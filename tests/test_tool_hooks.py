@@ -34,7 +34,7 @@ from mindroom.hooks.context import (
     ToolEnvironmentContext,
 )
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.execution import emit_gate
+from mindroom.hooks.execution import emit, emit_gate
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
 from mindroom.hooks.types import (
@@ -48,6 +48,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
@@ -2104,6 +2105,62 @@ async def test_tool_hook_bridge_declines_and_skips_real_tool(tmp_path: Path) -> 
     assert next_func.await_count == 0
     assert result == ToolOutcome(content=declined, is_error=True, refused_by="plugin_hook")
     assert after_seen == [(True, declined, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("failure", ["raise", "timeout", "nesting"])
+async def test_before_call_failure_is_closed_only_when_required(tmp_path: Path, failure: str, required: bool) -> None:
+    """The tool body only runs if a failed gate was optional."""
+
+    @hook(EVENT_TOOL_BEFORE_CALL, required=required, timeout_ms=5)
+    async def gate(_ctx: ToolBeforeCallContext) -> None:
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "nesting":
+            pytest.fail("nested gate ran")
+        raise ValueError
+
+    async def tool_body() -> str:
+        return "ran"
+
+    @hook("sample:nested")
+    async def nested(ctx: CustomEventContext) -> None:
+        depth = int(ctx.payload["depth"])
+        if depth < 2:
+            await emit(registry, ctx.event_name, replace(ctx, payload={"depth": depth + 1}))
+        else:
+            results.append(await bridge("sample", tool_body, {}))
+
+    results: list[object] = []
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [gate, nested])])
+    bridge = tool_policy(registry)
+    runtime = _tool_runtime_context(tmp_path, hook_registry=registry)
+    with tool_runtime_context(runtime):
+        if failure == "nesting":
+            ctx = CustomEventContext(
+                event_name="sample:nested",
+                plugin_name="",
+                settings={},
+                config=runtime.config,
+                runtime_paths=runtime.runtime_paths,
+                logger=get_logger(__name__),
+                correlation_id="test",
+                source_plugin="sample",
+                payload={"depth": 0},
+                room_id=None,
+                thread_id=None,
+                sender_id=None,
+            )
+            await emit(registry, ctx.event_name, ctx)
+        else:
+            results.append(await bridge("sample", tool_body, {}))
+    [result] = results
+    if required:
+        assert isinstance(result, ToolOutcome)
+        assert result.refused_by == "plugin_hook"
+    else:
+        assert result == "ran"
 
 
 @pytest.mark.asyncio

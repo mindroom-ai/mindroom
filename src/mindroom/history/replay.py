@@ -195,6 +195,7 @@ def plan_replay_that_fits(
             add_history_to_context=True,
             num_history_runs=policy.num_history_runs,
             num_history_messages=policy.num_history_messages,
+            cut_to_fit=True,
         )
 
     # Zero raw runs still replays history, which is what places the summary before the prompt.
@@ -203,6 +204,7 @@ def plan_replay_that_fits(
         estimated_tokens=summary_tokens,
         add_history_to_context=True,
         num_history_runs=0,
+        cut_to_fit=True,
     )
 
 
