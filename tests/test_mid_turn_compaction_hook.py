@@ -790,7 +790,7 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
     reported: bool,
     rewritten: bool,
 ) -> None:
-    """Only the fourth request tries anchoring; if it can, the meter shows the tool admission counter."""
+    """The fourth request can show the tool admission counter, but skips sizing after a plugin rewrite."""
     config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
     configured = config.models["default"]
     configured.pricing = ModelPricing(input=10, output=0)

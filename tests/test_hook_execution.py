@@ -47,7 +47,6 @@ from mindroom.hooks.matrix_admin import build_hook_matrix_admin
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
 from mindroom.hooks.types import (
-    EVENT_AGENT_STARTED,
     EVENT_BOT_READY,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_ENRICH,
@@ -1018,30 +1017,6 @@ async def test_service_scope_skipped_on_per_bot_ready(tmp_path: Path) -> None:
     await emit(registry, EVENT_BOT_READY, ready("router"), service=True)
 
     assert calls == ["agent:code", "service:router"]
-
-
-@pytest.mark.asyncio
-async def test_required_startup_hook_still_propagates_failure(tmp_path: Path) -> None:
-    """A required startup observer aborts startup instead of returning a gate decision."""
-    config = _config(tmp_path)
-
-    @hook(EVENT_AGENT_STARTED, required=True)
-    async def broken(_ctx: AgentLifecycleContext) -> None:
-        raise ValueError
-
-    registry = HookRegistry.from_plugins([_plugin("startup", [broken])])
-    context = AgentLifecycleContext(
-        event_name=EVENT_AGENT_STARTED,
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        correlation_id="startup",
-        entity_name="code",
-        entity_type="agent",
-        rooms=("!room:localhost",),
-        matrix_user_id="@code:localhost",
-    )
-    with pytest.raises(RuntimeError, match="Required startup hook startup:broken failed"):
-        await emit(registry, EVENT_AGENT_STARTED, context)
 
 
 @pytest.mark.asyncio

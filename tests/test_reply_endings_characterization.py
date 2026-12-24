@@ -548,6 +548,11 @@ class _Turn:
         """Return whether the turn's source is still pending in the journal."""
         return await self.bot.journal_principal().is_pending(_SOURCE)
 
+    def activate_plugin(self, name: str, callbacks: Sequence[object]) -> None:
+        """Publish an extra plugin and activate its hook registry for this turn."""
+        plugin = publish_hook_plugin(self.bot.config, self.bot.runtime_paths, name, callbacks)
+        self.bot.orchestrator.hook_registry_state.registry = plugin.hooks
+
     def agent_runs(self) -> list[AnyRunRecord]:
         """Return the runs stored in the agent's session for this conversation."""
         return stored_runs(self.bot.config, self.bot.runtime_paths, _target().session_id)
@@ -5571,8 +5576,7 @@ async def test_stop_during_after_answer_hook_cannot_be_swallowed(
             caught.set()
         ctx.continue_with("Must not run")
 
-    registry = publish_hook_plugin(turn.bot.config, turn.bot.runtime_paths, "stop-hook", [wait]).hooks
-    turn.bot.orchestrator.hook_registry_state.registry = registry
+    turn.activate_plugin("stop-hook", [wait])
     response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
     await asyncio.wait_for(entered.wait(), timeout=10)
     await _wait_shown(turn, "Partial")
@@ -5613,16 +5617,7 @@ async def test_stop_while_a_continuation_request_is_pending(
         if not dispatched and notice in ctx.messages[-1].text:
             await wait()
 
-    registry = publish_hook_plugin(
-        turn.bot.config,
-        turn.bot.runtime_paths,
-        "continue-hook",
-        [
-            continue_review,
-            before_request,
-        ],
-    ).hooks
-    turn.bot.orchestrator.hook_registry_state.registry = registry
+    turn.activate_plugin("continue-hook", [continue_review, before_request])
     response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
     await asyncio.wait_for(entered.wait(), timeout=10)
     await _wait_shown(turn, "Partial")
@@ -5661,8 +5656,7 @@ async def test_docs_loop_plugins_in_room_goal(
     monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
     module = ModuleType("loop_hook_examples")
     exec(compile(loop_hook_examples(), "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
-    registry = publish_hook_plugin(cfg, turn.bot.runtime_paths, "loop-examples", iter_module_hooks(module)).hooks
-    turn.bot.orchestrator.hook_registry_state.registry = registry
+    turn.activate_plugin("loop-examples", iter_module_hooks(module))
 
     prior_prompt = "Original ledger opening" + " old notes" * 5000
     durable_answer = "The latest ledger records 7 entries."

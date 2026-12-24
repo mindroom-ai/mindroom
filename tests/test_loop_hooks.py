@@ -91,14 +91,13 @@ from tests.support.turn_inputs import request_envelope
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
     from typing import Literal
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.history.types import ResolvedHistorySettings
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -155,6 +154,48 @@ def _hook_turn(config: Config, paths: RuntimePaths, *, storage: RunStorage | Non
         storage=storage,
         replay_plan=None,
         prompt_id=None,
+    )
+
+
+def _plugin_agent_hooks(
+    tmp_path: Path,
+    model: ScriptedModel,
+    callbacks: Sequence[object],
+    *,
+    steering: bool = False,
+) -> LoopHooks:
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    build = _agent_build(model)
+    if callbacks:
+        plugins = publish_hook_plugin(config, paths, "loop-test", callbacks)
+        build = replace(build, tool_hook_registry=plugins.hooks)
+    return agent_loop_hooks(build, _hook_turn(config, paths), steering=steering)
+
+
+def _render_request(route: str, request: ModelRequest) -> str:
+    if route == "claude":
+        projected, _ = native_replay_messages_for_route(
+            request.messages,
+            route=request.native_compaction.route if request.native_compaction else None,
+            manual_thinking=False,
+        )
+        return str(
+            format_claude_messages(
+                projected,
+                append_trailing_user_message=False,
+                earlier_thinking=True,
+                provider="Anthropic",
+            ).messages,
+        )
+    return str(
+        responses_request_kwargs(
+            model_id="scripted",
+            request=request,
+            settings=ResponsesSettings(),
+            wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+            provider="OpenAI",
+        )["input"],
     )
 
 
@@ -777,10 +818,7 @@ async def test_waiting_messages_intercept_only_proposed_prose_continuations(
 @pytest.mark.parametrize("echo", [False, True])
 async def test_no_op_rewrite_keeps_the_prepared_request_object(tmp_path: Path, echo: bool) -> None:
     """A missing hook and an exact echo leave the request object alone."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
-    build = _agent_build(model)
     seen = []
 
     @hook("turn:before_request")
@@ -788,10 +826,7 @@ async def test_no_op_rewrite_keeps_the_prepared_request_object(tmp_path: Path, e
         seen.extend(ctx.messages)
         return list(ctx.messages)
 
-    if echo:
-        plugins = publish_hook_plugin(config, paths, "echo", [echo_messages])
-        build = replace(build, tool_hook_registry=plugins.hooks)
-    hooks = agent_loop_hooks(build, _hook_turn(config, paths))
+    hooks = _plugin_agent_hooks(tmp_path, model, [echo_messages] if echo else [])
     rewrite = hooks.rewrite_request
     assert rewrite is not None
     checked = []
@@ -813,8 +848,6 @@ async def test_assistant_rewrite_reaches_real_adapter_without_stale_provider_tex
     route: str,
 ) -> None:
     """Both adapters replay stored provider text unless a plugin changed the corresponding message."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
 
     @hook("turn:before_request")
@@ -844,28 +877,11 @@ async def test_assistant_rewrite_reaches_real_adapter_without_stale_provider_tex
         b,
         Message(role="user", content="End"),
     ]
-    plugins = publish_hook_plugin(config, paths, "rewrite", [rewrite])
-    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
-    await run_loop(spec(model), messages, hooks=agent_loop_hooks(build, _hook_turn(config, paths)))
+    await run_loop(spec(model), messages, hooks=_plugin_agent_hooks(tmp_path, model, [rewrite]))
     [request] = model.requests
     assert request.messages[3] is b
     assert request.messages[1].provider_data is None
-    if route == "claude":
-        body = format_claude_messages(
-            request.messages,
-            append_trailing_user_message=False,
-            earlier_thinking=True,
-            provider="Anthropic",
-        ).messages
-    else:
-        body = responses_request_kwargs(
-            model_id="scripted",
-            request=request,
-            settings=ResponsesSettings(),
-            wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
-            provider="OpenAI",
-        )["input"]
-    rendered = str(body)
+    rendered = _render_request(route, request)
     assert "Plugin text" in rendered
     assert "kept provider text" in rendered
     assert "stale provider text" not in rendered
@@ -878,8 +894,6 @@ async def test_assistant_rewrite_reaches_real_adapter_without_stale_provider_tex
 @pytest.mark.asyncio
 async def test_queued_steer_intercepts_a_plugin_continuation(tmp_path: Path) -> None:
     """A newer message keeps its pending slot and no plugin notice enters the ended run."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     queue = _Conversation()
     queue.bind_active_requester("@alice:localhost")
 
@@ -894,9 +908,7 @@ async def test_queued_steer_intercepts_a_plugin_continuation(tmp_path: Path) -> 
         ctx.continue_with("Work on the old draft")
 
     model = ScriptedModel([answer("Progress")])
-    plugins = publish_hook_plugin(config, paths, "queue", [decide])
-    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
-    hooks = agent_loop_hooks(build, _hook_turn(config, paths), steering=True)
+    hooks = _plugin_agent_hooks(tmp_path, model, [decide], steering=True)
     messages = [Message(role="user", content="Start")]
     with queued_message_signal_context(queue):
         await run_loop(spec(model), messages, hooks=hooks)
@@ -909,8 +921,6 @@ async def test_queued_steer_intercepts_a_plugin_continuation(tmp_path: Path) -> 
 @pytest.mark.parametrize("change", ["role", "array", "null", "malformed", "reversed", "separated", "existing"])
 async def test_invalid_rewrite_cannot_introduce_non_replayable_messages(tmp_path: Path, change: str) -> None:
     """Reject new malformed messages or split batches, without rejecting a preexisting odd shape."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
     user, call, result = (
         Message(role="user", content="Start"),
@@ -939,8 +949,7 @@ async def test_invalid_rewrite_cannot_introduce_non_replayable_messages(tmp_path
             RequestMessage(role="tool", tool_call_id=new.id, text="Another result"),
         )
 
-    plugins = publish_hook_plugin(config, paths, "replay-shape", [rewrite])
-    hooks = agent_loop_hooks(replace(_agent_build(model), tool_hook_registry=plugins.hooks), _hook_turn(config, paths))
+    hooks = _plugin_agent_hooks(tmp_path, model, [rewrite])
     await run_loop(spec(model), list(original), hooks=hooks)
     expected = [replace(user, content="Reworded"), *original[1:]] if change == "existing" else original
     assert list(model.requests[0].messages) == expected
@@ -954,8 +963,6 @@ async def test_only_new_assistant_messages_can_carry_tool_calls(
     existing: bool,
 ) -> None:
     """Reject new misplaced calls without preventing a text rewrite of stored messages."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
     user = Message(role="user", content="Start", tool_calls=[tool_call("read", "misplaced")] if existing else None)
     original = [
@@ -976,8 +983,7 @@ async def test_only_new_assistant_messages_can_carry_tool_calls(
         )
         return (*(ctx.messages[:-1] if role == "tool" else ctx.messages), new)
 
-    plugins = publish_hook_plugin(config, paths, "misplaced-calls", [rewrite])
-    hooks = agent_loop_hooks(replace(_agent_build(model), tool_hook_registry=plugins.hooks), _hook_turn(config, paths))
+    hooks = _plugin_agent_hooks(tmp_path, model, [rewrite])
     await run_loop(spec(model), list(original), hooks=hooks)
     expected = [replace(user, content="Reworded"), *original[1:]] if existing else original
     assert list(model.requests[0].messages) == expected
@@ -992,8 +998,6 @@ async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
     change: str,
 ) -> None:
     """A tail addition keeps native replay; a changed covered message sends the full rewritten history."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
     native = NativeCompactionReplay(route="fixture-route", threshold=900)
     checkpoint = (
@@ -1020,37 +1024,15 @@ async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
             return replace(ctx.messages[0], text="Rewritten prompt"), *ctx.messages[1:]
         return *ctx.messages, RequestMessage(role="user", text="Plugin tail")
 
-    plugins = publish_hook_plugin(config, paths, "native-rewrite", [rewrite])
-    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
     await run_loop(
         spec(model),
         messages,
-        hooks=agent_loop_hooks(build, _hook_turn(config, paths)),
+        hooks=_plugin_agent_hooks(tmp_path, model, [rewrite]),
         request_template=ModelRequest(messages=(), native_compaction=native),
     )
     [request] = model.requests
     assert request.native_compaction is (None if change == "prefix" else native)
-    if route == "claude":
-        projected, _ = native_replay_messages_for_route(
-            request.messages,
-            route=request.native_compaction.route if request.native_compaction else None,
-            manual_thinking=False,
-        )
-        body = format_claude_messages(
-            projected,
-            append_trailing_user_message=False,
-            earlier_thinking=True,
-            provider="Anthropic",
-        ).messages
-    else:
-        body = responses_request_kwargs(
-            model_id="scripted",
-            request=request,
-            settings=ResponsesSettings(),
-            wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
-            provider="OpenAI",
-        )["input"]
-    wire_text = str(body)
+    wire_text = _render_request(route, request)
     assert ("stored-checkpoint" in wire_text) is (change == "append")
     assert ("Covered prompt" in wire_text) is (change == "no-checkpoint")
     assert ("Rewritten prompt" in wire_text) is (change == "prefix")
@@ -1062,8 +1044,6 @@ async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
 @pytest.mark.parametrize("run_local", [False, True])
 async def test_compaction_summary_views_are_context(tmp_path: Path, run_local: bool) -> None:
     """A plugin selecting the last genuine user message does not mistake a built-in summary for the request."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
     seen = []
 
@@ -1071,52 +1051,42 @@ async def test_compaction_summary_views_are_context(tmp_path: Path, run_local: b
     async def read(ctx: BeforeRequestContext) -> None:
         seen.extend(m.text for m in ctx.messages if m.role == "user" and not m.is_context)
 
-    plugins = publish_hook_plugin(config, paths, "context-view", [read])
-    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
     messages = [
         Message(role="user", content="User request"),
         compaction_summary_message("Earlier context", run_local=run_local),
     ]
-    await run_loop(spec(model), messages, hooks=agent_loop_hooks(build, _hook_turn(config, paths)))
+    await run_loop(spec(model), messages, hooks=_plugin_agent_hooks(tmp_path, model, [read]))
     assert seen == ["User request"]
 
 
 @pytest.mark.asyncio
 async def test_preparing_hook_views_runs_off_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The history preparation and its snapshots run together on a worker, not on the hook's loop."""
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
-    view = plugin_loop_hooks._request_view
-    history = plugin_loop_hooks._whole_request_history
     threads = []
     seen: list[str] = []
 
-    def observed_history(
-        turn: HookTurn,
-        scope: HistoryScope,
-        settings: ResolvedHistorySettings,
-        messages: Sequence[Message],
-    ) -> Sequence[Message]:
-        threads.append(current_thread())
-        return history(turn, scope, settings, messages)
+    def record_thread[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
+        def observed(*args: P.args, **kwargs: P.kwargs) -> T:
+            threads.append(current_thread())
+            return fn(*args, **kwargs)
 
-    def observed_view(message: Message) -> RequestMessage:
-        threads.append(current_thread())
-        return view(message)
+        return observed
 
     @hook("turn:before_request")
     async def see(ctx: BeforeRequestContext) -> None:
         seen.append(ctx.messages[-1].text)
 
-    monkeypatch.setattr(plugin_loop_hooks, "_whole_request_history", observed_history)
-    monkeypatch.setattr(plugin_loop_hooks, "_request_view", observed_view)
-    plugins = publish_hook_plugin(config, paths, "view-thread", [see])
-    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
+    monkeypatch.setattr(
+        plugin_loop_hooks,
+        "_whole_request_history",
+        record_thread(plugin_loop_hooks._whole_request_history),
+    )
+    monkeypatch.setattr(plugin_loop_hooks, "_request_view", record_thread(plugin_loop_hooks._request_view))
     await run_loop(
         spec(model),
         [Message(role="user", content="Start")],
-        hooks=agent_loop_hooks(build, _hook_turn(config, paths)),
+        hooks=_plugin_agent_hooks(tmp_path, model, [see]),
     )
     assert seen == ["Start"]
     assert len(threads) == 2
