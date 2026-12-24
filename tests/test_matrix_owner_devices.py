@@ -34,7 +34,7 @@ from mindroom.matrix import owner_device_client
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_file_message_outcome, send_message_outcome
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.matrix.owner_device_keys import read_megolm_export
+from mindroom.matrix.owner_device_keys import read_megolm_export, save_megolm_sessions
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
@@ -791,12 +791,11 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
     writer_entered = asyncio.Event()
     allow_writer = Event()
     loop = asyncio.get_running_loop()
-    persist = owner_device_client.save_megolm_sessions
 
     def persist_after_sync(*args: Any) -> None:  # noqa: ANN401 - forward the arguments of the real writer
         loop.call_soon_threadsafe(writer_entered.set)
         assert allow_writer.wait(timeout=8)
-        persist(*args)
+        save_megolm_sessions(*args)
 
     monkeypatch.setattr(owner_device_client, "save_megolm_sessions", persist_after_sync)
     longest = 0.0

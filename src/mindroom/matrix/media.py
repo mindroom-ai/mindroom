@@ -229,9 +229,8 @@ async def homeserver_max_upload_size(client: nio.AsyncClient, *, force_refresh: 
         return response.upload_size
 
     if isinstance(response, nio.ContentRepositoryConfigError):
-        logger.debug(
-            "homeserver_upload_limit_error_response", error=matrix_error_text(str(response), client.access_token)
-        )
+        detail = matrix_error_text(str(response), client.access_token)
+        logger.debug("homeserver_upload_limit_error_response", error=detail)
     return None
 
 
