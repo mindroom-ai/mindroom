@@ -73,6 +73,7 @@ from mindroom.providers.anthropic.wire import (
     supports_thinking_binding,
 )
 from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline import remote_media
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -3977,3 +3978,45 @@ async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind
     assert _message_breakpoints(fallback_wire.body())[1] == [2, 3]
     assert messages[-1].meta.attempt_rewritten
     assert messages[-1].meta.request_identity is None
+
+
+@pytest.mark.asyncio
+async def test_a_url_picture_keeps_the_previous_cache_rung_across_parallel_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An answer without a request identity must not displace the rung its URL picture cached."""
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    )
+    download = AsyncMock(return_value=(png, "image/png"))
+    monkeypatch.setattr(remote_media, "_download", download)
+    wire = Wire(
+        _picture_reply("anthropic"),
+        sse_reply(
+            [{"type": "tool_use", "id": f"toolu_{i}", "name": "inspect_tile", "input": {"tile": i}} for i in range(11)],
+            stop_reason="tool_use",
+        ),
+        _picture_reply("anthropic"),
+    )
+
+    def inspect_tile(tile: int) -> str:
+        """Inspect one tile of the picture."""
+        return f"Tile {tile} inspected."
+
+    agent = spec(pipeline_provider(route_provider("anthropic", tmp_path, wire)), toolkit(inspect_tile))
+    messages = _user()
+    await run_loop(agent, messages)
+    assert is_v2_stamp(messages[-1].meta.request_identity)
+    picture = Image(url="https://media.example.test/p.png")
+    messages.append(Message(role="user", content="Inspect this.", images=[picture]))
+    await run_loop(agent, messages)
+
+    assert download.await_count == 2
+    tool_answer = next(message for message in messages if message.tool_calls)
+    assert tool_answer.meta.request_identity is None
+    previous_blocks, previous_marks = _message_breakpoints(wire.body(1))
+    previous_rung = previous_marks[-1]
+    assert previous_blocks[previous_rung - 1][1]["type"] == "image"
+    assert _message_breakpoints(wire.body(2))[1][-1] - previous_rung > 20
+    assert _cached_message_prefixes(wire)[-1] == previous_rung

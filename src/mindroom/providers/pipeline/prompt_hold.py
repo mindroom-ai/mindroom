@@ -332,6 +332,29 @@ def _touch_completed_hold(path: Path, version: os.stat_result) -> None:
             os.utime(path, (now, now))
 
 
+def _with_cache_anchor(
+    inner: ModelProvider,
+    request: ModelRequest,
+    sent: ModelRequest,
+) -> tuple[ModelRequest, list[str | None]]:
+    """Identify the sent prefixes and move a rung only when newer answers' request boundaries are known."""
+    prefixes = _identities(inner, request, sent)
+    replay = request.native_compaction
+    boundary = native_replay(
+        request.messages,
+        replay.route if replay else None,
+        reset_scope=inner.capabilities.replay_reset_scope,
+        stripped=request.strip_encrypted_replay,
+    ).boundary
+    index = next(matching_answer_indices(inner, request, prefixes, boundary), None)
+    if index is not None and all(
+        message.role != "assistant" or message.meta.request_identity is not None
+        for message in request.messages[index + 1 :]
+    ):
+        sent = replace(sent, cache_anchor_id=request.messages[index].id)
+    return sent, prefixes
+
+
 async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with its conversation's held system prompt, which only a request that may write it records."""
     sent = request
@@ -344,16 +367,7 @@ async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> Asy
             sent = await asyncio.to_thread(held_request, inner, request, pins=True)
     policy = inner.capabilities.prompt_cache
     if request.overrides.prompt_cache and policy is not None and policy.fixed_ttl:
-        prefixes = await asyncio.to_thread(_identities, inner, request, sent)
-        replay = request.native_compaction
-        boundary = native_replay(
-            request.messages,
-            replay.route if replay else None,
-            reset_scope=inner.capabilities.replay_reset_scope,
-            stripped=request.strip_encrypted_replay,
-        ).boundary
-        if (index := next(matching_answer_indices(inner, request, prefixes, boundary), None)) is not None:
-            sent = replace(sent, cache_anchor_id=request.messages[index].id)
+        sent, prefixes = await asyncio.to_thread(_with_cache_anchor, inner, request, sent)
     events = inner.stream(sent)
     async with closing_async_stream(events):
         async for event in events:
