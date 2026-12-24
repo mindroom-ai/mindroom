@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.llm.errors import ModelSafeguardRefusal, incomplete_stream_error
+from mindroom.llm.message_meta import UNSET, Unset
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -279,6 +280,7 @@ class ModelRequest:
     )
     # Only a targeted inline-file retry needs its unchanged dispatch route stamped on success.
     stamp_inline_retry_route: bool = field(default=False, compare=False, repr=False)
+    cache_anchor_id: str | None = field(default=None, compare=False, repr=False)
     prompt_hold: Path | None = None
     prompt_hold_pin: list[dict[str, Any] | None] | None = None
     optional_tail_id: str | None = None
@@ -431,6 +433,7 @@ class TurnCompleted:
     raw_stop_reason: str | None = None
     omitted_optional_tail: bool = False
     live_image_received: bool = False
+    sent_request_identity: str | None | Unset = field(default=UNSET, compare=False, repr=False)
 
     @property
     def context_window_exceeded(self) -> bool:

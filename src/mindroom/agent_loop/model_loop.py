@@ -49,7 +49,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.live_vision import LiveVision, live_tool_scope
-from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import UNSET, MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
@@ -1181,6 +1181,8 @@ async def _stamp_request_identity(model: ModelProvider, request: ModelRequest, t
     if cache_routing != static_routing:
         # A wrapper may have stamped its projected request using the static route before seeing the answer.
         request_identity = None
+    elif request_identity is None and turn.sent_request_identity is not UNSET:
+        request_identity = turn.sent_request_identity
     elif request_identity is None:
         # Digesting a long history would stall the replies sharing the event loop; the turn is still this stream's.
         request_identity = (await asyncio.to_thread(request_prefixes, model, request))[-1]

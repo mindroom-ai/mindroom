@@ -27,6 +27,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.history.message_content import project_history_media_for_replay
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
 from mindroom.llm.errors import (
@@ -39,7 +40,7 @@ from mindroom.llm.errors import (
     RateLimited,
     WarmCacheUnavailableError,
 )
-from mindroom.llm.media import Audio, File, Image
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import PromptCacheStatus, assess_request_prompt_cache
@@ -99,6 +100,7 @@ from tests.providers.golden_support import (
     pipeline_provider,
     sse_response,
 )
+from tests.providers.openai_family_support import openai_family_adapter
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -3814,3 +3816,106 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
         _without_cache_control(body_11["messages"][:sent]),
     )
     assert PRUNED_MEDIA_FOLLOW_UP_TEXT not in json.dumps(body_11["messages"])
+
+
+def _message_breakpoints(body: dict[str, Any]) -> tuple[list[tuple[str, Any]], list[int]]:
+    """Flatten the conversation, separating breakpoint positions from the content they cache."""
+    blocks, markers = [], []
+    for turn in body["messages"]:
+        content = turn.get("content") or []
+        for block in content if isinstance(content, list) else [{"text": content}]:
+            blocks.append((turn["role"], {key: value for key, value in block.items() if key != "cache_control"}))
+            if "cache_control" in block:
+                markers.append(len(blocks))
+    return blocks, markers
+
+
+def _cached_message_prefixes(wire: Wire) -> list[int]:
+    """Read the longest stored prefix within 20 blocks of a marker, then write at the new markers."""
+    entries: set[str] = set()
+    reads: list[int] = []
+    for index in range(len(wire.requests)):
+        blocks, markers = _message_breakpoints(wire.body(index))
+        prefixes = [json.dumps(blocks[:end], sort_keys=True) for end in range(len(blocks) + 1)]
+        reads.append(
+            max(
+                (end for mark in markers for end in range(max(0, mark - 20), mark + 1) if prefixes[end] in entries),
+                default=0,
+            ),
+        )
+        entries.update(prefixes[mark] for mark in markers)
+    return reads
+
+
+def _picture_reply(route: str, index: int | None = None) -> httpx.Response:
+    if route != "openrouter":
+        if index is None:
+            return sse_reply([{"type": "text", "text": "Done."}])
+        return sse_reply(
+            [{"type": "tool_use", "id": f"toolu_{index}", "name": "snap", "input": {}}],
+            stop_reason="tool_use",
+        )
+    delta: dict[str, Any] = {"role": "assistant", "content": "Done." if index is None else ""}
+    if index is not None:
+        delta["tool_calls"] = [
+            {"index": 0, "id": f"call_{index}", "type": "function", "function": {"name": "snap", "arguments": "{}"}},
+        ]
+    base = {"id": "gen-1", "object": "chat.completion.chunk", "created": 1, "model": "anthropic/claude-opus-5.6"}
+    return sse_response(
+        [
+            {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {
+                **base,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if index is None else "tool_calls"}],
+            },
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "pictures"), [("anthropic", 13), ("anthropic", 8), ("openrouter", 13)])
+async def test_picture_pruning_keeps_the_cache_before_the_first_view(
+    tmp_path: Path,
+    route: str,
+    pictures: int,
+) -> None:
+    """Growing requests and a picture drop, in this turn or the next, read the longest unchanged cache entry."""
+    wire = Wire(_picture_reply(route), *(_picture_reply(route, i) for i in range(pictures)), _picture_reply(route))
+    if route == "openrouter":
+        adapter = openai_family_adapter(
+            {"provider": route, "api": "chat_completions", "id": "anthropic/claude-opus-5.6", "api_key": "test-key"},
+            tmp_path,
+            wire.respond,
+        )
+    else:
+        adapter = route_provider(route, tmp_path, wire)
+    provider = pipeline_provider(adapter)
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    )
+
+    def snap() -> ToolValue:
+        """View a picture."""
+        return ToolValue(
+            content="viewed",
+            images=[Image(id=VIEWED_IMAGE_ID_PREFIX + "pixel", content=png, mime_type="image/png")],
+        )
+
+    agent = spec(provider, toolkit(snap))
+    messages = _user("Establish a shared starting point.")
+    await run_loop(agent, messages)
+    messages.append(Message(role="user", content="View the pictures."))
+    await run_loop(agent, messages, hooks=LoopHooks(before_request=(_prune_in_turn_tool_images_hook(provider),)))
+    first_view_boundary = _message_breakpoints(wire.body(1))[1][-1]
+    assert is_v2_stamp(messages[4].meta.request_identity)
+    if pictures < 13:
+        messages = project_history_media_for_replay(messages)
+        messages.append(Message(role="user", content="What did you see?"))
+        await run_loop(agent, messages)
+    end = wire.body()
+    assert "viewed image omitted" in json.dumps(end)
+    assert _message_breakpoints(end)[1][-2] == first_view_boundary
+    if route == "anthropic":
+        reads = _cached_message_prefixes(wire)
+        assert reads[1] == _message_breakpoints(wire.body(0))[1][-1]
+        assert reads[-1] == first_view_boundary

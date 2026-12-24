@@ -2,8 +2,8 @@
 
 OpenRouter forwards ``cache_control`` markers on content parts and function tools to Anthropic-family upstreams,
 which cache only up to explicit breakpoints, so only model ids routed to Anthropic are marked. Placement follows
-:mod:`mindroom.providers.cache_ladder`: the stable system prompt (the first system message), the two newest cacheable
-messages, and the last tool, with one TTL and at most four markers.
+:mod:`mindroom.providers.cache_ladder`: the stable system prompt (the first system message), two cacheable
+message boundaries, and the last tool, with one TTL and at most four markers.
 """
 
 from __future__ import annotations
@@ -88,6 +88,8 @@ def request_kwargs_with_prompt_cache(
     request_kwargs: dict[str, Any],
     cache_control: dict[str, str],
     system: Sequence[str],
+    *,
+    before_turn: int | None = None,
 ) -> dict[str, Any]:
     """Return Chat Completions kwargs with Claude ladder breakpoints; ``system`` holds the request's system texts.
 
@@ -108,7 +110,13 @@ def request_kwargs_with_prompt_cache(
 
     # Keep the text-part form even after a marker moves so the cached prefix stays byte-identical.
     candidates = [_with_text_part_content(message) for message in prepared[system_count:]]
-    prepared[system_count:] = mark_message_cache_rungs(candidates, cache_control, MESSAGE_RUNG_COUNT)
+    anchor = before_turn - system_count if before_turn is not None else None
+    prepared[system_count:] = mark_message_cache_rungs(
+        candidates,
+        cache_control,
+        MESSAGE_RUNG_COUNT,
+        before_turn=anchor,
+    )
     prepared_kwargs = {**request_kwargs, "messages": prepared}
 
     marked_tools, tools_marked = mark_last_tool(request_kwargs.get("tools"), cache_control)

@@ -12,9 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import httpx2
 
-from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import system_texts
 from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
@@ -54,7 +52,6 @@ from mindroom.providers.openai.errors import (
 )
 from mindroom.providers.openai.openrouter_cache import (
     openrouter_prompt_cache_control,
-    request_kwargs_with_prompt_cache,
     takes_automatic_markers,
 )
 from mindroom.token_counting.families import counter_for_model
@@ -250,7 +247,8 @@ class ChatAdapter:
         if self._cache_control(request) is None:
             return False
         bare = [replace(message, images=None, audio=None, videos=None, files=None) for message in request.messages]
-        return takes_automatic_markers(self._chat_kwargs(replace(request, messages=bare)))
+        unmarked = replace(request, messages=bare, overrides=replace(request.overrides, prompt_cache=False))
+        return takes_automatic_markers(self._request_kwargs(unmarked))
 
     def _cache_control(self, request: ModelRequest) -> dict[str, str] | None:
         if self.wire.route != "openrouter":
@@ -263,7 +261,13 @@ class ChatAdapter:
             extended_cache_time=self.settings.extended_cache_time if ttl is None else ttl == "1h",
         )
 
-    def _chat_kwargs(self, request: ModelRequest, inline_file_ids: dict[int, str] | None = None) -> dict[str, Any]:
+    def _request_kwargs(
+        self,
+        request: ModelRequest,
+        *,
+        for_dispatch: bool = False,
+        inline_file_ids: dict[int, str] | None = None,
+    ) -> dict[str, Any]:
         return chat_request_kwargs(
             model_id=self.identity.id,
             messages=request.messages,
@@ -277,23 +281,10 @@ class ChatAdapter:
             fallback_model=request.fallback_model,
             plain_text=request.overrides.plain_text,
             inline_file_ids=inline_file_ids,
+            cache_control=self._cache_control(request),
+            cache_anchor_id=request.cache_anchor_id,
+            warm_cache_only=for_dispatch and request.overrides.warm_cache_only,
         )
-
-    def _request_kwargs(
-        self,
-        request: ModelRequest,
-        *,
-        for_dispatch: bool = False,
-        inline_file_ids: dict[int, str] | None = None,
-    ) -> dict[str, Any]:
-        kwargs = self._chat_kwargs(request, inline_file_ids)
-        # The cache ladder runs on the final body.
-        if (cache_control := self._cache_control(request)) is None:
-            return kwargs
-        if for_dispatch and request.overrides.warm_cache_only and not takes_automatic_markers(kwargs):
-            reason = "authored_cache_markers"
-            raise WarmCacheUnavailableError(reason)
-        return request_kwargs_with_prompt_cache(kwargs, cache_control, system_texts(request.messages))
 
     def _attribute_rejected_media(
         self,
