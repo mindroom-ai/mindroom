@@ -144,12 +144,12 @@ async def _events(request: Request, run_id: str) -> JSONResponse | StreamingResp
     if isinstance(found, JSONResponse):
         return found
     try:
-        after = max(int(request.query_params.get("after", "0")), int(request.headers.get("Last-Event-ID", "0")))
+        cursors = (int(request.query_params.get("after", "0")), int(request.headers.get("Last-Event-ID", "0")))
     except ValueError:
-        after = -1
-    if not 0 <= after <= MAX_EVENT_NUMBER:
+        cursors = (-1,)
+    if any(not 0 <= cursor <= MAX_EVENT_NUMBER for cursor in cursors):
         return error_response(400, "Invalid event cursor")
-    return StreamingResponse(_follow(*found, after), media_type="text/event-stream")
+    return StreamingResponse(_follow(*found, max(cursors)), media_type="text/event-stream")
 
 
 async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator[str]:  # noqa: C901, PLR0912

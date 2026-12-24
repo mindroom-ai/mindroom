@@ -78,6 +78,7 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert "id: 2\nevent: ended\n" in events.text
             resumed = await client.get(f"{path}/events?after=0", headers={**headers, "Last-Event-ID": "1"})
             assert resumed.text.startswith("id: 2\nevent: ended\n")
+            assert (await client.get(f"{path}/events?after=-1", headers=headers)).status_code == 400
             run = (await client.get(path, headers=headers)).json()
             assert run["state"] == "completed"
             assert run == (await client.post(f"{path}/cancel", headers=headers)).json()
