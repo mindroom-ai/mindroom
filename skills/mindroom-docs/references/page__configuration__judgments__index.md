@@ -1,13 +1,13 @@
 # Judgments & Decisions
 
 MindRoom's judgment layer answers fast, tool-less yes/no and multiple-choice questions without running a full agent turn.
-It checks inputs for sensitive data and can use TypeSafe / System One (`jev-*`), the OpenAI Decisions API, or a configured [LLM model alias](https://docs.mindroom.chat/configuration/models/).
+It checks inputs for sensitive data and can use TypeSafe / System One (`jev-*`), the OpenAI Decisions API, the Gemini Decisions API, or a configured [LLM model alias](https://docs.mindroom.chat/configuration/models/).
 Routing, thread behavior, model switching, contacts, triggers, search reranking, and plugins all use this layer.
 
 ## Where Judgments Are Used
 
 The thresholds below are the defaults at each use site.
-For single decisions, thresholds apply to probability backends (`typesafe` and `openai_decisions`), not to `llm`.
+For single decisions, thresholds apply to probability backends (`typesafe`, `openai_decisions`, and `gemini_decisions`), not to `llm`.
 
 | Use site | Settings | Default threshold | Backend selection and fallback |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 | [Cold-cache model switching](https://docs.mindroom.chat/configuration/models/#cold-cache-model) | `defaults.cold_cache` or `agents.<id>.cold_cache` | `0.8` | Opt-in block and compatible `cheap_model`; inherits `judgments.default` when enabled. `"disabled"` is allowed. Without a judge, `cheap_model` itself decides. |
 | [Agent contact rule checks](https://docs.mindroom.chat/agent-contacts/) | `contacts.judgment`, `contacts.threshold` | `0.8` | Active when `contacts` is configured; inherits `judgments.default`. `"disabled"` is allowed. Without a judge, skips the check and warns at startup or reload if `rules` exist, unless explicitly disabled. A judged check fails closed. |
 | [Reactive trigger triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) | `triage_judgment`, `triage_threshold` | `0.8` | Runs when `triage_instructions` is set; inherits `judgments.default` and rejects `"disabled"`. `False`, `None`, `unknown_judgment`, or a permanent error prevents firing (`triaged_no`). A transient error defers the firing and retries with backoff; the firing is marked `failed` if retries are exhausted. |
-| [Memory & knowledge reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers) | `reranker:` | `0.3` for `typesafe` and `openai_decisions`; `0.5` for other rerankers | Separate from `judgments:`; never inherits `judgments.default` and does not accept `llm`. Judgment reranking has its own eight-slot limit. |
+| [Memory & knowledge reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers) | `reranker:` | `0.3` for `typesafe` and `openai_decisions`; `0.5` for other rerankers | Separate from `judgments:`; never inherits `judgments.default` and does not accept `llm` or `gemini_decisions`. Judgment reranking has its own eight-slot limit. |
 | [Plugins & hooks](https://docs.mindroom.chat/plugins/) | Plugin-specific settings; [`judgment:completed`](https://docs.mindroom.chat/hooks/#built-in-events) | Plugin-specific | Plugins choose how to judge; the observer hook reports completed evaluations and does not select a backend. |
 
 - **Routing** asks who should answer an untagged room message or an OpenAI-compatible [`model="auto"`](https://docs.mindroom.chat/openai-api/#auto-routing) request, and which responder should take a follow-up in a thread with multiple eligible responders.
@@ -45,10 +45,10 @@ Set `threshold` at the use site, not in a registry entry.
 
 | Field | Backend | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | All | Required | `typesafe` for System One, `openai_decisions` for the OpenAI Decisions API, or `llm` for a configured model alias |
+| `provider` | All | Required | `typesafe` for System One, `openai_decisions` for the OpenAI Decisions API, `gemini_decisions` for the Gemini Decisions API, or `llm` for a configured model alias |
 | `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
-| `tags` | `typesafe`, `openai_decisions` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations); `llm` uses the referenced model's tags instead |
-| `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key instead of the OpenAI model credential |
+| `tags` | `typesafe`, `openai_decisions`, `gemini_decisions` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations); `llm` uses the referenced model's tags instead |
+| `credentials_service` | `openai_decisions`, `gemini_decisions` | `null` | Credential service holding an API key instead of the provider credential; a missing key skips the backend without fallback |
 | `timeout_seconds` | All | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation, it starts after `debounce_seconds` |
 
 - **`default`** is selected when an active site's `judgment` is unset or `null` (or `triage_judgment` is omitted).
@@ -63,8 +63,9 @@ Set `threshold` at the use site, not in a registry entry.
 - **OpenAI Decisions:** This backend uses `gpt-6-luna` and the same key as OpenAI models, from `OPENAI_API_KEY` or the dashboard.
   It always calls `api.openai.com`, regardless of a model's `base_url`.
   If the model credential holds a proxy key, set `credentials_service` to a service holding a real OpenAI key.
-  If that named service has no key, MindRoom skips the backend rather than falling back to the OpenAI model credential.
   Custom service names have no environment variable; add the service's `api_key` in the dashboard or via [credential seeds](https://docs.mindroom.chat/oauth-framework/#credential-seeds).
+- **Gemini Decisions:** This backend calls Google's v1beta Decisions API with `gemini-decision-2` and the same key as `google` models, from `GOOGLE_API_KEY` or the dashboard.
+  Judgments include message text; Google uses inputs to improve its products on the Gemini free tier but not on the paid tier.
 - **LLM:** MindRoom uses the alias's normal provider credentials but sends no tools, agent system prompt, or agent memory.
   It refuses model aliases whose providers add native tools that cannot be disabled.
 
@@ -148,7 +149,7 @@ The agent editor previews inherited defaults before you override them.
 - **Inputs:** Single-question judgment inputs are capped at 16,000 bytes before provider encoding; rerank batches are capped at 128,000 bytes (including the encoded batch request).
   MindRoom checks for credential-like text, skipping decisions with unsafe essential inputs and redacting sensitive values in rerank inputs.
   These checks are not a guarantee that ordinary message text or tool previews contain no private information; see each use site's context rules.
-- **Logs:** `Judgment evaluated` records the backend, model, decision, latency, token usage when available, input size, and failure category, plus probability and threshold for TypeSafe and OpenAI Decisions.
+- **Logs:** `Judgment evaluated` records the backend, model, decision, latency, token usage when available, input size, and failure category, plus probability and threshold for probability backends.
   It does not log request text or credentials.
   Use-site logs such as `Participation judged` and `Mid-turn judgment skipped` explain local outcomes and fallbacks.
 - **Hook:** [`judgment:completed`](https://docs.mindroom.chat/hooks/#event-notes) runs in the background after an evaluation answers, abstains, fails, or is cancelled.
