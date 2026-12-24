@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -158,6 +158,10 @@ def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) 
     identity = {"owner": asdict(owner), "run_id": run_id, "tool_call_id": call_id}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
+
+# Few, because a swarm whose subagents all start at once slows down everyone's replies; more than one, so that a slow
+# start doesn't hold up all others. The exact number matters little: 1 to 8 all did far better than no limit.
+_SUBAGENT_START_SLOTS = 4
 
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
@@ -1016,6 +1020,7 @@ class ToolJobRuntime:
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
         self._cold_legacy_ids: set[str] = set()
+        self._child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
@@ -1023,6 +1028,14 @@ class ToolJobRuntime:
         self._shutdown_task: asyncio.Task[None] | None = None
         self.changed = asyncio.Event()
         self._endings = asyncio.Event()
+
+    @asynccontextmanager
+    async def child_start_slot(self) -> AsyncIterator[Callable[[], None]]:
+        """Limit concurrent child setup until released or the attempt exits."""
+        with ExitStack() as slot:
+            await self._child_start_slots.acquire()
+            slot.callback(self._child_start_slots.release)
+            yield slot.close
 
     def signal_endings(self) -> None:
         """Pulse waiters when a terminal record may have become available to announce."""
