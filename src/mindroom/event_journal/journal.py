@@ -258,8 +258,10 @@ def _require_matching_semantic_event(
         raise IngestionBatchIntegrityError
     # An opaque history marker identifies an envelope, whose encrypted kind
     # and thread are unknown. It never owns a callback or becomes actionable.
+    # A redacted membership event still arrives, without any thread relation.
     if EventKind.OPAQUE_HISTORY not in (row["kind"], event.kind) and (
-        row["kind"] != event.kind.value or decode_thread_id(row["thread_id"]) != event.thread_id
+        row["kind"] != event.kind.value
+        or (event.kind is not EventKind.ROOM_LIFECYCLE and decode_thread_id(row["thread_id"]) != event.thread_id)
     ):
         raise IngestionBatchIntegrityError
     return row
