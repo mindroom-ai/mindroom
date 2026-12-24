@@ -1048,6 +1048,7 @@ async def test_required_startup_hook_still_propagates_failure(tmp_path: Path) ->
 async def test_nested_loop_hook_skips_log_the_events(tmp_path: Path) -> None:
     """A depth-limited rewrite or answer decision leaves an observable warning."""
     event = _custom_event_context(tmp_path)
+    results: list[object] = []
 
     async def count_tokens(_messages: object) -> int:
         return 0
@@ -1069,20 +1070,20 @@ async def test_nested_loop_hook_skips_log_the_events(tmp_path: Path) -> None:
         if (depth := int(ctx.payload["depth"])) < 2:
             await emit(registry, ctx.event_name, replace(ctx, payload={"depth": depth + 1}))
         else:
-            assert (
+            results.append(
                 await emit_before_request(
                     registry,
                     BeforeRequestContext(**common, model_name="default", token_limit=None, _count_tokens=count_tokens),
-                )
-                is None
+                ),
             )
-            assert (
-                await emit_after_answer(registry, AfterAnswerContext(**common, answer="Done", continuations=0)) is None
+            results.append(
+                await emit_after_answer(registry, AfterAnswerContext(**common, answer="Done", continuations=0)),
             )
 
     registry = HookRegistry.from_plugins([_plugin("nested", [nested])])
     with capture_logs() as logs:
         await emit(registry, event.event_name, event)
+    assert results == [None, None]
     assert [log["event_name"] for log in logs if log["log_level"] == "warning"] == [
         "turn:before_request",
         "turn:after_answer",

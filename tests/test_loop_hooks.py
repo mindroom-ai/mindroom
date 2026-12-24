@@ -93,6 +93,7 @@ from tests.teams.squad import team_spec
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+    from typing import Literal
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
     from mindroom.config.models import ModelConfig
@@ -942,6 +943,43 @@ async def test_invalid_rewrite_cannot_introduce_non_replayable_messages(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("role", "existing"), [("user", False), ("system", False), ("tool", False), ("user", True)])
+async def test_only_new_assistant_messages_can_carry_tool_calls(
+    tmp_path: Path,
+    role: Literal["user", "system", "tool"],
+    existing: bool,
+) -> None:
+    """Reject new misplaced calls without preventing a text rewrite of stored messages."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    model = ScriptedModel([answer("Done")])
+    user = Message(role="user", content="Start", tool_calls=[tool_call("read", "misplaced")] if existing else None)
+    original = [
+        user,
+        Message(role="assistant", tool_calls=[tool_call("read", "paired")]),
+        Message(role="tool", tool_call_id="paired", content="Found"),
+    ]
+
+    @hook("turn:before_request")
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        if existing:
+            return (replace(ctx.messages[0], text="Reworded"), *ctx.messages[1:])
+        new = RequestMessage(
+            role=role,
+            text="New message",
+            tool_calls=(RequestToolCall(id="misplaced", name="read", arguments="{}"),),
+            tool_call_id="paired" if role == "tool" else None,
+        )
+        return (*(ctx.messages[:-1] if role == "tool" else ctx.messages), new)
+
+    plugins = publish_hook_plugin(config, paths, "misplaced-calls", [rewrite])
+    hooks = agent_loop_hooks(replace(_agent_build(model), tool_hook_registry=plugins.hooks), _hook_turn(config, paths))
+    await run_loop(spec(model), list(original), hooks=hooks)
+    expected = [replace(user, content="Reworded"), *original[1:]] if existing else original
+    assert list(model.requests[0].messages) == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["claude", "responses"])
 @pytest.mark.parametrize("change", ["append", "prefix", "no-checkpoint"])
 async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
@@ -1048,6 +1086,7 @@ async def test_preparing_hook_views_runs_off_loop(tmp_path: Path, monkeypatch: p
     view = plugin_loop_hooks._request_view
     history = plugin_loop_hooks._whole_request_history
     threads = []
+    seen: list[str] = []
 
     def observed_history(
         turn: HookTurn,
@@ -1064,7 +1103,7 @@ async def test_preparing_hook_views_runs_off_loop(tmp_path: Path, monkeypatch: p
 
     @hook("turn:before_request")
     async def see(ctx: BeforeRequestContext) -> None:
-        assert ctx.messages[-1].text == "Start"
+        seen.append(ctx.messages[-1].text)
 
     monkeypatch.setattr(plugin_loop_hooks, "_whole_request_history", observed_history)
     monkeypatch.setattr(plugin_loop_hooks, "_request_view", observed_view)
@@ -1075,6 +1114,7 @@ async def test_preparing_hook_views_runs_off_loop(tmp_path: Path, monkeypatch: p
         [Message(role="user", content="Start")],
         hooks=agent_loop_hooks(build, _hook_turn(config, paths)),
     )
+    assert seen == ["Start"]
     assert len(threads) == 2
     assert threads[0] is threads[1]
     assert threads[0] is not current_thread()

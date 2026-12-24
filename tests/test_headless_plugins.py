@@ -921,11 +921,11 @@ async def test_rewrite_observes_history_outside_window(
 ) -> None:
     """A hook sees restored history, but cannot send it back oversized if it leaves it intact."""
     seen: list[str] = []
+    sizes: list[tuple[int | None, int]] = []
 
     @hook("turn:before_request", priority=10)
     async def see(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
-        assert ctx.token_limit == 2048
-        assert await ctx.count_tokens() > 0
+        sizes.append((ctx.token_limit, await ctx.count_tokens()))
         seen.extend(message.text for message in ctx.messages)
         if plugin == "append":
             return (*ctx.messages, RequestMessage(role="user", text="Read carefully."))
@@ -952,6 +952,8 @@ async def test_rewrite_observes_history_outside_window(
     async with HeadlessSession(config, agent="general", storage=storage, hooks=[see]) as session:
         assert (await session.send("start")).completed
         assert (await session.send("follow-up")).completed
+    assert len(sizes) == 2
+    assert all(limit == 2048 and size > 0 for limit, size in sizes)
     assert long_answer in seen
     assert len(helper.requests) == int(uses_summary)
     if uses_summary:
@@ -968,10 +970,11 @@ async def test_after_answer_continuations_respect_decisions_and_caps(
     model = ScriptedModel([answer("progress"), answer("finished"), answer("extra")])
     install_model_providers(monkeypatch, {"default": model})
     seen: list[int] = []
+    answers: list[tuple[str, str]] = []
 
     @hook("turn:after_answer")
     async def decide(ctx: AfterAnswerContext) -> None:
-        assert ctx.messages[-1].text == ctx.answer
+        answers.append((ctx.messages[-1].text, ctx.answer))
         seen.append(ctx.continuations)
         if limit == "goal" or (limit == "finish" and ctx.continuations == 1):
             ctx.stop()
@@ -989,6 +992,7 @@ async def test_after_answer_continuations_respect_decisions_and_caps(
     requests = {"finish": 2, "model": 2, "tool": 3, "goal": 1}[limit]
     assert result.model_calls == requests
     assert seen == ([0, 1] if limit in {"finish", "tool"} else [0])
+    assert all(last == answer_text for last, answer_text in answers)
     if requests > 1:
         assert "Keep working" in model.requests[1].messages[-1].authored_text()
 

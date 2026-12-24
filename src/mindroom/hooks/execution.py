@@ -800,8 +800,10 @@ def _request_rewrite(  # noqa: PLR0911 - reject each invalid shape without rende
             if original is not None:
                 if replace(message, text=original.text) != original:
                     return None
-            elif message.role not in ("system", "user", "assistant", "tool") or any(
-                not isinstance(json.loads(call.arguments), dict) for call in message.tool_calls
+            elif (
+                message.role not in ("system", "user", "assistant", "tool")
+                or (message.role != "assistant" and message.tool_calls)
+                or any(not isinstance(json.loads(call.arguments), dict) for call in message.tool_calls)
             ):
                 return None
         return None if _tool_replay_issues(messages) - _tool_replay_issues(previous) else messages
