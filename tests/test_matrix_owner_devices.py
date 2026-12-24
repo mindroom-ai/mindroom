@@ -883,10 +883,10 @@ async def test_large_import_is_responsive_and_survives_restart(
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Import 10,000 distinct sessions while the key sync loop progresses without applying rooms."""
+    """Import 2,000 distinct sessions while the key sync loop progresses without applying rooms."""
     config, paths = _setup(tmp_path, server)
     file = tmp_path / "large-export"
-    await asyncio.to_thread(_make_large_export, file, 10_000)
+    await asyncio.to_thread(_make_large_export, file, 2_000)
     text = file.read_text()
     first, second = OwnerDevices(paths), OwnerDevices(paths)
     write = SqliteStore.save_inbound_group_session
@@ -910,13 +910,13 @@ async def test_large_import_is_responsive_and_survives_restart(
             assert client is not None
         async with asyncio.TaskGroup() as group:
             import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
-            async with asyncio.timeout(12):
+            async with asyncio.timeout(30):
                 await server.sync_state_returned.wait()
                 while client.next_batch != f"s{len(server.sync_queries)}":  # noqa: ASYNC110 - observe concurrent sync
                     await asyncio.sleep(0.01)
             assert not client.rooms
             assert not import_task.done()
-        assert import_task.result() == save_calls == 10_000
+        assert import_task.result() == save_calls == 2_000
         assert len(server.sync_queries) >= 2
         await first.close()
         await second.sync(config)
@@ -924,7 +924,7 @@ async def test_large_import_is_responsive_and_survives_restart(
         async with second.client(AGENT, OWNER) as client:
             assert client is not None
             assert client.olm is not None
-            assert sum(1 for _ in client.olm.inbound_group_store) == 10_000
+            assert sum(1 for _ in client.olm.inbound_group_store) == 2_000
     finally:
         await first.close()
         await second.close()

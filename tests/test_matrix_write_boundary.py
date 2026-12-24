@@ -28,6 +28,7 @@ _RAW_WRITERS = {
     ("matrix/client_room_admin.py", "_set_room_join_rule", "room_put_state"): "room join rules",
     ("matrix/client_room_admin.py", "ensure_room_name", "room_put_state"): "room name state",
     ("matrix/client_room_admin.py", "add_room_to_space", "room_put_state"): "space child state",
+    ("matrix/owner_device_client.py", "OwnerDeviceClient.room_send", "room_send"): "transport below central delivery",
     ("matrix/personal_rooms.py", "PersonalRoomService._set_avatar", "room_put_state"): "personal room avatar",
     ("matrix/room_accounts.py", "reconcile_room_accounts", "room_put_state"): "room account bindings",
     ("matrix/room_accounts.py", "reconcile_room_router_binding", "room_put_state"): "room router binding",
@@ -45,6 +46,7 @@ _RAW_WRITERS = {
 }
 _ADDITIONAL_REFERENCES = {
     ("matrix/client_delivery.py", "_send_prepared_room_message", "room_send"): 1,
+    ("matrix/owner_device_client.py", "OwnerDeviceClient.room_send", "room_send"): 1,
     ("matrix/rooms.py", "ensure_server_emoji_room", "room_put_state"): 1,
 }
 _PROVENANCE_NAMES = {
