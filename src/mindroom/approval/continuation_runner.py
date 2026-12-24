@@ -134,6 +134,7 @@ from mindroom.reply_scope import (
     pause_decision,
     pause_write,
 )
+from mindroom.reply_turn.enrichment import with_silent_schedule_delivery
 from mindroom.reply_turn.request import (
     ResponseRequest,
     correlation_id_for_request,
@@ -1637,6 +1638,7 @@ class ApprovalContinuationRunner:
                             turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=request.system_enrichment_items,
+                            transient_enrichment_items=with_silent_schedule_delivery((), request.response_envelope),
                             quiet=request.allows_no_report,
                             allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(

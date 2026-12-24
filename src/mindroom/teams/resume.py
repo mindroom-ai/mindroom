@@ -366,6 +366,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     progress: ProgressPublisher | None,
     system_enrichment_items: tuple[EnrichmentItem, ...],
     quiet: bool,
+    transient_enrichment_items: tuple[EnrichmentItem, ...] = (),
     allow_standalone_no_report: bool = False,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
@@ -376,8 +377,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     ``configured_team_name`` is the entity the approval was saved under: the configured team, or for an ad hoc team
     the member whose account handles it. ``progress``, when given, shows the resumed document live in the reply
     being continued; the terminal delivery stays with the caller. The resumed runs keep their stored system prompts,
-    and each member run the resume starts renders ``system_enrichment_items`` into its own. A check that reports
-    nothing answers as its turn would (``settle_team_no_report``).
+    and each member run the resume starts gets the current system enrichment and any quiet-delivery guidance.
+    A check that reports nothing answers as its turn would (``settle_team_no_report``).
     """
     if not member_names:
         # Saved approvals name their members; without them no member could run the approved calls.
@@ -467,6 +468,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 configured_team_name=team_name,
                 timezone=entity_timezone(config, configured_team_name),
                 system_enrichment=render_system_enrichment_block(system_enrichment_items),
+                transient_enrichment_items=transient_enrichment_items,
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
