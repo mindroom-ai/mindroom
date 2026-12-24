@@ -288,7 +288,7 @@ from hashlib import sha256
 from mindroom.plugin_api import BeforeRequestContext, RequestMessage, build_model_provider, complete_prompt, hook
 
 
-@hook("turn:before_request", agents=["general"], timeout_ms=180_000)
+@hook("turn:before_request", agents=["general"], timeout_ms=600_000)
 async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
     system = [m for m in ctx.messages if m.role == "system"]
     body = [m for m in ctx.messages if m.role != "system"]
@@ -356,11 +356,13 @@ async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
     return [*system, *compacted(cut, summary)]
 ```
 
+The first summary of a long existing conversation can take several model calls, all within `timeout_ms`.
 A summary stays in the plugin's own file after its messages are redacted or deleted, so a plugin that must forget has to delete the file itself.
 
 ### Example: end a goal reply early
 
-This plugin ends a goal reply once its answer includes the expected review marker, or after two more requests.
+This plugin ends a reply once its answer includes the expected review marker, or after two more requests.
+It runs on every reply from the named agent, not just goal replies, so it can add up to two requests to an ordinary reply.
 
 ```python
 from mindroom.plugin_api import AfterAnswerContext, hook
