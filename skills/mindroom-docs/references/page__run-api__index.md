@@ -15,7 +15,7 @@ Supply `Idempotency-Key` on submit to retry safely: the same caller, key, agent,
 A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
 A run is `running`, then ends as `completed`, `failed`, or `cancelled`.
 Submission is unavailable while the runtime starts or stops.
-Ended runs disappear after 30 days, but the agent’s conversation stays in its session store.
+Ended runs disappear after 30 days, but the agent's conversation stays in its session store.
 
 ## Follow events
 
