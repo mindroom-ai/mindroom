@@ -1131,19 +1131,13 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
-    hook_items = [
-        item for item in ctx.system_hook_turn_items if build.surface.mode != "minimal" or item.minimal_required
-    ]
-    if build.surface.worker_sandbox is not None:
-        hook_items = []
-    other_items = [item for item in ctx.transient_enrichment_items if item not in hook_items]
     if build.surface.mode == "minimal":
         minimal = minimal_turn(
             build,
             session_preamble=prompt_parts.session_preamble,
             transient_memory=prompt_parts.transient_turn_context,
             system_enrichment=ctx.system_enrichment_items,
-            transient_enrichment=other_items,
+            transient_enrichment=ctx.transient_enrichment_items,
         )
         system_messages, transient_turn_context, cli_context = (
             minimal.system_messages,
@@ -1154,7 +1148,7 @@ async def _prepare_agent_and_prompt(
         system_messages, transient_turn_context, cli_context = (
             _turn_system_messages(build, ctx, prompt_parts.session_preamble),
             render_transient_context(
-                (prompt_parts.transient_turn_context, render_enrichment_block(other_items)),
+                (prompt_parts.transient_turn_context, render_enrichment_block(list(ctx.transient_enrichment_items))),
             ),
             {},
         )
@@ -1174,7 +1168,7 @@ async def _prepare_agent_and_prompt(
         prompt=current_turn_prompt,
         transient_context_messages=(
             *owner_effects.context_messages(),
-            *transient_turn_messages(ctx, transient_turn_context, hook_context=render_enrichment_block(hook_items)),
+            *transient_turn_messages(ctx, transient_turn_context),
         ),
         response_sender_id=account.full_id if account is not None else None,
         config=config,
@@ -1445,14 +1439,7 @@ async def _prepare_paused_agent_run(
             prompt_text=turn_input.prompt_text or "",
             cli_context=minimal_context_documents(
                 build,
-                enrichment=[
-                    *ctx.system_enrichment_items,
-                    *(
-                        item
-                        for item in ctx.transient_enrichment_items
-                        if not item.minimal_required or item not in ctx.system_hook_turn_items
-                    ),
-                ],
+                enrichment=[*ctx.system_enrichment_items, *ctx.transient_enrichment_items],
             )
             if build.surface.mode == "minimal"
             else {},

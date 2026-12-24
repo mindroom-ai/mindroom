@@ -362,7 +362,7 @@ class ResponseTurnContext:
     active_model_name: str | None = None
     active_event_ids: frozenset[str] = frozenset()
     transient_enrichment_items: tuple[EnrichmentItem, ...] = ()
-    system_hook_turn_items: tuple[EnrichmentItem, ...] = ()
+    member_enrichment_items: tuple[EnrichmentItem, ...] = ()
     runtime_context_messages: tuple[Message, ...] = ()
     # None means this turn has not restored a request, even one with no standing context.
     stored_turn_context: tuple[Message, ...] | None = None

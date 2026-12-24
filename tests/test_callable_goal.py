@@ -680,12 +680,14 @@ async def test_minimal_silent_turn_gets_quiet_delivery_context(tmp_path: Path, m
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_denied_minimal_goal_resume_can_read_enrichment(
+@pytest.mark.parametrize("cache_policy", ["stable", "volatile"])
+async def test_denied_minimal_goal_resume_enrichment_document(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    cache_policy: Literal["stable", "volatile"],
 ) -> None:
-    """The resumed Bash can read optional hook context that stays out of the stored system prompt."""
+    """The resumed Bash can read optional stable instructions, but not optional transient context."""
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell"])
     marker = "The deployment log is in the workspace."
@@ -693,7 +695,7 @@ async def test_denied_minimal_goal_resume_can_read_enrichment(
 
     @hook(EVENT_SYSTEM_ENRICH)
     async def add_context(ctx: SystemEnrichContext) -> None:
-        ctx.add_instruction("deployment_log", marker)  # Optional in minimal mode.
+        ctx.add_instruction("deployment_log", marker, cache_policy=cache_policy)
 
     async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == command
@@ -729,7 +731,7 @@ async def test_denied_minimal_goal_resume_can_read_enrichment(
     result = await _resume_claimed(bot, ready, runtime)
 
     tool_results = "\n".join(m.get_content_string() for m in model.requests[-1].messages if m.role == "tool")
-    assert marker in tool_results
+    assert (marker in tool_results) is (cache_policy == "stable")
     assert all(marker not in system_text(sent.messages) for sent in model.requests)
     assert isinstance(result.ending, Completed)
 
@@ -743,7 +745,7 @@ async def test_volatile_hook_context_in_resumed_and_new_goal_runs(
     *,
     approved: bool,
 ) -> None:
-    """A resumed run keeps its original hook note; a fresh goal run gets the updated note."""
+    """Both an approved goal run and a resumed run keep the turn's original hook note once."""
     runtime = _helper_runtime(tmp_path, tools=["calculator"])
     model = ScriptedModel(
         [
@@ -771,11 +773,11 @@ async def test_volatile_hook_context_in_resumed_and_new_goal_runs(
     result = await _resume_claimed(bot, ready, runtime)
 
     assert isinstance(result.ending, Completed)
-    expected_notes = ("Original", "Refreshed", "Refreshed") if approved else ("Original", "Original")
-    for sent, expected in zip(model.requests, expected_notes, strict=True):
+    assert len(model.requests) == (3 if approved else 2)
+    for sent in model.requests:
         [context] = [message for message in sent.messages if 'key="goal_note"' in message.get_content_string()]
         assert context.is_turn_context
-        assert f"{expected} hook note." in context.get_content_string()
+        assert context.get_content_string().count("Original hook note.") == 1
 
 
 @pytest.mark.asyncio

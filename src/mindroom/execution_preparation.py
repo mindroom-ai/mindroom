@@ -36,7 +36,7 @@ from mindroom.history.runtime import (
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.types import NO_STORED_HISTORY
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
-from mindroom.llm.messages import Message, render_transient_context
+from mindroom.llm.messages import Message
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.matrix_content_keys import (
@@ -441,13 +441,9 @@ def _messages_with_current_prompt(
     )
 
 
-def transient_turn_messages(ctx: ResponseTurnContext, standing: str, *, hook_context: str = "") -> tuple[Message, ...]:
+def transient_turn_messages(ctx: ResponseTurnContext, standing: str) -> tuple[Message, ...]:
     """Place standing context before the runtime's separate turn-start messages."""
     stem = (Message(role="user", content=standing, is_turn_context=True),) if standing else ()
-    if hook_context:
-        content = render_transient_context((hook_context,))
-        meta = MessageMeta(runtime_event="attempt")
-        stem += (Message(role="user", content=content, is_turn_context=True, meta=meta),)
     return (*(ctx.stored_turn_context or ()), *stem, *ctx.runtime_context_messages)
 
 

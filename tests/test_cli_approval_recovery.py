@@ -2794,7 +2794,12 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     restarted_runner = unwrap_extracted_collaborator(_bot(tmp_path / "restart")._response_runner)
     request = restarted_runner.approvals.approval_response_request(gen2, target=runtime.target)
     preparer = restarted_runner.deps.request_preparer
-    instruction = EnrichmentItem(key="plugin", text="Answer in one sentence.", minimal_required=True)
+    instruction = EnrichmentItem(
+        key="plugin",
+        text="Answer in one sentence.",
+        cache_policy="stable",
+        minimal_required=True,
+    )
     enrich = AsyncMock(return_value=[instruction])
     monkeypatch.setattr(type(preparer.ingress_hook_runner), "apply_system_enrichment", enrich)
     request = await preparer.with_system_enrichment(request, target_member_names=None)
@@ -2813,7 +2818,6 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             quiet=False,
             progress=None,
             system_enrichment_items=request.system_enrichment_items,
-            system_hook_turn_items=request.system_hook_turn_items,
         )
 
     if placement_change != "unchanged":
@@ -2839,10 +2843,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
     _, _, recovered = alternate.requests
-    assert instruction.text not in system_text(recovered.messages)
-    [hook_context] = [m for m in recovered.messages if instruction.text in m.get_content_string()]
-    assert hook_context.is_turn_context
-    assert not hook_context.from_history
+    assert instruction.text in system_text(recovered.messages)
     replay = [message for message in recovered.messages if message.role != "system"]
     assert replay[0].content == stand_in.content
     assert [m.content for m in replay[1:3]] == [recovery_note.content, switch_note.content]

@@ -333,14 +333,14 @@ class ResponsePayloadPreparer:
             )
         else:
             items, instructions_item = await hook_coro, None
-        items = [item for item in items if item.key != "room_instructions"]
-        stable = tuple(item for item in items if item.cache_policy == "stable")
-        volatile = tuple(item for item in items if item.cache_policy == "volatile")
-        filtered = tuple(
-            item for item in (*stable, *request.system_enrichment_items) if item.key != "room_instructions"
+        hook_items, caller_items = (
+            tuple(item for item in group if item.key != "room_instructions")
+            for group in (items, request.system_enrichment_items)
         )
+        volatile = tuple(item for item in hook_items if item.cache_policy == "volatile")
+        system_items = (*(item for item in hook_items if item.cache_policy == "stable"), *caller_items)
         if instructions_item is not None:
-            filtered = (*filtered, instructions_item)
+            system_items = (*system_items, instructions_item)
         status_items = personal_status_items(
             request.response_envelope,
             entity_name=self.agent_name,
@@ -349,9 +349,9 @@ class ResponsePayloadPreparer:
         )
         return replace(
             request,
-            system_enrichment_items=filtered,
+            system_enrichment_items=system_items,
             transient_enrichment_items=(*request.transient_enrichment_items, *status_items, *volatile),
-            system_hook_turn_items=volatile,
+            member_enrichment_items=volatile if target_member_names is not None else (),
         )
 
     async def _build_payload(

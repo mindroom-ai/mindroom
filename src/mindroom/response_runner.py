@@ -1383,7 +1383,6 @@ class ResponseRunner:
                 ),
             ),
             system_enrichment_items=tuple(request.system_enrichment_items),
-            system_hook_turn_items=request.system_hook_turn_items,
             # A no-report turn may end empty without retrying or posting an answer.
             allow_no_report_response=request.allows_no_report,
             scheduled_history_budget=request.scheduled_history_budget,
@@ -2358,6 +2357,7 @@ class ResponseRunner:
         )
         team_turn_ctx = replace(
             team_turn_ctx,
+            member_enrichment_items=request.member_enrichment_items,
             transient_enrichment_items=await with_room_tree(
                 team_turn_ctx.transient_enrichment_items,
                 runtime.tool_context,

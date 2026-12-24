@@ -636,7 +636,7 @@ class _TeamTurn:
                 member_enrichment_items=[
                     item
                     for item in self.ctx.transient_enrichment_items
-                    if item in self.ctx.system_hook_turn_items or item.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
+                    if item in self.ctx.member_enrichment_items or item.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
                 ],
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),

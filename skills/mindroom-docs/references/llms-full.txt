@@ -25348,7 +25348,8 @@ Use stable keys and deterministic text for persisted items.
 
 `system:enrich` runs after `message:enrich` and adds instructions for the current turn.
 For teams, the same instructions go to the team and to each member agent.
-A reply resumed after a tool approval runs the hook again, and its instructions reach the agent's or team's new runs, while a run that paused keeps its original system prompt and turn context.
+A reply resumed after a tool approval runs the hook again: new runs get the current stable instructions, but the paused run keeps its original system prompt and turn context.
+An agent's new run for the same message keeps the volatile instructions as they were sent, while new team member tasks get current volatile instructions after the task.
 Add items with `ctx.add_instruction()`, or return `EnrichmentItem` objects as with `message:enrich`:
 
 ```python
@@ -25375,6 +25376,7 @@ The keys `matrix_message_target` and `room_instructions` are reserved; MindRoom 
 
 In [minimal mode](https://docs.mindroom.chat/tools/agent-cli/), system enrichment and `persist=False` message enrichment are available to the agent through the CLI's enrichment context document instead of the prompt.
 Return an `EnrichmentItem` with `minimal_required=True` when the item must stay in the prompt without a tool call; `ctx.add_metadata()` and `ctx.add_instruction()` cannot set this flag.
+Optional transient items are not included in the enrichment document when resuming after approval.
 Persisted message enrichment and standard mode are unaffected.
 
 ```python
