@@ -18,6 +18,7 @@ from mindroom.tool_jobs.control import waiting_on_jobs
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout, current_ended_jobs
 from mindroom.tool_jobs.detached import DetachedJobTurn, current_detached_job_turn
 from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.notices import unnoticed_ended_jobs
 from mindroom.tool_jobs.runtime import (
     JobAccessError,
     JobUnavailableError,
@@ -186,6 +187,7 @@ async def _wait(
             pause_on_human_wait=pause_current_active_run,
             release=None if turn is None else turn.released,
             has_unnoticed_endings=None if turn is None else turn.session.has_unnoticed,
+            room_endings=unnoticed_ended_jobs if turn is None and owner.agent_name == owner.recipient else None,
         )
     if waited.claim is not None:
         return await _claimed_result(runtime, waited.job, waited.claim)
@@ -302,7 +304,8 @@ class JobTools(Toolkit):
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
-                A newer user message or an unread blocker from that job (even one sent before the wait) wakes you.
+                A newer user message, an unread blocker from that job (even one sent before the wait), or another job
+                that ended and has not been reported to you can wake you.
                 Use 0 to check immediately.
             after_revision: Workflow wait only. Wake when a node settles after this nonnegative progress revision,
                 or return the result if the job ends. Use the last progress_revision from a job handle or list.

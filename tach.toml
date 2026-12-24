@@ -17089,6 +17089,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.control",
     "mindroom.tool_jobs.conversation",
+    "mindroom.tool_jobs.notices",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.authoring",
@@ -17186,6 +17187,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.ai",
+    "mindroom.custom_tools.job",
     "mindroom.loop_hooks",
     "mindroom.teams",
     "mindroom.tool_jobs.execution_scope",

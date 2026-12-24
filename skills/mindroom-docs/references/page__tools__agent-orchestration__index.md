@@ -430,7 +430,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
 | `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
-Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
+Omit `wait_timeout` to wait instead of polling: a newer user message, an unread blocker, or another job whose ending has not been reported to this reply (`wake_reason: "jobs_ended"`) can wake the wait.
 `job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.

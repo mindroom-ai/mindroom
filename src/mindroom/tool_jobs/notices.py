@@ -27,6 +27,7 @@ __all__ = [
     "job_notice_context",
     "job_notice_hook",
     "turn_start_job_context_messages",
+    "unnoticed_ended_jobs",
 ]
 
 
@@ -63,12 +64,19 @@ def _job_notice_text(jobs: Sequence[BackgroundJob], notice: str) -> str:
     return "\n".join([*lines, notice])
 
 
+async def unnoticed_ended_jobs() -> tuple[BackgroundJob, ...]:
+    """Return the ended jobs that this reply has yet to tell its model about."""
+    if (notices := _NOTICES.get()) is None:
+        return ()
+    return tuple(job for job in await current_ended_jobs() if job.job_id not in notices.noticed)
+
+
 async def _unnoticed_notice(notices: JobNotices, *, split_blockers: bool = False) -> list[str]:
     """Describe newly ended jobs and unread child updates, and count both as told."""
     context = get_tool_runtime_context()
     if context is None:
         return []
-    jobs = [job for job in await current_ended_jobs() if job.job_id not in notices.noticed]
+    jobs = await unnoticed_ended_jobs()
     notes: list[str] = []
     if jobs:
         notices.noticed.update(job.job_id for job in jobs)
