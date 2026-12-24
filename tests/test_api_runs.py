@@ -179,3 +179,27 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
     finally:
         await service.close()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_follower_started_before_takeover_sees_the_run_continue_promptly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A follower may open the stored stream before a restarted server is ready to take over work."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
+    app = openai_compat_app(paths)
+    publish_api_config(app, run_config())
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    try:
+        row, _ = await store.api_runs.submit("previous", "caller", None, None, "general", "Finish the work")
+        await store.api_runs.append(row.id, "previous", "message", {"text": "Working"})
+        async with aclosing(_follow(service, row, 0)) as frames:
+            assert (await anext(frames)).startswith("id: 1\nevent: message\n")
+            await service.start()
+            assert (await asyncio.wait_for(anext(frames), 5)).startswith("id: 2\nevent: restarted\n")
+    finally:
+        await service.close()
+        await store.close()

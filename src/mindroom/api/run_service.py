@@ -9,14 +9,10 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from fastapi.responses import JSONResponse
-
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api.app_state import app_state
-from mindroom.api.openai_compat import current_config, prepare_agent_turn, requester_allows_model, requester_authority
-from mindroom.api.openai_request_parsing import RESERVED_MODEL_NAMES, TEAM_MODEL_PREFIX, openai_compatible_agent_names
-from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.api.openai_compat import current_config, prepare_agent_turn, wait_for_agent_access
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
@@ -57,27 +53,15 @@ if TYPE_CHECKING:
     from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["RunService", "agent_is_offered"]
-
-_ACCESS_WAIT_SECONDS = 600  # Room grants may never resolve on a server running without Matrix.
+__all__ = ["RunService"]
 
 logger = get_logger(__name__)
-
-
-def agent_is_offered(agent: str, config: Config) -> bool:
-    """Runs target only agents that can appear in the OpenAI-compatible model list."""
-    return not (
-        agent in RESERVED_MODEL_NAMES or agent.startswith(TEAM_MODEL_PREFIX)
-    ) and agent in openai_compatible_agent_names(config)
 
 
 def _call_account(events: Sequence[ApiRunEvent]) -> str:
     results = {e.data["call_id"]: e.data for e in events if e.kind == "tool_finished"}
     completed, interrupted = [], []
-    for event in events:
-        if event.kind != "tool_started":
-            continue
-        info = event.data
+    for info in (event.data for event in events if event.kind == "tool_started"):
         result = results.get(info["call_id"])
         entry = ToolTraceEntry(
             "tool_call_started" if result is None else "tool_call_completed",
@@ -103,13 +87,11 @@ class _LiveRun:
 
     async def emit(self, kind: str, data: dict) -> None:
         async with self.condition:
-            await self._append(kind, data)
-
-    async def _append(self, kind: str, data: dict) -> None:
-        number = await self.store.append(self.row.id, self.row.owner, kind, data)
-        if number is not None:
-            self.last_event = number
-            self.condition.notify_all()
+            if (number := await self.store.append(self.row.id, self.row.owner, kind, data)) is not None:
+                self.last_event = number
+                if kind == "message":
+                    self.text = ""
+                self.condition.notify_all()
 
     async def prose(self, event: AIStreamChunk) -> None:
         if isinstance(event, ToolStarted | RunFinished) or (isinstance(event, TextDelta) and event.separate):
@@ -120,10 +102,8 @@ class _LiveRun:
                 self.condition.notify_all()
 
     async def flush(self) -> None:
-        async with self.condition:
-            if self.text:
-                await self._append("message", {"text": self.text})
-                self.text = ""
+        if self.text:
+            await self.emit("message", {"text": self.text})
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,15 +162,14 @@ def _recover(
         prices=model_prices(config),
         unpriced_as_zero=True,
     )
-    answer = next(
-        (
-            r.content
-            for r in reversed(records)
-            if r.status is RunStatus.completed and not is_recovered_run(r) and r.content is not None
-        ),
-        None,
-    )
-    return attempt, cost, answer
+    for record in reversed(records):
+        if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None:
+            return attempt, cost, record.content
+    return attempt, cost, None
+
+
+def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
+    return (model_cost or 0.0) + received if (received := receipts.usd) is not None else model_cost
 
 
 @dataclass(slots=True)
@@ -280,26 +259,20 @@ class RunService:
                 ending = _Ending("failed", error=redact_sensitive_text(failure_text(exc)))
             # Once the turn hands over its outcome, only the journal arbitrates the cancel/answer race.
             live.cancelling = True
-            if (
-                self.ready
-                and (
-                    number := await live.store.end(
-                        row.id,
-                        row.owner,
-                        ending.state,
-                        output=ending.output,
-                        error=ending.error,
-                        cost_usd=ending.cost,
-                    )
-                )
-                is not None
-            ):
+            if not self.ready:
+                return
+            number = await live.store.end(
+                row.id,
+                row.owner,
+                ending.state,
+                output=ending.output,
+                error=ending.error,
+                cost_usd=ending.cost,
+            )
+            if number is not None:
                 live.last_event = number
-                app_state(self.app).runtime.budget_monitor.response_finished(
-                    row.requester_id,
-                    ending.cost,
-                    datetime.fromisoformat(row.created_at),
-                )
+                started_at = datetime.fromisoformat(row.created_at)
+                app_state(self.app).runtime.budget_monitor.response_finished(row.requester_id, ending.cost, started_at)
         except Exception:
             logger.exception("Couldn't settle API run", run_id=row.id)
         finally:
@@ -308,7 +281,7 @@ class RunService:
                 live.done = True
                 live.condition.notify_all()
 
-    async def _attempt(self, live: _LiveRun, *, cancelled: bool = False) -> _Ending:  # noqa: C901, PLR0911, PLR0912, PLR0915 - one restart decision before running the turn
+    async def _attempt(self, live: _LiveRun, *, cancelled: bool = False) -> _Ending:
         row = live.row
         config_provider = partial(current_config, self.app, self.paths)
         config = config_provider()
@@ -324,64 +297,15 @@ class RunService:
             thread_id=None,
             resolved_thread_id=None,
         )
-        prompt, metadata, prior_cost, model_calls = row.input, {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}, None, 0
-        if row.restarts or cancelled or row.cancel_requested:
-            attempt, prior_cost, answer = await run_blocking_until_complete(_recover, row, config, self.paths, identity)
-            receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
-            if receipts.usd is not None:
-                prior_cost = (prior_cost or 0.0) + receipts.usd
-            if cancelled or row.cancel_requested:
-                return _Ending("cancelled", cost=prior_cost)
-            events = await live.store.events(row.id, 0)
-            unknown = await self.store.unknown_calls(row, restarting=True)
-            await live.emit("restarted", {"unknown_calls": unknown})
-            if answer is not None:
-                if answer and not any(e.kind == "message" and e.data["text"] == answer for e in events):
-                    await live.emit("message", {"text": answer})
-                return _Ending("completed", output=answer, cost=prior_cost)
-            if row.idle_restarts > 5:
-                return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=prior_cost)
-            account = _call_account(events)
-            if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
-                account = f"{account}\n\n{handles}"
-            if account:
-                task = "Continue from the compacted history." if attempt.prompt_folded else prompt
-                prompt = continuation_prompt(task, account, config)
-            metadata = (
-                with_prior_usage(
-                    {**metadata, CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **receipts.to_metadata()},
-                    attempt.usage,
-                )
-                or metadata
-            )
-            model_calls = attempt.model_calls
-
+        attempt = await self._resume(live, config, identity, cancelled=cancelled)
+        if isinstance(attempt, _Ending):
+            return attempt
+        prompt, metadata, prior_cost, model_calls = attempt
+        access = await wait_for_agent_access(self.app, row.agent, row.requester_id, self.paths)
+        if isinstance(access, str):
+            return _Ending("failed", error=access, cost=prior_cost)
+        config, authority = access
         runtime = app_state(self.app).runtime
-        try:
-            async with asyncio.timeout(_ACCESS_WAIT_SECONDS):
-                while True:
-                    config = config_provider()
-                    if config is None or not agent_is_offered(row.agent, config):
-                        return _Ending("failed", error="Agent is no longer offered on /v1", cost=prior_cost)
-                    authority = requester_authority(self.app, row.requester_id, config, self.paths)
-                    try:
-                        if isinstance(authority, JSONResponse) or not requester_allows_model(
-                            row.agent,
-                            authority,
-                            require_resolved_membership=True,
-                        ):
-                            return _Ending(
-                                "failed",
-                                error="Requester is no longer authorized for the agent",
-                                cost=prior_cost,
-                            )
-                    except ReplyMembershipPendingError:
-                        await runtime.refresh_agent_reply_memberships_when_needed()
-                        await asyncio.sleep(0.25)
-                    else:
-                        break
-        except TimeoutError:
-            return _Ending("failed", error="Room membership did not resolve for this requester", cost=prior_cost)
         with detached_requester_context(authority), live_config_context(config_provider), detached_tool_scope(identity):
             turn = await prepare_agent_turn(identity, config, self.paths, prompt, runtime)
             turn = replace(turn, matrix_run_metadata=metadata, recovered_model_calls=model_calls, show_tool_calls=False)
@@ -389,12 +313,51 @@ class RunService:
             with recording_tool_calls(_Calls(live, config.defaults.tool_trace_preview.to_limits())):
                 result = await ai_response(turn, self.paths, config, sinks=sinks, on_update=live.prose)
         await live.flush()
-        cost = reply_cost_usd(result.run_metadata, completed=result.completed is not None)
-        if (received := result.subagent_cost.usd) is not None:
-            cost = (cost or 0.0) + received
+        cost = _total_cost(
+            reply_cost_usd(result.run_metadata, completed=result.completed is not None),
+            result.subagent_cost,
+        )
         if result.completed is not None:
             return _Ending("completed", output=result.text, cost=cost)
         error = "Agent execution failed"
         if result.failed:
             error = redact_sensitive_text(failure_text(result.failed.reply.error))
         return _Ending("failed", error=error, cost=cost if cost is not None else prior_cost)
+
+    async def _resume(
+        self,
+        live: _LiveRun,
+        config: Config,
+        identity: ToolExecutionIdentity,
+        *,
+        cancelled: bool,
+    ) -> tuple[str, dict, float | None, int] | _Ending:
+        row = live.row
+        prompt, metadata = row.input, {MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}
+        if not (row.restarts or cancelled or row.cancel_requested):
+            return prompt, metadata, None, 0
+        attempt, model_cost, answer = await run_blocking_until_complete(_recover, row, config, self.paths, identity)
+        receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
+        cost = _total_cost(model_cost, receipts)
+        if cancelled or row.cancel_requested:
+            return _Ending("cancelled", cost=cost)
+        unknown = await self.store.unknown_calls(row, restarting=True)
+        await live.emit("restarted", {"unknown_calls": unknown})
+        events = await self.store.events(row.id, 0, row.last_event)
+        if answer is not None:
+            if answer and not any(e.kind == "message" and e.data["text"] == answer for e in events):
+                await live.emit("message", {"text": answer})
+            return _Ending("completed", output=answer, cost=cost)
+        if row.idle_restarts > 5:
+            return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=cost)
+        account = _call_account(events)
+        if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
+            account = f"{account}\n\n{handles}"
+        if account:
+            prompt = continuation_prompt(
+                "Continue from the compacted history." if attempt.prompt_folded else prompt,
+                account,
+                config,
+            )
+        carried = {**metadata, CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **receipts.to_metadata()}
+        return prompt, with_prior_usage(carried, attempt.usage) or metadata, cost, attempt.model_calls

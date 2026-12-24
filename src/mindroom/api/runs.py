@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import asdict
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Request
@@ -13,9 +14,13 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
-from mindroom.api.openai_compat import authenticate_request, requester_allows_model, requester_authority
+from mindroom.api.openai_compat import (
+    agent_is_offered,
+    authenticate_request,
+    requester_allows_model,
+    requester_authority,
+)
 from mindroom.api.openai_streaming_protocol import error_response
-from mindroom.api.run_service import agent_is_offered
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.event_journal.api_runs import MAX_EVENT_NUMBER
@@ -147,10 +152,9 @@ async def _events(request: Request, run_id: str) -> JSONResponse | StreamingResp
 
 
 async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator[str]:  # noqa: C901, PLR0912
-    offset = 0
+    offset, heartbeat = 0, monotonic() + 15
     while True:
         live = service.live(row.id)
-        ping = False
         if live is None:
             current = await service.store.get(row.id, row.caller)
             if current is None:
@@ -163,21 +167,23 @@ async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator
                         async with asyncio.timeout(15):
                             await live.condition.wait()
                     except TimeoutError:
-                        ping = True
+                        pass
                 through, text, done = live.last_event, live.text, live.done
         if through > after:
+            heartbeat = monotonic() + 15
             for event in await service.store.events(row.id, after, through):
                 yield f"id: {event.number}\nevent: {event.kind}\ndata: {json.dumps(event.data)}\n\n"
                 if event.kind == "message":
                     offset = 0
             after = through
         if text[offset:]:
+            heartbeat = monotonic() + 15
             yield f"event: text\ndata: {json.dumps({'text': text[offset:]})}\n\n"
             offset = len(text)
         if done:
             return
         if live is None:
-            await asyncio.sleep(15)
-            ping = True
-        if ping:
+            await asyncio.sleep(1)
+        if monotonic() >= heartbeat:
+            heartbeat = monotonic() + 15
             yield ": keep-alive\n\n"
