@@ -594,25 +594,17 @@ class MatrixApiTools(Toolkit):
         )
         if reserved_error is not None:
             return reserved_error, False
+        fields = {"action": action, "room_id": room_id, "event_type": event_type, "state_key": state_key}
         if event_type in cls._HARD_BLOCKED_STATE_TYPES:
             return (
-                cls._error_payload(
-                    action=action,
-                    room_id=room_id,
-                    event_type=event_type,
-                    state_key=state_key,
-                    message=f"State event type '{event_type}' is blocked by matrix_api.",
-                ),
+                cls._error_payload(**fields, message=f"State event type '{event_type}' is blocked by matrix_api."),
                 False,
             )
         dangerous = event_type in cls._DANGEROUS_STATE_TYPES
         if dangerous and not allow_dangerous:
             return (
                 cls._error_payload(
-                    action=action,
-                    room_id=room_id,
-                    event_type=event_type,
-                    state_key=state_key,
+                    **fields,
                     dangerous=True,
                     message=(
                         f"State event type '{event_type}' is dangerous. "
@@ -625,10 +617,7 @@ class MatrixApiTools(Toolkit):
         if dangerous and not await cls._requester_may_write_dangerous_state(context, room_id):
             return (
                 cls._error_payload(
-                    action=action,
-                    room_id=room_id,
-                    event_type=event_type,
-                    state_key=state_key,
+                    **fields,
                     dangerous=True,
                     message=(
                         f"State event type '{event_type}' requires the requester to be a joined room admin "
@@ -686,25 +675,17 @@ class MatrixApiTools(Toolkit):
         )
         if reserved_error is not None:
             return reserved_error
+        fields = {"action": "send_event", "room_id": room_id, "event_type": event_type}
         if event_type == "m.room.redaction":
             return cls._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=event_type,
+                **fields,
                 message="Event type 'm.room.redaction' must use redact instead of send_event.",
             )
         if event_type in cls._HARD_BLOCKED_STATE_TYPES:
-            return cls._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=event_type,
-                message=f"Event type '{event_type}' is blocked by matrix_api.",
-            )
+            return cls._error_payload(**fields, message=f"Event type '{event_type}' is blocked by matrix_api.")
         if event_type in cls._DANGEROUS_STATE_TYPES:
             return cls._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=event_type,
+                **fields,
                 dangerous=True,
                 message=(
                     f"Event type '{event_type}' is dangerous room state and cannot be sent with send_event. "
@@ -712,12 +693,7 @@ class MatrixApiTools(Toolkit):
                 ),
             )
         if not await cls._relation_targets_visible(context, room_id, content):
-            return cls._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=event_type,
-                message="A related event is unavailable.",
-            )
+            return cls._error_payload(**fields, message="A related event is unavailable.")
         return None
 
     @staticmethod
@@ -758,16 +734,12 @@ class MatrixApiTools(Toolkit):
                 room_id=room_id,
                 message=event_type_error,
             )
+        assert normalized_event_type is not None
+        fields = {"action": "send_event", "room_id": room_id, "event_type": normalized_event_type}
         normalized_content, content_error = self._validate_content(content, context.plugins.reserved_namespaces)
         if content_error is not None:
-            return self._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                message=content_error,
-            )
+            return self._error_payload(**fields, message=content_error)
 
-        assert normalized_event_type is not None
         assert normalized_content is not None
 
         if (
@@ -787,18 +759,11 @@ class MatrixApiTools(Toolkit):
             event_type=normalized_event_type,
             content=normalized_content,
         ):
-            return self._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                message="Failed to resolve threaded Matrix message send target.",
-            )
+            return self._error_payload(**fields, message="Failed to resolve threaded Matrix message send target.")
         if dry_run:
             return self._payload(
                 "ok",
-                action="send_event",
-                room_id=room_id,
-                event_type=normalized_event_type,
+                **fields,
                 dry_run=True,
                 would_send={
                     "event_type": normalized_event_type,
@@ -807,12 +772,7 @@ class MatrixApiTools(Toolkit):
             )
 
         if (limit_error := self._check_rate_limit(context, room_id, action="send_event")) is not None:
-            return self._error_payload(
-                action="send_event",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                message=limit_error,
-            )
+            return self._error_payload(**fields, message=limit_error)
 
         acting_requester = None
         if normalized_event_type == "m.room.message" and is_access_checked_requester_id(
@@ -842,13 +802,7 @@ class MatrixApiTools(Toolkit):
                 event_type=normalized_event_type,
                 content=normalized_content,
             )
-            return self._payload(
-                "ok",
-                action="send_event",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                event_id=response.event_id,
-            )
+            return self._payload("ok", **fields, event_id=response.event_id)
 
         self._audit_write(
             context=context,
@@ -859,13 +813,7 @@ class MatrixApiTools(Toolkit):
             content=normalized_content,
             response=response,
         )
-        return self._error_payload(
-            action="send_event",
-            room_id=room_id,
-            event_type=normalized_event_type,
-            message="Failed to send Matrix event.",
-            response=response,
-        )
+        return self._error_payload(**fields, message="Failed to send Matrix event.", response=response)
 
     async def _get_history_scoped_state(
         self,
@@ -914,6 +862,12 @@ class MatrixApiTools(Toolkit):
                 resolved_state_key,
             )
 
+        fields = {
+            "action": "get_state",
+            "room_id": room_id,
+            "event_type": normalized_event_type,
+            "state_key": resolved_state_key,
+        }
         try:
             response = await context.client.room_get_state_event(
                 room_id=room_id,
@@ -924,41 +878,16 @@ class MatrixApiTools(Toolkit):
             response = exc
 
         if isinstance(response, nio.RoomGetStateEventError) and state_failure(response) is StateFailure.MISSING:
-            return self._payload(
-                "ok",
-                action="get_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
-                found=False,
-            )
+            return self._payload("ok", **fields, found=False)
         if isinstance(response, nio.RoomGetStateEventResponse):
             if not isinstance(response.content, dict):
                 return self._error_payload(
-                    action="get_state",
-                    room_id=room_id,
-                    event_type=normalized_event_type,
-                    state_key=resolved_state_key,
+                    **fields,
                     message="Matrix returned malformed state content.",
                     response=response,
                 )
-            return self._payload(
-                "ok",
-                action="get_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
-                found=True,
-                content=response.content,
-            )
-        return self._error_payload(
-            action="get_state",
-            room_id=room_id,
-            event_type=normalized_event_type,
-            state_key=resolved_state_key,
-            message="Failed to fetch Matrix state event.",
-            response=response,
-        )
+            return self._payload("ok", **fields, found=True, content=response.content)
+        return self._error_payload(**fields, message="Failed to fetch Matrix state event.", response=response)
 
     async def _put_state(  # noqa: PLR0911
         self,
@@ -981,26 +910,23 @@ class MatrixApiTools(Toolkit):
                 room_id=room_id,
                 message=event_type_error,
             )
+        assert normalized_event_type is not None
         resolved_state_key = state_key or ""
+        fields = {
+            "action": "put_state",
+            "room_id": room_id,
+            "event_type": normalized_event_type,
+            "state_key": resolved_state_key,
+        }
         normalized_content, content_error = self._validate_content(content, context.plugins.reserved_namespaces)
         if content_error is not None:
-            return self._error_payload(
-                action="put_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
-                message=content_error,
-            )
+            return self._error_payload(**fields, message=content_error)
 
-        assert normalized_event_type is not None
         assert normalized_content is not None
 
         if normalized_event_type == "m.room.message":
             return self._error_payload(
-                action="put_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
+                **fields,
                 message="m.room.message is a timeline event. Use send_event or matrix_message instead of put_state.",
             )
 
@@ -1018,10 +944,7 @@ class MatrixApiTools(Toolkit):
         if dry_run:
             return self._payload(
                 "ok",
-                action="put_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
+                **fields,
                 dry_run=True,
                 dangerous=dangerous,
                 would_put={
@@ -1032,13 +955,7 @@ class MatrixApiTools(Toolkit):
             )
 
         if (limit_error := self._check_rate_limit(context, room_id, action="put_state")) is not None:
-            return self._error_payload(
-                action="put_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
-                message=limit_error,
-            )
+            return self._error_payload(**fields, message=limit_error)
 
         try:
             response = await context.client.room_put_state(
@@ -1061,14 +978,7 @@ class MatrixApiTools(Toolkit):
                 dangerous=dangerous,
                 content=normalized_content,
             )
-            return self._payload(
-                "ok",
-                action="put_state",
-                room_id=room_id,
-                event_type=normalized_event_type,
-                state_key=resolved_state_key,
-                event_id=response.event_id,
-            )
+            return self._payload("ok", **fields, event_id=response.event_id)
 
         self._audit_write(
             context=context,
@@ -1081,14 +991,7 @@ class MatrixApiTools(Toolkit):
             content=normalized_content,
             response=response,
         )
-        return self._error_payload(
-            action="put_state",
-            room_id=room_id,
-            event_type=normalized_event_type,
-            state_key=resolved_state_key,
-            message="Failed to write Matrix state event.",
-            response=response,
-        )
+        return self._error_payload(**fields, message="Failed to write Matrix state event.", response=response)
 
     async def _redaction_state_policy_error(
         self,
@@ -1099,6 +1002,7 @@ class MatrixApiTools(Toolkit):
         allow_dangerous: bool,
     ) -> tuple[str | None, bool]:
         """Hold a state event redaction to the put_state policy, because redacting current state rewrites it."""
+        fields = {"action": "redact", "room_id": room_id, "target_event_id": event_id}
         try:
             response = await context.client.room_get_event(room_id, event_id)
         except Exception as exc:
@@ -1111,24 +1015,13 @@ class MatrixApiTools(Toolkit):
                 else response
             )
             return (
-                self._error_payload(
-                    action="redact",
-                    room_id=room_id,
-                    target_event_id=event_id,
-                    message="Failed to fetch the redaction target.",
-                    response=details,
-                ),
+                self._error_payload(**fields, message="Failed to fetch the redaction target.", response=details),
                 False,
             )
         target = response.event.source
         window = await read_room_history_window(context, room_id)
         if not isinstance(target, dict) or not await window.allows_raw_event(target):
-            return self._error_payload(
-                action="redact",
-                room_id=room_id,
-                target_event_id=event_id,
-                message="Failed to fetch the redaction target.",
-            ), False
+            return self._error_payload(**fields, message="Failed to fetch the redaction target."), False
         if "state_key" not in target:
             return None, False
         return await self._state_write_policy_error(
@@ -1163,6 +1056,7 @@ class MatrixApiTools(Toolkit):
             )
 
         assert normalized_event_id is not None
+        fields = {"action": "redact", "room_id": room_id, "target_event_id": normalized_event_id}
 
         # Do not classify hidden targets: the classification error would distinguish them from missing events.
         state_policy_error, dangerous = await self._redaction_state_policy_error(
@@ -1181,18 +1075,11 @@ class MatrixApiTools(Toolkit):
             room_id,
             event_id=normalized_event_id,
         ):
-            return self._error_payload(
-                action="redact",
-                room_id=room_id,
-                target_event_id=normalized_event_id,
-                message="Failed to resolve redaction target thread mapping.",
-            )
+            return self._error_payload(**fields, message="Failed to resolve redaction target thread mapping.")
         if dry_run:
             return self._payload(
                 "ok",
-                action="redact",
-                room_id=room_id,
-                target_event_id=normalized_event_id,
+                **fields,
                 reason=normalized_reason,
                 dry_run=True,
                 would_redact={
@@ -1202,12 +1089,7 @@ class MatrixApiTools(Toolkit):
             )
 
         if (limit_error := self._check_rate_limit(context, room_id, action="redact")) is not None:
-            return self._error_payload(
-                action="redact",
-                room_id=room_id,
-                target_event_id=normalized_event_id,
-                message=limit_error,
-            )
+            return self._error_payload(**fields, message=limit_error)
 
         try:
             response = await context.client.room_redact(
@@ -1228,14 +1110,7 @@ class MatrixApiTools(Toolkit):
                 reason=normalized_reason,
                 dangerous=dangerous,
             )
-            return self._payload(
-                "ok",
-                action="redact",
-                room_id=room_id,
-                target_event_id=normalized_event_id,
-                reason=normalized_reason,
-                redaction_event_id=response.event_id,
-            )
+            return self._payload("ok", **fields, reason=normalized_reason, redaction_event_id=response.event_id)
 
         self._audit_write(
             context=context,
@@ -1247,13 +1122,7 @@ class MatrixApiTools(Toolkit):
             dangerous=dangerous,
             response=response,
         )
-        return self._error_payload(
-            action="redact",
-            room_id=room_id,
-            target_event_id=normalized_event_id,
-            message="Failed to redact Matrix event.",
-            response=response,
-        )
+        return self._error_payload(**fields, message="Failed to redact Matrix event.", response=response)
 
     async def _get_event(
         self,
