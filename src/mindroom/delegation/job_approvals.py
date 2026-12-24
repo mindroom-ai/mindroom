@@ -68,8 +68,8 @@ async def request_child_approvals(
     gated = any(call.decision is None for call in plan.calls)
     if gated:
         report_child_approval_wait(child, awaiting=True)
-    # A provider can reuse an ID across child turns or delegation batches. A persisted pause ID names the same
-    # delegation gate after restart but distinguishes it from the next batch's gate.
+    # A provider can reuse an ID across child turns or batches. The persisted pause ID names the same call after a
+    # restart, so it keeps its card, and a later call with the same ID gets a card of its own.
     cards = [
         replace(
             call,

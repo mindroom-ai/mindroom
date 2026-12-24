@@ -1605,7 +1605,9 @@ async def test_a_confirmation_pause_announces_the_call_records_a_requirement_and
         tool_args={"a": 6, "b": 7},
         requires_confirmation=True,
         approval_type="mindroom_policy",
+        pause_id=paused.pause_id,
     )
+    assert paused.pause_id
     [requirement] = record.requirements
     assert requirement.tool_execution is paused
     assert requirement.needs_confirmation
