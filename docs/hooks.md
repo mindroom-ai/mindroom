@@ -292,8 +292,7 @@ from mindroom.plugin_api import BeforeRequestContext, RequestMessage, build_mode
 
 
 @hook("turn:before_request", agents=["general"], timeout_ms=180_000)
-async def compact(ctx: object) -> list[RequestMessage] | None:
-    assert isinstance(ctx, BeforeRequestContext)
+async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
     system = [m for m in ctx.messages if m.role == "system"]
     body = [m for m in ctx.messages if m.role != "system"]
     request = max((i for i, m in enumerate(body) if m.role == "user" and not m.is_context), default=None)
@@ -364,8 +363,7 @@ from mindroom.plugin_api import AfterAnswerContext, hook
 
 
 @hook("turn:after_answer", agents=["general"])
-async def stop_when_checked(ctx: object) -> None:
-    assert isinstance(ctx, AfterAnswerContext)
+async def stop_when_checked(ctx: AfterAnswerContext) -> None:
     if "Review passed." in ctx.answer or ctx.continuations >= 2:
         ctx.stop()
     else:
