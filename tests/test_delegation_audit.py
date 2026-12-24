@@ -177,7 +177,7 @@ async def test_start_child_record_refuses_an_identity_of_another_child(
     child = replace(_child(), execution_identity=serialize_tool_execution_identity(identity))
     runtime_paths = test_runtime_paths(tmp_path)
 
-    with pytest.raises(RuntimeError, match=r"^Delegation child execution identity does not match its retained wait$"):
+    with pytest.raises(RuntimeError, match=r"^Delegation child execution identity does not match its agent or session$"):
         await start_child_record(
             child,
             parent_run_id="parent-run",

@@ -3353,6 +3353,7 @@ async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply
         continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
         assert continuation is not None
         assert (continuation.state, continuation.show_tool_calls) == ("waiting", True)
+        assert [(call.tool_call_id, call.invoking_agent) for call in continuation.calls] == [("call-sub", "writer")]
 
         if stop:
             assert await bot._user_stop_reconciler.finalize(continuation.response_event_id, 5, room_id=ROOM_ID)
@@ -3415,6 +3416,7 @@ async def test_a_member_s_next_gated_delegation_during_the_resume_posts_the_next
         continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
         assert continuation is not None
         assert continuation.state == "waiting"
+        assert [(call.tool_call_id, call.invoking_agent) for call in continuation.calls] == [("call-sub-2", "writer")]
 
         await _approve(bot, "$card-2")
 
