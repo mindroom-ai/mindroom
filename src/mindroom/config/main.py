@@ -56,6 +56,7 @@ from mindroom.config.matrix import (
     EventJournalConfig,
     MatrixSpaceConfig,
     MatrixSyncConfig,
+    MatrixUserConfig,
     MindRoomUserConfig,
     ServerEmojiConfig,
 )
@@ -495,6 +496,7 @@ class Config(BaseModel):
         default_factory=StoreDatabaseConfig,
         description="Workflow run database settings, pinned at startup",
     )
+    matrix_user: MatrixUserConfig = Field(default_factory=MatrixUserConfig, description="Matrix access as an owner")
     matrix_sync: MatrixSyncConfig = Field(
         default_factory=MatrixSyncConfig,
         description="Matrix event sync transport configuration",
