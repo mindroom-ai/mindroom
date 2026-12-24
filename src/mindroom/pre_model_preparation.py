@@ -30,10 +30,9 @@ type _AgentBuilder = Callable[[], _BuiltAgent]
 # default executor is shared with hundreds of unrelated offloads.  Keeping the
 # raw concurrent future lets shutdown atomically cancel a build that never
 # acquired a worker while still joining one that already started.
-_AGENT_BUILD_EXECUTOR = ThreadPoolExecutor(
-    max_workers=4,
-    thread_name_prefix="mindroom_agent_build",
-)
+_BUILD_WORKERS = 4
+_AGENT_BUILD_EXECUTOR = ThreadPoolExecutor(_BUILD_WORKERS, thread_name_prefix="mindroom_agent_build")
+_SUBAGENT_BUILD_EXECUTOR = ThreadPoolExecutor(_BUILD_WORKERS, thread_name_prefix="mindroom_subagent_build")
 
 
 def _mark_pipeline_timing(pipeline_timing: DispatchPipelineTiming | None, label: str) -> None:
@@ -54,9 +53,14 @@ def _run_agent_build_in_context(context: contextvars.Context, build_agent: _Agen
     return context.run(build_agent)
 
 
-def _start_agent_build(build_agent: _AgentBuilder) -> tuple[Future[_BuiltAgent], asyncio.Future[_BuiltAgent]]:
+def _start_agent_build(
+    build_agent: _AgentBuilder,
+    *,
+    subagent: bool,
+) -> tuple[Future[_BuiltAgent], asyncio.Future[_BuiltAgent]]:
     """Submit one agent build in a copy of the caller's context: its raw future, and the awaitable that mirrors it."""
-    build_call = _AGENT_BUILD_EXECUTOR.submit(_run_agent_build_in_context, contextvars.copy_context(), build_agent)
+    executor = _SUBAGENT_BUILD_EXECUTOR if subagent else _AGENT_BUILD_EXECUTOR
+    build_call = executor.submit(_run_agent_build_in_context, contextvars.copy_context(), build_agent)
     return build_call, asyncio.wrap_future(build_call)
 
 
@@ -95,10 +99,10 @@ async def _drain_unreturned_agent_build(
         _log_secondary_agent_error(agent_name, error)
 
 
-async def build_agent_off_loop(build_agent: _AgentBuilder, *, agent_name: str) -> _BuiltAgent:
+async def build_agent_off_loop(build_agent: _AgentBuilder, *, agent_name: str, subagent: bool = False) -> _BuiltAgent:
     """Build one agent off-loop, letting a cancelled build finish before the cancellation propagates."""
     with response_shutdown_phase(ResponseShutdownPhase.AGENT_PREPARATION):
-        build_call, build_future = _start_agent_build(build_agent)
+        build_call, build_future = _start_agent_build(build_agent, subagent=subagent)
         try:
             return await asyncio.shield(build_future)
         except asyncio.CancelledError:
@@ -112,6 +116,7 @@ async def prepare_prompt_branches(
     build_agent: _AgentBuilder,
     agent_name: str,
     pipeline_timing: DispatchPipelineTiming | None,
+    subagent: bool = False,
 ) -> tuple[MemoryPromptParts, TurnModel, AgentBuild]:
     """Overlap memory preparation with agent construction and join both, letting a cancelled build finish first."""
 
@@ -126,7 +131,7 @@ async def prepare_prompt_branches(
 
     with response_shutdown_phase(ResponseShutdownPhase.AGENT_PREPARATION):
         _mark_pipeline_timing(pipeline_timing, "agent_build_start")
-        build_call, build_future = _start_agent_build(build_agent)
+        build_call, build_future = _start_agent_build(build_agent, subagent=subagent)
         build_future.add_done_callback(
             lambda _future: _mark_pipeline_timing(pipeline_timing, "agent_build_ready"),
         )
