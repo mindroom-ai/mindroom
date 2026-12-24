@@ -1925,6 +1925,7 @@ depends_on = [
     "mindroom.hooks.execution",
     "mindroom.hooks.types",
     "mindroom.llm",
+    "mindroom.logging_config",
     "mindroom.native_compaction",
     "mindroom.tool_system.tool_hooks",
 ]

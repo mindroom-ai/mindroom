@@ -911,29 +911,46 @@ async def test_request_rewrites_chain_without_changing_the_next_turn(  # noqa: C
     assert [m.content for m in model.requests[1].messages[-3:]] == ["original", "first", "follow-up"]
 
 
-async def test_rewrite_observes_history_outside_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The window guard still narrows the request when a plugin declines to compact the full view."""
-    results: list[list[str]] = []
+@pytest.mark.parametrize("plugin", ["observe", "append", "failed_summary"])
+async def test_rewrite_observes_history_outside_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+) -> None:
+    """A hook sees restored history, but cannot send it back oversized if it leaves it intact."""
     seen: list[str] = []
 
-    @hook("turn:before_request")
-    async def see(ctx: BeforeRequestContext) -> None:
+    @hook("turn:before_request", priority=10)
+    async def see(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...] | None:
         assert ctx.token_limit == 2048
         assert await ctx.count_tokens() > 0
         seen.extend(message.text for message in ctx.messages)
+        if plugin == "append":
+            return (*ctx.messages, RequestMessage(role="user", text="Read carefully."))
+        return None
+
+    async def fail() -> None:
+        msg = "Summary provider unavailable"
+        raise RuntimeError(msg)
 
     config = _config(compaction={"enabled": False, "reserve_tokens": 1024})
+    config["agents"]["general"] = config["agents"].pop("coder")
     config["models"]["default"]["context_window"] = 3072
-    long_answer = "old answer " * 6000
-    for callbacks in ([], [see]):
-        model = ScriptedModel([answer(long_answer, chunk=len(long_answer)), answer("finished")])
-        install_model_providers(monkeypatch, {"default": model})
-        async with HeadlessSession(config, agent="coder", hooks=callbacks) as session:
-            assert (await session.send("start")).completed
-            assert (await session.send("follow-up")).completed
-        results.append([message.authored_text() for message in model.requests[-1].messages if message.role != "system"])
+    if plugin == "failed_summary":
+        source = _plugin(tmp_path / "example", mindroom_plugin_api="1.73")
+        source.write_text(loop_hook_examples())
+        config["plugins"] = [{"path": str(source.parent), "required": True}]
+    helper = ScriptedModel([[Await(fail)]])
+    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
+    long_answer = "Review passed. " + "old answer " * 6000
+    model = ScriptedModel([answer(long_answer, chunk=len(long_answer)), answer("Review passed.")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(config, agent="general", storage=tmp_path / "state", hooks=[see]) as session:
+        assert (await session.send("start")).completed
+        assert (await session.send("follow-up")).completed
     assert long_answer in seen
-    assert results == [["follow-up"], ["follow-up"]]
+    assert len(helper.requests) == (1 if plugin == "failed_summary" else 0)
+    assert [m.authored_text() for m in model.requests[-1].messages if m.role != "system"] == ["follow-up"]
 
 
 @pytest.mark.parametrize("limit", ["finish", "model", "tool", "goal"])

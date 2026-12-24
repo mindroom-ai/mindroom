@@ -22,6 +22,7 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TURN_AFTER_ANSWE
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_media_follow_up, is_queued_notice_message, stored_tool_call
 from mindroom.llm.runs import RunRecord
+from mindroom.logging_config import get_logger
 from mindroom.native_compaction import native_replay
 from mindroom.tool_system.tool_hooks import resolve_loop_hooks
 
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
     from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.provider import ModelProvider, ModelRequest, NativeCompactionReplay, TurnCompleted
     from mindroom.loop_hooks import HookTurn
+
+
+logger = get_logger(__name__)
 
 
 def _request_view(message: Message) -> RequestMessage:
@@ -204,21 +208,35 @@ def request_rewriter(
                 prompt_hold_pin=None,
             )
 
+        def fitted_replacement(views: Sequence[RequestMessage], limit: int) -> ModelRequest:
+            candidate = replaced(views)
+            sizer = request_sizer(model, turn.config, turn.model_name)
+            tokens = sizer.size(candidate).tokens
+            if tokens > limit and tokens > sizer.size(request).tokens:
+                logger.warning("Widened plugin rewrite exceeds the request limit", tokens=tokens, token_limit=limit)
+                return request
+            return candidate
+
         async def count_tokens(views: Sequence[RequestMessage]) -> int:
             sizer = request_sizer(model, turn.config, turn.model_name)
             return (await asyncio.to_thread(sizer.size, replaced(views))).tokens
 
+        token_limit = inputs.execution_plan.fit_limit_tokens
         result = await emit_before_request(
             hooks,
             BeforeRequestContext(
                 **kwargs,
                 messages=views,
                 model_name=turn.model_name,
-                token_limit=inputs.execution_plan.fit_limit_tokens,
+                token_limit=token_limit,
                 _count_tokens=count_tokens,
             ),
         )
-        return request if result is None or (result == views and messages is request.messages) else replaced(result)
+        if result is None or (result == views and messages is request.messages):
+            return request
+        if messages is not request.messages and token_limit is not None:
+            return await asyncio.to_thread(fitted_replacement, result, token_limit)
+        return replaced(result)
 
     return rewrite
 

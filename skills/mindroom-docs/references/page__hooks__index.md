@@ -258,6 +258,7 @@ Use `dataclasses.replace(message, text=...)` to change just the text while keepi
 An untouched message keeps its provider data; the rewrite itself never enters stored history or a resumed approval.
 The hook can see the configured history even if the context window guard narrowed the actual request, but it cannot widen a scheduled history limit.
 Returning `None` still sends the narrowed request.
+If MindRoom restored older history for the hook and the rewrite is still too large, it sends the original narrowed request.
 
 Set `compaction: {enabled: false}` for an agent whose plugin rewrites earlier messages, because built-in compaction still sizes the full history.
 Rewriting a message covered by a provider checkpoint sends the full rewritten history instead of that checkpoint.
