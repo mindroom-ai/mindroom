@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import AsyncMock
 
 import pytest
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.placement import scratch_approval_digest
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
@@ -23,12 +24,16 @@ from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_backg
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.worker_routing import pinned_worker_kind, pinned_worker_state_scope_key, resolve_worker_key
+from mindroom.workers import named
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
 from tests.test_delegation_direct_audit import _identity
+from tests.test_named_workers import _FakeBackend, _retired, _route_through, _static_worker_manager_lease
 from tests.tool_job_helpers import DelegatingLeader, answer_of, delegating_config, tool_job_runtime
 
 if TYPE_CHECKING:
@@ -67,7 +72,7 @@ class _Jobs:
         assert (card.owner_kind, job.status) == ("job", "awaiting_approval")
         return job, card
 
-    async def decide(self, card: ApprovalCardView, *, approve: bool = True, **extra: str) -> None:
+    async def decide(self, card: ApprovalCardView, *, approve: bool = True) -> None:
         """Record the requester's decision through the card response handler."""
         status = "approved" if approve else "denied"
         decision = await handle_card_response_for_test(
@@ -77,7 +82,6 @@ class _Jobs:
             card_event_id=card.card_event_id,
             status=status,
             authorize_responder=lambda _agent: True,
-            **extra,
         )
         assert decision.recorded_status == status
 
@@ -113,6 +117,7 @@ async def _job_stack(
         with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=owner)):
             yield _Jobs(runtime, manager, posted, owner)
     finally:
+        await manager.shutdown()
         await runtime.shutdown()
         release_background_tool_jobs(paths, instance)
 
@@ -207,3 +212,79 @@ async def test_child_job_only_restores_the_exact_approved_call(
                 assert len(child_model.requests) == 1
             assert _Notes.effects == ([("notes", "approved note")] if decision == "approve" else [])
             assert await read_child_run(child, config, paths) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scratch", [False, True], ids=["workspace", "scratch"])
+async def test_approved_child_shell_reaches_its_named_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scratch: bool,
+) -> None:
+    """The child's approved command reaches its own named worker and scope, not its caller's."""
+    paths = replace(
+        _runtime_paths(tmp_path),
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+            "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+            **({"MINDROOM_KUBERNETES_SCRATCH_WORKER_URL_TEMPLATE": "https://{worker}.example.org"} if scratch else {}),
+        },
+    )
+    config = delegating_config(
+        child_tools=["shell"],
+        rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
+    )
+    config.agents["code"].worker_scope = "user_agent"
+    config.agents["code"].named_workers = 1
+    if scratch:
+        config.agents["code"].worker_tools = []
+        config.defaults.allow_shell_without_worker = True
+    arguments = {"args": ["printf", "approved"], "worker": "child-build"}
+    child = ScriptedModel([calls(tool_call("run_worker_command", "shell", **arguments)), answer("Child done.")])
+    agents = ScriptedAgents({"code": child})
+    agents.install(monkeypatch)
+    backend = _FakeBackend()
+    posts = _route_through(monkeypatch, backend)
+    monkeypatch.setattr(
+        named, "lease_configured_primary_worker_manager", lambda _paths: _static_worker_manager_lease(backend)
+    )
+    with idle_worker_cleanup_owner():
+        async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
+            leader = DelegatingLeader(config, paths, jobs.owner, agents)
+            parent = tasks.create_task(
+                leader.reply(
+                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Run it")),
+                    answer("Done."),
+                )
+            )
+            _, card = await jobs.next_card()
+            assert card.invoking_agent == "code"
+            assert card.explicit_confirmation
+            assert not posts
+            assert await jobs.manager.background_approval_matches(
+                card.call.owner_id,
+                card.call.tool_call_id,
+                scratch_approval_digest("run_worker_command", arguments, paths, toolkit_name="shell"),
+            )
+            await jobs.decide(card)
+            assert "Child done." in str(answer_of(await asyncio.wait_for(parent, 10), "delegate").content)
+
+    assert "[worker: child-build, started]" in child.requests[-1].messages[-1].get_content_string()
+    [worker] = backend.specs
+    assert (worker.sandbox is not None) == scratch
+    scope = resolve_worker_key("user_agent", jobs.owner, agent_name="code")
+    assert worker.state_scope_worker_key == pinned_worker_state_scope_key(worker.worker_key) == scope
+    assert pinned_worker_kind(worker.worker_key) == "named"
+    [(_, request)] = posts
+    assert request["function_name"] == "run_shell_command"
+    assert request["kwargs"] == {"args": arguments["args"]}
+    if scratch:
+        assert request["worker_key"] == "opaque-runner-1" != worker.worker_key
+        assert request["execution_identity"] is request["routing_agent_name"] is request["config_snapshot"] is None
+        assert (request["base_dir"], request["private_agent_names"]) == (None, [])
+    else:
+        assert request["worker_key"] == worker.worker_key
+        assert request["routing_agent_name"] == "code"
+        assert request["execution_identity"]["requester_id"] == jobs.owner.requester_id
+    assert await _retired(backend) == [worker.worker_key]
