@@ -488,6 +488,7 @@ class AgentBot:
                 store=principal,
                 runtime=self._runtime_view,
                 self_sender=runtime_matrix_id.full_id,
+                history_session=lambda: self._ingestion_session,
             ),
         )
         self._conversation_resolver = ConversationResolver(

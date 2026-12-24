@@ -24,7 +24,6 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolAppr
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.hooks.context import (
     CustomEventContext,
@@ -92,6 +91,7 @@ from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.runtime_fakes import ready_runtime
@@ -179,22 +179,6 @@ def _config(
             debug=DebugConfig(log_llm_requests=log_llm_requests),
         ),
         runtime_paths,
-    )
-
-
-def _plugin(
-    name: str,
-    callbacks: list[object],
-    *,
-    plugin_order: int = 0,
-    settings: dict[str, object] | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        name=name,
-        discovered_hooks=tuple(callbacks),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path=f"./plugins/{name}", settings=settings or {}),
-        plugin_order=plugin_order,
     )
 
 

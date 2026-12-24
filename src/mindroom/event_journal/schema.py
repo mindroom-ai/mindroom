@@ -441,6 +441,7 @@ _TABLES = (
         principal_id TEXT NOT NULL,
         room_id TEXT NOT NULL,
         membership_epoch BIGINT NOT NULL,
+        history_generation BIGINT NOT NULL DEFAULT 0,
         -- Application work may run only within an active membership tenure.
         departure_fenced INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (principal_id, room_id)

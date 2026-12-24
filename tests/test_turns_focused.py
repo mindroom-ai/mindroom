@@ -58,7 +58,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.voice import VoiceSTTConfig
 from mindroom.constants import ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -190,6 +189,7 @@ from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_n
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
+from tests.bot_helpers import _hook_plugin
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
@@ -3306,15 +3306,9 @@ async def test_unmentioned_managed_attachment_settles_before_unavailable_thread_
     async def received(context: MessageReceivedContext) -> None:
         received_event_ids.append(context.envelope.source_event_id)
 
-    plugin = SimpleNamespace(
-        name="managed-ingress-observer",
-        discovered_hooks=(received,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/managed-ingress-observer"),
-        plugin_order=0,
-    )
+    plugin = _hook_plugin("managed-ingress-observer", [received])
     hook_context = harness.dispatcher.deps.ingress_hook_runner.hook_context
-    hook_context.hook_registry_state.registry = HookRegistry.from_plugins([cast("Any", plugin)])
+    hook_context.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
 
     outcome = await harness.ingress.handle_media_event(room, event)
     await harness.gate.drain_all()
@@ -9818,19 +9812,12 @@ async def test_a_routed_message_runs_its_room_hook_once(tmp_path: Path, first_em
     async def observe(context: MessageReceivedContext) -> None:
         observed.append((context.envelope.source_event_id, context.envelope.agent_name))
 
-    plugin = SimpleNamespace(
-        name="room-observer",
-        discovered_hooks=(observe,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/room-observer"),
-        plugin_order=0,
-    )
     orchestrator = SimpleNamespace(
         room_steward=lambda _room_id: None,
         event_journal_store=lambda: harness.journal_store,
     )
     hooks = HookRegistryState(
-        HookRegistry.from_plugins([cast("Any", plugin)]),
+        HookRegistry.from_plugins([_hook_plugin("room-observer", [observe])]),
         room_hook_owner=partial(runs_room_hooks, orchestrator),
     )
     harness.dispatcher.deps.ingress_hook_runner.hook_context.hook_registry_state = hooks.lifetime("research")
@@ -10612,14 +10599,7 @@ async def test_a_route_runs_nothing_in_an_agent_it_does_not_name(tmp_path: Path)
     async def observe(context: MessageReceivedContext) -> None:
         observed.append(context.envelope.body)
 
-    plugin = SimpleNamespace(
-        name="observer",
-        discovered_hooks=(observe,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/observer"),
-        plugin_order=0,
-    )
-    hooks = HookRegistryState(HookRegistry.from_plugins([cast("Any", plugin)]))
+    hooks = HookRegistryState(HookRegistry.from_plugins([_hook_plugin("observer", [observe])]))
     harness.dispatcher.deps.ingress_hook_runner.hook_context.hook_registry_state = hooks.lifetime("research")
 
     await harness.deliver(room, _route_message(config, steward=ROUTER_AGENT_NAME, entity="general"))
