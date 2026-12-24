@@ -17455,8 +17455,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.budgets.pricing"
 depends_on = [
-    "mindroom.config.models",
-    "mindroom.model_defaults",
     "mindroom.model_usage",
     "mindroom.providers.identity",
     "mindroom.logging_config",

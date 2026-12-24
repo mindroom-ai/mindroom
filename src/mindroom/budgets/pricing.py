@@ -6,9 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from mindroom.config.models import ModelPricing
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import GEMINI_DECISIONS_MODEL
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import configured_model_prices, model_identity
 
@@ -16,7 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.config.main import Config
-    from mindroom.config.models import _TokenRates
+    from mindroom.config.models import ModelPricing, _TokenRates
     from mindroom.llm.usage import TokenCounts
 
 __all__ = [
@@ -134,12 +132,6 @@ def _price_table(config: Config) -> dict[tuple[str, str], PricedModel]:
             if _price_weight(existing.pricing) >= _price_weight(priced.pricing):
                 continue
         table[key] = priced
-    # Gemini Decisions has a fixed model and no models: entry to carry its tariff.
-    if any(judgment.provider == "gemini_decisions" for judgment in config.judgments.values()):
-        table["gemini_decisions", GEMINI_DECISIONS_MODEL] = PricedModel(
-            pricing=ModelPricing(input=0.10, output=0),
-            input_includes_cache=True,
-        )
     return table
 
 

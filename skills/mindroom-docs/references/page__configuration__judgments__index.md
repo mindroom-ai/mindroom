@@ -63,11 +63,12 @@ Set `threshold` at the use site, not in a registry entry.
 - **OpenAI Decisions:** This backend uses `gpt-6-luna` and the same key as OpenAI models, from `OPENAI_API_KEY` or the dashboard.
   It always calls `api.openai.com`, regardless of a model's `base_url`.
   If the model credential holds a proxy key, set `credentials_service` to a service holding a real OpenAI key.
-  Custom service names have no environment variable; add the service's `api_key` in the dashboard or via [credential seeds](https://docs.mindroom.chat/oauth-framework/#credential-seeds).
 - **Gemini Decisions:** This backend calls Google's v1beta Decisions API with `gemini-decision-2` and the same key as `google` models, from `GOOGLE_API_KEY` or the dashboard.
   Judgments include message text; Google uses inputs to improve its products on the Gemini free tier but not on the paid tier.
 - **LLM:** MindRoom uses the alias's normal provider credentials but sends no tools, agent system prompt, or agent memory.
   It refuses model aliases whose providers add native tools that cannot be disabled.
+
+For both OpenAI Decisions and Gemini Decisions, custom service names have no environment variable; add the service's `api_key` in the dashboard or via [credential seeds](https://docs.mindroom.chat/oauth-framework/#credential-seeds).
 
 All registry backends receive the same question and context, but their decisions can differ.
 

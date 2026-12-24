@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.judgment.client import (
@@ -36,7 +37,7 @@ def _encode(payload: dict[str, Any]) -> dict[str, object]:
     questions = payload.get("questions") or [payload["question"]]
     return {
         "model": GEMINI_DECISIONS_MODEL,
-        "input": "\n".join(f"{msg['role']}: {msg['text']}" for msg in payload["state"]["conversation"]),
+        "input": json.dumps(payload["state"]["conversation"], ensure_ascii=False, separators=(",", ":")),
         # Trigger IDs contain a colon, which Gemini disallows in question keys.
         "questions": {f"q{i}": _question(question, payload["guidance"]) for i, question in enumerate(questions)},
     }
