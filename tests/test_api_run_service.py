@@ -381,3 +381,30 @@ async def test_more_than_five_idle_restarts_fail(tmp_path: Path, monkeypatch: py
         ended = await wait_ended(journal.api_runs, row)
         assert (ended.state, ended.idle_restarts) == ("failed", 6)
         assert not model.requests
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_restart_event_does_not_repeat_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The turn can be cancelled after the event was committed and before its number came back."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")], identity=IDENTITY)})
+    append, committed = ApiRunStore.append, asyncio.Event()
+
+    async def commit_and_hold(self: ApiRunStore, run_id: str, owner: str, kind: str, data: dict) -> int | None:
+        number = await append(self, run_id, owner, kind, data)
+        if not committed.is_set():
+            committed.set()
+            await asyncio.Event().wait()
+        return number
+
+    monkeypatch.setattr(ApiRunStore, "append", commit_and_hold)
+    async with api_run_runtime(tmp_path, paths) as (_, journal, service):
+        row, _ = await journal.api_runs.submit("old", "caller", None, None, "general", "Work")
+        await service.start()
+        await asyncio.wait_for(committed.wait(), 8)
+        ended = await asyncio.wait_for(service.cancel(row), 8)
+        assert ended.state == "cancelled"
+        assert [event.kind for event in await journal.api_runs.events(row.id, 0)] == ["restarted", "ended"]

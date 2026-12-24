@@ -332,7 +332,7 @@ class RunService:
                 ending = _Ending("failed", error=redact_sensitive_text(failure_text(error)))
             else:
                 ending = live.turn.result()
-            events = await self.store.events(row.id, 0, live.last_event)
+            events = await self.store.events(row.id, 0)
             missing_cost = any(
                 start["tool"] in DELEGATION_FUNCTIONS and result is None for start, result in recorded_calls(events)
             )
@@ -408,7 +408,7 @@ class RunService:
         config: Config | None,
     ) -> _Resumed | _Ending:
         # A cancel must not announce a restart the turn already announced.
-        restart = row.restarts and live.last_event == live.row.last_event
+        restart = row.restarts and row.last_event == live.row.last_event
         events = await self.store.events(row.id, 0, row.last_event) if restart else ()
         calls = recorded_calls(events)
         unknown = [{"call_id": start["call_id"], "tool": start["tool"]} for start, result in calls if result is None]
