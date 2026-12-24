@@ -2836,6 +2836,8 @@ async def _run_runtime(  # noqa: C901, PLR0912, PLR0915
         )
         if not no_matrix:
             # Pairing credentials and a pending Desktop share withdrawal can outlive the Matrix fleet.
+            # The heartbeat ends by itself for unpaired or rejected installs, so it must not be restarted;
+            # create_background_task logs an unexpected failure as soon as it happens.
             auxiliary_tasks.extend(
                 (
                     create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"),
