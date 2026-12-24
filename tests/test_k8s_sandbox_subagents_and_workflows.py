@@ -72,12 +72,13 @@ from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definiti
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.sandbox_proxy import (
     _build_execute_request,
     _ensure_route_worker,
@@ -138,6 +139,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.workers.protocol import ExecuteRequest
     from tests.workflow_helpers import WorkflowStack
 
@@ -2749,3 +2751,115 @@ async def test_off_cluster_pending_delegation_approval_binds_placement(
             pvc_cfg = bind_runtime_paths(cfg.model_copy(deep=True), pvc_paths)
             with pytest.raises(_SandboxedSubagentUnavailableError, match="no worker-routed sandbox tools"):
                 child_placement(retained, pvc_cfg, pvc_paths)
+
+
+@pytest.mark.asyncio
+async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_allowing_standard_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-Matrix/detached DelegateTools hides minimal, refuses minimal=True before creating a child, and allows standard sandbox."""
+    paths = _paths(tmp_path, _K8S_ENV)
+    cfg = _config(paths)
+    ws = agent_workspace_root_path(paths.storage_root, "leader")
+    (ws / "subagents").mkdir(parents=True, exist_ok=True)
+    (ws / "subagents" / "min_only.md").write_text(
+        "---\ndescription: minimal sandbox profile\nmode: minimal\ntools: [shell]\n---\nRun bash.\n",
+    )
+
+    def offered_fn(identity: ToolExecutionIdentity | None) -> ToolFunction:
+        toolkit = DelegateTools("leader", paths, cfg, ws, identity, delegation_depth=0)
+        return next(fn for fn in adapt_toolkit(toolkit, key="delegate").functions if fn.name == "run_subagent")
+
+    # Sandbox minimal mode is available to Matrix callers even without regular minimal targets.
+    matrix_fn = offered_fn(_identity("leader"))
+    matrix_properties = matrix_fn.parameters["properties"]
+    assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= matrix_properties.keys()
+    assert "sandbox=true: Bash-only sandbox" in matrix_properties["minimal"]["description"]
+
+    # Non-Matrix (OpenAI-compat) and identity-less DelegateTools hide minimal, while still advertising sandbox.
+    openai_identity = replace(
+        _identity("leader"),
+        channel="openai_compat",
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+    for caller_identity in (openai_identity, None):
+        fn = offered_fn(caller_identity)
+        assert "minimal" not in fn.parameters["properties"]
+        assert "minimal=true" not in (fn.description or "")
+        assert {"sandbox", "mount_dir", "mount_read_only"} <= fn.parameters["properties"].keys()
+
+    # Detached / OpenAI-compat execution refuses minimal=True and mode:minimal profiles BEFORE creating any child.
+    helper_model = ScriptedModel([answer("standard sandbox ok")])
+    ScriptedAgents({"leader": ScriptedModel([]), "helper": helper_model}).install(monkeypatch)
+    detached_tools = DelegateTools(
+        "leader",
+        paths,
+        cfg,
+        ws,
+        openai_identity,
+        delegation_depth=0,
+        delegation_executor=default_delegation_executor(),
+    )
+    sessions_dir = paths.storage_root / "subagent_sessions"
+
+    authority = DetachedRequesterContext(
+        requester_id="@alice:example.org",
+        config=cfg,
+        runtime_paths=paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: cfg,
+        budget_monitor=None,
+    )
+    with detached_requester_context(authority), detached_tool_scope(openai_identity):
+        refused_explicit = await detached_tools.run_subagent(
+            task="Try minimal",
+            agent_name="helper",
+            sandbox=True,
+            minimal=True,
+        )
+        refusal = "Cannot delegate: minimal mode requires an active Matrix conversation context"
+        assert refusal in direct_failure_text(refused_explicit)
+
+        refused_profile = await detached_tools.run_subagent(
+            task="Try minimal profile",
+            sandbox=True,
+            profile="min_only",
+        )
+        assert refusal in direct_failure_text(refused_profile)
+
+        # Zero child sessions or model turns were created by any minimal refusal.
+        assert not sessions_dir.exists() or list(sessions_dir.glob("*.json")) == []
+        assert helper_model.requests == []
+
+        # Standard (minimal=False) sandbox=True subagent STILL works cleanly on OpenAI-compat!
+        ok_result = await detached_tools.run_subagent(
+            task="Run standard sandbox",
+            agent_name="helper",
+            sandbox=True,
+        )
+        assert isinstance(ok_result, str)
+        assert "standard sandbox ok" in ok_result
+        assert len(helper_model.requests) == 1
+
+    # Even a Matrix-channel identity running in detached_tool_scope (get_tool_runtime_context() is None) is refused.
+    matrix_identity = _identity("leader")
+    with detached_requester_context(authority), detached_tool_scope(matrix_identity):
+        matrix_tools = DelegateTools(
+            "leader",
+            paths,
+            cfg,
+            ws,
+            matrix_identity,
+            delegation_executor=default_delegation_executor(),
+        )
+        refused_detached_matrix = await matrix_tools.run_subagent(
+            task="Try minimal detached",
+            agent_name="helper",
+            sandbox=True,
+            minimal=True,
+        )
+        assert "requester authorization is unavailable" in direct_failure_text(refused_detached_matrix)
+        assert len(helper_model.requests) == 1
