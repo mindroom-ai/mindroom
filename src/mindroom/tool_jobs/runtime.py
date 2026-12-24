@@ -2120,6 +2120,7 @@ class ToolJobRuntime:
         after_revision: int | None = None,
         release: asyncio.Event | None = None,
         has_unnoticed_endings: Callable[[tuple[BackgroundJob, ...]], bool] | None = None,
+        room_endings: Callable[[], Awaitable[tuple[BackgroundJob, ...]]] | None = None,
     ) -> _JobWait:
         """Wait without cancelling execution, keeping or taking the outcome's claim unless another waiter has.
 
@@ -2165,6 +2166,9 @@ class ToolJobRuntime:
         human_wait_pause = _HumanWaitPause(pause_on_human_wait)
         try:
             while True:
+                # Listen before reading so an ending during the read still triggers another check.
+                endings = self._endings if room_endings is not None else None
+                unnoticed = () if room_endings is None else await room_endings()
                 async with self._lock:
                     _, readable = await self._waited_entry(job_id, owner, depth)
                     if not readable:
@@ -2182,8 +2186,15 @@ class ToolJobRuntime:
                         return _JobWait(snapshot, wake_reason="blocker" if after_revision is not None else None)
                     if after_revision is not None and entry.progress_revision > after_revision:
                         return _JobWait(await self._snapshot(entry), wake_reason="progress")
-                    if has_unnoticed_endings is not None and has_unnoticed_endings(
-                        self._ended_for_owner(owner, depth, exclude=job_id),
+                    if (
+                        has_unnoticed_endings is not None
+                        and has_unnoticed_endings(self._ended_for_owner(owner, depth, exclude=job_id))
+                    ) or any(
+                        (other := self._entries.get(job.job_id)) is not None
+                        and other.claim is None
+                        and _follow_up_candidate_key(other.job) is not None
+                        and self._visible(other, owner, depth)
+                        for job in unnoticed
                     ):
                         # The next model request delivers the notice independently of this tool result.
                         return _JobWait(await self._snapshot(entry), wake_reason="jobs_ended")
@@ -2210,7 +2221,8 @@ class ToolJobRuntime:
                             wait_guidance=not early and reason is None,
                         )
                     changed = entry.changed
-                    endings = self._endings if has_unnoticed_endings is not None else None
+                    if has_unnoticed_endings is not None:
+                        endings = self._endings
                 human_wait_pause.update(awaiting=awaiting)
                 if message is None and human is not None:
                     message = asyncio.ensure_future(human.wait())

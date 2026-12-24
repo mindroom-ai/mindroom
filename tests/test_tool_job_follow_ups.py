@@ -35,6 +35,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
+from mindroom.llm.messages import Message
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix_content_keys import CONVERSATION_CONTENT_KEY
 from mindroom.reply_presentation import Presentation, encode_presentation
@@ -63,7 +64,7 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_key,
 )
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
-from mindroom.tool_jobs.notices import JobNotices, job_notice_context, turn_start_job_context_messages
+from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook, turn_start_job_context_messages
 from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
     BackgroundOutcome,
@@ -115,6 +116,7 @@ if TYPE_CHECKING:
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext, TurnRunState
     from mindroom.tool_jobs.runtime import ToolJobRuntime
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
@@ -1267,6 +1269,8 @@ async def test_ended_jobs_of_a_lost_reply_are_visible_to_its_replay(tmp_path: Pa
             runtime_paths=bot.runtime_paths,
             membership=None if viewer == "no_store" else principal,
         )
+        if viewer in {"other", "no_span"}:
+            await _start_wait_target(runtime, owner)
         async with bot._reply_runtime.span_scope() as slot:
             if viewer in {"replay", "other"}:
                 source = "$human" if viewer == "replay" else "$other"
@@ -1276,6 +1280,8 @@ async def test_ended_jobs_of_a_lost_reply_are_visible_to_its_replay(tmp_path: Pa
                 assert (current.reply_id == reply.reply_id) == (viewer == "replay")
                 slot.handle = SpanHandle(bot._reply_runtime, live, current, Presentation())
             with tool_runtime_context(context), job_notice_context(JobNotices()):
+                if viewer in {"other", "no_span"}:
+                    await _assert_wait_does_not_wake(context)
                 notes = await turn_start_job_context_messages()
                 result = await JobTools(bot.runtime_paths).job(action="collect")
         if viewer in {"replay", "no_store"}:
@@ -1484,6 +1490,23 @@ async def test_follow_up_replay_keeps_tighter_restrictions_from_a_collected_late
         await reopened.close()
 
 
+async def _start_wait_target(runtime: ToolJobRuntime, owner: ToolExecutionIdentity) -> None:
+    async def blocked() -> BackgroundOutcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    await start_job(runtime, "pending", tool_name="pending", depth=0, adapter={}, owner=owner, operation=blocked)
+
+
+async def _assert_wait_does_not_wake(context: ToolRuntimeContext) -> None:
+    result = await JobTools(context.runtime_paths).job(action="wait", job_id="pending", wait_timeout=0)
+    message = Message(role="tool", content=str(result), tool_name="job")
+    await job_notice_hook(context.recipient)([message], [message])
+    handle = json.loads(message.get_content_string())
+    assert handle["status"] == "running"
+    assert {"wake_reason", "notices"}.isdisjoint(handle)
+
+
 async def test_running_follow_up_leaves_a_newly_stricter_job_unread(tmp_path: Path) -> None:
     """After the turn's policy is bound, a new stricter job waits for a future turn rather than leaking results."""
     bot = _bot(tmp_path)
@@ -1503,9 +1526,11 @@ async def test_running_follow_up_leaves_a_newly_stricter_job_unread(tmp_path: Pa
             owner=owner,
             adapter={JOB_TURN_RESTRICTIONS_KEY: _BOTH.to_dict()},
         )
+        await _start_wait_target(runtime, owner)
         context = replace(job_context(tmp_path, owner), membership_turn_id=source_id)
         tools = JobTools(bot.runtime_paths)
         with tool_runtime_context(context), job_notice_context(JobNotices()):
+            await _assert_wait_does_not_wake(context)
             assert await turn_start_job_context_messages() == ()
             assert await tools.job(action="collect") == "No ended background jobs."
             with pytest.raises(JobUnavailableError):
