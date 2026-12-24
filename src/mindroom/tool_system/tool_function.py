@@ -162,8 +162,6 @@ class ToolGate(StrEnum):
     POLICY = "policy"
     # An approval rule asks a human as the first phase of the background job the call runs as; its run goes on.
     JOB = "job"
-    # The delegation driver runs the call's child agent outside the loop; its run pauses until the child answers.
-    DELEGATION = "delegation"
 
 
 # Authored confirmation that neither a timed grant nor an auto-approve window can satisfy.
@@ -238,7 +236,6 @@ class ToolFunction:
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
-    project_delegation_arguments: Callable[[dict[str, Any]], dict[str, Any] | str] | None = None
     require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
@@ -299,13 +296,6 @@ class ToolFunction:
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
             execution.pause_id = str(uuid4())
-        if self.gate is ToolGate.DELEGATION:
-            if self.project_delegation_arguments is not None:
-                projected = self.project_delegation_arguments(arguments or {})
-                if isinstance(projected, str):
-                    return replace(execution, is_error=True, result=projected)
-                execution.tool_args = projected
-            execution.external_execution_required = True
         if self.gate is ToolGate.POLICY:
             execution.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE
         elif self.gate is ToolGate.CONFIRM and self.require_explicit_approval:

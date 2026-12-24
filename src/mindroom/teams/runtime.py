@@ -149,7 +149,6 @@ def continue_team(
         record,
         approved=leader.approved,
         denied=leader.denied,
-        external_results=leader.external_results,
     )
     check_approved_tools_offered(spec.leader, leader.approved)
     decisions.require_consumed()
@@ -183,7 +182,6 @@ class _Decided:
 
     approved: tuple[ApprovedCall, ...]
     denied: dict[str, str | None]
-    external_results: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -195,7 +193,6 @@ class TeamDecisions:
 
     approved: Mapping[TeamCallKey, ApprovedCall]
     denied: Mapping[TeamCallKey, str | None]
-    external_results: Mapping[TeamCallKey, str]
     consumed: set[TeamCallKey] = field(default_factory=set, init=False)
 
     def take(self, member_id: str | None, call_ids: set[str]) -> _Decided:
@@ -205,12 +202,11 @@ class TeamDecisions:
         return _Decided(
             approved=tuple(call for key, call in self.approved.items() if key in keys),
             denied={key[1]: note for key, note in self.denied.items() if key in keys},
-            external_results={key[1]: result for key, result in self.external_results.items() if key in keys},
         )
 
     def require_consumed(self) -> None:
         """Refuse a decision that names no call the team waits for."""
-        stray = ({*self.approved, *self.denied, *self.external_results}) - self.consumed
+        stray = ({*self.approved, *self.denied}) - self.consumed
         if stray:
             named = sorted(stray, key=lambda key: (key[0] or "", key[1]))
             msg = f"Decisions name calls the team does not wait for: {named!r}; retry the request"
@@ -245,7 +241,6 @@ def _plan_member_resumes(spec: TeamSpec, paused: TeamRunRecord, decisions: TeamD
             member_record,
             approved=decided.approved,
             denied=decided.denied,
-            external_results=decided.external_results,
         )
         plans.append(_MemberResume(member, build, member_record, plan))
     return plans

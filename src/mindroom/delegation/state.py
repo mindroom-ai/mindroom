@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 
 from mindroom.history.types import HistoryScope
@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.forking import SubagentForkCut
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.runs import RunRequirement
     from mindroom.response_turn import PausedRun
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
     from mindroom.tool_system.tool_function import ToolFunction
@@ -30,7 +29,6 @@ __all__ = [
     "CONTINUE_SUBAGENT",
     "DELEGATE_TOOLKIT_FUNCTIONS",
     "DELEGATION_FUNCTIONS",
-    "DELEGATION_STATE_KEY",
     "DELEGATION_VETOED_KEY",
     "PARENT_DELEGATION_ID_KEY",
     "RESTART_INTERRUPTION_REASON",
@@ -42,8 +40,6 @@ __all__ = [
     "DelegationChild",
     "DelegationExecutor",
     "DelegationHookState",
-    "DelegationPendingTool",
-    "DelegationState",
     "DelegationTerminalStatus",
     "DirectChildResponseRunner",
     "PersonaSourceKind",
@@ -53,18 +49,13 @@ __all__ = [
     "child_card_id",
     "child_execution_identity",
     "child_scope",
-    "delegation_card_id",
     "display_title",
     "interrupted_by_restart",
     "is_delegate_toolkit_function",
     "is_delegation_function",
-    "member_call_id",
-    "member_delegation_card",
     "member_slot_id",
-    "pending_call_slot",
 ]
 
-DELEGATION_STATE_KEY = "mindroom_delegation"
 DELEGATION_VETOED_KEY = "delegation_vetoed"
 
 # The functions of the ``delegate`` toolkit, each of which runs one child turn.
@@ -178,10 +169,7 @@ def _optional_names(value: object) -> bool:
 
 @dataclass(kw_only=True)
 class DelegationChild:
-    """One parent delegation call and its stable child execution identity.
-
-    ``parent_requirement_id`` is the parent call's ``pause_id``.
-    """
+    """One parent delegation call and its stable child execution identity."""
 
     delegation_id: str
     parent_tool_call_id: str
@@ -196,7 +184,6 @@ class DelegationChild:
     # The conversation handle follow-ups name; a follow-up keeps the id of the child it continues.
     subagent_id: str
     previous_delegation_id: str | None = None
-    parent_requirement_id: str = ""
     storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
     record_locator: dict[str, object] = field(default_factory=dict)
     status: Literal["running", "paused"] | DelegationTerminalStatus = "running"
@@ -368,6 +355,12 @@ class DelegationChild:
         The worker fields (see ``LEGACY_COMPAT``) and the cost-limit fields default on the model when absent.
         """
         fields: dict[str, Any] = dict(data)
+        # LEGACY_COMPAT: Finished child handles and job snapshots carried the old parent wait ID.
+        # Legacy format: snapshots with `parent_requirement_id` from the native delegation driver.
+        # Last legacy release: v2026.12.646 at the time of removal; the replacement no longer writes it.
+        # Handling: drop it on read without changing the child identity or conversation.
+        # Coverage: tests/test_delegation_minimal_mode.py::test_child_snapshot_without_mode_continues_in_standard_mode
+        fields.pop("parent_requirement_id", None)
         persona = fields.pop("persona")
         raw_sandbox = fields.pop("worker_sandbox", None)
         try:
@@ -419,7 +412,7 @@ def child_scope(child: DelegationChild) -> HistoryScope:
 
 @dataclass
 class DelegationHookState:
-    """Durable before/after phases for one external parent tool call."""
+    """Before/after hook phases for one delegation job."""
 
     execution_identity: dict[str, object]
     arguments: dict[str, Any]
@@ -427,113 +420,6 @@ class DelegationHookState:
     tool_name: str = RUN_SUBAGENT
     blocked_result: str | None = None
     after_called: bool = False
-
-
-@dataclass
-class DelegationPendingTool:
-    """Exact child attempt and local call behind one projected approval."""
-
-    child: DelegationChild
-    tool_call_id: str
-    toolkit_name: str | None = None
-
-
-@dataclass
-class DelegationState:
-    """Persisted parent waits; workspace exports never own this state.
-
-    ``hooks`` are keyed by the ``pause_id`` of the delegation call they run for. ``pending_tools`` are the calls the
-    current approval asks about when the parent does not hold them: a delegation call's gate, under its card id, or
-    the calls of the child it waits on (``pending_child_id``), under ``child_card_id``s. An approval of the parent's
-    own calls lists none, since the parent's paused tool entries are those calls.
-    """
-
-    children: list[DelegationChild] = field(default_factory=list)
-    gates: dict[str, bool] = field(default_factory=dict)
-    hooks: dict[str, DelegationHookState] = field(default_factory=dict)
-    pending_tools: list[dict[str, Any]] = field(default_factory=list)
-    pending_tool_sources: dict[str, DelegationPendingTool] = field(default_factory=dict)
-    pending_agent_name: str | None = None
-    pending_child_id: str | None = None
-    storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return an independent JSON-compatible snapshot."""
-        return asdict(self)
-
-    @classmethod
-    def from_metadata(cls, metadata: dict[str, Any] | None) -> DelegationState:
-        """Read the driver-owned snapshot attached to a run's metadata."""
-        stored = (metadata or {}).get(DELEGATION_STATE_KEY)
-        if stored is None:
-            return cls()
-        if not isinstance(stored, dict):
-            msg = "Invalid delegation runtime state"
-            raise TypeError(msg)
-        snapshot = cast("dict[str, Any]", stored)
-        return cls(
-            children=[DelegationChild.from_dict(child) for child in snapshot.get("children", [])],
-            gates=dict(snapshot.get("gates", {})),
-            hooks={key: DelegationHookState(**value) for key, value in snapshot.get("hooks", {}).items()},
-            pending_tools=list(snapshot.get("pending_tools", [])),
-            pending_tool_sources={
-                call_id: DelegationPendingTool(
-                    child=DelegationChild.from_dict(source["child"]),
-                    tool_call_id=source["tool_call_id"],
-                    toolkit_name=source.get("toolkit_name"),
-                )
-                for call_id, source in snapshot.get("pending_tool_sources", {}).items()
-            },
-            pending_agent_name=snapshot.get("pending_agent_name"),
-            pending_child_id=snapshot.get("pending_child_id"),
-            storage_bindings=dict(snapshot.get("storage_bindings", {})),
-        )
-
-    def clear_pending(self) -> None:
-        """Clear only the presented approval generation, retaining sibling results."""
-        self.pending_tools = []
-        self.pending_tool_sources = {}
-        self.pending_agent_name = None
-        self.pending_child_id = None
-
-
-def delegation_card_id(member_id: str | None, call_id: str) -> str:
-    """Return the id of a delegation call's gate and approval card: ``member_id:call_id`` for a team member's call."""
-    return f"{member_id}:{call_id}" if member_id else call_id
-
-
-def member_call_id(member_id: str | None, card_id: str) -> str:
-    """Return the id member ``member_id``'s run gives the call ``card_id`` names, undoing ``delegation_card_id``.
-
-    Without a member, as for an agent's run, every id is the run's own.
-    """
-    return card_id.removeprefix(f"{member_id}:") if member_id else card_id
-
-
-def member_delegation_card(requirement: RunRequirement, member_ids: Collection[str]) -> tuple[str, str] | None:
-    """Return the member and its own call id when ``requirement`` is the card of a delegation call a member made.
-
-    The team holds such a card, so its requirement names no member and its call id is ``member_id:call_id`` for one
-    of ``member_ids``. A child's call as its parent holds it (``child_card_id``) names no member, so it is not such a
-    card.
-    """
-    card_id = requirement.tool_execution.tool_call_id
-    if requirement.member_agent_id is not None:
-        return None
-    member_id, _, call_id = card_id.partition(":")
-    return (member_id, call_id) if call_id and member_id in member_ids else None
-
-
-def pending_call_slot(requirement: RunRequirement, member_ids: Collection[str]) -> tuple[str | None, str]:
-    """Return the member whose slot shows the call ``requirement`` waits on, None for the team's, and its id there.
-
-    A member's own call shows in its member's slot, and the card of a member's own delegation call shows as that
-    call; the leader's own calls and a child's calls its parent holds show in the team's slot under their own id.
-    ``member_ids`` are the team's member ids, and a member it returns is as the requirement or card names it.
-    """
-    if card := member_delegation_card(requirement, member_ids):
-        return card
-    return requirement.member_agent_id, requirement.tool_execution.tool_call_id
 
 
 def member_slot_id(member_ids: Collection[str], member: str | None, reported_name: str | None = None) -> str:
@@ -558,7 +444,7 @@ def child_call_id(delegation_id: str, card_id: str) -> str:
 
 
 class ChildResponseRunner(Protocol):
-    """Normal response envelope supplied by the caller of the native driver, whose children can pause for approval."""
+    """Normal response envelope for a child running as a job, which can pause for approval."""
 
     async def __call__(
         self,

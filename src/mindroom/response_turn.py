@@ -36,7 +36,6 @@ from mindroom.approval.placement import worker_approval_digest
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
@@ -141,10 +140,8 @@ __all__ = [
     "detached_turn_context",
     "discard_empty_reply_messages",
     "is_empty_reply",
-    "own_approved_calls",
     "pause_without_approval_error",
     "paused_attempt_from_response",
-    "pending_approval_requirements",
     "publish_error_run_metadata",
     "replays_as_turn",
     "skip_unapproved_attempt",
@@ -715,8 +712,6 @@ class PausedAttempt:
     acknowledged_response_text: str | None = None
     tool_trace: tuple[ToolTraceEntry, ...] = ()
     response_presentation_state: dict[str, object] = field(default_factory=dict)
-    approval_agent_name: str | None = None
-    delegation_storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
     cli_call: dict[str, object] | None = None
     continuation_count: int = 0
     runtime_attachment_ids: tuple[str, ...] = ()
@@ -768,37 +763,10 @@ async def collect_streamed_response_content[ChunkT: StreamInputChunk](
 
 
 def pause_without_approval_error(record: AnyRunRecord, *, entity_label: str) -> RuntimeError:
-    """Return the error for a pause with no approval to ask for and no delegation to drive.
-
-    Only the delegate tools run outside the loop, and the delegation driver resumes a run paused on them; a run
-    paused on any other externally executed call has nothing that can resume it, so the reply fails loudly. The
-    loop stored the ``PAUSED`` row; the reply's lifecycle owner then records the failure over it.
-    """
-    pending = [item.tool_execution.tool_name for item in record.requirements if not item.is_resolved()]
+    """Return the error for a paused run with no approval to ask for."""
+    pending = [item.tool_execution.tool_name for item in record.requirements if item.needs_confirmation]
     msg = f"{entity_label} run {record.run_id!r} paused on {pending} without an approval to ask for"
     return RuntimeError(msg)
-
-
-def own_approved_calls(record: AnyRunRecord, calls: Sequence[ApprovalCall]) -> tuple[ApprovalCall, ...]:
-    """Return the approved calls among ``calls`` that the paused run ``record`` asked about itself.
-
-    Projected child calls belong to the child executor, so a run waiting on a child asked about none of its own.
-    """
-    if DelegationState.from_metadata(record.metadata).pending_child_id is not None:
-        return ()
-    return tuple(call for call in calls if call.approved)
-
-
-def pending_approval_requirements(record: AnyRunRecord) -> list[RunRequirement]:
-    """Return copies of the requirements the paused run ``record``'s approval cards ask about.
-
-    A delegation driver that asked about calls the run does not hold, a delegation's gate or the calls of the child
-    it waits on, lists them as its pending tools; otherwise the cards ask about the run's own waiting calls.
-    """
-    delegation = DelegationState.from_metadata(record.metadata)
-    if delegation.pending_tools:
-        return [RunRequirement(ToolExecution.from_dict(tool)) for tool in delegation.pending_tools]
-    return deepcopy(record.requirements)
 
 
 def paused_attempt_from_response(
@@ -812,47 +780,7 @@ def paused_attempt_from_response(
     if record.session_id is None:
         msg = f"Paused run {record.run_id!r} names no session"
         raise RuntimeError(msg)
-    delegation = DelegationState.from_metadata(record.metadata)
-    if not delegation.pending_tools:
-        return _paused_attempt_from_pause(
-            record.requirements,
-            toolkit_owners=toolkit_owners,
-            session_id=record.session_id,
-            run_id=record.run_id,
-        )
-    requirements = pending_approval_requirements(record)
-    if delegation.pending_child_id is not None:
-        # A source that recorded no toolkit leaves its call unowned, as a missing key does.
-        toolkit_owners = {
-            (source.child.child_agent_name, tool.tool_name): source.toolkit_name
-            for tool in (requirement.tool_execution for requirement in requirements)
-            if (source := delegation.pending_tool_sources.get(tool.tool_call_id)) is not None
-            and source.toolkit_name is not None
-        }
-    paused = _paused_attempt_from_pause(
-        requirements,
-        toolkit_owners=toolkit_owners,
-        session_id=record.session_id,
-        run_id=record.run_id,
-    )
-    if paused is None:
-        return None
-    return replace(
-        paused,
-        approval_agent_name=delegation.pending_agent_name,
-        delegation_storage_bindings=delegation.storage_bindings,
-    )
-
-
-def _paused_attempt_from_pause(
-    requirements: Sequence[RunRequirement],
-    *,
-    toolkit_owners: Mapping[tuple[str, str], str],
-    session_id: str,
-    run_id: str,
-) -> PausedAttempt | None:
-    """Build one restartable pause from the calls of a run that still wait for a confirmation."""
-    pending = tuple(requirement for requirement in requirements if requirement.needs_confirmation)
+    pending = tuple(requirement for requirement in record.requirements if requirement.needs_confirmation)
     call_ids = [requirement.tool_execution.tool_call_id for requirement in pending]
     if len(call_ids) != len(set(call_ids)):
         msg = "Paused approval requirements contain duplicate tool-call IDs"
@@ -861,8 +789,8 @@ def _paused_attempt_from_pause(
         return None
     runtime = get_tool_runtime_context()
     return PausedAttempt(
-        session_id=session_id,
-        run_id=run_id,
+        session_id=record.session_id,
+        run_id=record.run_id,
         requirements=pending,
         toolkit_owners=toolkit_owners,
         runtime_attachment_ids=retained_runtime_attachment_ids(runtime),
@@ -1014,12 +942,6 @@ def _persist_interrupted(
     try:
         scope_context = run.scope_context or adapter.load_scope()
         storage, session = scope_context.storage, scope_context.stored_or_first_session()
-        if (
-            run.paused is not None
-            and (stored := storage.get_run(run.paused.record.run_id)) is not None
-            and (delegations := (stored.metadata or {}).get(DELEGATION_STATE_KEY)) is not None
-        ):
-            record.run_metadata = {**(record.run_metadata or {}), DELEGATION_STATE_KEY: delegations}
         recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
         if (
             recover is not None

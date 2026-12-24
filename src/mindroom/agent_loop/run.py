@@ -182,7 +182,6 @@ def resume_agent(
     *,
     approved: Sequence[ApprovedCall],
     denied: Mapping[str, str | None],
-    external_results: Mapping[str, str],
     context: Callable[[str], RunContext],
     hooks: LoopHooks,
     persist: Persist[RunRecord] | None,
@@ -193,12 +192,11 @@ def resume_agent(
     ``messages`` is the resume request the history subsystem built from ``paused``, and ``context`` returns the
     context of the run with a given id, which the resume calls with ``paused``'s. Every call the record waits for
     must be covered once: a confirmation by one approved call whose name and argument digest match or by a denial,
-    an external execution by its result; anything else raises ``ValueError`` here, before any call runs, and
-    ``paused`` is left unchanged. Approved calls run from their stored arguments and announce themselves as tool
-    events; denied calls answer with their reason, or the default note when it is None or empty; external results
-    answer as they are. The returned stream ends as ``run_agent``'s does.
+    otherwise this raises ``ValueError`` before any call runs and leaves ``paused`` unchanged. Approved calls run
+    from their stored arguments and announce themselves as tool events; denied calls answer with their reason or the
+    default note. The returned stream ends as ``run_agent``'s does.
     """
-    plan = plan_resume(spec, paused, approved=approved, denied=denied, external_results=external_results)
+    plan = plan_resume(spec, paused, approved=approved, denied=denied)
     return resume_planned(
         spec,
         plan,
@@ -224,7 +222,6 @@ def plan_resume(
     *,
     approved: Sequence[ApprovedCall],
     denied: Mapping[str, str | None],
-    external_results: Mapping[str, str],
 ) -> ResumePlan:
     """Check and record the decisions for a resume of ``paused`` without running anything; see ``resume_agent``.
 
@@ -233,7 +230,7 @@ def plan_resume(
     paused.check_thread_worker_key(spec.thread_worker_key)
     record = resumed_record(paused)
     record.model_calls = paused.model_calls_before_resume
-    decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)
+    decided = decide_requirements(record, approved=approved, denied=denied)
     check_approved_tools_offered(spec, approved)
     return ResumePlan(record=record, decided=tuple(decided))
 
@@ -298,7 +295,6 @@ def decide_requirements(
     *,
     approved: Sequence[ApprovedCall],
     denied: Mapping[str, str | None],
-    external_results: Mapping[str, str],
 ) -> list[RunRequirement]:
     """Record the decisions on the calls the record waits for and return their requirements, in record order.
 
@@ -306,15 +302,9 @@ def decide_requirements(
     """
     requirements = {requirement.tool_execution.tool_call_id: requirement for requirement in record.requirements}
     confirmations = {call_id for call_id, item in requirements.items() if item.tool_execution.requires_confirmation}
-    externals = {call_id for call_id, item in requirements.items() if item.tool_execution.external_execution_required}
     approved_ids = [call.tool_call_id for call in approved]
     decided = {*approved_ids, *denied}
-    if (
-        len(approved_ids) != len(set(approved_ids))
-        or set(approved_ids) & set(denied)
-        or decided != confirmations
-        or set(external_results) != externals
-    ):
+    if len(approved_ids) != len(set(approved_ids)) or set(approved_ids) & set(denied) or decided != confirmations:
         msg = f"Decisions do not cover exactly the calls run {record.run_id!r} waits for; retry the request"
         raise ValueError(msg)
     for call in approved:
@@ -329,8 +319,6 @@ def decide_requirements(
         )
     for call_id, note in denied.items():
         requirements[call_id].reject(note)
-    for call_id, result in external_results.items():
-        requirements[call_id].set_external_execution_result(result)
     return list(requirements.values())
 
 
@@ -532,7 +520,6 @@ async def _store_interrupted[R: AnyRunRecord](
         for tool in record.tools or ():
             if tool.is_paused:
                 tool.requires_confirmation = False
-                tool.external_execution_required = False
     else:
         _end(record, messages, started, RunStatus.error)
         record.error = redact_sensitive_text(failure_text(error))

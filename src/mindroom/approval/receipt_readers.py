@@ -62,15 +62,11 @@ def approval_receipt_context(calls: tuple[ApprovalCall, ...], *, run_id: str) ->
         _context.reset(token)
 
 
-def add_approval_receipt_reader(run_id: str, call_id: Callable[[str], str] | None = None) -> None:
-    """Have run ``run_id`` read the bound approval receipt; outside an approval continuation nothing is bound.
-
-    The run reads each call under the id this scope gives it, or under the id ``call_id`` gives that one: a team
-    member's run shares its team's scope, so ``call_id`` names its own delegation call by its id, not its card's.
-    """
+def add_approval_receipt_reader(run_id: str) -> None:
+    """Have run ``run_id`` read the bound approval receipt, if any."""
     receipt = _context.get()
     if receipt is not None:
-        receipt.readers.setdefault(run_id, receipt.calls if call_id is None else _renamed(receipt.calls, call_id))
+        receipt.readers.setdefault(run_id, receipt.calls)
 
 
 @contextmanager

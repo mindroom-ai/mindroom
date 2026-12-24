@@ -536,7 +536,7 @@ def _check_resolves(
             binding.function.require_explicit_approval
             and execution.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
         )
-        or not requirement.is_resolved()
+        or requirement.needs_confirmation
         or requirement.confirmation is None
         or binding.function.gate not in (None, ToolGate.JOB, paused_for)
     ):
@@ -637,7 +637,7 @@ def _admit_call(
     # A call that resumes from its decision runs now, so only a fresh call plans its execution.
     execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
     if execution is not None and (execution.is_error or execution.is_paused):
-        if execution.is_error or execution.external_execution_required:
+        if execution.is_error:
             catalog._call_count += 1
         return (
             AgentToolCallStep("completed", binding.key, execution.call)

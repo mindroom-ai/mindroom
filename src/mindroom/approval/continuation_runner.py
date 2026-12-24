@@ -56,8 +56,6 @@ from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.contacts.turns import contact_admission
-from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.state import member_call_id
 from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
@@ -517,7 +515,6 @@ class ApprovalContinuationRunner:
                 final_delivery_id=shown.handle.span.delivery_id,
                 calls=plan.calls,
                 state=continuation_state,
-                delegation_storage_bindings=paused.delegation_storage_bindings,
                 show_tool_calls=show_tool_calls,
                 execution_identity=execution_identity,
                 runtime_model_name=paused.runtime_model_name,
@@ -892,7 +889,6 @@ class ApprovalContinuationRunner:
             calls=plan.calls,
             runtime_model_name=paused.runtime_model_name,
             continuation_count=max(current.continuation_count, paused.continuation_count),
-            delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
             runtime_attachment_ids=paused.runtime_attachment_ids,
             memory_exposures=_exposure_pairs(paused.memory_exposures),
@@ -2018,7 +2014,7 @@ class ApprovalContinuationRunner:
         return failing
 
     async def _settle(self, observed: ApprovalContinuation, failure: ApprovalFailure) -> bool:
-        """Settle a failed paused reply: fence it, expire its cards, cancel its delegations, and end its reply.
+        """Settle a failed paused reply: fence it, expire its cards and end its reply.
 
         The fence names the state the step was decided from, unless the paused reply
         already fails. The reply ends without a note when it is gone or its
@@ -2041,7 +2037,7 @@ class ApprovalContinuationRunner:
             text=failure.reason,
             target=continuation_target(current),
             unapproved={
-                (member_call_id(call.invoking_agent, call.tool_call_id), call.tool_name): (
+                (call.tool_call_id, call.tool_name): (
                     call.reason
                     or (denial_note_for(None) if call.decision is ApprovalDecision.DENIED else failure.reason)
                 )
@@ -2067,20 +2063,11 @@ class ApprovalContinuationRunner:
         continuation: ApprovalContinuation,
         failure: ApprovalFailure,
     ) -> ApprovalContinuation | None:
-        """Fence a continuation for failure, expire its cards, and cancel its delegations; ``None`` when that failed."""
+        """Fence a continuation for failure, and expire its cards; ``None`` when that failed."""
         manager = approval_manager.get_approval_store()
-        current = await prepare_approval_failure(
+        return await prepare_approval_failure(
             continuation,
             failure,
             request_failure=partial(self._request_failure, continuation),
             expire_cards=None if manager is None else manager.expire_continuation_cards,
         )
-        if current is None:
-            return None
-        await cancel_approval_delegations(
-            current,
-            config=self.deps.runtime.config,
-            runtime_paths=self.deps.runtime_paths,
-            reason=failure.reason,
-        )
-        return current

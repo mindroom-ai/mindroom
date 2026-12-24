@@ -469,7 +469,6 @@ def skip_later_stages(planned: Sequence[PlannedCall], stage: int, reason: str) -
         execution.is_error = True
         execution.counts_as_tool_failure = False
         execution.requires_confirmation = False
-        execution.external_execution_required = False
         execution.approval_type = None
         execution.result = reason
     return skipped

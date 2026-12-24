@@ -40,7 +40,6 @@ from mindroom.delegation.storage import delegation_storage_matches
 from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_run_subagent_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
-    parse_delegation_sandbox,
     resource_profiles_available,
     sandbox_workers_available,
     validate_sandbox_target,
@@ -57,7 +56,6 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
-from mindroom.workers.backend_kinds import project_scratch_sandbox
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -213,16 +211,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             parameters=parameters,
             literal_arguments=function.literal_arguments | literal,
             strict_boolean_arguments=function.strict_boolean_arguments + flags,
-            project_delegation_arguments=self._plan_scratch_placement if self._scratch_workers else None,
         )
-
-    def _plan_scratch_placement(self, arguments: dict[str, Any]) -> dict[str, Any] | str:
-        """Require the empty sandbox in the checkpoint even if a sibling pauses before this call starts."""
-        placement = parse_delegation_sandbox(arguments, runtime_paths=self._runtime_paths)
-        if isinstance(placement, str):
-            return placement
-        _, _, sandbox = placement
-        return project_scratch_sandbox(arguments, scratch_placement=sandbox is not None)
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""

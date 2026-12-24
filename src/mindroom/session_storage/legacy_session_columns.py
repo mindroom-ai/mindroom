@@ -15,7 +15,6 @@ import json
 import time
 from typing import TYPE_CHECKING
 
-from mindroom.delegation.legacy_snapshots import rewrite_run_snapshots
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.codec import decoded_mapping
@@ -49,7 +48,6 @@ logger = get_logger(__name__)
 # The version whose agent rows name their agent (``legacy_agent_session_owners``).
 _AGENT_OWNERS_VERSION = 3
 # The version whose runs' delegation children have the current shape (``delegation.legacy_snapshots``).
-_SNAPSHOTS_VERSION = 5
 # The version the paused-run rewrite brings a database to (``legacy_paused_runs``).
 _PAUSED_RUNS_VERSION = 6
 # The suffix of the backup a database below layout version 4 gets before its conversion.
@@ -124,13 +122,11 @@ def finish_layout(connection: sqlite3.Connection, names: TableNames, version: in
     """Take a database's rows, already in version 4's shape, through the steps every conversion ends with.
 
     ``version`` is the layout version the file started at, 2 or later, or 4 for an Agno database just converted. Each
-    step runs when it is below the step's: the delegation snapshots' rewrite of version 5 (``rewrite_run_snapshots``),
+    step runs when it is below the step's:
     the paused-run rewrite of version 6 (``rewrite_paused_runs``), the history metadata (``flatten_history_metadata``)
     and pre-ledger usage (``add_pre_ledger_baselines``) of version 7, and the fold of paused calls stored twice of
     version 8 (``fold_run_requirements``). The caller records the version.
     """
-    if version < _SNAPSHOTS_VERSION:
-        rewrite_run_snapshots(connection, names)
     if version < _PAUSED_RUNS_VERSION:
         rewrite_paused_runs(connection, names)
     if version < LEDGER_TOTALS_VERSION:

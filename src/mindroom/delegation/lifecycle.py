@@ -826,7 +826,7 @@ def budget_for_child_admission(
 ) -> tuple[RunCostBudget | None, float, str | None]:
     """Charge the caller's completed request before checking whether it may start more child work.
 
-    Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
+    Tool batches dispatch before the next request hook runs. The job passes the paused record it is
     answering; inline tools use the live record, whose usage the loop already updated before dispatch.
     A workflow script's RPC uses its workflow's binding when there is no running child in context.
     """
@@ -1596,7 +1596,6 @@ def prepare_child_turn(
     worker_resource_profile: ScriptResourceProfileName | None = None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     parent_tool_call_id: str = "",
-    parent_requirement_id: str = "",
     title: str = "",
     max_cost_usd: float | None = None,
     fork: SubagentForkCut | None = None,
@@ -1656,7 +1655,6 @@ def prepare_child_turn(
         execution_identity=serialize_tool_execution_identity(identity),
         subagent_id=subagent_id,
         previous_delegation_id=previous_delegation_id,
-        parent_requirement_id=parent_requirement_id,
         storage_bindings=bindings or freeze_delegation_storage(config, (caller_name, agent_name)),
         agent_mode=agent_mode,
         persona=persona,

@@ -227,7 +227,6 @@ def _recover_run_tail(
                 result=answer or INTERRUPTED_CALL_RESULT,
                 is_error=True,
                 requires_confirmation=None,
-                external_execution_required=None,
             )
         results.append(tool_result_message(execution))
     follow_up = [media] if (media := media_follow_up(results)) is not None else []

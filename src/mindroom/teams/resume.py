@@ -1,30 +1,21 @@
-"""Resuming a paused team run: within a turn, after a member's delegations, and from a saved approval.
-
-``TeamResume`` continues a paused run as the turn's leader runs (``LeaderRun``), with the decisions routed to the
-member or leader calls the team waits for; ``drive_team_delegations`` runs the children of a member's delegations and
-continues the run with their results. ``continue_paused_team_run`` rebuilds the team and its leader run from a saved
-approval and resumes its stored run through both.
-"""
+"""Resume a paused team run from a saved approval, routing decisions to the member or leader that asked."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.ai import run_delegated_child_response
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_runtime import reply_ended_for_follow_up
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
-from mindroom.approval.resume import with_resumed_turn_log_context
+from mindroom.approval.resume import approval_decisions, with_resumed_turn_log_context
 from mindroom.approval.tool_owners import require_original_toolkit, required_approval_tool_names
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
-from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
-from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
@@ -46,7 +37,7 @@ from mindroom.teams.members import (
     resolve_exact_team_members,
 )
 from mindroom.teams.presentation import NO_TEAM_RESPONSE, TeamStreamPresentation, format_team_header
-from mindroom.teams.runtime import MemberEvent, TeamDecisions
+from mindroom.teams.runtime import TeamDecisions
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
@@ -56,7 +47,7 @@ from mindroom.turn_model import ModelScope, resolve_team_turn_models
 from mindroom.usage.turn_storage import prior_approval_provider_calls
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from mindroom.agent_loop.run import ApprovedCall
     from mindroom.approval.resume import ResumeDecisions
@@ -65,17 +56,15 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import HistoryScope, ResolvedReplayPlan
+    from mindroom.history.types import HistoryScope
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.events import RunEvent, ToolCompleted, ToolStarted
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import PausedAttempt
-    from mindroom.run_storage import RunStorage, TerminalRecord
     from mindroom.run_telemetry import TurnTelemetry
     from mindroom.streaming import ProgressPublisher
-    from mindroom.teams.runtime import TeamCallKey, TeamRunEvent
+    from mindroom.teams.runtime import TeamCallKey
     from mindroom.teams.spec import TeamMode, TeamSpec
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -115,12 +104,11 @@ def _route_decisions(
 
     An approved call is matched by the member the approval was shown for, and must still come from the toolkit the
     approval recorded, so a removed or replaced tool cannot run under an old approval. A denial names its call by id
-    alone, and a call id two members share is refused rather than guessed at; a delegation's result names its member
-    and call, which the resume checks against the calls the team waits for.
+    alone, and a call id two members share is refused rather than guessed at.
     """
     waiting: dict[str, list[RunRequirement]] = {}
     for requirement in persisted.requirements:
-        if not requirement.is_resolved():
+        if requirement.needs_confirmation:
             waiting.setdefault(requirement.tool_execution.tool_call_id, []).append(requirement)
 
     def key_of(call_id: str) -> TeamCallKey:
@@ -148,110 +136,25 @@ def _route_decisions(
     return TeamDecisions(
         approved=approved,
         denied={key_of(call_id): note for call_id, note in decisions.denied.items()},
-        external_results=dict(decisions.external_results),
     )
 
 
-@dataclass(frozen=True)
-class TeamResume:
-    """Continue one paused team run as ``leader`` runs; the ``ContinueRun`` the delegation driver uses.
-
-    ``plan`` selects the stored history the leader's resume request replays: the turn's own plan within a turn, the
-    configured policy for a saved approval. An approved call must still come from the toolkit its member's build
-    offers it from (``TeamSpec.tool_owners``).
-    """
-
-    leader: LeaderRun
-    records: TerminalRecord[TeamRunRecord]
-    plan: ResolvedReplayPlan | None
-    user_id: str | None
-
-    @property
-    def storage(self) -> RunStorage:
-        """Where the paused team run's row lives, the leader's storage."""
-        return self.leader.storage
-
-    def events(self, paused: TeamRunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
-        """Resume ``paused`` with ``decisions`` routed to the calls the team waits for; the stream ends with ``RunFinished``.
-
-        Routing and the loop's own coverage check run here, before the stream starts, so a resume that no longer fits
-        is refused before anything runs. A member run whose own paused call an approval decided reads that approval's
-        receipt. The stream carries the members' events too: the driver forwards a parent's events without reading
-        them, so member events ride along.
-        """
-        routed = _route_decisions(paused, decisions, toolkit_owners=self.leader.built.spec.tool_owners())
-        decided = {*routed.approved, *routed.denied}
-        for requirement in paused.requirements:
-            key = (requirement.member_agent_id, requirement.tool_execution.tool_call_id)
-            if requirement.member_run_id is not None and key in decided:
-                add_approval_receipt_reader(
-                    requirement.member_run_id,
-                    partial(member_call_id, requirement.member_agent_id),
-                )
-        events = self.leader.resume(paused, routed, plan=self.plan, user_id=self.user_id, records=self.records)
-        return cast("AsyncIterator[RunEvent]", events)
-
-
-def _member_call_event(requirement: RunRequirement, event: ToolStarted | ToolCompleted) -> RunEvent:
-    """Put the driver's event about a member's delegation call in the slot of the member whose run made the call.
-
-    The driver reports the delegation call it runs as the parent's own ``ToolStarted`` and ``ToolCompleted``. In a
-    team the call belongs to the member whose run paused on it, which the requirement names, since members number
-    their calls independently.
-    """
-    if requirement.member_agent_id is None or requirement.member_run_id is None:
-        return event
-    member_name = requirement.member_display_name or requirement.member_agent_id
-    return cast("RunEvent", MemberEvent(requirement.member_agent_id, member_name, requirement.member_run_id, event))
-
-
-def drive_team_delegations(
-    events: AsyncIterator[TeamRunEvent],
-    resume: TeamResume,
-    *,
-    team_name: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
-    approval_calls: Sequence[ApprovalCall] | None = None,
-) -> AsyncIterator[TeamRunEvent]:
-    """Pass the run's events through; when it ends paused on a member's delegation, run the children and continue it.
-
-    The driver sees the team run as a parent, runs a member's delegations as that member, and ``resume`` continues
-    the run with the children's results.
-    """
-    driven = drive_delegation_stream(
-        cast("AsyncIterator[RunEvent]", events),
-        record_type=TeamRunRecord,
-        continue_parent=resume,
-        agent_name=team_name,
-        run_child=run_delegated_child_response,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=execution_identity,
-        refresh_scheduler=refresh_scheduler,
-        approval_calls=approval_calls,
-        tag_call_event=_member_call_event,
-    )
-    return cast("AsyncIterator[TeamRunEvent]", driven)
+def _bind_member_receipts(persisted: TeamRunRecord, routed: TeamDecisions) -> None:
+    """Bind the approval receipt to the resumed member runs named by its decisions."""
+    decided = {*routed.approved, *routed.denied}
+    for requirement in persisted.requirements:
+        key = (requirement.member_agent_id, requirement.tool_execution.tool_call_id)
+        if requirement.member_run_id is not None and key in decided:
+            add_approval_receipt_reader(requirement.member_run_id)
 
 
 def continued_team_pause(
     presentation: TeamStreamPresentation,
     paused: PausedAttempt,
 ) -> PausedAttempt:
-    """Render the pending calls into their slots and freeze the document the pause shows.
-
-    Each call waits in the slot ``pending_call_slot`` names, the rule the approval card anchors by too. The approval
-    card of a member's own delegation call adds no marker: the member's slot already shows that call pending under
-    its own id, and the resume finishes it there. Every other call waits under its own id.
-    """
-    member_ids = presentation.member_ids
+    """Render the pending calls in their member or leader slots and freeze the document the pause shows."""
     for requirement in paused.requirements:
-        if member_delegation_card(requirement, member_ids):
-            continue
-        member_id, _ = pending_call_slot(requirement, member_ids)
+        member_id = requirement.member_agent_id
         if member_id is not None:
             member_id = presentation.resolve_member_id(member_id, requirement.member_display_name)
         presentation.start_tool(requirement.tool_execution.call, member_id=member_id)
@@ -344,7 +247,7 @@ def hydrate_team_member_runs(
 @owned_tool_execution(
     enabled=lambda *, config, runtime_paths, **_kwargs: background_tool_jobs_enabled(config, runtime_paths),
 )
-async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and settle one claimed reply
+async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval resume
     *,
     member_names: tuple[str, ...],
     mode: TeamMode,
@@ -545,23 +448,10 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                 subagent_cost=subagent_cost,
             ),
         )
-        resume = TeamResume(
-            leader=leader,
-            records=attempt.records,
-            plan=plan,
-            user_id=user_id,
-        )
-        resumed, driver_calls = resume_from_approval(persisted, approval_calls, resume, runtime_paths)
-        events = drive_team_delegations(
-            resumed,
-            resume,
-            team_name=entity_name,
-            config=config,
-            runtime_paths=runtime_paths,
-            execution_identity=execution_identity,
-            refresh_scheduler=refresh_scheduler,
-            approval_calls=driver_calls,
-        )
+        decisions = approval_decisions(approval_calls, persisted.requirements, runtime_paths)
+        routed = _route_decisions(persisted, decisions, toolkit_owners=built.spec.tool_owners())
+        _bind_member_receipts(persisted, routed)
+        events = leader.resume(persisted, routed, plan=plan, user_id=user_id, records=attempt.records)
         events = with_resumed_turn_log_context(events, entity_name=entity_name)
         baseline = (persisted, *persisted.member_responses)
         with helper_usage_context(scope), receiving_subagent_cost(subagent_cost):
@@ -576,7 +466,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         if paused is not None:
             return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused)
         if continued.status is not RunStatus.completed:
-            # Paused on a call no approval asks about and no delegation answers, as the agent resume fails on it.
+            # Fail when the paused run has no approval to ask for, as an agent resume does.
             raise pause_without_approval_error(continued, entity_label="team")
         presentation = presentation.document(progress=False)
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
@@ -619,10 +509,8 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
 
 
 __all__ = [
-    "TeamResume",
     "continue_paused_team_run",
     "continued_team_pause",
-    "drive_team_delegations",
     "hydrate_team_member_runs",
     "settle_team_no_report",
 ]

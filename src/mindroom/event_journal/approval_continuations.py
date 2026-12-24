@@ -287,7 +287,6 @@ class ApprovalContinuation:
     state: ApprovalContinuationState
     # Every earlier generation's calls, each decided before the continuation advanced past it, in pause order.
     earlier_calls: tuple[ApprovalCall, ...] = ()
-    delegation_storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
     show_tool_calls: bool = True
     # The identity the paused run executed under; the resumed run and its tools execute under it again.
     execution_identity: ToolExecutionIdentity = field(kw_only=True)
@@ -461,6 +460,10 @@ def _from_rows(
         msg = f"Approval continuation {row['approval_id']!r} has a non-object context"
         raise TypeError(msg)
     stored = cast("dict[str, Any]", context)
+    # LEGACY_COMPAT: Approval context JSON from the native driver could hold `delegation_storage_bindings`.
+    # Last legacy release: v2026.12.646 at removal; the replacement does not write it.
+    # Handling: the context allowlist ignores the retired key; normal approvals still restore their bindings.
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_delegation_bindings_are_ignored
     # The paused span and its reply own the run's room, thread, event, entity, sources, and visibility.
     span_id = cast("str | None", row["span_id"])
     span = None if span_id is None else reply_spans.load(transaction, principal_id, span_id)
@@ -735,7 +738,6 @@ class ApprovalAdvance:
     session_id: str
     calls: tuple[ApprovalCall, ...]
     runtime_model_name: str | None = None
-    delegation_storage_bindings: dict[str, dict[str, object]] | None = None
     cli_call: dict[str, object] | None = None
     continuation_count: int | None = None
     runtime_attachment_ids: tuple[str, ...] = ()
@@ -762,11 +764,6 @@ class ApprovalAdvance:
             continuation_count=current.continuation_count
             if self.continuation_count is None
             else self.continuation_count,
-            delegation_storage_bindings=(
-                current.delegation_storage_bindings
-                if self.delegation_storage_bindings is None
-                else self.delegation_storage_bindings
-            ),
             state=state,
             runtime_generation=publication_owner,
             failure=None,
