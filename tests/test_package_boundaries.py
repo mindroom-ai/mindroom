@@ -43,7 +43,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
     {
         ("agent_cli", "approval"),
         ("agent_cli", "config"),
-        ("agent_cli", "delegation"),
         ("agent_cli", "tool_system"),
         ("agent_loop", "tool_system"),
         ("api", "call_transcripts"),

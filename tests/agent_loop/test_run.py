@@ -25,11 +25,11 @@ from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
-from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request, scope_history_messages
 from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, MidTurnCompactionRequest, ScopeSummary
+from mindroom.history.types import MID_TURN_COMPACTION_QUEUED_TEXT, HistoryScope, ScopeSummary
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import RateLimited
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
@@ -47,7 +47,7 @@ from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
-from tests.agent_loop.helpers import add, boom, collect, context, echo, external, gated, spec, toolkit
+from tests.agent_loop.helpers import add, boom, collect, context, echo, gated, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.llm.agno_dict_helpers import stored_requirement, with_requirements
 from tests.run_record_helpers import (
@@ -126,7 +126,6 @@ async def test_a_run_whose_terminal_store_fails_counts_its_time_once(
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             approved=[_approval("c1", "add", {"a": 1, "b": 2})],
             denied={},
-            external_results={},
             context=lambda run_id: context(run_id=run_id, session_id="session-1"),
             hooks=hooks,
             persist=store,
@@ -292,7 +291,7 @@ async def test_a_silent_external_pause_has_no_content() -> None:
     model = ScriptedModel([calls(tool_call("echo", "c1", text="task"), metrics=usage(1, 1))])
 
     _, record = await collect(
-        run_agent(spec(model, external(echo)), _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
+        run_agent(spec(model, gated(echo)), _prompt(), ctx=context(), persist=None, request_template=EMPTY_REQUEST),
     )
 
     assert (record.status, record.content) == (RunStatus.paused, None)
@@ -700,21 +699,6 @@ def _gated_calculator(gate: ToolGate = ToolGate.POLICY) -> AdaptedToolkit:
     )
 
 
-def _delegate() -> AdaptedToolkit:
-    def run_subagent(agent_name: str, task: str) -> str:
-        """Delegate a task to another agent.
-
-        Args:
-            agent_name: The agent to run.
-            task: What it should do.
-
-        """
-        msg = f"{agent_name} must run outside the loop: {task}"
-        raise AssertionError(msg)
-
-    return external(run_subagent)
-
-
 def _approval(call_id: str, name: str, arguments: dict[str, Any], *, agent: str = "code") -> ApprovalCall:
     return ApprovalCall(
         tool_call_id=call_id,
@@ -749,7 +733,6 @@ async def _resume(
     *,
     approved: Sequence[ApprovalCall] = (),
     denied: dict[str, str | None] | None = None,
-    external_results: dict[str, str] | None = None,
     hooks: LoopHooks = NO_HOOKS,
 ) -> tuple[list[Any], RunRecord, _Store]:
     store = _Store()
@@ -760,7 +743,6 @@ async def _resume(
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             approved=approved,
             denied=denied or {},
-            external_results=external_results or {},
             context=lambda run_id: context(run_id=run_id, session_id=paused.session_id or "session"),
             hooks=hooks,
             persist=store,
@@ -926,34 +908,6 @@ async def test_a_team_member_s_approved_call_resumes_into_the_member_s_completed
         ),
     )
     assert record.parent_run_id == "team-paused"
-
-
-@pytest.mark.asyncio
-async def test_an_external_result_resumes_into_a_completed_run_that_answers_the_call_with_it() -> None:
-    paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$delegation", "run-paused-delegation"))
-    answered = ("The helper found 42.", usage(330, 6, time_to_first_token=0.25))
-    model = _model("code-model", answer(*answered))
-    helper_result = "42\n\nSubagent ID: 0123"
-
-    events, record, _ = await _resume(
-        _agent(model, [_delegate()]),
-        paused,
-        external_results={"call-delegate": helper_result},
-    )
-
-    call, waiting = waiting_call(paused)
-    # An externally executed call's result answers it as is, never as a failure.
-    executed = replace(waiting, result=helper_result, external_execution_required=False)
-    assert settled(record) == settled(
-        resumed(
-            paused,
-            decided=executed,
-            added=[result(call, helper_result, is_error=None)],
-            answered=answered,
-            model_calls=2,
-        ),
-    )
-    assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
 
 
 @pytest.mark.asyncio
@@ -1434,7 +1388,6 @@ async def test_a_resume_adds_its_time_to_the_paused_runs_duration_as_it_adds_its
         build_resume_request(paused=paused.messages, summary=None, history=[]),
         approved=[_approval("c1", "add", {"a": 1, "b": 2})],
         denied={},
-        external_results={},
         context=lambda run_id: context(run_id=run_id, session_id="session-1"),
         hooks=NO_HOOKS,
         persist=store,
@@ -1762,7 +1715,6 @@ async def test_a_resume_connects_before_the_approved_call_runs() -> None:
     assert log == ["database connect", "approved call", "request", "database close"]
 
 
-@pytest.mark.parametrize("live", [True, False], ids=["same-turn", "after-restart"])
 @pytest.mark.parametrize(
     ("failure", "status"),
     [(OSError, RunStatus.error), (asyncio.CancelledError, RunStatus.cancelled), (GeneratorExit, RunStatus.cancelled)],
@@ -1770,7 +1722,6 @@ async def test_a_resume_connects_before_the_approved_call_runs() -> None:
 @pytest.mark.asyncio
 async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
     *,
-    live: bool,
     failure: type[BaseException],
     status: RunStatus,
 ) -> None:
@@ -1781,9 +1732,6 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
     paused.metadata = {"mindroom_pending_compaction": True}
     run = context(run_id=paused.run_id)
     assert run.compaction_requests is not None
-    if live:
-        scope = HistoryScope(kind="agent", scope_id="code")
-        run.compaction_requests[scope] = MidTurnCompactionRequest(tool_call_ids=("fold",))
 
     async def connect() -> None:
         msg = "Tool setup interrupted"
@@ -1796,9 +1744,8 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
         build_resume_request(paused=paused.messages, summary=None, history=[]),
         approved=[_approval("c1", "add", {"a": 1, "b": 2})],
         denied={},
-        external_results={},
         context=lambda _run_id: run,
-        hooks=LoopHooks(on_run_start=carry_live_compaction_request, on_loop_end=settle_compaction_at_loop_end),
+        hooks=LoopHooks(on_loop_end=settle_compaction_at_loop_end),
         persist=store,
         request_template=EMPTY_REQUEST,
     )
@@ -1810,15 +1757,7 @@ async def test_a_resume_interrupted_while_connecting_tools_settles_compaction(
     [message] = [item for item in record.messages if item.tool_call_id == "fold"]
     [tool] = [item for item in record.tools or () if item.tool_call_id == "fold"]
     assert record.status is status
-    assert (
-        message.content
-        == tool.result
-        == (
-            "Mid-turn compaction skipped: the run was interrupted before compaction could finish."
-            if live
-            else "Mid-turn compaction skipped: the run paused before compaction could run."
-        )
-    )
+    assert message.content == tool.result == "Mid-turn compaction skipped: the run paused before compaction could run."
     assert "mindroom_pending_compaction" not in (record.metadata or {})
     assert not run.compaction_requests
     assert not model.requests

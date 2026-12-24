@@ -754,17 +754,14 @@ class ConversationStore:
         session_id: str,
         run_id: str,
         changes: Mapping[str, Any],
-        *,
-        session: ConversationSession | None = None,
     ) -> bool:
         """Set ``changes``' top-level keys in stored run ``run_id``'s metadata and keep the rest, a final run's too.
 
         A visible top-level run's event ids also join the event sets of the summary row that covers it, so redacting a
-        reply linked after that summary still cuts it. Returns whether the run is stored. ``session``, when given, then
-        holds a changed copy of the run in a new list; loaded runs are shared, so none changes in place.
+        reply linked after that summary still cuts it. Returns whether the run is stored.
         """
 
-        def write(connection: Connection) -> dict[str, Any] | None:
+        def write(connection: Connection) -> bool:
             runs = table(connection, self.names.log_runs)
             where = store_scope(connection)
             row = connection.execute(
@@ -773,9 +770,9 @@ class ConversationStore:
                 (session_id, run_id),
             ).fetchone()
             if row is None:
-                return None
+                return False
             parent_run_id, scope_key, status, seq, stored = row
-            # A patch that carries receipts, as a delegation state's does, merges them into the row's.
+            # Merge receipt updates with any already saved on the run.
             saved_metadata = decoded_mapping(stored)
             metadata = {**(saved_metadata or {}), **changes}
             if patched := stored_receipts(changes):
@@ -789,16 +786,9 @@ class ConversationStore:
             )
             if parent_run_id is None and status not in _NON_VISIBLE:
                 _join_covering_row(connection, self.names, session_id, scope_key, seq, metadata)
-            return metadata
+            return True
 
-        metadata = self.write_transaction(session_id, write)
-        if metadata is None:
-            return False
-        if session is not None:
-            session.runs = [
-                replace(run, metadata=copy.deepcopy(metadata)) if run.run_id == run_id else run for run in session.runs
-            ]
-        return True
+        return self.write_transaction(session_id, write)
 
     def get_run(self, run_id: str) -> AnyRunRecord | None:
         """Return one stored run, in whatever session, in its replay view; a paused team run comes with its members."""

@@ -49,8 +49,8 @@ async def request_child_approvals(
         response,
         toolkit_owners=toolkit_owners,
     )
-    if paused is None or owner.requester_id is None:
-        msg = "Delegated child paused without supported exact approval requirements"
+    if owner.requester_id is None:
+        msg = "Delegated child cannot request approval without a requester"
         raise RuntimeError(msg)
     # A child can pause long after its job started: the policy and approver current when it asks decide, as for a
     # paused reply.
