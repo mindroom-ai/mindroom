@@ -153,6 +153,7 @@ class LoopState:
     # Input included in request sizing but not yet observed by a lead request.
     staged_message_ids: set[str] = field(default_factory=set)
     started_monotonic: float | None = None
+    last_request_rewritten: bool = False
 
     @property
     def history_messages(self) -> Sequence[Message]:
@@ -480,7 +481,9 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     break
                 request = state.request()
                 if hooks.rewrite_request is not None:
-                    request = await hooks.rewrite_request(state, request)
+                    rewritten = await hooks.rewrite_request(state, request)
+                    state.last_request_rewritten = rewritten is not request
+                    request = rewritten
                 # Only the lead request, never sizing, compaction, helpers or a resumed batch.
                 if (
                     hooks.live_vision is not None
@@ -737,6 +740,8 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         return StopText()
     for hook in hooks.continue_after_text:
         decision = await hook(state, turn)
+        if _interrupted(hooks):
+            return StopText()
         if isinstance(decision, PassText):
             continue
         if isinstance(decision, ContinueText):

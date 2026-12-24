@@ -999,3 +999,43 @@ async def test_docs_loop_plugins_in_headless_goal(tmp_path: Path, monkeypatch: p
     assert next_result.completed
     assert (result.model_calls, next_result.model_calls) == (5, 1)
     assert_compacted_review(model.requests, helper)
+
+
+@pytest.mark.parametrize("action", ["steer", "interrupt"])
+async def test_after_answer_delivers_control_received_during_the_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A late Steer beats the hook's stop, and a late Stop leaves no unsent notice in history."""
+    entered, released = asyncio.Event(), asyncio.Event()
+    model = ScriptedModel([answer("Draft"), answer("Updated")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    @hook("turn:after_answer")
+    async def hold(ctx: AfterAnswerContext) -> None:
+        if ctx.answer != "Draft":
+            return
+        entered.set()
+        await released.wait()
+        if action == "steer":
+            ctx.stop()
+        else:
+            ctx.continue_with("Unsent plugin instruction")
+
+    async with HeadlessSession(_config(), agent="coder", hooks=[hold]) as session:
+        task = asyncio.create_task(session.send("Write a draft"))
+        await asyncio.wait_for(entered.wait(), 10)
+        if action == "steer":
+            session.steer("Use the latest notes")
+        else:
+            assert session.interrupt()
+        released.set()
+        result = await task
+        if action == "steer":
+            assert result.model_calls == 2
+            assert not result.undelivered_steers
+            assert "Use the latest notes" in model.requests[1].messages[-1].authored_text()
+        else:
+            assert result.stop_reason == "interrupted"
+            assert (await session.send("New question")).completed
+            assert not any("Unsent plugin instruction" in m.authored_text() for m in model.requests[1].messages)

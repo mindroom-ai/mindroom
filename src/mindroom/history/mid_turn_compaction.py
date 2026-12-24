@@ -483,6 +483,8 @@ async def _maybe_emit_meter_without_full_size(
     *,
     limit: int | None,
 ) -> None:
+    if state.last_request_rewritten:
+        return
     pricing = compaction._pricing
     # Skip periodic-only sizing on the first request, but replayed history can already be near a pricing cliff.
     if not state.record.model_calls and (pricing is None or not pricing.tiers):

@@ -782,12 +782,13 @@ def test_omitted_gauge_suppresses_a_new_notice_only_after_the_active_native_chec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reported", [True, False], ids=["anchor", "no-anchor"])
+@pytest.mark.parametrize(("reported", "rewritten"), [(True, False), (False, False), (True, True)])
 async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_counter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     reported: bool,
+    rewritten: bool,
 ) -> None:
     """Only the fourth request tries anchoring; if it can, the meter shows the tool admission counter."""
     config, paths = _make_config(tmp_path, defaults_compaction=CompactionConfig(enabled=False))
@@ -816,6 +817,9 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
         monkeypatch.setattr(mid_turn_compaction, "monotonic", lambda: started + 2)
         return SendRequest()
 
+    async def rewrite(_state: LoopState, request: ModelRequest) -> ModelRequest:
+        return replace(request, messages=(*request.messages, Message(role="user", content="Local rewrite")))
+
     monkeypatch.setattr(RequestSizer, "size", full_size)
     monkeypatch.setattr(RequestSizer, "size_from_anchor", anchor)
     await collect(
@@ -823,14 +827,20 @@ async def test_auto_disabled_meter_requires_an_anchor_and_reports_the_budget_cou
             spec(model, toolkit(probe), max_tool_calls_per_turn=10),
             [Message(role="user", content="Do the task")],
             ctx=context(),
-            hooks=LoopHooks(before_request=(seed_telemetry, _run_local_hook(config, paths, model))),
+            hooks=LoopHooks(
+                before_request=(seed_telemetry, _run_local_hook(config, paths, model)),
+                rewrite_request=rewrite if rewritten else None,
+            ),
             persist=None,
             request_template=EMPTY_REQUEST,
             metadata=with_prior_usage(None, {"previous-model": RunMetrics(duration=600.0)}),
         ),
     )
 
-    assert sized_steps == [4]
+    assert sized_steps == ([] if rewritten else [4])
+    if rewritten:
+        assert not any(is_context_gauge_message(m) for r in model.requests for m in r.messages)
+        return
     final = model.requests[-1].messages
     assert final[: len(model.requests[-2].messages)] == model.requests[-2].messages
     assert is_context_gauge_message(final[-1]) == reported

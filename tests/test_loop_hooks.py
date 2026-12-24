@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from threading import current_thread
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from mindroom import loop_hooks
+from mindroom import loop_hooks, plugin_loop_hooks
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, ModelCallBudget, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
@@ -27,6 +28,7 @@ from mindroom.final_delivery import Suppressed, Suppression
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import (
     AfterAnswerContext,
@@ -49,14 +51,16 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
-from mindroom.llm.provider import DeferredTools, ModelRequest
+from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay
 from mindroom.llm.runs import FailingTool, RunRecord, ToolExecution
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
@@ -93,6 +97,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.history.types import ResolvedHistorySettings
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -934,3 +939,142 @@ async def test_invalid_rewrite_cannot_introduce_non_replayable_messages(tmp_path
     await run_loop(spec(model), list(original), hooks=hooks)
     expected = [replace(user, content="Reworded"), *original[1:]] if change == "existing" else original
     assert list(model.requests[0].messages) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["claude", "responses"])
+@pytest.mark.parametrize("change", ["append", "prefix", "no-checkpoint"])
+async def test_rewrite_replays_native_checkpoint_only_for_the_same_prefix(
+    tmp_path: Path,
+    route: str,
+    change: str,
+) -> None:
+    """A tail addition keeps native replay; a changed covered message sends the full rewritten history."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    model = ScriptedModel([answer("Done")])
+    native = NativeCompactionReplay(route="fixture-route", threshold=900)
+    checkpoint = (
+        {"type": "compaction", "content": "stored-checkpoint"}
+        if route == "claude"
+        else {"type": "compaction", "id": "cmp_1", "encrypted_content": "stored-checkpoint"}
+    )
+    messages = [Message(role="user", content="Covered prompt")]
+    if change != "no-checkpoint":
+        messages.append(
+            Message(
+                role="assistant",
+                content="Covered answer",
+                meta=MessageMeta(
+                    native_compaction={"route": native.route, "items": [checkpoint], "checkpoint_prefix": True},
+                ),
+            ),
+        )
+    messages.append(Message(role="user", content="Next request"))
+
+    @hook("turn:before_request")
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        if change == "prefix":
+            return replace(ctx.messages[0], text="Rewritten prompt"), *ctx.messages[1:]
+        return *ctx.messages, RequestMessage(role="user", text="Plugin tail")
+
+    plugins = publish_hook_plugin(config, paths, "native-rewrite", [rewrite])
+    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
+    await run_loop(
+        spec(model),
+        messages,
+        hooks=agent_loop_hooks(build, _hook_turn(config, paths)),
+        request_template=ModelRequest(messages=(), native_compaction=native),
+    )
+    [request] = model.requests
+    assert request.native_compaction is (None if change == "prefix" else native)
+    if route == "claude":
+        projected, _ = native_replay_messages_for_route(
+            request.messages,
+            route=request.native_compaction.route if request.native_compaction else None,
+            manual_thinking=False,
+        )
+        body = format_claude_messages(
+            projected,
+            append_trailing_user_message=False,
+            earlier_thinking=True,
+            provider="Anthropic",
+        ).messages
+    else:
+        body = responses_request_kwargs(
+            model_id="scripted",
+            request=request,
+            settings=ResponsesSettings(),
+            wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+            provider="OpenAI",
+        )["input"]
+    wire_text = str(body)
+    assert ("stored-checkpoint" in wire_text) is (change == "append")
+    assert ("Covered prompt" in wire_text) is (change == "no-checkpoint")
+    assert ("Rewritten prompt" in wire_text) is (change == "prefix")
+    assert ("Covered answer" in wire_text) is (change == "prefix")
+    assert "Next request" in wire_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_local", [False, True])
+async def test_compaction_summary_views_are_context(tmp_path: Path, run_local: bool) -> None:
+    """A plugin selecting the last genuine user message does not mistake a built-in summary for the request."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    model = ScriptedModel([answer("Done")])
+    seen = []
+
+    @hook("turn:before_request")
+    async def read(ctx: BeforeRequestContext) -> None:
+        seen.extend(m.text for m in ctx.messages if m.role == "user" and not m.is_context)
+
+    plugins = publish_hook_plugin(config, paths, "context-view", [read])
+    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
+    messages = [
+        Message(role="user", content="User request"),
+        compaction_summary_message("Earlier context", run_local=run_local),
+    ]
+    await run_loop(spec(model), messages, hooks=agent_loop_hooks(build, _hook_turn(config, paths)))
+    assert seen == ["User request"]
+
+
+@pytest.mark.asyncio
+async def test_preparing_hook_views_runs_off_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The history preparation and its snapshots run together on a worker, not on the hook's loop."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    model = ScriptedModel([answer("Done")])
+    view = plugin_loop_hooks._request_view
+    history = plugin_loop_hooks._whole_request_history
+    threads = []
+
+    def observed_history(
+        turn: HookTurn,
+        scope: HistoryScope,
+        settings: ResolvedHistorySettings,
+        messages: Sequence[Message],
+    ) -> Sequence[Message]:
+        threads.append(current_thread())
+        return history(turn, scope, settings, messages)
+
+    def observed_view(message: Message) -> RequestMessage:
+        threads.append(current_thread())
+        return view(message)
+
+    @hook("turn:before_request")
+    async def see(ctx: BeforeRequestContext) -> None:
+        assert ctx.messages[-1].text == "Start"
+
+    monkeypatch.setattr(plugin_loop_hooks, "_whole_request_history", observed_history)
+    monkeypatch.setattr(plugin_loop_hooks, "_request_view", observed_view)
+    plugins = publish_hook_plugin(config, paths, "view-thread", [see])
+    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
+    await run_loop(
+        spec(model),
+        [Message(role="user", content="Start")],
+        hooks=agent_loop_hooks(build, _hook_turn(config, paths)),
+    )
+    assert len(threads) == 2
+    assert threads[0] is threads[1]
+    assert threads[0] is not current_thread()

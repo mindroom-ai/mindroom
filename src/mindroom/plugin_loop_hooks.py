@@ -14,7 +14,7 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import replayed_history, request_layout
 from mindroom.history.request_size import request_sizer
-from mindroom.history.summary_message import is_scope_summary
+from mindroom.history.summary_message import is_compaction_summary, is_scope_summary
 from mindroom.hooks.context import AfterAnswerContext, BeforeRequestContext, RequestMessage, RequestToolCall
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.hooks.execution import emit_after_answer, emit_before_request
@@ -22,6 +22,7 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TURN_AFTER_ANSWE
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import Message, is_media_follow_up, is_queued_notice_message, stored_tool_call
 from mindroom.llm.runs import RunRecord
+from mindroom.native_compaction import native_replay
 from mindroom.tool_system.tool_hooks import resolve_loop_hooks
 
 if TYPE_CHECKING:
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, RewriteRequestHook, TextContinuation
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings
     from mindroom.hooks.registry import HookRegistry
-    from mindroom.llm.provider import ModelProvider, ModelRequest, TurnCompleted
+    from mindroom.llm.provider import ModelProvider, ModelRequest, NativeCompactionReplay, TurnCompleted
     from mindroom.loop_hooks import HookTurn
 
 
@@ -47,7 +48,12 @@ def _request_view(message: Message) -> RequestMessage:
         tool_call_id=message.tool_call_id,
         tool_name=message.tool_name,
         has_media=bool(message.images or message.audio or message.videos or message.files),
-        is_context=message.is_turn_context or is_queued_notice_message(message) or is_media_follow_up(message),
+        is_context=(
+            message.is_turn_context
+            or is_compaction_summary(message)
+            or is_queued_notice_message(message)
+            or is_media_follow_up(message)
+        ),
     )
 
 
@@ -103,6 +109,27 @@ def _whole_request_history(
     return [existing_summary if existing_summary is not None and is_scope_summary(m) else m for m in layout]
 
 
+def _native_after_rewrite(
+    model: ModelProvider,
+    request: ModelRequest,
+    rewritten: Sequence[Message],
+) -> NativeCompactionReplay | None:
+    native = request.native_compaction
+    if native is None:
+        return None
+    replay = native_replay(
+        request.messages,
+        native.route,
+        reset_scope=model.capabilities.replay_reset_scope,
+        stripped=request.strip_encrypted_replay,
+    )
+    if replay.route is None or replay.boundary < 0:
+        return native
+    prefix = (message for message in request.messages[: replay.boundary + 1] if message.role != "system")
+    new = (message for message in rewritten if message.role != "system")
+    return native if all(message is next(new, None) for message in prefix) else None
+
+
 def plugin_loop_context(
     turn: HookTurn,
     state: LoopState,
@@ -148,9 +175,18 @@ def request_rewriter(
         if resolved is None:
             return request
         hooks, kwargs = resolved
-        messages = _whole_request_history(turn, scope, settings, request.messages)
-        views = tuple(map(_request_view, messages))
-        originals = {message.id: (message, view) for message, view in zip(messages, views, strict=True)}
+
+        def prepare() -> tuple[
+            Sequence[Message],
+            tuple[RequestMessage, ...],
+            dict[str, tuple[Message, RequestMessage]],
+        ]:
+            messages = _whole_request_history(turn, scope, settings, request.messages)
+            views = tuple(map(_request_view, messages))
+            originals = {message.id: (message, view) for message, view in zip(messages, views, strict=True)}
+            return messages, views, originals
+
+        messages, views, originals = await asyncio.to_thread(prepare)
         inputs = turn.history_inputs or resolve_history_preparation_inputs(
             config=turn.config,
             history_settings=settings,
@@ -158,11 +194,11 @@ def request_rewriter(
         )
 
         def replaced(views: Sequence[RequestMessage]) -> ModelRequest:
+            rewritten = tuple(_render_request_message(view, originals) for view in views)
             return replace(
                 request,
-                messages=tuple(_render_request_message(view, originals) for view in views),
-                native_compaction=None,
-                compact_on_demand=False,
+                messages=rewritten,
+                native_compaction=_native_after_rewrite(model, request, rewritten),
                 portable_replay=True,
                 prompt_hold=None,
                 prompt_hold_pin=None,
@@ -190,7 +226,7 @@ def request_rewriter(
 _PLUGIN_CONTINUATIONS = "mindroom.turn.plugin_continuations"
 
 
-def answer_plugins(
+def answer_plugins(  # noqa: C901 - preserve control, plugin, queue and goal precedence
     turn: HookTurn,
     agent: str,
     registry: HookRegistry | None,
@@ -213,33 +249,38 @@ def answer_plugins(
         hooks, kwargs = resolved
         count = (state.record.metadata or {}).get(_PLUGIN_CONTINUATIONS, 0)
         continuations = count if isinstance(count, int) else 0
+        views = await asyncio.to_thread(lambda: tuple(map(_request_view, state.messages)))
         choice = await emit_after_answer(
             hooks,
             AfterAnswerContext(
                 **kwargs,
-                messages=tuple(map(_request_view, state.messages)),
+                messages=views,
                 answer=text,
                 continuations=continuations,
             ),
         )
+        if turn.loop_control is not None:
+            control = await turn.loop_control.continue_after_text(state, answer)
+            if not isinstance(control, PassText):
+                return control
         if choice is None:
             return PassText()
         if choice is False:
-            stopped = StopText()
+            decision = StopText()
         else:
             notice = continuation_notice_message(choice)
 
             async def propose(_state: LoopState, _answer: TurnCompleted) -> TextContinuation:
                 return ContinueText(notice)
 
-            stopped = ContinueText(notice) if check_queue is None else await check_queue(propose)(state, answer)
-            if isinstance(stopped, ContinueText) and stopped.notice is notice:
+            decision = ContinueText(notice) if check_queue is None else await check_queue(propose)(state, answer)
+            if isinstance(decision, ContinueText) and decision.notice is notice:
                 state.record.metadata = {**(state.record.metadata or {}), _PLUGIN_CONTINUATIONS: continuations + 1}
-        if isinstance(stopped, StopText):
+        if isinstance(decision, StopText):
             nonlocal stopped_at
             stopped_at = answer
             return PassText()
-        return stopped
+        return decision
 
     async def skip_goal(_state: LoopState, answer: TurnCompleted) -> TextContinuation:
         return StopText() if stopped_at is answer else PassText()

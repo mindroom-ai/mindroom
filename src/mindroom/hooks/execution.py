@@ -614,7 +614,7 @@ async def emit_gate(
                 "ToolBeforeCallContext",
                 _bind_hook_context(registry, hook, context),
             )
-            invocation = await _invoke_stoppable_hook(hook, hook_context)
+            invocation = await _invoke_hook(hook, hook_context)
             if not invocation.succeeded:
                 if hook.required:
                     context.decline("Required tool hook failed.")
@@ -766,41 +766,18 @@ async def emit_tool_result_transform(
 
 
 def _tool_replay_issues(messages: Sequence[RequestMessage]) -> Counter[tuple[str, str | None]]:
-    calls: Counter[str | None] = Counter()
-    results: Counter[str | None] = Counter()
-    ordered: Counter[str | None] = Counter()
-    adjacent: Counter[str | None] = Counter()
+    broken: Counter[tuple[str, str | None]] = Counter()
     pending: Counter[str | None] = Counter()
-    batch: Counter[str | None] = Counter()
     for message in messages:
         if message.role != "tool":
-            batch = Counter(call.id for call in message.tool_calls)
-            calls.update(batch)
-            pending.update(batch)
-            continue
-        call_id = message.tool_call_id
-        results[call_id] += 1
-        if pending[call_id]:
-            ordered[call_id] += 1
-            pending[call_id] -= 1
-        if batch[call_id]:
-            adjacent[call_id] += 1
-            batch[call_id] -= 1
+            broken.update(("call", call_id) for call_id in pending.elements())
+            pending = Counter(call.id for call in message.tool_calls if message.role == "assistant")
+        elif pending[message.tool_call_id]:
+            pending[message.tool_call_id] -= 1
         else:
-            batch.clear()
-    paired = calls & results
-    return Counter(
-        {
-            (issue, call_id): count
-            for issue, counts in (
-                ("call", calls - results),
-                ("result", results - calls),
-                ("reversed", paired - ordered),
-                ("separated", ordered - adjacent),
-            )
-            for call_id, count in counts.items()
-        },
-    )
+            broken["result", message.tool_call_id] += 1
+    broken.update(("call", call_id) for call_id in pending.elements())
+    return broken
 
 
 def _request_rewrite(  # noqa: PLR0911 - reject each invalid shape without rendering it
