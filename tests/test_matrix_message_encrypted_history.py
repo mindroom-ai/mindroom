@@ -68,7 +68,11 @@ class _RoomHistory:
         if with_key:
             assert self.owned.client.olm is not None
             with self.owned.session._outbound.transaction():
-                assert self.owned.client.olm.merge_inbound_group_session(inbound) is not None
+                self.owned.client.olm.merge_inbound_group_session(inbound)
+                assert (
+                    self.owned.client.olm.inbound_group_store.get(inbound.room_id, inbound.sender_key, inbound.id)
+                    is inbound
+                )
         outbound.mark_as_shared()
         ciphertext = outbound.encrypt(
             json.dumps({"room_id": self.context.room_id, "type": "m.room.message", "content": content}),
