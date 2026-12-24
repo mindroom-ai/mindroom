@@ -86,13 +86,12 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
 
     Called in the tool context of the job's conversation, as a reply's ``continue_subagent`` call is. The child's
     handle is settled first, so this writes state. The job continues only from a turn the restart settled: a turn
-    that ended on its own stands, and a turn left paused, for an approval or a nested subagent, holds no run history
-    replays. The continuation is a follow-up turn of the same subagent, which the caller's delegation and the
-    requester's access must still allow. Its task, which the room shows as the turn's label, stays the cut-short
-    turn's; the child is sent the continuation prompt instead (`_continuation_prompt`), after its history, which holds
-    the cut-short run's own messages as far as its history limits replay them. The prompt is built here once and
-    saved with the job: only this turn's first response starts on it, and a restart that stops the turn before its
-    first call sends it again.
+    that ended on its own stands, and a turn left paused for an approval holds no run history replays. The
+    continuation is a follow-up turn of the same subagent, which the caller's delegation and the requester's access
+    must still allow. Its task, which the room shows as the turn's label, stays the cut-short turn's; the child is
+    sent the continuation prompt instead (`_continuation_prompt`), after its history, which holds the cut-short run's
+    own messages as far as its history limits replay them. The prompt is built here once and saved with the job: only
+    this turn's first response starts on it, and a restart that stops the turn before its first call sends it again.
 
     Only the call of a workflow run is kept from a wait for approvals (`waited_for_approval`), and no restart cut
     that short. Its turn is still paused when the stop left it so: the job then resumes that same turn, asking about
@@ -393,7 +392,7 @@ async def _sent_or_resumed(
         return run.unfinished_handoff("Restart interrupted the cost-limited child.")
     prompt = await _continuation_prompt(job, child, run, config)
     if prompt is None:
-        return "its turn's run holds calls recovery could not finish, as a run paused for a decision or a subagent does"
+        return "its turn's run holds calls recovery could not finish, as a run paused for a decision does"
     return prompt, None, run
 
 

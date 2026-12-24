@@ -1,5 +1,7 @@
 # Delegation owners: target resolution, approval resumes, and the running child
 
+Historical decision: the native driver described here was removed; see [background tool jobs](../architecture/background-tool-jobs.md) for the current design.
+
 This record holds the decisions behind one owner for turning a delegation call into its target, one decision for how a saved approval's paused run resumes, and one context for the running child.
 It records reasons, rejected alternatives, and accepted limitations; the code shows the mechanisms.
 

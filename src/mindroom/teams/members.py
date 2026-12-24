@@ -157,8 +157,7 @@ async def resolve_exact_team_members(
             inline_tool_approval=inline_tool_approval,
             required_tool_names=(required_tool_names or {}).get(agent_name, ()),
             delegation_executor=DelegationExecutor(
-                run_child=run_delegated_child_response,
-                run_direct_child=partial(run_delegated_child_response, correlation_id=correlation_id),
+                run_child=partial(run_delegated_child_response, correlation_id=correlation_id),
                 build_job=delegation_call_job,
             ),
         )

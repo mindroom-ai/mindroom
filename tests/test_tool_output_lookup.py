@@ -719,7 +719,6 @@ async def test_live_lookup_does_not_adopt_paused_input(tmp_path: Path, store: Co
             request,
             approved=[approval],
             denied={},
-            external_results={},
             context=recovery_context,
             hooks=LoopHooks(),
             persist=None,

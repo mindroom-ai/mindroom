@@ -16,7 +16,6 @@ from mindroom import constants
 from mindroom import response_turn as response_turn_module
 from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationChild, DelegationPendingTool, DelegationState
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history import storage as history_storage
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
@@ -256,54 +255,6 @@ def test_a_paused_run_without_a_session_fails_instead_of_losing_its_pause() -> N
 
     with pytest.raises(RuntimeError, match="names no session"):
         response_turn_module.paused_attempt_from_response(record, toolkit_owners={})
-
-
-@pytest.mark.parametrize(
-    ("recorded", "owners"),
-    [("files", {("worker", "write"): "files"}), (None, {})],
-)
-def test_a_paused_child_s_toolkit_owners_are_the_toolkits_its_sources_recorded(
-    recorded: str | None,
-    owners: dict[tuple[str, str], str],
-) -> None:
-    """A source that recorded no toolkit leaves its call unowned, so the owner map never holds a missing owner."""
-    tool = ToolExecution(tool_call_id="child-card", tool_name="write", tool_args={}, requires_confirmation=True)
-    child = DelegationChild(
-        delegation_id="delegation",
-        parent_tool_call_id="parent-call",
-        caller_agent_name="leader",
-        child_agent_name="worker",
-        task="write it",
-        session_id="child-session",
-        run_id="child-run",
-        model_name="default",
-        requested_model_name="default",
-        depth=1,
-        execution_identity={},
-        subagent_id="delegation",
-        agent_mode="standard",
-        persona=None,
-    )
-    state = DelegationState(
-        pending_tools=[tool.to_dict()],
-        pending_tool_sources={"child-card": DelegationPendingTool(child, "child-call", toolkit_name=recorded)},
-        pending_child_id="delegation",
-    )
-    response = RunRecord(
-        run_id="parent-run",
-        session_id="parent-session",
-        status=RunStatus.paused,
-        metadata={DELEGATION_STATE_KEY: state.to_dict()},
-    )
-
-    paused = response_turn_module.paused_attempt_from_response(
-        response,
-        toolkit_owners={},
-    )
-
-    assert paused is not None
-    assert (paused.session_id, paused.run_id) == ("parent-session", "parent-run")
-    assert paused.toolkit_owners == owners
 
 
 @pytest.mark.parametrize(

@@ -367,7 +367,8 @@ async def main():
 
     _, finished = await collect(resume_agent(
         agent, paused, build_resume_request(paused=paused.messages, summary=None, history=[]),
-        approved=[Approval()], denied={}, external_results={}, context=lambda run_id: replace(ctx, run_id=run_id),
+        approved=(Approval(),),
+        denied={}, context=lambda _: ctx,
         hooks=NO_HOOKS, persist=None, request_template=EMPTY_REQUEST,
     ))
     assert blocked_imports == [], f"Unexpected imports: {blocked_imports!r}"

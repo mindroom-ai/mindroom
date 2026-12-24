@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 
 __all__ = [
-    "emit_cli_run_event",
     "emit_cli_suspension",
     "emit_cli_tool_event",
     "stream_cli_events",
@@ -40,21 +39,9 @@ def emit_cli_tool_event(event: AgentToolCallStep, parent: str | None) -> None:
     """Publish trusted inner audit events, excluding the canonical outer shell alias."""
     if event.call.tool_call_id == parent:
         return
-    cls = ToolStarted if event.kind == "started" else ToolCompleted
-    emit_cli_run_event(cls(event.call), parent=parent, toolkit_name=event.key.toolkit)
-
-
-def emit_cli_run_event(
-    event: ToolStarted | ToolCompleted,
-    *,
-    parent: str | None,
-    toolkit_name: str | None,
-) -> None:
-    """Retain native event provenance while adding trusted hidden-call audit identity."""
-    sink = _SINK.get()
-    if sink is None:
-        return
-    sink(replace(event, origin=ToolCallOrigin(parent, toolkit_name)))
+    if (sink := _SINK.get()) is not None:
+        cls = ToolStarted if event.kind == "started" else ToolCompleted
+        sink(cls(event.call, origin=ToolCallOrigin(parent, event.key.toolkit)))
 
 
 async def stream_cli_events[EventT](

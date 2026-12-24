@@ -111,8 +111,10 @@ A finished child returns its answer, a stable `Subagent ID`, and an audit refere
 In MindRoom Chat, each running child also appears in the Sub-agents panel of its room or thread, with its text and tool calls as they happen, whether it is waiting for an approval, and its result when it ends; see [Live Updates](../streaming.md#live-updates).
 The panel needs [live updates](../streaming.md#live-updates), shows tool call details only when the caller's turn shows its tool calls, and loses a run when MindRoom restarts.
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
-When a child in a Matrix conversation calls a tool that needs approval, the approval card appears in the source room and thread, and the delegation continues after the decision.
-Subagent calls that run as [background jobs](#background-jobs) start at the same time when a parent makes several in one step; inline delegations in Matrix run one at a time.
+When a subagent job needs approval for a tool, the card appears in the source room and thread and the job continues after the decision.
+Subagents started in the same step can run concurrently.
+When background jobs are off, `delegate` is excluded, or an agent of a workflow run starts them, subagents run inside the call and are not offered tools that need approval.
+An approval rule for `run_subagent` or `continue_subagent` can still ask for approval of the call itself.
 A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
 These jobs run only until the subagent's turn ends, including while it waits for approval; the other tools of a subagent still run inline.
 Only the immediate caller's model receives the jobs' results and updates.
@@ -133,14 +135,14 @@ If MindRoom restarts while a chat reply's child works as a background job, the c
 Its own subagent jobs are interrupted; it hears which ones stopped and can continue them.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
 A call that finished just before a crash, before its result was saved, is reported to the child as one that may have partly run; the child is told to check before repeating it, and nothing enforces that.
-A child that was waiting for an approval, another decision of a person, or an inline subagent, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
+A child that was waiting for an approval or another decision of a person, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
 So is a child whose parent reply was stopped: a Stop leaves a working child running, but no restart continues it.
 Its job's result then says that the user stopped it and tells the parent not to continue it unless the user asks.
 That is an instruction to the parent, not a guarantee: a follow-up the parent sends anyway is not refused.
 So is a child whose agent left the room meanwhile, or whose requester's room access stays unresolved for 10 minutes.
 The 10 minutes start once the agent's bot has finished its first sync after the restart and found the access unresolved, so a job whose bot never finishes that sync stays waiting.
 Until the job ends, a follow-up to that child is refused as busy.
-A child turn that runs inside its parent's reply is reported as interrupted instead of being rerun; a pending approval of a child running as a background job is denied, and one that paused its parent's reply stays pending.
+A child turn that runs inside its parent's reply is reported as interrupted instead of being rerun; a pending approval of a child running as a background job is denied.
 
 Use `run_subagent(fork_of=<subagent_id>, ...)` to try another direction without changing the source.
 It copies all completed turns by default; pass `at_turn=1` to copy only through the first completed turn.
@@ -429,7 +431,7 @@ A work job a restart interrupted is reported as interrupted, with a warning that
 
 ### The `job` function
 
-The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, after_revision=None, mindroom_output_path=None)` function manages ordinary tools and native delegation.
+The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, after_revision=None, mindroom_output_path=None)` function manages ordinary tools and subagent jobs.
 The management function never asks for approval, since it acts only on the caller's own jobs.
 Enabling background jobs reserves the function name `job`; custom and plugin tools must use another function name.
 

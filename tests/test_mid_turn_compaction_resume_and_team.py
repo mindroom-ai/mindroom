@@ -22,7 +22,7 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.approval.resume import ResumeDecisions, forward_resume, resume_from_session
+from mindroom.approval.resume import ResumeDecisions, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -52,7 +52,6 @@ from mindroom.tool_system.runtime_context import DetachedRequesterContext, detac
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, run_usage_snapshot
-from tests.agent_loop.helpers import external
 from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
@@ -451,76 +450,12 @@ async def test_manual_compaction_at_model_call_limit_is_saved_as_skipped(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("resume_probe")
-@pytest.mark.parametrize("live", [False, True], ids=["persisted", "live"])
-async def test_parent_compaction_request_survives_only_live_delegation_continuation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
-    *,
-    live: bool,
-) -> None:
-    """Only the delegation loop that kept the in-memory queue can perform its compaction."""
-    model = ScriptedModel(
-        [
-            calls(tool_call("probe", "proof")),
-            calls(tool_call("compact_context", "fold"), tool_call("run_subagent", "child", task="Help")),
-            answer("Done"),
-        ],
-    )
-    agent = _resumable(tmp_path, monkeypatch, model, context_window=1_000_000, with_compaction_tool=True)
-
-    def run_subagent(task: str) -> str:
-        """Wait for the delegated child outside the parent's model loop."""
-        raise AssertionError(task)
-
-    build = agent.build
-    spec = replace(build.spec, toolkits=(*build.spec.toolkits, external(run_subagent)))
-    agent.build = replace(build, spec=spec)
-    ctx = RunContext(run_id=str(uuid4()), session=agent.session)
-    paused = await _pause(agent, ctx=ctx)
-    [requirement] = paused.requirements
-    assert requirement.needs_external_execution
-    assert not requirement.needs_confirmation
-    assert ctx.compaction_requests is not None
-    assert ctx.compaction_requests[TEST_AGENT_SCOPE].tool_call_ids == ("fold",)
-    _assert_compaction_result(paused, MID_TURN_COMPACTION_QUEUED_TEXT)
-
-    decisions = ResumeDecisions(external_results={(None, "child"): "Child finished after approval"})
-    if not live:
-        [paused] = agent.stored_runs()
-    events = _resume_loop_events(agent, paused, decisions, ctx, live=live)
-    finished = await forward_resume(events, None, paused=paused)
-
-    assert finished.status is RunStatus.completed
-    resumed = model.requests[-1]
-    if live:
-        assert _summaries(resumed.messages)
-        assert not ctx.compaction_requests
-        [summary_input] = summary_calls.inputs
-        assert "Child finished after approval" in summary_input
-        assert MID_TURN_COMPACTION_QUEUED_TEXT in summary_input
-    else:
-        assert not _summaries(resumed.messages)
-        assert not summary_calls.inputs
-        assert "Child finished after approval" in _contents(resumed)
-        [result] = [message for message in resumed.messages if message.tool_call_id == "fold"]
-        assert result.content == _PAUSE_SKIP
-        _assert_compaction_result(finished, _PAUSE_SKIP)
-        [saved] = agent.stored_runs()
-        _assert_compaction_result(saved, _PAUSE_SKIP)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("resume_probe")
-@pytest.mark.parametrize("live", [False, True], ids=["persisted", "live"])
 async def test_compaction_requested_by_code_mode_with_sibling_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
-    *,
-    live: bool,
 ) -> None:
-    """A live loop keeps the queue from code mode, but a saved approval skips it."""
+    """A saved approval reports losing a compaction request made inside Code Mode before the pause."""
     pytest.importorskip("pydantic_monty")
     model = ScriptedModel(
         [
@@ -565,27 +500,17 @@ async def test_compaction_requested_by_code_mode_with_sibling_approval(
     assert MID_TURN_COMPACTION_QUEUED_TEXT in script.get_content_string()
 
     [stored] = agent.stored_runs()
-    if live:
-        events = _resume_loop_events(agent, paused, ResumeDecisions(approved=_approved(paused)), ctx)
-        finished = await forward_resume(events, None, paused=paused)
-    else:
-        finished = await _resume(agent, stored, identity=identity)
+    finished = await _resume(agent, stored, identity=identity)
 
     assert finished.status is RunStatus.completed
     first, resumed = model.requests
     notices = [message for message in resumed.messages if is_compaction_status_message(message)]
-    if live:
-        assert not notices
-        assert _summaries(resumed.messages)
-        [summary_input] = summary_calls.inputs
-        assert MID_TURN_COMPACTION_QUEUED_TEXT in summary_input
-    else:
-        assert not summary_calls.inputs
-        [notice] = notices
-        assert _PAUSE_SKIP in notice.get_content_string()
-        assert resumed.messages[: len(first.messages)] == first.messages
-        [resumed_script] = [message for message in resumed.messages if message.tool_name == "code_mode"]
-        assert resumed_script.content == script.content
+    assert not summary_calls.inputs
+    [notice] = notices
+    assert _PAUSE_SKIP in notice.get_content_string()
+    assert resumed.messages[: len(first.messages)] == first.messages
+    [resumed_script] = [message for message in resumed.messages if message.tool_name == "code_mode"]
+    assert resumed_script.content == script.content
 
 
 @pytest.mark.asyncio
@@ -739,7 +664,7 @@ async def test_a_continuation_on_the_turns_own_session_replays_no_run_the_fold_s
         RunContext(run_id=paused.run_id, session=agent.session),
         plan=plan,
     )
-    record = await forward_resume(events, None, paused=paused)
+    [record] = [event.record async for event in events if isinstance(event, RunFinished)]
 
     assert record.status is RunStatus.completed
     resumed = model.requests[before]

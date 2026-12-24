@@ -32,8 +32,7 @@ class TeamMode(StrEnum):
 class MemberBuild:
     """One built member as its runs in one team use it: its agent with this turn's system messages, and run settings.
 
-    ``new_hooks`` builds the hooks of one run of this member; a run takes its hooks only through ``hooks(run_id)``,
-    which keeps them across the run's continuations in this team. ``request_template`` applies to every run and resume.
+    Each new or resumed run takes its own hooks from ``new_hooks`` and uses ``request_template``.
     ``toolkit_owners`` names the authored toolkit of each function the member offers, keyed ``(member id, function)``,
     which approvals check (``tool_owners_by_agent``).
     """
@@ -42,21 +41,6 @@ class MemberBuild:
     new_hooks: Callable[[], LoopHooks]
     request_template: ModelRequest
     toolkit_owners: Mapping[tuple[str, str], str]
-    # The hooks of each run of this member, by run id. It is an ``__init__`` field so that ``replace`` carries it
-    # over: ``replace`` passes on only ``__init__`` fields, so a copy would otherwise build new hooks for a run.
-    _hooks_by_run: dict[str, LoopHooks] = field(default_factory=dict, repr=False, compare=False)
-
-    def hooks(self, run_id: str) -> LoopHooks:
-        """Return the hooks of the member's run ``run_id``, built when this team first runs or resumes that run.
-
-        A hook such as the output-limit count or mid-turn compaction keeps state for the run it serves, so a run
-        continued after its delegations keeps that state and a new run starts with its own. An approval resume
-        builds its team again, so the run it resumes starts with new hooks, as an agent's approval resume does.
-        """
-        hooks = self._hooks_by_run.get(run_id)
-        if hooks is None:
-            hooks = self._hooks_by_run[run_id] = self.new_hooks()
-        return hooks
 
 
 @dataclass(slots=True, kw_only=True, eq=False)

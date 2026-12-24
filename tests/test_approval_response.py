@@ -133,30 +133,25 @@ def test_identify_approval_tools_keeps_simple_member_owner(member_pause: PausedA
 
 
 @pytest.mark.parametrize(
-    ("card_id", "anchor_id", "member_id", "presented"),
+    ("anchor_id", "member_id", "presented"),
     [
-        # A member's own delegation card is shown by the member's call it asks about.
-        ("test_agent:call-1", "call-1", "test_agent", True),
-        # A marker of its own in the team's slot is not that call.
-        ("test_agent:call-1", "test_agent:call-1", None, False),
-        # Another member's slot does not show it.
-        ("other:call-1", "call-1", "test_agent", False),
-        # A child's projected call names its delegation, not a member, and keeps its marker in the team's slot.
-        ("delegation-1:call-1", "delegation-1:call-1", None, True),
+        ("call-1", "test_agent", True),
+        ("call-1", None, False),
+        ("call-1", "other", False),
+        ("other-call", "test_agent", False),
     ],
 )
-def test_a_team_delegation_card_is_presented_by_the_call_it_asks_about(
-    card_id: str,
+def test_a_members_gated_delegation_is_presented_in_its_own_slot(
     anchor_id: str,
     member_id: str | None,
     presented: bool,
 ) -> None:
-    """The card the delegation driver raises carries no member identity of its own, only its id."""
-    tool = ToolExecution(tool_call_id=card_id, tool_name="run_subagent", requires_confirmation=True)
+    """A member's gated ``run_subagent`` has the same call and member identity as the visible anchor."""
+    tool = ToolExecution(tool_call_id="call-1", tool_name="run_subagent", requires_confirmation=True)
     paused = PausedAttempt(
         session_id="session-1",
         run_id="run-1",
-        requirements=(RunRequirement(tool_execution=tool),),
+        requirements=(RunRequirement(tool_execution=tool, member_agent_id="test_agent"),),
         response_text="🔧 `run_subagent` [1] ⏳",
         tool_trace=(
             ToolTraceEntry(
@@ -183,55 +178,6 @@ def test_a_team_delegation_card_is_presented_by_the_call_it_asks_about(
     else:
         with pytest.raises(RuntimeError, match="ordered presentation"):
             require_ordered_pause_presentation(paused, show_tool_calls=True)
-
-
-def test_two_members_pending_on_one_provider_call_id_are_each_presented_in_their_own_slot() -> None:
-    """Providers number call ids per member, so two members' pending calls may share one; each slot shows its own."""
-    card = ToolExecution(tool_call_id="test_agent:call-1", tool_name="run_subagent", requires_confirmation=True)
-    gated = ToolExecution(tool_call_id="call-1", tool_name="dangerous", requires_confirmation=True)
-    gated_requirement = RunRequirement(tool_execution=gated, member_agent_id="other")
-    card_anchor = ToolTraceEntry(
-        type="tool_call_started",
-        tool_name="run_subagent",
-        tool_call_id="call-1",
-        member_id="test_agent",
-    )
-    paused = PausedAttempt(
-        session_id="session-1",
-        run_id="run-1",
-        requirements=(RunRequirement(tool_execution=card), gated_requirement),
-        response_text="🔧 `run_subagent` [1] ⏳\n\n🔧 `dangerous` [2] ⏳",
-        tool_trace=(
-            card_anchor,
-            ToolTraceEntry(
-                type="tool_call_started",
-                tool_name="dangerous",
-                tool_call_id="call-1",
-                member_id="other",
-            ),
-        ),
-        response_presentation_state={
-            "kind": "team_stream",
-            "version": 3,
-            "members": [
-                {"id": "test_agent", "display_name": "Test Agent", "content": ""},
-                {"id": "other", "display_name": "Other", "content": ""},
-            ],
-            "consensus": "",
-        },
-        toolkit_owners={("test_agent", "run_subagent"): "delegate", ("other", "dangerous"): "test_toolkit"},
-    )
-
-    require_ordered_pause_presentation(paused, show_tool_calls=True)
-
-    # A second pending marker of the call id in the card's own slot leaves the card without a unique anchor.
-    doubled = replace(
-        paused,
-        response_text=f"{paused.response_text}\n\n🔧 `run_subagent` [3] ⏳",
-        tool_trace=(*paused.tool_trace, replace(card_anchor)),
-    )
-    with pytest.raises(RuntimeError, match="ordered presentation"):
-        require_ordered_pause_presentation(doubled, show_tool_calls=True)
 
 
 def test_a_member_s_pending_call_is_presented_in_its_slot_when_the_leader_used_its_id_too(

@@ -466,7 +466,7 @@ async def smoke(image, evidence_dir) -> None:  # noqa: C901, PLR0912, PLR0915 - 
                 "CLI discovery",
                 "main-only credential integration",
                 "exact approval",
-                "native delegated child",
+                "delegated child",
                 "image/file result",
                 "workspace note",
             ],

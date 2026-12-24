@@ -136,7 +136,7 @@ def test_full_conversation_round_trip(tmp_path: Path, conversation_database: Res
     assert store.read_session_metadata("s") == {"kept": True}
     assert store.has_session("s")
     assert store.list_updated_sessions(since=0)[0][0] == "s"
-    assert store.patch_run_metadata("s", "first", {"patched": True}, session=session)
+    assert store.patch_run_metadata("s", "first", {"patched": True})
     loaded = store.load_session("s")
     assert loaded is not None
     assert loaded.session_state == loaded.stored_session_state == {"checkpoint": 1}

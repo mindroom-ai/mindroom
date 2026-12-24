@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from mindroom.agent_cli.minimal_agent import minimal_turn
-from mindroom.approval.placement import approval_arguments, approval_tool_digest
+from mindroom.approval.placement import _approval_tool_digest, approval_arguments
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.worker_backend import WorkerBackendError, scratch_workers_enabled
 from mindroom.llm.messages import system_text
@@ -209,7 +209,7 @@ def test_auxiliary_shell_approval_is_distinct_from_exclusive_and_ordinary_placem
     assert (
         len(
             {
-                approval_tool_digest("run_worker_command", named_call, p, toolkit_name="shell")
+                _approval_tool_digest("run_worker_command", named_call, p, toolkit_name="shell")
                 for p in (paths, primary, exclusive)
             },
         )
@@ -223,7 +223,7 @@ def test_auxiliary_shell_approval_is_distinct_from_exclusive_and_ordinary_placem
         ("run_shell_command", {"args": "true"}),
         ("run_subagent", {"agent": "code", "dedicated_worker": True}),
     ):
-        assert approval_tool_digest(function, arguments, paths) == approval_tool_digest(function, arguments, primary)
+        assert _approval_tool_digest(function, arguments, paths) == _approval_tool_digest(function, arguments, primary)
         assert approval_arguments(function, arguments, paths) == arguments
 
 

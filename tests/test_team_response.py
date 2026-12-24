@@ -163,7 +163,7 @@ def _team(
         scripts={"default": leader, "general-model": general, "research-model": research},
         mode=mode,
     )
-    # A reply that pauses for approval or for the native delegation driver needs background tool jobs off.
+    # Turn off background jobs to exercise reply-owned approvals and inline delegation.
     team.config.background_tool_jobs.enabled = False
     if approval_rules:
         team.config.tool_approval = ToolApprovalConfig(rules=list(approval_rules))

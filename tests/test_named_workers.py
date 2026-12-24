@@ -3546,7 +3546,7 @@ async def test_environment_selection_is_isolated_locked_and_approval_bound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The first image selection isolates and locks a worker, and rotation invalidates approval."""
-    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+    from mindroom.approval.placement import _approval_tool_digest  # noqa: PLC0415
 
     key = "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON"
     image = "runner/tools@sha256:" + "a" * 64
@@ -3584,7 +3584,7 @@ async def test_environment_selection_is_isolated_locked_and_approval_bound(
     assert all("environment" not in payload["kwargs"] for _, payload in posts)
     args = {"worker": "new", "args": "true", "environment": "tools"}
     rotated = replace(paths, process_env={**paths.process_env, key: paths.process_env[key].replace("a" * 64, "b" * 64)})
-    assert approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell") != approval_tool_digest(
+    assert _approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell") != _approval_tool_digest(
         "run_worker_command",
         args,
         rotated,

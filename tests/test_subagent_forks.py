@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.custom_tools.delegate import DelegateTools
@@ -37,11 +36,11 @@ from tests.delegation_helpers import (
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     registered_report_tool,
     subagent_id_from_result,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - the fixture starts the minimal CLI endpoint
 from tests.test_delegation_direct_audit import _identity
@@ -107,7 +106,7 @@ class _ForkTools:
 @pytest.fixture
 def fork_tools(tmp_path: Path) -> Iterator[_ForkTools]:
     """Allow two provider routes and keep a third model out of the allowlist."""
-    config = native_delegation_config(
+    config = inline_delegation_config(
         {
             "leader": AgentConfig(
                 display_name="Leader",
@@ -143,11 +142,11 @@ def fork_tools(tmp_path: Path) -> Iterator[_ForkTools]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_fork_copies_completed_turns_without_running_their_tools(
     fork_tools: _ForkTools,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """The new model sees paired tool messages from the cut, while the source and other branch stay unchanged."""
     f = fork_tools
@@ -161,7 +160,7 @@ async def test_fork_copies_completed_turns_without_running_their_tools(
 
     async def fork(task: str, turn: int | None) -> str:
         args = {"task": task, "agent_name": "worker", "fork_of": source_id[:8], "model": "other@high", "at_turn": turn}
-        if native:
+        if through_loop:
             reply = await leader.reply(calls(tool_call("run_subagent", task, **args)), answer("Parent"), run_id=task)
             return subagent_id_from_result(answer_of(reply, task).content)
         return subagent_id_from_result(
@@ -667,12 +666,10 @@ async def test_delegation_lookup_refuses_a_source_whose_storage_moved_since_buil
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
 @pytest.mark.parametrize("fork", [True, False], ids=["private-fork", "shared-follow-up"])
 async def test_delegated_history_keeps_its_scope_during_lookup(
     fork_tools: _ForkTools,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
     fork: bool,
 ) -> None:
     """A reload after lookup begins cannot move history or run without it."""
@@ -685,7 +682,6 @@ async def test_delegated_history_keeps_its_scope_during_lookup(
     other = ScriptedModel([answer("Must not switch")])
     providers = ScriptedAgents({"worker": model, "other@high": other, "leader": ScriptedModel([])})
     providers.install(monkeypatch)
-    leader = DelegatingLeader(f.config, f.paths, f.owner, providers)
 
     def reload() -> None:
         nonlocal live
@@ -696,27 +692,42 @@ async def test_delegated_history_keeps_its_scope_during_lookup(
         source_id = subagent_id_from_result(await f.tools.run_subagent("Start", agent_name="worker"))
         source = await f.child(source_id)
         prefix = source_id[:8]
-        if native:
-            call = (
-                tool_call("run_subagent", "child", task="Branch", agent_name="worker", fork_of=prefix)
-                if fork
-                else tool_call("continue_subagent", "child", subagent_id=prefix, message="Next", model="other@high")
-            )
-            turn = await leader.turn(calls(call), answer("Done"))
-            asyncio.get_running_loop().call_soon(reload)
-            reply = await leader.drive(turn, run_delegated_child_response)
-            result = str(answer_of(reply, "child").content)
-        else:
-            asyncio.get_running_loop().call_soon(reload)
-            outcome = (
-                await f.tools.run_subagent("Branch", agent_name="worker", fork_of=prefix)
-                if fork
-                else await f.tools.continue_subagent(prefix, "Next", model="other@high")
-            )
-            result = outcome if isinstance(outcome, str) else direct_failure_text(outcome)
+        asyncio.get_running_loop().call_soon(reload)
+        outcome = (
+            await f.tools.run_subagent("Branch", agent_name="worker", fork_of=prefix)
+            if fork
+            else await f.tools.continue_subagent(prefix, "Next", model="other@high")
+        )
+        result = outcome if isinstance(outcome, str) else direct_failure_text(outcome)
     new_store = open_child_storage(live, f.paths, child_execution_identity(source))
     assert (len(model.requests) + len(other.requests), new_store.list_updated_sessions(since=0)) == (1, [])
     assert "Subagent storage scope changed; start a new subagent." in result
+
+
+@pytest.mark.asyncio
+async def test_running_subagent_cannot_be_forked(fork_tools: _ForkTools, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fork cannot copy an active turn's history or reserve a new handle."""
+    f = fork_tools
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        started.set()
+        await release.wait()
+
+    model = ScriptedModel([[Await(hold), *answer("Source answer")]])
+    ScriptedAgents({"worker": model}).install(monkeypatch)
+    with tool_runtime_context(f.context):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(f.tools.run_subagent("Start", agent_name="worker"))
+            try:
+                await asyncio.wait_for(started.wait(), 10)
+                [handle] = (f.paths.storage_root / "subagent_sessions").glob("*.json")
+                result = await f.tools.run_subagent("Branch", agent_name="worker", fork_of=handle.stem)
+                assert direct_failure_text(result).startswith("Subagent is busy or awaiting approval.")
+                assert list(handle.parent.glob("*.json")) == [handle]
+                assert len(model.requests) == 1
+            finally:
+                release.set()
 
 
 @pytest.mark.asyncio

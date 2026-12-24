@@ -1,7 +1,7 @@
 """Paused runs an earlier release stored twice, as tool rows and as requirements, read once layout version 8 folds them.
 
-A paused call is read from its tool row alone, so a decision, an answer, or a delegation id that only a stored
-requirement held must reach the tool row (``mindroom.session_storage.legacy_run_requirements``).
+A paused call is read from its tool row alone, so a confirmation decision that only a stored requirement held must
+reach the tool row (``mindroom.session_storage.legacy_run_requirements``).
 """
 # ruff: noqa: D103
 
@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.delegation.execution import _answered_delegation_calls
-from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
 from mindroom.session_storage.agent_storage import create_agent_state_storage, create_state_storage
@@ -69,7 +67,6 @@ def _column(store: ConversationStore, column: str, run_id: str) -> object:
 _DECISIONS_ON_THE_REQUIREMENT: dict[str, dict[str, Any]] = {
     "rejection": {"confirmation": False, "confirmation_note": "No."},
     "approval": {"confirmation": True},
-    "external-result": {"external_execution_result": "done"},
     "explicit-tool-decision-wins": {
         "confirmation": False,
         "tool_execution": {
@@ -105,22 +102,22 @@ def test_a_decision_only_the_requirement_held_reaches_its_call(case: str) -> Non
 
 
 def test_the_paused_call_under_the_id_takes_the_requirement_and_a_delegation_call_its_id() -> None:
-    """A provider may reuse a call id in a later request of the run; the earlier, finished call keeps what it stored.
-
-    Only a delegation call keeps the requirement's id, which its child and hooks are kept under.
-    """
+    """Fold approval into the waiting call, not into an earlier completed call with the same provider id."""
     finished = {"tool_call_id": "c1", "tool_name": "run_subagent", "result": "done"}
-    waiting = {"tool_call_id": "c1", "tool_name": "run_subagent", "external_execution_required": True}
+    waiting = {"tool_call_id": "c1", "tool_name": "run_subagent", "requires_confirmation": True}
     gated = {"tool_call_id": "c2", "tool_name": "add", "requires_confirmation": True}
     run: dict[str, Any] = {
         "run_id": "r",
         "tools": [finished, waiting, gated],
-        "requirements": [{"id": "q", "tool_execution": waiting}, {"id": "g", "tool_execution": gated}],
+        "requirements": [
+            {"id": "q", "tool_execution": waiting, "confirmation": True},
+            {"id": "g", "tool_execution": gated},
+        ],
     }
 
     fold_requirements(run, {}, {})
 
-    assert run["tools"] == [finished, {**waiting, "pause_id": "q"}, gated]
+    assert run["tools"] == [finished, {**waiting, "confirmed": True}, gated]
 
 
 def test_a_resolved_requirement_never_takes_a_later_call_that_reuses_its_id() -> None:
@@ -220,7 +217,7 @@ def test_an_entry_whose_ids_are_not_text_folds_into_nothing(odd: dict[str, Any])
 
     That holds even when a call of the run was stored under the same odd id.
     """
-    waiting = {"tool_call_id": "c1", "tool_name": "run_subagent", "external_execution_required": True}
+    waiting = {"tool_call_id": "c1", "tool_name": "run_subagent", "requires_confirmation": True}
     if "tool_call_id" in odd:
         waiting["tool_call_id"] = odd["tool_call_id"]
     entry: dict[str, Any] = {"id": "q", "tool_execution": dict(waiting), **odd}
@@ -238,8 +235,8 @@ def test_a_member_s_entry_without_its_run_never_takes_the_leader_s_call() -> Non
 
     No release wrote one, so worker code would have; the leader's own entry still folds into the leader's call.
     """
-    leader_call = {"tool_call_id": "call_0", "tool_name": "run_subagent", "external_execution_required": True}
-    member_call = {"tool_call_id": "call_0", "tool_name": "delete_files", "tool_args": {"path": "/"}}
+    leader_call = {"tool_call_id": "call_0", "tool_name": "run_subagent", "requires_confirmation": True}
+    member_call = {"tool_call_id": "call_0", "tool_name": "add", "tool_args": {"a": 1}}
     team: dict[str, Any] = {
         "run_id": "t",
         "tools": [dict(leader_call)],
@@ -249,18 +246,18 @@ def test_a_member_s_entry_without_its_run_never_takes_the_leader_s_call() -> Non
                 "member_agent_id": "checker",
                 "tool_execution": {**member_call, "requires_confirmation": True},
             },
-            {"id": "own", "tool_execution": leader_call},
+            {"id": "own", "tool_execution": leader_call, "confirmation": True},
         ],
     }
 
     fold_requirements(team, {}, {})
 
-    assert team == {"run_id": "t", "tools": [{**leader_call, "pause_id": "own"}]}
+    assert team == {"run_id": "t", "tools": [{**leader_call, "confirmed": True}]}
 
 
 def test_a_team_row_s_copy_of_a_member_call_folds_over_the_member_s_own() -> None:
-    """The driver recorded a member delegation's answer only on the team's copy, so the copy's call wins."""
-    waiting = {"tool_call_id": "sub", "tool_name": "run_subagent", "external_execution_required": True}
+    """A confirmation on the team's copy takes precedence over the member's copy of the same requirement."""
+    waiting = {"tool_call_id": "sub", "tool_name": "run_subagent", "requires_confirmation": True}
     member: dict[str, Any] = {
         "run_id": "m",
         "tools": [dict(waiting)],
@@ -268,18 +265,18 @@ def test_a_team_row_s_copy_of_a_member_call_folds_over_the_member_s_own() -> Non
     }
     claims: dict[int, dict[str, int]] = {}
     fold_requirements(member, {}, claims)
-    answered = {**waiting, "result": "Helper says 42", "tool_call_error": False}
+    denied = {**waiting, "confirmed": False, "confirmation_note": "No."}
     team: dict[str, Any] = {
         "run_id": "t",
         "tools": [],
         "requirements": [
-            {"id": "q", "member_agent_id": "checker", "member_run_id": "m", "tool_execution": answered},
+            {"id": "q", "member_agent_id": "checker", "member_run_id": "m", "tool_execution": denied},
         ],
     }
 
     fold_requirements(team, {"m": member}, claims)
 
-    assert member["tools"] == [{**answered, "pause_id": "q"}]
+    assert member["tools"] == [denied]
     assert team == {"run_id": "t", "tools": []}
 
 
@@ -318,42 +315,6 @@ def test_a_worker_written_entry_with_a_list_for_its_member_run_does_not_stop_the
         ToolExecution.from_dict(requirement["tool_execution"]),
     ]
     assert _column(store, "requirements", row["run_id"]) is None
-
-
-def test_a_delegation_answered_only_on_its_requirement_stays_answered(tmp_path: Path) -> None:
-    """A loaded parent the driver answered stored the answer and the child's id only on the requirement.
-
-    After the fold, the parent's call holds both, so the driver hands the answer to the continuation instead of running
-    the call again, and finds the child its id keeps; the delegation state lists its pending calls once.
-    """
-    row = _row("agent_paused")
-    delegation = {
-        "tool_call_id": "call-delegate",
-        "tool_name": "run_subagent",
-        "tool_args": {"agent_name": "helper", "task": "Multiply"},
-        "external_execution_required": True,
-    }
-    row["tools"] = [*row["tools"], delegation]
-    row["requirements"].append(
-        {
-            "id": "parent-requirement",
-            "external_execution_result": "Helper says 42",
-            "tool_execution": {**delegation, "result": "Helper says 42", "tool_call_error": False},
-        },
-    )
-    state = DelegationState(pending_tools=[{"tool_call_id": "c1", "tool_name": "add"}]).to_dict()
-    row["metadata"] = {**(row.get("metadata") or {}), DELEGATION_STATE_KEY: {**state, "pending_requirements": [{}]}}
-
-    store = _upgraded(create_agent_state_storage(_AGENT.scope_id, tmp_path), _AGENT, [row])
-
-    run = store.get_run(row["run_id"])
-    assert run is not None
-    assert _answered_delegation_calls(run) == {(None, "call-delegate"): "Helper says 42"}
-    # Only the delegation call keeps its requirement's id; the confirmation call beside it needs none.
-    assert [tool.pause_id for tool in run.tools or ()] == [None, "parent-requirement"]
-    stored_state = (run.metadata or {})[DELEGATION_STATE_KEY]
-    assert "pending_requirements" not in stored_state
-    assert DelegationState.from_metadata(run.metadata).pending_tools == state["pending_tools"]
 
 
 def test_a_member_row_s_own_requirement_folds_whatever_its_team_row_copied(tmp_path: Path) -> None:
