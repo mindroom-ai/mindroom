@@ -626,7 +626,6 @@ build-constraint-dependencies = [
   "vcs-versioning==2.5.0",
   "wheel==0.48.0",
 ]
-
 [tool.uv.sources]
 mindroom-nio = { git = "https://github.com/mindroom-ai/mindroom-nio", rev = "938e1479880815a242a3d0d64d788a2863139772" }
 
