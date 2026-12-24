@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
-from dataclasses import asdict
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -55,12 +54,9 @@ def _caller(request: Request) -> tuple[str, str | None] | JSONResponse:
 
 
 async def _public(service: RunService, row: ApiRun, status: int = 200) -> JSONResponse:
-    unknown = await service.store.unknown_calls(row)
-    fields = ["id", "agent", "state", "output", "error", "cost_usd", "restarts", "last_event", "created_at", "ended_at"]
-    return JSONResponse(
-        {**{key: value for key, value in asdict(row).items() if key in fields}, "unknown_calls": unknown},
-        status_code=status,
-    )
+    fields = ("id", "agent", "state", "restarts", "last_event", "output", "error", "cost_usd", "created_at", "ended_at")
+    data = {key: getattr(row, key) for key in fields}
+    return JSONResponse(dict(data, unknown_calls=await service.store.unknown_calls(row)), status_code=status)
 
 
 @router.post("")

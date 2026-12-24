@@ -222,14 +222,13 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, identity: T
         receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
         return _Recovered(attempt, receipts, cost, _total_cost(None if unknown else cost, receipts), unknown, answer)
 
-    def open_store() -> ConversationStore:
-        return create_scope_session_storage(
-            scope=scope,
-            config=config,
-            runtime_paths=paths,
-            execution_identity=identity,
-        )
-
+    open_store = partial(
+        create_scope_session_storage,
+        scope=scope,
+        config=config,
+        runtime_paths=paths,
+        execution_identity=identity,
+    )
     return await run_session_storage_operation(open_store, read, session_id=row.session_id)
 
 
@@ -395,15 +394,11 @@ class RunService:
         unknown = attempt.unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
         cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
         if result.completed is not None:
-            if result.completed.status is not RunStatus.error:
-                return _Ending("completed", cost=cost, budget_cost=budget_cost)
-            error = result.text
-        else:
-            error = (
-                redact_sensitive_text(failure_text(result.failed.reply.error))
-                if result.failed
-                else "Agent execution failed"
-            )
+            status = "failed" if result.completed.status is RunStatus.error else "completed"
+            return _Ending(status, result.text if status == "failed" else None, cost, budget_cost)
+        error = "Agent execution failed"
+        if result.failed is not None:
+            error = redact_sensitive_text(failure_text(result.failed.reply.error))
         return _Ending("failed", error=error, cost=cost, budget_cost=budget_cost)
 
     async def _resume(  # noqa: C901 - ordered recovery outcomes

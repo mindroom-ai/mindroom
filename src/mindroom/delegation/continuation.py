@@ -415,12 +415,12 @@ async def _continuation_prompt(
     if not is_recovered_run(run):
         return None if run.tools else sent
     account = _calls_account(run, config) if run.tools else ""
+    # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
     return continuation_prompt(sent, account, config, clip=child.workflow_run_id is None)
 
 
 def continuation_prompt(sent: str, account: str, config: Config, *, clip: bool = True) -> str:
     """Tell the agent to continue its original task with the account of the interrupted turn."""
-    # A workflow call's request may stand at the end of its prompt, which is why that caller keeps it whole.
     task = f"{sent[:_MAX_TASK_CHARACTERS]}…" if clip and len(sent) > _MAX_TASK_CHARACTERS else sent
     note = config.get_prompt("SUBAGENT_RESTART_CONTINUATION_PROMPT")
     return "\n\n".join(part for part in (note, f"<interrupted_task>\n{task}\n</interrupted_task>", account) if part)

@@ -657,6 +657,7 @@ async def _chat_completions(
 
     response: JSONResponse | StreamingResponse
     try:
+        # Team execution path
         if agent_name.startswith(TEAM_MODEL_PREFIX):
             team_name = agent_name.removeprefix(TEAM_MODEL_PREFIX)
             events = detached_team_events(
@@ -732,6 +733,7 @@ async def prepare_agent_turn(
     session_id = execution_identity.session_id
     knowledge_refresh_scheduler = runtime.knowledge_refresh_scheduler
     budget = TurnBudget(monitor=runtime.budget_monitor, requester_id=execution_identity.requester_id)
+    # Resolve knowledge base for this agent
     try:
         knowledge_resolution = await resolve_agent_knowledge_access_async(
             agent_name,

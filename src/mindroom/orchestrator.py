@@ -2674,6 +2674,8 @@ def _start_auxiliary_tasks(
     journal_watch = _watch_event_journal(orchestrator, shutdown_requested, journal_lost)
     tasks.append(create_background_task(journal_watch, name="event_journal_watch"))
     if not orchestrator.no_matrix:
+        # The heartbeat ends by itself for unpaired or rejected installs, so it must not be restarted;
+        # create_background_task logs an unexpected failure as soon as it happens.
         tasks += [
             create_background_task(run_provisioning_heartbeat(runtime_paths), name="provisioning_heartbeat"),
             create_background_task(orchestrator.publish_desktop_shares(), name="desktop_pairing_shares"),
@@ -2831,7 +2833,8 @@ async def _run_runtime(  # noqa: C901, PLR0915
         runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
-        # Sandboxed API calls need live tool grants even when the job worker does not run.
+        # The API may serve sandboxed calls while startup is still waiting for Matrix. Those calls need live tool
+        # grants even when the job worker does not run.
         orchestrator._tool_job_runtime.publish_authorizer()
         runtime_lifetime.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()

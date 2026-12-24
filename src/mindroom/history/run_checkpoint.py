@@ -1,7 +1,12 @@
-"""Store cancelled checkpoints before follow-up requests and before and during tool batches.
+"""Checkpoints of a running run, and the recovery of a run that ended without finishing.
 
-History skips checkpoints until recovery. A restart keeps accepted prose and tool work; a user stop keeps
-any response that began. Recovery preserves the prefix the model read, including its reasoning and prompt cache.
+A run stores its terminal record once, when it ends. Its hooks also save its progress as a cancelled row before
+follow-up requests, before tool dispatch, and as calls in a batch finish. History never replays this row until recovery.
+Recovery turns such a row, or one a stop or a recoverable failure left, into a finished turn that holds the
+stored messages as the run sent them, moving any unsent media from the last batch's results to a following user message.
+Later requests replay the sent prefix unchanged, so they extend the interrupted run's requests and a provider's
+prompt cache still matches them. A run a restart cut short is recovered once it produced prose or called a tool;
+a run its user stopped, once a response of it had begun.
 """
 
 from __future__ import annotations
@@ -10,7 +15,7 @@ import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from mindroom.agent_loop import model_loop
+from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
@@ -32,6 +37,13 @@ from mindroom.usage.turn import merge_usage, turn_metrics_by_run
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
+    from mindroom.agent_loop.model_loop import (
+        AfterPartialDispatchHook,
+        BeforeDispatchHook,
+        BeforeRequestHook,
+        LoopState,
+        RequestDecision,
+    )
     from mindroom.agent_loop.tools import PlannedCall
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
@@ -58,15 +70,19 @@ _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while 
 
 
 class CheckpointHooks(NamedTuple):
-    """Checkpoint the accepted work before requests, before dispatch, and during a tool batch."""
+    """Checkpoint the accepted work before a request and the tool calls before and during dispatch."""
 
-    before_request: model_loop.BeforeRequestHook
-    before_dispatch: model_loop.BeforeDispatchHook
-    after_partial_dispatch: model_loop.AfterPartialDispatchHook
+    before_request: BeforeRequestHook
+    before_dispatch: BeforeDispatchHook
+    after_partial_dispatch: AfterPartialDispatchHook
 
 
 async def save_run_checkpoint(store: ConversationStore, session: ConversationSession, run: AnyRunRecord) -> SaveOutcome:
-    """Save an isolated run snapshot and its session state, without recording usage until the run settles."""
+    """Save ``run``, a copy of a running run nothing else changes, as a cancelled row; storage failures propagate.
+
+    The row is cancelled so that, if the process dies before the run's terminal record replaces it, history skips it
+    until recovery finishes it. The run and the session state its tools ran with commit together, without its usage.
+    """
     run.status = RunStatus.cancelled
     run.messages = [message.for_history() for message in run.messages if not message.ephemeral]
     return await write_with_session_state(
@@ -81,17 +97,21 @@ def checkpoint_hooks(
     *,
     on_saved: Callable[[AnyRunRecord], Awaitable[None]] | None = None,
 ) -> CheckpointHooks | None:
-    """Checkpoint accepted work before requests and results as a parallel batch finishes.
+    """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
-    A failed save is logged; ``on_saved`` runs only after a checkpoint was written.
+    The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, as the calls
+    of a batch finish, and before each further request, so it holds settled usage, accepted prose and tool results,
+    including a subagent's answer the run paused for. A failed save is logged and the reply can continue.
+    ``on_saved``, when given, runs after each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
         return None
     store, session = storage.store, storage.session
 
-    async def checkpoint(state: model_loop.LoopState, results: Sequence[Message] = ()) -> None:
+    async def checkpoint(state: LoopState, results: Sequence[Message] = ()) -> None:
         record = state.record
-        # Siblings can update their executions and append paused team members while the checkpoint is written.
+        # The run's task waits here, so nothing changes the messages the copy shares. Siblings can still update
+        # their executions and append paused team members while the checkpoint is written.
         run = replace(
             record,
             messages=[*state.history_messages, *results],
@@ -107,7 +127,7 @@ def checkpoint_hooks(
         if outcome == "written" and on_saved is not None:
             await on_saved(run)
 
-    async def before_request(state: model_loop.LoopState) -> model_loop.RequestDecision:
+    async def before_request(state: LoopState) -> RequestDecision:
         if (
             state.request_index > 0
             or state.record.tools
@@ -115,9 +135,9 @@ def checkpoint_hooks(
             or (isinstance(state.record, RunRecord) and state.record.child_budget_stop is not None)
         ):
             await checkpoint(state)
-        return model_loop.SendRequest()
+        return SendRequest()
 
-    async def before_dispatch(state: model_loop.LoopState, _planned: Sequence[PlannedCall]) -> None:
+    async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
     return CheckpointHooks(before_request, before_dispatch, checkpoint)
@@ -143,10 +163,15 @@ def recover_interrupted_run(
     session: ConversationSession,
     run: AnyRunRecord,
 ) -> bool:
-    """Make a cancelled top-level run that did work replayable and record its usage.
+    """Finish the cancelled top-level ``run`` of ``session`` as a turn history replays; return whether it is one now.
 
-    Preserve the sent prefix. Answer any missing results in the last batch without dispatching tools, move its media
-    to a following user message, and drop empty cut-off messages without losing their usage.
+    The turn keeps the run's sent messages exactly, reasoning included, so a later request replays what the run's
+    own requests sent. Only what no request could follow changes: the usage a cut-off response left on a message
+    without content goes (the run keeps its request's usage), and each call of the last batch that has no result
+    message gets one, the result its execution recorded when a sibling finished before the stop, the denial of a call
+    its approval denied, else ``INTERRUPTED_CALL_RESULT``. Unsent media on the last batch's results moves to a following
+    user message. A run that produced no prose and called no tool, not even one a mid-turn fold took into the scope's
+    summary, holds no work to keep. Recovery records the run's usage.
     """
     if run.status is not RunStatus.cancelled or run.parent_run_id is not None:
         return False
