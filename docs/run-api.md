@@ -1,0 +1,31 @@
+# Run API
+
+Use the Run API to start one agent without a Matrix room and follow its work from a separate connection.
+Start `mindroom run --no-matrix` if you do not have a Matrix server, and use the same [bearer keys and requester mappings](openai-api.md) as for chat completions.
+Choose an agent offered by `/v1/models`; teams and `auto` are not supported.
+
+| Request | What it does |
+| --- | --- |
+| `POST /v1/runs` with `{"agent":"general","input":"Review this change"}` | Starts the run and returns it with `202 Accepted`. |
+| `GET /v1/runs/{id}` | Returns the state, answer or error, known cost in USD, restart count, and last event number. |
+| `GET /v1/runs/{id}/events` | Replays stored events and follows new ones until the run ends. |
+| `POST /v1/runs/{id}/cancel` | Stops further work on the run; repeating it is safe and does not change an ended run. |
+
+Supply `Idempotency-Key` on submit to retry safely: the same caller, key, agent, and input return the original run with `200 OK`, even after a restart, and reusing the key with different input or agent returns `409 Conflict`.
+A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
+A run is `running`, then ends as `completed`, `failed`, or `cancelled`.
+Submission is unavailable while the runtime starts or stops, and ended runs are kept for 30 days.
+
+## Follow events
+
+The server-sent event stream uses consecutive IDs for `tool_started`, `tool_finished`, `message`, `restarted`, and `ended` events.
+Reconnect with `?after=N` or `Last-Event-ID: N` to resume after the last stored event you received.
+Unfinished prose arrives as `text` events without IDs, starting with the full unfinished text for a new follower; the next `message` replaces that text.
+Closing the connection does not stop the run.
+
+## After a restart
+
+MindRoom continues an interrupted run without automatically repeating tool calls and keeps an answer that had already finished.
+A call cut off while it ran may have worked: `restarted` and the run's `unknown_calls` identify those calls, and the agent decides whether to check the result or do more work.
+Cancellation does not undo effects that already happened.
+The run fails after five consecutive restarts in which no tool call finished, or if its agent or access is no longer available.
