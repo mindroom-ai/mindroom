@@ -240,21 +240,18 @@ class ApiRunStore:
                     arguments_digest=call.arguments_digest,
                 )
                 assert inserted, "an API pause ID must be new"
-                if call.decision is None:
-                    number += 1
-                    data = {
-                        "approval_id": call.tool_call_id,
-                        "tool": call.tool_name,
-                        "agent": call.invoking_agent,
-                        "arguments": arguments,
-                        "expires_at": datetime.fromtimestamp(call.expires_at_ns / 1e9, UTC).isoformat(),
-                    }
-                    _insert_event(tx, run_id, number, "approval_requested", data)
-                else:
-                    tx.execute(
-                        "UPDATE approval_calls SET decision=?, reason=? WHERE owner_id=? AND generation=0 AND tool_call_id=?",
-                        (call.decision.value, call.reason, run_id, call.tool_call_id),
-                    )
+                if call.decision is not None:
+                    approval_calls.resolve_call(tx, key, requested=call.decision, reason=call.reason, metadata=None)
+                    continue
+                number += 1
+                data = {
+                    "approval_id": call.tool_call_id,
+                    "tool": call.tool_name,
+                    "agent": call.invoking_agent,
+                    "arguments": arguments,
+                    "expires_at": datetime.fromtimestamp(call.expires_at_ns / 1e9, UTC).isoformat(),
+                }
+                _insert_event(tx, run_id, number, "approval_requested", data)
             return number
 
         if (number := await self.backend.write(write)) is None:
@@ -280,12 +277,13 @@ class ApiRunStore:
             )
             if row is None or (resolved_by is not None and row["approver_user_id"] != resolved_by):
                 return "missing", None
+            if row["decision"] is not None:
+                same_answer = (
+                    resolved_by is not None and row["resolved_by"] == resolved_by and row["decision"] == status
+                )
+                return ("accepted" if same_answer else "conflict"), None
             if row["cancel_requested"]:
                 return "conflict", None
-            if row["decision"] is not None:
-                return (
-                    "accepted" if row["decision"] == status and row["resolved_by"] is not None else "conflict"
-                ), None
             now = time.time_ns()
             if (
                 status == "approved"

@@ -138,6 +138,10 @@ async def test_pending_run_approvals_are_fenced_and_retained(journal_store: Even
         ("approval_requested", "pause"),
         ("approval_decided", "pause"),
     ]
+    assert await runs.cancel(run.id, "new", "person") is not None
+    assert await runs.end(run.id, "new", "cancelled")
+    assert await runs.decide(run.id, "new", "pause", "approved", None, "person") == ("accepted", None)
+    assert await runs.decide(run.id, "new", "pause", "denied", None, "person") == ("conflict", None)
 
 
 async def test_expire_and_cancel_run_approvals(journal_store: EventJournalStore) -> None:
