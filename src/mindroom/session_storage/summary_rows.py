@@ -45,6 +45,7 @@ from mindroom.session_storage.redaction import (
 )
 from mindroom.session_storage.schema import NON_VISIBLE_RUN_STATUS_SQL, NON_VISIBLE_RUN_STATUS_VALUES
 from mindroom.session_storage.store import (
+    database_owner,
     delete_runs_in_transaction,
     ensure_session_row,
     is_removed,
@@ -78,6 +79,7 @@ __all__ = [
     "legacy_event_ids",
     "read_fold_basis",
     "read_prefix_proof",
+    "redaction_candidates",
     "retire",
     "summarized_tool_call_ids",
 ]
@@ -531,6 +533,14 @@ def history_event_ids(
             (session_id, scope_key, session_id, scope_key),
         ).fetchall()
     return {row[0] for row in rows}
+
+
+def redaction_candidates(storage: ConversationStore, *, session_id: str) -> set[str]:
+    """Read the events a redaction could cut at without loading any runs' messages."""
+    names = storage.names
+    with storage.transaction(write=False) as connection:
+        scope = database_owner(connection, names)
+        return read_redaction_basis(connection, names, session_id=session_id, scope_key=scope.key).candidates()
 
 
 def cut_at_event(

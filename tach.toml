@@ -2048,6 +2048,7 @@ depends_on = [
     "mindroom.final_delivery",
     "mindroom.history.turn_recorder",
     "mindroom.run_telemetry",
+    "mindroom.history.redacted_messages",
     "mindroom.history.session_context",
     "mindroom.history.types",
     "mindroom.session_storage.lanes",
@@ -6212,6 +6213,7 @@ depends_on = [
     "mindroom.session_storage.store",
 ]
 visibility = [
+    "mindroom.history.redacted_messages",
     "mindroom.history.storage",
     "mindroom.history.run_checkpoint",
     "mindroom.history.mid_turn_compaction",
@@ -6246,6 +6248,17 @@ path = "mindroom.history.types"
 depends_on = ["mindroom.run_metadata_keys", "mindroom.history.tool_pruning"]
 
 [[modules]]
+path = "mindroom.history.redacted_messages"
+depends_on = [
+    "mindroom.history.interrupted_replay",
+    "mindroom.prompt_message_tags",
+    "mindroom.session_storage.codec",
+    "mindroom.session_storage.lanes",
+    "mindroom.session_storage.summary_rows",
+]
+visibility = ["mindroom.approval.continuation_runner"]
+
+[[modules]]
 path = "mindroom.history.interrupted_replay"
 depends_on = [
     "mindroom.constants",
@@ -6258,6 +6271,7 @@ depends_on = [
     "mindroom.redaction",
 ]
 visibility = [
+    "mindroom.history.redacted_messages",
     "mindroom.owner_run_options",
     "mindroom.skill_learning.transcript",
     "mindroom.approval.execution",
@@ -7580,6 +7594,7 @@ visibility = [
 path = "mindroom.prompt_message_tags"
 depends_on = []
 visibility = [
+    "mindroom.history.redacted_messages",
     "mindroom.execution_preparation",
     "mindroom.history.interrupted_replay",
     "mindroom.history.conversation_text",

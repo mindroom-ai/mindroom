@@ -1,6 +1,6 @@
 """Tests for model-facing Matrix ``<msg>`` tag rendering and reading them back."""
 
-from mindroom.prompt_message_tags import parse_msg_tags, render_msg_tag
+from mindroom.prompt_message_tags import blank_msg_tags, parse_msg_tags, render_msg_tag
 
 
 def test_render_msg_tag_adds_display_name_next_to_canonical_matrix_id() -> None:
@@ -47,3 +47,16 @@ def test_parse_msg_tags_reads_back_the_display_name_as_written() -> None:
         rendered = render_msg_tag(sender="@alice:x", display_name=display_name, body="hi")
         assert parse_msg_tags(rendered, default_sender="@r:x") == [("@alice:x", display_name, "hi")]
     assert parse_msg_tags("hi", default_sender="@r:x") == [("@r:x", None, "hi")]
+
+
+def test_blank_msg_tags_preserves_attributes_other_tags_and_wrappers() -> None:
+    """An escaped ID matches and markup in a CDATA body is just text."""
+    event_id = "$<&>\"'"
+    deleted = render_msg_tag(sender="@ash:x", event_id=event_id, body='Old ]]> <msg event_id="$kept">')
+    kept = render_msg_tag(sender="@ash:x", event_id="$kept", body=f"A quoted tag: {deleted}")
+    note = render_msg_tag(sender="@ash:x", event_id=event_id, body="[message deleted]")
+    content = f"Header\n<messages>{kept}\n{deleted}\n{note}</messages>"
+    expected = f"Header\n<messages>{kept}\n{note}\n{note}</messages>"
+    assert blank_msg_tags(content, {event_id}) == expected
+    assert blank_msg_tags(expected, {event_id}) == expected
+    assert blank_msg_tags(content, {"$absent"}) is None

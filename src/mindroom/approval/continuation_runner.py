@@ -86,6 +86,7 @@ from mindroom.final_delivery import (
     approval_failure,
     model_call_limit_notice,
 )
+from mindroom.history.redacted_messages import blank_redacted_messages
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
@@ -1549,6 +1550,17 @@ class ApprovalContinuationRunner:
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
     ) -> CompletedApprovalRun | PausedAttempt:
+        if deleted := await blank_redacted_messages(
+            self._continuation_storage(continuation),
+            continuation.session_id,
+            partial(self.deps.redacted_history_events, target),
+            waiting_run_id=continuation.run_id,
+        ):
+            self.deps.logger.info(
+                "approval_resume_found_deleted_messages",
+                approval_id=continuation.approval_id,
+                event_ids=deleted,
+            )
         execution_identity = continuation.execution_identity
         (
             resumed_attachment_ids,
@@ -1835,30 +1847,33 @@ class ApprovalContinuationRunner:
         slot.handle = handle
         return claimed
 
+    def _continuation_storage(self, continuation: ApprovalContinuation) -> Callable[[], ConversationStore]:
+        """Return an opener for the conversation store that holds the continuation's run."""
+        config = self.deps.runtime.config
+        scope = continuation.history_scope or (
+            HistoryScope(kind="agent", scope_id=continuation.entity_name)
+            if continuation.entity_kind == "agent"
+            else resolve_bound_team_scope(
+                member_names=continuation.team_member_names,
+                config=config,
+                team_name=continuation.entity_name,
+                requester_user_id=continuation.execution_identity.requester_id,
+            )
+        )
+        return partial(
+            create_scope_session_storage,
+            scope=scope,
+            config=config,
+            runtime_paths=self.deps.runtime_paths,
+            execution_identity=continuation.execution_identity,
+        )
+
     async def _persisted_run_telemetry(self, continuation: ApprovalContinuation) -> RunTelemetry | None:
         """Read the continuation's run and spent attempts in its own session."""
         config = self.deps.runtime.config
-        scope = continuation.history_scope
         try:
-            if scope is None:
-                scope = (
-                    HistoryScope(kind="agent", scope_id=continuation.entity_name)
-                    if continuation.entity_kind == "agent"
-                    else resolve_bound_team_scope(
-                        member_names=continuation.team_member_names,
-                        config=config,
-                        team_name=continuation.entity_name,
-                        requester_user_id=continuation.execution_identity.requester_id,
-                    )
-                )
             store, record = await run_session_storage_operation(
-                partial(
-                    create_scope_session_storage,
-                    scope=scope,
-                    config=config,
-                    runtime_paths=self.deps.runtime_paths,
-                    execution_identity=continuation.execution_identity,
-                ),
+                self._continuation_storage(continuation),
                 lambda opened: (opened, _read_continuation_run(continuation, opened)),
                 session_id=continuation.session_id,
             )
