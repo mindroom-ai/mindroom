@@ -1129,7 +1129,6 @@ async def test_a_member_approval_pauses_the_team_with_the_member_s_identity_and_
     assert paused.toolkit_owners[("checker", "touch")] == PROBE_TOOL
     # The writer never ran, so it was never built and owns none of the team's calls.
     assert not any(member == "writer" for member, _function in paused.toolkit_owners)
-    assert paused.approval_agent_name is None
     assert paused.runtime_model_name == "default"
     assert paused.team_member_model_names == (("checker", "checker-model"), ("writer", "writer-model"))
     assert [member["id"] for member in paused.response_presentation_state["members"]] == [
@@ -2326,7 +2325,7 @@ def _delegate_to_helper(task: str) -> list[ScriptStep]:
 def _children(team: TeamTurn) -> list[DelegationChild]:
     return [
         DelegationChild.from_dict(json.loads(path.read_text())["child"])
-        for path in subagent_sessions_dir(team.paths).glob("*.json")
+        for path in subagent_sessions_dir(team.runtime_paths).glob("*.json")
     ]
 
 
@@ -2340,7 +2339,7 @@ async def test_a_member_s_delegation_runs_its_child_and_the_team_continues_with_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A member's ``run_subagent`` pauses the team run; the driver runs the child, then the member and the leader continue."""
+    """A member's ``run_subagent`` completes inline before the member and the leader continue."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -3347,7 +3346,7 @@ async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply
             team_mode="coordinate",
         )
 
-        assert _card_calls(cards) == [("run_subagent", "writer:call-sub")]
+        assert _card_calls(cards) == [("run_subagent", "call-sub")]
         assert _shown(bot) == (
             f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1] ⏳\n\n\n**Team Consensus**:\n\n🔧 `delegate_task_to_member` [2]"
         )
@@ -3408,7 +3407,7 @@ async def test_a_member_s_next_gated_delegation_during_the_resume_posts_the_next
         )
         await _approve(bot, "$card-1")
 
-        assert _card_calls(cards) == [("run_subagent", "writer:call-sub"), ("run_subagent", "writer:call-sub-2")]
+        assert _card_calls(cards) == [("run_subagent", "call-sub"), ("run_subagent", "call-sub-2")]
         assert _shown(bot) == (
             f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1]\n\n🔧 `run_subagent` [2] ⏳\n\n\n"
             "**Team Consensus**:\n\n🔧 `delegate_task_to_member` [3]"
