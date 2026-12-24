@@ -21,6 +21,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
@@ -1047,6 +1048,72 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
     assert STANDARD_CLI_NOTE in system_text(child.requests[0].messages)
     assert stopped.is_set()
     assert not running_api._owners
+
+
+@pytest.mark.asyncio
+async def test_stopping_minimal_cli_delegation_keeps_the_childs_finished_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Stop cancels the inline child; a later CLI continuation sends its completed work as history."""
+    runtime = _helper_runtime(tmp_path, running_api, memory_backend="none")
+    runtime.config.agents["helper"].delegate_to = ["code"]
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["calculator"])
+    with_responder_access(runtime.config, "code", users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    working = asyncio.Event()
+
+    async def wait_for_stop() -> None:
+        working.set()
+        await asyncio.Event().wait()
+
+    finished = tool_call("calculate", "finished", action="add", a=2, b=3)
+    child = ScriptedModel([calls(finished), [Await(wait_for_stop)], answer("Child continued")])
+    start = _call_and_wait(
+        str(uuid4()),
+        "delegate",
+        "run_subagent",
+        {
+            "agent_name": "code",
+            "task": "Calculate",
+            "title": "Read calculation",
+        },
+    )
+    parent = ScriptedProvider(steps=[[("bash", {"command": start})]])
+    ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
+
+    running = asyncio.create_task(_respond(runtime, agent_mode="minimal"))
+    try:
+        await asyncio.wait_for(working.wait(), 10)
+    finally:
+        request_task_cancel(running, cancel_source="user_stop")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(running, 10)
+    [path] = runtime.runtime_paths.storage_root.glob("agents/code/workspace/.mindroom/delegations/*/*/run.json")
+    stopped = json.loads(path.read_text())
+    assert stopped["status"] == "cancelled"
+    assert not running_api._owners
+
+    follow_up = _call_and_wait(
+        str(uuid4()),
+        "delegate",
+        "continue_subagent",
+        {
+            "subagent_id": stopped["subagent_id"],
+            "message": "What did you finish?",
+        },
+    )
+    parent.steps.extend([[("bash", {"command": follow_up})], "Parent continued"])
+    assert (await asyncio.wait_for(_respond(runtime, agent_mode="minimal"), 15)).endswith("Parent continued")
+    [receipt] = _tool_outputs(parent, request=-1)
+    assert "Child continued" in receipt
+    assert len(child.requests) == 3
+    history = child.requests[-1].messages
+    assert [call for message in history for call in message.tool_calls or ()] == [finished]
+    assert [message.content for message in history if message.tool_call_id == "finished"] == [
+        '{"operation": "addition", "result": 5.0}',
+    ]
 
 
 @pytest.mark.asyncio
