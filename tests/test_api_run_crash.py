@@ -188,6 +188,14 @@ async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
             if first.returncode is None:
                 first.kill()
             assert await first.wait() == -signal.SIGKILL
+        if mode == "answer":
+            # The next owner is over the idle restart limit, but the answer was already saved.
+            journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+            try:
+                for _ in range(5):
+                    await journal.api_runs.take_over("idle-owner")
+            finally:
+                await journal.close()
         second = await _launch(tmp_path, mode, "restart")
         try:
             log, _ = await second.communicate()
@@ -210,7 +218,7 @@ async def test_a_fresh_process_recovers_the_run_after_sigkill(tmp_path: Path, mo
         row = await store.api_runs.get(run_id, "caller")
         assert row is not None
         events = await store.api_runs.events(run_id, 0)
-        assert row.restarts == 1
+        assert row.restarts == (6 if mode == "answer" else 1)
         assert [event.number for event in events] == list(range(1, row.last_event + 1))
         assert events[-1].kind == "ended"
         started = [event for event in events if event.kind == "tool_started"]

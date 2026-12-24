@@ -62,7 +62,7 @@ async def test_service_runs_one_agent_and_records_its_answer_and_calls(
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
     model = ScriptedModel(
         [
-            calls(tool_call("read_file", "a", path="note"), content="I will read it.", metrics=usage(100, 20)),
+            calls(tool_call("read_file", "a", path="note"), content="I will read it. ", metrics=usage(100, 20)),
             answer("All done.", usage(200, 30)),
         ],
         identity=IDENTITY,

@@ -147,14 +147,9 @@ class _LiveRun:
         if self.text:
             await self.emit("message", {"text": self.text})
 
-    async def answer(self, after: int = 0) -> str:
-        events = await self.store.events(self.row.id, after)
+    async def answer(self) -> str:
+        events = await self.store.events(self.row.id, 0)
         return joined_texts([event.data["text"] for event in events if event.kind == "message"])
-
-    async def finish_prose(self, text: str, after: int) -> None:
-        shown = (await self.answer(after)).strip()
-        if missing := storable_run_text(text).strip().removeprefix(shown).lstrip():
-            await self.emit("message", {"text": missing})
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,10 +359,9 @@ class RunService:
         if isinstance(access, str):
             return _Ending("failed", error=access, cost=prior_cost)
         config, authority = access
-        after = metadata[_PROSE_CURSOR] = live.last_event
-        runtime = app_state(self.app).runtime
+        metadata[_PROSE_CURSOR] = live.last_event
         with detached_requester_context(authority), live_config_context(config_provider), detached_tool_scope(identity):
-            turn = await prepare_agent_turn(identity, config, self.paths, prompt, runtime)
+            turn = await prepare_agent_turn(identity, config, self.paths, prompt, app_state(self.app).runtime)
             turn = replace(turn, matrix_run_metadata=metadata, recovered_model_calls=model_calls, show_tool_calls=False)
             sinks = TurnSinks(persist_interrupted=False)
             with recording_tool_calls(_Calls(live, config.defaults.tool_trace_preview.to_limits())):
@@ -379,11 +373,9 @@ class RunService:
         unknown = prior_unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
         cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
         if complete:
-            await live.finish_prose(result.text, after)
             return _Ending("completed", cost=cost, budget_cost=budget_cost)
-        error = "Agent execution failed"
-        if result.failed:
-            error = redact_sensitive_text(failure_text(result.failed.reply.error))
+        failed = result.failed
+        error = redact_sensitive_text(failure_text(failed.reply.error)) if failed else "Agent execution failed"
         return _Ending("failed", error=error, cost=cost, budget_cost=budget_cost)
 
     async def _resume(
@@ -406,11 +398,17 @@ class RunService:
             return _Ending("cancelled", cost=cost, budget_cost=model_cost)
         unknown = await self.store.unknown_calls(row, restarting=True)
         await live.emit("restarted", {"unknown_calls": unknown})
+        if answer is not None:
+            text, after = answer
+            text = storable_run_text(text).strip()
+            for event in await self.store.events(row.id, after, row.last_event):
+                if event.kind == "message":
+                    text = text.removeprefix(event.data["text"].strip()).lstrip()
+            if text:
+                await live.emit("message", {"text": text})
+            return _Ending("completed", cost=cost, budget_cost=model_cost or 0.0)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=cost)
-        if answer is not None:
-            await live.finish_prose(*answer)
-            return _Ending("completed", cost=cost, budget_cost=model_cost or 0.0)
         account = _call_account(await self.store.events(row.id, 0, row.last_event))
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
             account = f"{account}\n\n{handles}"

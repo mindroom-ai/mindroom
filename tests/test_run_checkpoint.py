@@ -478,7 +478,13 @@ async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Recovery keeps the finished call from a batch whose other call was still running."""
+    """Recovery keeps the finished call and sends its image after the batch's results."""
+
+    async def read_file(_self: ProbeTools, path: str) -> ToolValue:
+        """Read a picture."""
+        return ToolValue(content=f"contents of {path}", images=(Image(content=b"picture", mime_type="image/png"),))
+
+    monkeypatch.setattr(ProbeTools, "read_file", read_file)
     config = _config(tmp_path)
     model = ScriptedModel(
         [calls(tool_call("read_file", "read", path="a"), tool_call("save_file", "save", file_name="b"))],
@@ -495,10 +501,21 @@ async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
         [checkpoint] = session.runs
         assert checkpoint.status is RunStatus.cancelled
         assert recover_interrupted_run(store, session, checkpoint)
-        assert [(msg.tool_call_id, msg.content) for msg in _only_run(config).messages if msg.role == "tool"] == [
+        messages = _only_run(config).messages
+        assert [(msg.tool_call_id, msg.content) for msg in messages if msg.role == "tool"] == [
             ("read", "contents of a"),
             ("save", INTERRUPTED_CALL_RESULT),
         ]
+        assert checkpoint.messages[-1].images
+        assert not any(message.images for message in messages if message.role == "tool")
+        assert is_media_follow_up(messages[-1])
+        wire = format_claude_messages(
+            messages,
+            provider="anthropic",
+            append_trailing_user_message=False,
+            earlier_thinking=True,
+        )
+        assert any(block["type"] == "image" for block in wire.messages[-1]["content"])
     finally:
         turn.cancel()
         with suppress(asyncio.CancelledError):

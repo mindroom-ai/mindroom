@@ -15,7 +15,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.agent_loop.tools import tool_result_message
+from mindroom.agent_loop.tools import media_follow_up, tool_result_message
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
@@ -201,7 +201,7 @@ def _recover_run_tail(
     tools = list(run.tools or ())
     # A provider may reuse a call id within one run; the last batch's executions are the last recorded.
     places = {tool.tool_call_id: place for place, tool in enumerate(tools)}
-    results = []
+    results = [replace(message) for message in messages[start:end]]
     for call in () if calling is None else messages[calling].tool_calls or ():
         call_id = call["id"]
         if call_id in answered:
@@ -221,13 +221,14 @@ def _recover_run_tail(
                 external_execution_required=None,
             )
         results.append(tool_result_message(execution))
+    follow_up = [media] if (media := media_follow_up(results)) is not None else []
     ending = []
     if ending_note is not None:
         shown = "".join(message.meta.cut_off_text or "" for message in reversed(cut_off))
         ending = [Message(role="assistant", content=joined_texts((shown, ending_note)))]
     recovered = replace(
         run,
-        messages=[*messages[:end], *results, *messages[end:], *ending],
+        messages=[*messages[:start], *results, *follow_up, *messages[end:], *ending],
         tools=tools,
         status=RunStatus.completed,
         error=None,
