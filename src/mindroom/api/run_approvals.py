@@ -93,6 +93,8 @@ async def resume_approved_turn(
     config: Config,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity,
+    *,
+    model_name: str | None,
 ) -> PausedRun:
     """Translate pause IDs back to the provider calls of this attempt and check current toolkit access."""
     ids = pending_approval_ids(record)
@@ -109,7 +111,7 @@ async def resume_approved_turn(
         execution_identity=identity,
         delegation_depth=0,
     )
-    scope = ModelScope(entity=identity.agent_name, explicit=record.model_name)
+    scope = ModelScope(entity=identity.agent_name, explicit=model_name)
     return PausedRun(
         record=record,
         model=resolve_turn_model(config, paths, scope, None),

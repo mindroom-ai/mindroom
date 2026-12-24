@@ -427,8 +427,14 @@ class RunService:
                 live_config_context(config_provider),
                 detached_tool_scope(identity),
             ):
-                resume = await resume_approved_turn(live, paused, config, paths, identity) if paused else None
                 turn = await prepare_agent_turn(identity, config, paths, attempt.prompt, state.runtime)
+                # The budget decides on the model again here, as it does when a crashed run goes on.
+                model = turn.active_model_name
+                resume = (
+                    await resume_approved_turn(live, paused, config, paths, identity, model_name=model)
+                    if paused
+                    else None
+                )
                 turn = replace(
                     turn,
                     matrix_run_metadata=paused.metadata if paused else attempt.metadata,
