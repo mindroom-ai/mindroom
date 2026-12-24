@@ -337,7 +337,10 @@ def _with_cache_anchor(
     request: ModelRequest,
     sent: ModelRequest,
 ) -> tuple[ModelRequest, list[str | None]]:
-    """Identify the sent prefixes and move a rung only when newer answers' request boundaries are known."""
+    """Identify the sent prefixes, leaving the default rungs when the newest answer still matches.
+
+    Use an older match only when at least one newer answer exists and they all record their requests.
+    """
     prefixes = _identities(inner, request, sent)
     replay = request.native_compaction
     boundary = native_replay(
@@ -347,10 +350,10 @@ def _with_cache_anchor(
         stripped=request.strip_encrypted_replay,
     ).boundary
     index = next(matching_answer_indices(inner, request, prefixes, boundary), None)
-    if index is not None and all(
-        message.role != "assistant" or message.meta.request_identity is not None
-        for message in request.messages[index + 1 :]
-    ):
+    if index is None:
+        return sent, prefixes
+    newer = [message for message in request.messages[index + 1 :] if message.role == "assistant"]
+    if newer and all(message.meta.request_identity is not None for message in newer):
         sent = replace(sent, cache_anchor_id=request.messages[index].id)
     return sent, prefixes
 

@@ -112,21 +112,23 @@ def matching_answer_indices(
     prefixes: Sequence[str | None],
     boundary: int,
 ) -> Iterator[int]:
-    """Yield newest first the replayed answers that answered this request's prefix on the same route."""
-    messages, routing = request.messages, model.cache_route_key
+    """Yield newest first the replayed answers whose recorded requests match this request's prefix."""
+    messages = request.messages
     sends_audio = "audio" not in model.capabilities.omitted_media
     for index in range(len(messages) - 1, boundary, -1):
         message = messages[index]
-        meta = message.meta
+        recorded = message.meta.request_identity
         if (
-            message.role == "assistant"
-            and is_v2_stamp(meta.request_identity)
-            and meta.request_identity == prefixes[index]
-            and meta.cache_routing == routing
-            and not meta.attempt_rewritten
-            and not (sends_audio and carried_answered_audio(messages, index))
+            message.role != "assistant"
+            or recorded is None
+            or recorded != prefixes[index]
+            or (sends_audio and carried_answered_audio(messages, index))
         ):
-            yield index
+            continue
+        routing = message.meta.cache_routing
+        if is_v2_stamp(routing) and routing != model.cache_route_key:
+            continue
+        yield index
 
 
 def message_digest(message: Message, *, count_queued_notices: bool = False) -> bytes | None:

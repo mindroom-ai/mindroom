@@ -3908,7 +3908,10 @@ async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     instructions = [{"type": "text", "text": f"View instruction {i}."} for i in range(24)]
     messages.append(Message(role="user", content=instructions))
     await run_loop(agent, messages, hooks=LoopHooks(before_request=(_prune_in_turn_tool_images_hook(provider),)))
-    first_view_boundary = _message_breakpoints(wire.body(1))[1][-1]
+    growth_blocks, growth_marks = _message_breakpoints(wire.body(1))
+    growth_answer = next(index for index, (role, _) in enumerate(growth_blocks, 1) if role == "assistant")
+    assert growth_marks[-2:] == [growth_answer, len(growth_blocks)]
+    first_view_boundary = growth_marks[-1]
     assert is_v2_stamp(messages[4].meta.request_identity)
     if pictures < 13:
         messages = project_history_media_for_replay(messages)
@@ -3920,7 +3923,7 @@ async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     if route == "anthropic":
         reads = _cached_message_prefixes(wire)
         previous_boundary = _message_breakpoints(wire.body(0))[1][-1]
-        assert _message_breakpoints(wire.body(1))[1][-2] == reads[1] == previous_boundary
+        assert reads[1] == previous_boundary
         assert reads[-1] == first_view_boundary
 
 
@@ -3953,7 +3956,7 @@ async def test_a_native_checkpoint_ends_the_search_for_a_cached_request(tmp_path
 async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind(tmp_path: Path) -> None:
     """The primary's matching answer moves its own marker; the fallback keeps its usual rungs and no stamp."""
     denied = httpx.Response(401, json={"type": "error", "error": {"type": "authentication_error", "message": "Denied"}})
-    primary_wire = Wire(_picture_reply("anthropic"), denied)
+    primary_wire = Wire(_picture_reply("anthropic"), _picture_reply("anthropic"), denied)
     fallback_wire = Wire(_picture_reply("anthropic"))
     primary = pipeline_provider(route_provider("anthropic", tmp_path, primary_wire))
     fallback = pipeline_provider(route_provider("bedrock_claude", tmp_path, fallback_wire))
@@ -3972,10 +3975,15 @@ async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind
     await run_loop(agent, messages)
     assert is_v2_stamp(expected)
     assert messages[-1].meta.request_identity == expected
+    messages.append(Message(role="user", content="Middle request."))
+    await run_loop(agent, messages)
+    assert is_v2_stamp(messages[-1].meta.request_identity)
+
+    messages[-2] = replace(messages[-2], content="Edited middle request.")
     messages.append(Message(role="user", content="Follow-up."))
     await run_loop(agent, messages)
-    assert _message_breakpoints(primary_wire.body())[1] == [1, 3]
-    assert _message_breakpoints(fallback_wire.body())[1] == [2, 3]
+    assert _message_breakpoints(primary_wire.body())[1] == [1, 5]
+    assert _message_breakpoints(fallback_wire.body())[1] == [4, 5]
     assert messages[-1].meta.attempt_rewritten
     assert messages[-1].meta.request_identity is None
 
@@ -4020,3 +4028,33 @@ async def test_a_url_picture_keeps_the_previous_cache_rung_across_parallel_calls
     assert previous_blocks[previous_rung - 1][1]["type"] == "image"
     assert _message_breakpoints(wire.body(2))[1][-1] - previous_rung > 20
     assert _cached_message_prefixes(wire)[-1] == previous_rung
+
+
+@pytest.mark.asyncio
+async def test_a_nonreplayed_user_picture_leaves_the_answer_before_it_cached(tmp_path: Path) -> None:
+    """Cache the newest answer before an attached picture changes the replay on the next turn."""
+    wire = Wire(_picture_reply("anthropic"))
+    agent = spec(pipeline_provider(route_provider("anthropic", tmp_path, wire)))
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    )
+    messages = _user("First request.")
+    await run_loop(agent, messages)
+    picture = Image(content=png, mime_type="image/png")
+    messages.append(Message(role="user", content="Look at this picture.", images=[picture]))
+    await run_loop(agent, messages)
+    assert is_v2_stamp(messages[-1].meta.request_identity)
+
+    replayed = project_history_media_for_replay(messages)
+    instructions = [{"type": "text", "text": f"Follow-up instruction {i}."} for i in range(18)]
+    await run_loop(agent, [*replayed, Message(role="user", content=instructions)])
+
+    pictured, marks = _message_breakpoints(wire.body(1))
+    following, _ = _message_breakpoints(wire.body(2))
+    assert pictured[-1][1]["type"] == "image"
+    assert not any(block["type"] == "image" for _, block in following)
+    answer_rung = 2
+    assert pictured[answer_rung - 1] == ("assistant", {"type": "text", "text": "Done."})
+    assert len(following) - answer_rung == 20
+    assert _cached_message_prefixes(wire)[-1] == answer_rung
+    assert marks == [answer_rung, len(pictured)]

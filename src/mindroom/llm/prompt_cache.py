@@ -242,17 +242,24 @@ def assess_request_prompt_cache(
     if newest_index is None:
         return PromptCacheState(status=PromptCacheStatus.UNKNOWN, reason="no_history", policy=policy)
     # Importing the provider protocol must not load message serialization in slim entry points.
-    from mindroom.llm.request_identity import is_v2_stamp, matching_answer_indices, request_prefixes  # noqa: PLC0415
+    from mindroom.llm.request_identity import is_v2_stamp, request_prefixes  # noqa: PLC0415
 
     routing = model.cache_route_key
     prefixes = request_prefixes(model, request) if prefixes is None else prefixes
     prefix = prefixes[newest_index]
     newest = messages[newest_index]
     meta = newest.meta
-    if next(matching_answer_indices(model, request, prefixes, newest_index - 1), None) == newest_index:
+    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
+    if (
+        is_v2_stamp(meta.request_identity)
+        and prefix == meta.request_identity
+        and is_v2_stamp(meta.cache_routing)
+        and meta.cache_routing == routing
+        and not meta.attempt_rewritten
+        and not answered_audio
+    ):
         earliest, latest = prompt_activity_window(newest) or (None, None)
         return assess_idle_prompt_cache(policy, last_touched_at=latest, earliest_touched_at=earliest, now=now)
-    answered_audio = "audio" not in model.capabilities.omitted_media and carried_answered_audio(messages, newest_index)
     reason: PromptCacheReason = (
         "prefix_mismatch"
         if not answered_audio

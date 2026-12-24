@@ -109,9 +109,8 @@ def mark_message_cache_rungs(
 ) -> list[Any]:
     """Return a copy of the messages with the newest cacheable block of up to ``rung_budget`` trailing messages marked.
 
-    At most one block per message is marked, scanning from the end of the request, so consecutive requests in a tool
-    loop always share the previous request's newest boundary. A block that already carries a marker occupies a rung.
-    With two rungs, prefer one before the anchor turn when both sides can be marked. The input is never mutated.
+    Normally mark at most one block per message, scanning from the end. With two rungs, put the older one before
+    the anchor turn if both sides can be marked. An existing marker occupies a rung. The input is never mutated.
     """
     if before_turn is not None and rung_budget == MESSAGE_RUNG_COUNT:
         before, after = messages[:before_turn], messages[before_turn:]
