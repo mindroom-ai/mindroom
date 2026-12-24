@@ -736,7 +736,7 @@ def prepared_history_with_scheduled_limit(
             replays_persisted_history=False,
         )
     plan = prepared_history.replay_plan
-    if plan is None or not plan.add_history_to_context:
+    if plan is None or not plan.add_history_to_context or plan.num_history_runs == 0:
         return prepared_history
     limit = plan.num_history_messages
     return replace(

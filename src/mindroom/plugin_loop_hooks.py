@@ -88,7 +88,14 @@ def _whole_request_history(
     messages: Sequence[Message],
 ) -> Sequence[Message]:
     plan, storage = turn.replay_plan, turn.storage
-    if plan is None or plan.mode not in ("limited", "disabled") or not plan.add_history_to_context or storage is None:
+    # A scheduled cap can keep a summary-only guard plan, but never exposes the dropped runs.
+    if (
+        not turn.allow_tool_output_pruning
+        or plan is None
+        or plan.mode not in ("limited", "disabled")
+        or not plan.add_history_to_context
+        or storage is None
+    ):
         return messages
     history, summary = replayed_history(
         storage.session,
