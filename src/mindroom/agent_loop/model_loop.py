@@ -1070,8 +1070,7 @@ async def _answer_resumed(
             function = replace(state.offered.functions[execution.tool_name], gate=None)
             execution.requires_confirmation = False
             execution.read_only = False
-            index = next(i for i, item in enumerate(state.record.tools or ()) if item is execution)
-            planned = PlannedCall(function=function, execution=execution, execution_index=index)
+            planned = PlannedCall(function=function, execution=execution)
             if hooks.before_dispatch is not None:
                 # Approved calls run one after another, so each is announced alone: the record then holds the
                 # results of those before it.
@@ -1560,10 +1559,7 @@ def _record_batch(record: AnyRunRecord, batch: ToolBatch) -> None:
     if record.tools is None:
         record.tools = []
     record.uncounted_tool_calls += sum(isinstance(call, RefusedCall) and not call.counts for call in batch.calls)
-    for call in batch.calls:
-        if isinstance(call, PlannedCall):
-            call.execution_index = len(record.tools)
-        record.tools.append(call.execution)
+    record.tools.extend(call.execution for call in batch.calls)
 
 
 __all__ = [

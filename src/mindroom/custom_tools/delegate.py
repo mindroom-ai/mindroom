@@ -24,11 +24,10 @@ from mindroom.delegation.lifecycle import (
     child_tool_result,
     delegation_cost_limit,
     prepare_child_turn,
-    running_child_job_turn,
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
-from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT, child_execution_identity
+from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
 from mindroom.delegation.steering import (
     MAX_PENDING_STEERS,
     MAX_STEERING_CHARS,
@@ -242,7 +241,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if self._background_jobs_available():
             instructions += "\n" + self._config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS")
             if self._delegation_depth:
-                instructions += " Your subagents run only while your turn is active."
+                instructions += (
+                    " Your subagents run only while your turn is active. A message from your caller, a blocker from "
+                    'any subagent, or any unreported subagent ending can end a job(action="wait") call.'
+                )
         return instructions
 
     def _background_jobs_available(self) -> bool:
@@ -340,8 +342,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
     def _caller_identity(self) -> ToolExecutionIdentity:
         """Return who delegates: the running call's identity, for execution, ownership, and audit."""
-        if (lead := running_child_job_turn()) is not None:
-            return child_execution_identity(lead.child)
         identity = current_execution_identity()
         if identity is None:
             msg = "Delegation requires a caller execution identity"

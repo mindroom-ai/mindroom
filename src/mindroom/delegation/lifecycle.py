@@ -375,11 +375,7 @@ def running_child_id() -> str | None:
 def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, str, _DelegationGrant], ...]:
     """Return the exact active native ancestry for a retained leaf execution owner, with each edge's grant."""
     observation = _CHILD_RUN.get()
-    canonical = replace(owner, thread_id=owner.resolved_thread_id)
-    if observation is None:
-        return ()
-    identity = child_execution_identity(observation.child)
-    if replace(identity, thread_id=identity.resolved_thread_id) != canonical:
+    if observation is None or child_execution_identity(observation.child) != owner:
         return ()
     edges = []
     while observation is not None:
@@ -982,21 +978,20 @@ def child_job_reminder_hook() -> ContinueAfterTextHook:
         ):
             return PassText()
         owner = child_execution_identity(lead.child)
-        running, unread = lead.runtime.owned_job_counts(owner, lead.child.depth)
+        running, unread = lead.runtime.owned_job_counts(owner, lead.child.depth, lead.child.delegation_id)
         if not (running or unread):
             return PassText()
         lead.reminded = True
-        state.messages.append(
+        return ContinueText(
             Message(
                 role="user",
                 content=(
-                    f"Your subagents have {running} running jobs and {unread} unread results. "
+                    f"Subagents still running: {running}. Unread results: {unread}. "
                     'Use job(action="wait") or job(action="collect") if you need them, '
                     "or answer again to stop any remaining jobs."
                 ),
             ),
         )
-        return ContinueText()
 
     return remind
 

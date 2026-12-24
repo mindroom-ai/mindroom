@@ -10,7 +10,6 @@ from pydantic import StrictInt  # noqa: TC002 - Runtime tool argument validation
 
 from mindroom.active_runs import pause_current_active_run
 from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
-from mindroom.delegation.state import child_execution_identity
 from mindroom.tool_jobs.consumption import (
     StagedConsumptions,
     job_failure_text,
@@ -271,7 +270,7 @@ class JobTools(Toolkit):
                 "jobs without cancelling: omit/null waits until completion or a newer message you answer (or the "
                 "tool's default cap), 0 backgrounds immediately and returns a job handle. Manage jobs with `job`. "
                 'If you need a result before answering, call `job(action="wait", job_id=...)` without `wait_timeout` '
-                "instead of polling." + (" Your subagents run only while your turn is active." if depth else "")
+                "instead of polling."
             ),
         )
 
@@ -320,9 +319,8 @@ class JobTools(Toolkit):
             limit: Maximum number of jobs to list, from 1 to 100; active jobs first.
             offset: Number of accessible jobs to skip, at least zero.
             wait_timeout: Seconds to wait; omit `wait_timeout` (null) to wait until completion instead of polling.
-                A newer user message, an unread blocker from that job (even one sent before the wait), or an
-                unreported job ending can wake you.
-                A subagent also wakes when steered or when any of its children sends a blocker.
+                A newer user message, an unread blocker from that job (even one sent before the wait), or another job
+                that ended and has not been reported to you can wake you.
                 Use 0 to check immediately.
             after_revision: Workflow wait only. Wake when a node settles after this nonnegative progress revision,
                 or return the result if the job ends. Use the last progress_revision from a job handle or list.
@@ -333,8 +331,7 @@ class JobTools(Toolkit):
         """
         # The jobs the running call's caller started in its conversation, as its identity names them.
         depth = self._depth
-        lead = running_child_job_turn() if depth else None
-        owner = child_execution_identity(lead.child) if lead is not None else current_execution_identity()
+        owner = current_execution_identity()
         available = _job_runtime(self._runtime_paths, owner, depth=depth)
         if owner is None or available is None:
             return "Job controls require a managed conversation."

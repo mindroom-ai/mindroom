@@ -2306,6 +2306,9 @@ async def test_subagent_jobs_overlap_and_only_their_starter_sees_their_results(
         assert "Research report" in _request_text(conversation, "code")
         assert "Review report" in _request_text(conversation, "code")
         assert "Reader report" in _request_text(conversation, "research")
+        reader_request = conversation.agents.models["reader"].requests[0]
+        assert "job" not in {tool.name for tool in reader_request.tools}
+        assert "Your subagents run only" not in _request_text(conversation, "reader")
         assert "Reader report" not in _request_text(conversation, "code")
         assert not any(
             f"{name} report" in _request_text(conversation, "leader") for name in ("Research", "Review", "Reader")
@@ -2369,10 +2372,10 @@ def _wait_for_child(conversation: _Conversation, name: str) -> list:
     return [Await(resolve), *calls(call)]
 
 
-async def _wait_until_awaited(conversation: _Conversation, name: str) -> None:
+async def _wait_until_awaited(conversation: _Conversation, name: str, *, requests: int = 2) -> None:
     async with asyncio.timeout(JOB_TEST_TIMEOUT):
         while not (  # noqa: ASYNC110 - Claim acquisition has no event.
-            len(conversation.agents.models["code"].requests) > 1
+            len(conversation.agents.models["code"].requests) >= requests
             and any(
                 job.tool_name == name and job.job_id in conversation.runtime.awaited_job_ids()
                 for job in conversation.runtime.retained_jobs()
@@ -2416,10 +2419,11 @@ async def test_a_nested_wait_wakes_only_its_lead(
         subagent_id = json.loads(str(answer_of(record, "lead").content))["subagent_id"]
         await _wait_until_awaited(conversation, "research")
         if reason == "steer":
-            await conversation.reply(
+            steered = await conversation.reply(
                 calls(tool_call("steer_subagent", "steer", subagent_id=subagent_id, message="Change plan")),
                 answer("Steered"),
             )
+            assert '"status": "queued"' in str(answer_of(steered, "steer").content)
         else:
             wake.set()
         await asyncio.wait_for(noticed.wait(), JOB_TEST_TIMEOUT)
@@ -2491,7 +2495,7 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
         record = await conversation.reply(_delegate("lead"), answer("Done"))
         assert paid.is_set()
         assert json.loads(str(answer_of(record, "lead").content))["result"] == "Final"
-        assert "1 running jobs and 1 unread results" in _request_text(conversation, "code")
+        assert "Subagents still running: 1. Unread results: 1." in _request_text(conversation, "code")
         assert len(conversation.agents.models["code"].requests) == 3
         assert _child_job(conversation, "research").status == "cancelled"
         assert delegation_child(_child_job(conversation, "code")).subagents_cost_usd == pytest.approx(0.6)
@@ -2664,9 +2668,11 @@ async def test_a_stopped_reply_refuses_a_late_nested_approval(
 
 
 @pytest.mark.asyncio
+@_STOPS
 async def test_restart_only_resumes_the_root_job_and_carries_unread_spend(  # noqa: PLR0915 - Two turns and three job levels.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    stop: str,
 ) -> None:
     """A resumed lead can continue an interrupted child and cannot spend its earlier cap again."""
     config = _swarm_config()
@@ -2734,7 +2740,7 @@ async def test_restart_only_resumes_the_root_job_and_carries_unread_spend(  # no
             await asyncio.gather(lead_started.wait(), child_started.wait(), deepest_started.wait())
             research = _child_job(conversation, "research")
             followed_id = delegation_child(research).subagent_id
-            await conversation.restart()
+            await _stop(conversation, stop)
             entry = conversation.runtime._entries[lead_id]
             while not entry.job.is_terminal:
                 await entry.changed.wait()
@@ -2861,25 +2867,97 @@ async def test_an_authored_lead_can_wait_for_a_child_it_backgrounded(
 
 
 @pytest.mark.asyncio
-async def test_nested_jobs_distinguish_reused_call_ids_without_approval(
+async def test_nested_jobs_distinguish_reused_call_ids_across_approval_resumes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A provider's two calls with the same ID in one run remain two managed jobs."""
-    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+    """Two approval pauses in one lead run execute each approved nested call only once."""
+    config = _swarm_config()
+    config.tool_approval.rules.append(
+        ApprovalRuleConfig(
+            match="run_subagent",
+            agents="code",
+            arguments={"agent_name": "review"},
+            action="require_approval",
+        ),
+    )
+    conversation = _Conversation(tmp_path, monkeypatch, config)
     await conversation.open(
-        calls(tool_call("run_subagent", "same", task="First", agent_name="review")),
-        calls(tool_call("run_subagent", "same", task="Second", agent_name="review")),
+        calls(_spawn("review"), _spawn("research")),
+        calls(tool_call("run_subagent", "again", task="Ask again", agent_name="review")),
+        calls(tool_call("run_subagent", "again", task="Reuse ID without approval", agent_name="research")),
         answer("Code finished"),
     )
-    _script(conversation, review=ScriptedModel([answer("First delivered"), answer("Second delivered")]))
+    _script(
+        conversation,
+        review=ScriptedModel([answer("First review"), answer("Second review")]),
+        research=ScriptedModel([answer("First research"), answer("Second research")]),
+    )
+    cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
     try:
-        await conversation.reply(_delegate("lead"), answer("Done"))
-        assert "First delivered" in _request_text(conversation, "code", 1)
-        assert "Second delivered" in _request_text(conversation, "code")
-        assert [job.status for job in conversation.runtime.retained_jobs() if job.depth == 1] == [
-            "completed",
-            "completed",
-        ]
+        record = await conversation.reply(_delegate("lead"), answer("Done"))
+        assert json.loads(str(answer_of(record, "lead").content))["result"] == "Code finished"
+        assert [tool for _, _, tool in cards.requested] == ["run_subagent", "run_subagent"]
+        assert len([job for job in conversation.runtime.retained_jobs() if job.depth == 1]) == 4
+        for text in ("First review", "Second review", "First research", "Second research"):
+            assert text in _request_text(conversation, "code")
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_a_steered_lead_can_steer_its_own_running_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steering releases a managed call so the lead can use its handle to steer its child."""
+    conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
+    steer = tool_call("steer_subagent", "redirect")
+    steering_sent, child_steered = asyncio.Event(), asyncio.Event()
+
+    async def redirect() -> None:
+        child = delegation_child(_child_job(conversation, "research"))
+        message = "Work on the revision"
+        assert message in _request_text(conversation, "code")
+        assert '"job_id"' in _request_text(conversation, "code")
+        steer["function"]["arguments"] = json.dumps({"subagent_id": child.subagent_id, "message": message})
+
+    async def after_steer() -> None:
+        steering_sent.set()
+        await child_steered.wait()
+
+    await conversation.open(
+        calls(_spawn("research")),
+        [Await(redirect), *calls(steer)],
+        [Await(after_steer), *_wait_for_child(conversation, "research")],
+        answer("Lead done"),
+    )
+    _script(
+        conversation,
+        research=ScriptedModel(
+            [
+                [Await(child_steered.wait), *answer("First plan")],
+                answer("Revised plan"),
+            ],
+        ),
+    )
+    try:
+        record = await conversation.reply(_delegate("lead", background_after=0), answer("Chat free"))
+        handle = json.loads(str(answer_of(record, "lead").content))
+        await _wait_until_awaited(conversation, "research", requests=1)
+        steered = await conversation.reply(
+            calls(
+                tool_call("steer_subagent", "steer", subagent_id=handle["subagent_id"], message="Work on the revision"),
+            ),
+            answer("Steered"),
+        )
+        assert '"status": "queued"' in str(answer_of(steered, "steer").content)
+        await asyncio.wait_for(steering_sent.wait(), JOB_TEST_TIMEOUT)
+        child_steered.set()
+        await wait_for_status(conversation.runtime, handle["job_id"], "completed")
+        assert "Work on the revision" in _request_text(conversation, "research")
+        assert "Revised plan" in _request_text(conversation, "code")
     finally:
         await conversation.close()

@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from mindroom.active_runs import pause_current_active_run
 from mindroom.agent_loop.model_loop import SendRequest
@@ -23,12 +24,10 @@ from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_job_turn
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
 from mindroom.delegation.state import (
     PARENT_DELEGATION_ID_KEY,
     STEER_SUBAGENT,
-    child_execution_identity,
-    is_delegate_toolkit_function,
     is_delegation_function,
 )
 from mindroom.failure_text import failure_text
@@ -439,15 +438,6 @@ def _inline_workflow_control(call: ToolCall, *, depth: int) -> bool:
     return True
 
 
-def _owner_for_tool(context: ToolRuntimeContext, tool: JobTool) -> ToolExecutionIdentity:
-    """Use the subagent's own session identity for its private job and delegation controls."""
-    if (lead := running_child_job_turn()) is not None and (
-        is_delegate_toolkit_function(tool.function) or isinstance(tool.toolkit, JobTools | SubagentParentTools)
-    ):
-        return child_execution_identity(lead.child)
-    return context.execution_identity
-
-
 async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCall, call_next: ToolNext) -> object:
     """Admit one call: run it here, as a managed job, or not at all when a job-gated call cannot become one."""
     scope = _job_scope()
@@ -496,7 +486,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
-    owner = _owner_for_tool(scope.context, job_call.tool)
+    owner = scope.context.execution_identity
     job_checkpoint()
     with authorized_tool_call(owner, job_call):
         # Access may change after the call was offered, as a reload that removed its toolkit does: the call fails.
@@ -786,9 +776,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     if not run_id or not call_id:
         msg = "Managed tool execution requires an exact run and tool-call identity"
         raise ValueError(msg)
-    # Nested jobs belong to a recorded call, even if the provider reuses its ID in another step.
-    index = job_call.context.execution_index
-    legacy_id = legacy_call_job_id(owner, run_id, f"{index}:{call_id}" if depth and index is not None else call_id)
+    # A nested call is not replayed: after a restart its lead continues in a new run.
+    legacy_id = legacy_call_job_id(owner, run_id, uuid4().hex if depth else call_id)
     job_id = legacy_id[:JOB_ID_LENGTH]
     detached = _detached(job_call)
     # The reply records the call before its job starts, as an inline call's hooks do; the job body runs unrecorded.
@@ -878,6 +867,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
             assert job.handle is not None
             result = ToolReceiptText(job.handle(binding))
         else:
+            observation = running_child_run() if depth else None
+            steering = None if observation is None else observation.steering
             waited = await runtime.wait(
                 job_id,
                 owner=owner,
@@ -889,7 +880,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 if background_after is None
                 else None,
                 pause_on_human_wait=pause_current_active_run,
-                release=None if turn is None else turn.released,
+                release=turn.released if turn is not None else None if steering is None else steering.released,
             )
             if waited.claim is None:
                 if binding is not None and "workflow" not in binding.adapter:

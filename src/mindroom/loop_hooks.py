@@ -39,6 +39,7 @@ from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
     child_steering_continue_hook,
     child_usage_hook,
+    running_child_job_turn,
     running_child_run,
 )
 from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
@@ -398,7 +399,11 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     )
     hook_agent = hook_agent_name or scope.scope_id
     after_answer, skip_goal = answer_plugins(turn, hook_agent, tool_hook_registry, check_queue)
-    text_hooks = (*continue_after_text, skip_goal, *turn.continue_after_text)
+    # An explicit plugin stop also skips a lead's job reminder.
+    if running_child_job_turn() is not None:
+        text_hooks = (skip_goal, *continue_after_text, *turn.continue_after_text)
+    else:
+        text_hooks = (*continue_after_text, skip_goal, *turn.continue_after_text)
     if check_queue is not None:
         text_hooks = tuple(map(check_queue, text_hooks))
     if control is None:

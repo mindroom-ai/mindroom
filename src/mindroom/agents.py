@@ -1307,21 +1307,12 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     config = agent_tools.config
     agent_name = agent_tools.agent_name
     sandboxed = worker_sandbox is not None
-    calls_as_jobs = (
-        background_tool_jobs_enabled(config, runtime_paths)
-        and delegation_depth == 0
-        and not minimal_mode
-        and not inline_tools
-        and not sandboxed
+    # A chat agent's calls can become jobs. A managed subagent can run only delegations as jobs.
+    jobs_available = (
+        background_tool_jobs_enabled(config, runtime_paths) and not minimal_mode and not inline_tools and not sandboxed
     )
-    leads_jobs = (
-        running_child_job_turn() is not None
-        and background_tool_jobs_enabled(config, runtime_paths)
-        and not minimal_mode
-        and not inline_tools
-        and not sandboxed
-        and not toolkit_is_background_excluded("delegate", config, runtime_paths)
-    )
+    calls_as_jobs = jobs_available and delegation_depth == 0
+    leads_jobs = jobs_available and running_child_job_turn() is not None
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
@@ -1566,8 +1557,10 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     )
     if built_dynamic_tools is not None:
         entries.append(built_dynamic_tools)
-    manages_children = leads_jobs and any(
-        is_delegation_function(function) for entry in entries for function in entry.adapted.functions
+    manages_children = (
+        leads_jobs
+        and not toolkit_is_background_excluded("delegate", config, runtime_paths)
+        and any(is_delegation_function(function) for entry in entries for function in entry.adapted.functions)
     )
     controls = JobTools.build(
         {function.name for entry in entries for function in entry.adapted.functions},

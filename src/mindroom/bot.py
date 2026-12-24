@@ -1140,7 +1140,7 @@ class AgentBot:
                 return recipient == self.agent_name and room == room_id and (thread_id is None or thread == thread_id)
 
             return any(
-                job.depth == 0 and matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
+                matches(job.owner.recipient, job.owner.room_id, job.owner.resolved_thread_id)
                 for job in runtime.live_jobs()
             ) or any(
                 matches(key.recipient, key.room_id, key.thread_id) for key in runtime.follow_up_candidate_revisions()

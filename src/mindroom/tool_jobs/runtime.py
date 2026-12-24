@@ -37,6 +37,7 @@ from mindroom.delegation.parent_updates import (
     serialize_parent_channel,
     undelivered_updates,
 )
+from mindroom.delegation.state import PARENT_DELEGATION_ID_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
 from mindroom.event_journal.models import FOLLOW_UP_ID_PREFIX, WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
@@ -1243,8 +1244,7 @@ class ToolJobRuntime:
         if not owner.session_id or job.depth != depth:
             return False
         answers = (
-            depth == 0
-            and caller.agent_name == caller.recipient
+            caller.agent_name == caller.recipient
             and _conversation_key(job.owner) == _conversation_key(caller)
             and job.owner.session_id == caller.session_id
         )
@@ -1501,7 +1501,6 @@ class ToolJobRuntime:
             entry.job
             for entry in entries.values()
             if entry.interruption is not None
-            and entry.job.depth == 0
             and entry.job.status in _RUNNING_STATUSES
             and not is_workflow_node_job(entry.job)
             and self._grant(entry.job) == "allowed"
@@ -2606,13 +2605,19 @@ class ToolJobRuntime:
         async with self._lock:
             return () if self._closed else self._ended_for_owner(owner, depth)
 
-    def owned_job_counts(self, owner: ToolExecutionIdentity, depth: int) -> tuple[int, int]:
-        """Count a subagent's running jobs and unread results at the point it answers."""
+    def owned_job_counts(self, owner: ToolExecutionIdentity, depth: int, delegation_id: str) -> tuple[int, int]:
+        """Count the jobs this lead turn still has running or unread."""
         running = sum(
-            not entry.job.is_terminal and not is_workflow_node_job(entry.job) and self._visible(entry, owner, depth)
+            entry.job.adapter.get(PARENT_DELEGATION_ID_KEY) == delegation_id
+            and not entry.job.is_terminal
+            and self._visible(entry, owner, depth)
             for entry in self._by_conversation.get(_conversation_key(owner), {}).values()
         )
-        return running, len(self._ended_for_owner(owner, depth))
+        unread = sum(
+            job.adapter.get(PARENT_DELEGATION_ID_KEY) == delegation_id and job.status != "cancelled"
+            for job in self._ended_for_owner(owner, depth)
+        )
+        return running, unread
 
     async def ended_jobs(self, key: ConversationKey, *, include_cancelled: bool = True) -> tuple[BackgroundJob, ...]:
         """Return one conversation's ended top-level jobs that nobody acknowledged or reads now, oldest first.
