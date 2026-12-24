@@ -32,7 +32,13 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.hooks.context import JudgmentCompletedContext, ToolBeforeBatchContext, ToolBeforeCallContext
+    from mindroom.hooks.context import (
+        AfterAnswerContext,
+        BeforeRequestContext,
+        JudgmentCompletedContext,
+        ToolBeforeBatchContext,
+        ToolBeforeCallContext,
+    )
     from mindroom.judgment.client import JudgmentClient
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.response_turn import ResponseTurnContext
@@ -100,6 +106,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.plugin_api import RequestMessage
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.routing_judgment import ResponderSelection
@@ -5784,3 +5791,33 @@ def test_response_activity_releases_cancelled_openai_request(
         assert len(state.openai_responses) == 0
 
     asyncio.run(check())
+
+
+def test_chat_completions_run_model_loop_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The OpenAI-compatible route uses the same detached registry for both model-loop events."""
+    config = Config(agents={"general": AgentConfig(display_name="General")}, memory={"backend": "none"})
+    paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    model = ScriptedModel([answer("Checking"), answer("Done")])
+    install_model_providers(monkeypatch, {"default": model})
+    seen: list[str] = []
+
+    @hook("turn:before_request", agents=["general"])
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        seen.append(ctx.agent_name)
+        return (*ctx.messages, RequestMessage(role="user", text="Plugin request"))
+
+    @hook("turn:after_answer", agents=["general"])
+    async def decide(ctx: AfterAnswerContext) -> None:
+        if ctx.continuations == 0:
+            ctx.continue_with("One more check")
+
+    publish_hook_plugin(config, paths, "loop", [rewrite, decide])
+    with _openai_client(config, paths) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "general", "messages": [{"role": "user", "content": "Start"}]},
+        )
+    assert response.status_code == 200
+    assert "Done" in response.json()["choices"][0]["message"]["content"]
+    assert seen == ["general", "general"]
+    assert [r.messages[-1].content for r in model.requests] == ["Plugin request"] * 2

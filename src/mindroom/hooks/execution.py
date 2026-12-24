@@ -766,13 +766,13 @@ async def emit_tool_result_transform(
 
 
 def _orphaned_tools(messages: Sequence[RequestMessage]) -> Counter[tuple[str, str | None]]:
-    calls = Counter(call.id for message in messages for call in message.tool_calls)
+    calls: Counter[str | None] = Counter(call.id for message in messages for call in message.tool_calls)
     results = Counter(message.tool_call_id for message in messages if message.role == "tool")
     return Counter(
         {
             **{("call", id_): count for id_, count in (calls - results).items()},
             **{("result", id_): count for id_, count in (results - calls).items()},
-        }
+        },
     )
 
 

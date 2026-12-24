@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 import uuid
 from collections.abc import (
@@ -25,6 +26,17 @@ from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system import registry as tool_registry_module
 from mindroom.tool_system.declarations import ToolMetadata
+
+
+def loop_hook_examples() -> str:
+    """Return the two complete model-loop examples exactly as published."""
+    docs = (Path(__file__).resolve().parents[2] / "docs/hooks.md").read_text(encoding="utf-8")
+    return "\n".join(
+        next(
+            block for block in re.findall(r"```python\n(.*?)```", docs, re.DOTALL) if f"async def {name}(ctx):" in block
+        )
+        for name in ("compact", "stop_when_checked")
+    )
 
 
 def write_demo_tool_plugin(plugin_root: Path, tool_name: str) -> None:

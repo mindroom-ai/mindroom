@@ -24,6 +24,7 @@ import re
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,6 +33,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import plugin_api
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
@@ -40,7 +42,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, StreamingConfig
+from mindroom.config.models import CompactionOverrideConfig, ModelConfig, StreamingConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
@@ -70,7 +72,7 @@ from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
-from mindroom.hooks.decorators import hook
+from mindroom.hooks.decorators import hook, iter_module_hooks
 from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -154,7 +156,7 @@ from tests.scripted_agent_helpers import registered_toolkit, stored_runs
 from tests.streaming_metadata_helpers import ai_run, running_task
 from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
-from tests.support.plugins import publish_hook_plugin
+from tests.support.plugins import loop_hook_examples, publish_hook_plugin
 from tests.support.turn_deps import (
     install_runtime_journal_support,
     unwrap_extracted_collaborator,
@@ -173,6 +175,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import (
+        AfterAnswerContext,
         AfterResponseContext,
         BeforeResponseContext,
         CancelledResponseContext,
@@ -5537,3 +5540,70 @@ async def test_a_pause_whose_progress_edit_fails_ends_the_reply_without_an_inter
     assert turn.homeserver.bodies[-1].endswith(presentation.trailing_note.text)
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
+
+
+async def test_stop_during_after_answer_hook_cannot_be_swallowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The room Stop ends delivery even when the hook returns a continuation after catching cancellation."""
+    entered, caught = asyncio.Event(), asyncio.Event()
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Partial")]})
+
+    @hook("turn:after_answer", agents=["general"])
+    async def wait(ctx: AfterAnswerContext) -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            caught.set()
+        ctx.continue_with("Must not run")
+
+    registry = publish_hook_plugin(turn.bot.config, turn.bot.runtime_paths, "stop-hook", [wait]).hooks
+    turn.bot.orchestrator.hook_registry_state.registry = registry
+    response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    await _wait_shown(turn, "Partial")
+    assert await _stop(turn)
+    assert await asyncio.wait_for(response, timeout=10) == Owned()
+    assert caught.is_set()
+    assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+    assert len(turn.models["default"].requests) == 1
+
+
+async def test_docs_loop_plugins_in_room_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same published plugins reduce the room request and leave its goal open after stopping."""
+    long = ("work in progress " * 650).strip()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [answer(long, chunk=len(long)), answer("Review passed.")]},
+    )
+    cfg = turn.bot.config
+    cfg.models["default"].context_window = 4096
+    cfg.agents["general"].compaction = CompactionOverrideConfig(enabled=False, reserve_tokens=1024)
+    helper = ScriptedModel([answer("Checked the draft.")])
+    monkeypatch.setattr(plugin_api, "build_model_provider", lambda *_args: helper)
+    source = loop_hook_examples()
+    module = ModuleType("loop_hook_examples")
+    exec(compile(source, "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
+    registry = publish_hook_plugin(cfg, turn.bot.runtime_paths, "loop-examples", iter_module_hooks(module)).hooks
+    turn.bot.orchestrator.hook_registry_state.registry = registry
+
+    await _send_goal(turn, 0, "/goal Review the draft")
+
+    assert len(helper.requests) == 1
+    first, second = turn.models["default"].requests
+    assert "Review the draft" in first.messages[-1].authored_text()
+    assert any(m.authored_text() == "Earlier context: Checked the draft." for m in second.messages)
+    reply = await turn.reply()
+    assert reply.state is rl.ReplyState.COMPLETED, (reply.state, await turn.span_outcomes())
+    presentation = await turn.presentation()
+    assert any("Review passed." in segment.text for segment in presentation.segments)
+    goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
+    assert goal is not None
+    assert goal.status == "active"
+    runs = stored_runs(cfg, turn.bot.runtime_paths, _target(thread_id=_SOURCE).session_id)
+    assert any(long == m.authored_text() for run in runs for m in run.messages)

@@ -91,7 +91,7 @@ async def enrich_weather(ctx):
 | `name` | `str` | function name | Hook name used by `hooks:` overrides; must be unique within a plugin, and duplicates are skipped with a warning |
 | `priority` | `int` | `100` | Execution order; lower values run first |
 | `timeout_ms` | `int \| None` | per-event default | Override the event's default timeout |
-| `required` | `bool` | `False` | For `agent:started` only: the bot does not start if this hook fails or times out |
+| `required` | `bool` | `False` | For `agent:started`, a failure prevents startup; for `tool:before_call`, a failure declines the call |
 | `agents` | `Iterable[str] \| None` | `None` (all) | Only fire for these agent or team names |
 | `rooms` | `Iterable[str] \| None` | `None` (all) | Only fire for these room IDs |
 | `scope` | `"agent" \| "room" \| "service" \| None` | per-event default | How often the hook runs for one event; see below |
@@ -191,7 +191,7 @@ async def add_links(ctx):
 Used by `tool:before_call`.
 Hooks run one after another, and the first hook that calls `ctx.decline(reason)` stops the chain.
 The tool does not run, and the model receives the reason in the tool result.
-A gate hook that fails or times out does not block the tool call.
+A gate hook that fails, times out, or reaches the nesting limit does not block the call unless it has `required=True`, which declines it.
 
 The built-in `shell.run_worker_command` keeps the historical hook name `run_shell_command` in `tool:before_batch`, `tool:before_call`, `tool:after_call`, and `tool:result_transform` as `tool_name`, and in `tool:environment` as `function_name`.
 Use the `worker` key in `arguments` to distinguish named-worker calls from ordinary ones.
@@ -245,6 +245,109 @@ async def keep_prices_private(ctx):
         ctx.revise(f"Do not share prices with {ctx.counterparty_name}.")
 ```
 
+### Model request and answer hooks
+
+These hooks run in configured agent loops, including room replies, team leaders and members, subagents, workflow agents, minimal mode, headless, and `/v1`.
+`agents=` matches the agent doing the work or the configured team for its leader.
+
+`turn:before_request` runs for every loop request, not just the first.
+Return a non-empty sequence of `RequestMessage` objects to send instead, or `None` to leave the request alone.
+Hooks see the previous successful rewrite in priority order.
+Keep both sides of a tool call and its result, or remove both; a request cannot contain only system messages.
+Use `dataclasses.replace(message, text=...)` to change just the text while keeping the message's tool calls and media, or construct a new `RequestMessage` with a fresh ID for other changes.
+An untouched message keeps its provider data; the rewrite itself never enters stored history or a resumed approval.
+The hook can see the configured history even if the context window guard narrowed the actual request; returning `None` still sends the narrowed request.
+
+Turn off built-in compaction (`compaction: {enabled: false}`) for an agent whose plugin compacts: MindRoom's own compaction still sizes the full history.
+Rewriting earlier messages makes the provider's prompt cache miss from that point, so return the same rewrite each time and change it rarely.
+Built-in summaries, judgments, and other helper calls do not go through these hooks.
+A model call the hook itself makes is not counted in the reply's cost or model-call limit.
+
+`turn:after_answer` runs after normal, non-blank text answers without tool calls, while the run can still make another request.
+Call `ctx.continue_with(text)` to request more work with a runtime notice, or `ctx.stop()` to end this reply even in goal mode.
+The first hook that decides wins; if none decides, the loop behaves as usual.
+New input still takes precedence over a stop; a room goal stays open for the next message.
+Check `ctx.continuations` to bound your own retries even when the reply's limits have not been reached.
+
+### Example: compact your own history
+
+This plugin remembers a summary by its last covered message ID and verifies the entire covered prefix before reusing it, so a member, edit, or redaction cannot reuse the wrong summary.
+Set `agents=` to the agents with built-in compaction disabled.
+
+```python
+import json
+from hashlib import sha256
+
+from mindroom.plugin_api import RequestMessage, build_model_provider, complete_prompt, hook
+
+
+@hook("turn:before_request", agents=["general"])
+async def compact(ctx):
+    limit = ctx.token_limit
+    if limit is None:
+        return None
+    system = tuple(m for m in ctx.messages if m.role == "system")
+    body = tuple(m for m in ctx.messages if m.role != "system")
+    latest = next((m for m in reversed(body) if m.role == "user" and not m.is_context), None)
+    if latest is None:
+        return None
+
+    def folded(end, text):
+        tail = tuple(m for m in body[end:] if m.id != latest.id)
+        note = RequestMessage(role="user", id="summary:" + body[end - 1].id, text="Earlier context: " + text)
+        return (*system, note, latest, *tail)
+
+    def key(end):
+        return ctx.state_root / (sha256(body[end - 1].id.encode()).hexdigest() + ".json")
+
+    def prefix(end):
+        return sha256(repr((ctx.agent_name, body[:end])).encode()).hexdigest()
+
+    def safe(end):
+        results = {m.tool_call_id for m in body[end:] if m.role == "tool"}
+        return not any(c.id in results for m in body[:end] for c in m.tool_calls)
+
+    candidate = None
+    for end in range(len(body), 0, -1):
+        path = key(end)
+        if path.is_file() and safe(end):
+            saved_prefix, text = json.loads(path.read_text())
+            if saved_prefix == prefix(end):
+                candidate = folded(end, text)
+                break
+    if await ctx.count_tokens(candidate) < limit * 0.75:
+        return candidate
+
+    # Keep the latest request and any trailing runtime instruction verbatim.
+    boundary = len(body) - (body[-1].role == "user")
+    end = next((i for i in range(boundary, 0, -1) if safe(i)), 0)
+    transcript = "\n".join(f"{m.role}: {m.text}" for m in body[:end] if m.id != latest.id)
+    if not transcript:
+        return candidate
+    model = build_model_provider(ctx.config, ctx.runtime_paths, ctx.model_name)
+    summary = await complete_prompt(model, transcript, instructions=["Summarize earlier context in at most 200 words."])
+    if not summary.content.strip():
+        return candidate
+    key(end).write_text(json.dumps([prefix(end), summary.content]))
+    return folded(end, summary.content)
+```
+
+### Example: end a goal reply early
+
+This plugin ends a goal reply once its answer includes the expected review marker, or after two more requests.
+
+```python
+from mindroom.plugin_api import hook
+
+
+@hook("turn:after_answer", agents=["general"])
+async def stop_when_checked(ctx):
+    if "Review passed." in ctx.answer or ctx.continuations >= 2:
+        ctx.stop()
+    else:
+        ctx.continue_with("Check the result and report Review passed. when ready.")
+```
+
 ## Built-in events
 
 | Event | Mode | Context type | When it fires | Mutable fields | Default timeout (ms) |
@@ -267,7 +370,9 @@ async def keep_prices_private(ctx):
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |
 | `room:member_left` | Observer | `RoomMemberLeftContext` | Once per leave, after a human leaves a room | None | 3000 |
 | `config:reloaded` | Observer | `ConfigReloadedContext` | After a new config is applied and affected entities restart or update in place | None | 5000 |
-| `tool:before_batch` | Planner | `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
+| `tool:before_batch` | Planner | `BeforeRequestContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `model_name` (config name), `messages` (tuple including system messages), `token_limit` (window minus reserve, or `None`), `await count_tokens(messages=None)` (estimate, including tools) |
+| `AfterAnswerContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `messages` (tuple ending with the answer), `answer`, `continuations` (plugin continuations in this reply, including before approval), `continue_with(text)`, `stop()` |
+| `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
 | `tool:before_call` | Gate | `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
 | `tool:environment` | Collector | `ToolEnvironmentContext` | Before each tool call runs, after `tool:before_call` hooks and any approval | `set_env()`, `unset_env()`, `pass_through()`, `prepend_path()`, `decline()` | 200 |
 | `tool:result_transform` | Transformer | `ToolResultTransformContext` | After a tool call returns a result, before the model and `tool:after_call` hooks read it | Return a `str` | 30000 |
@@ -277,6 +382,8 @@ async def keep_prices_private(ctx):
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
+| `turn:before_request` | Request rewrite | `BeforeRequestContext` | Before each loop request | Return replacement messages or `None` | 30000 |
+| `turn:after_answer` | Continuation | `AfterAnswerContext` | After a normal text answer, with another request allowed | `continue_with(text)`, `stop()` | 30000 |
 | `turn:resolve_plan` | Proposal | `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
 | `turn:ended` | Observer | `TurnLifecycleContext` | Once per turn, after its reply's other hooks, with how it ended | None | 3000 |
 | `approval:requested` | Observer | `ApprovalRequestedContext` | Once per tool-approval card, when it first shows in Matrix; dispatched in the background | None | 3000 |
@@ -579,6 +686,9 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 Each hook runs under its timeout.
 A timeout cannot interrupt blocking code such as a CPU-bound loop, so a hook stuck in one stalls MindRoom until it returns.
 An exception or timeout is logged with the plugin and hook name and affects only that hook for that event, as described per mode under [Execution modes](#execution-modes), except for a required `agent:started` hook, a `contact:before_send` hook, whose failure denies the message, and a `tool:result_transform` hook, whose failure withholds the tool result from the model.
+A failed or invalid request rewrite leaves the previous messages in place; a failed or invalid after-answer hook loses its decision; the next hook still runs.
+At the nesting limit, neither model-loop hook runs, and a required before-call gate declines the call.
+A user Stop ends the reply even if a model-loop hook catches the cancellation.
 A hook that returns after its timeout expired, for example by catching the cancellation the timeout sends, counts as timed out.
 MindRoom does not retry a failed hook, so implement retries inside the hook if it needs them.
 A failing hook is invoked again on the next matching event, with no quarantine or cooldown, so fixing the code under [hot reload](https://docs.mindroom.chat/plugins/#live-development-hot-reload) takes effect on the next event.
@@ -661,6 +771,11 @@ Calls report false in [voice calls](https://docs.mindroom.chat/voice-calls/), [l
 The call a [pre-approved scheduled call](https://docs.mindroom.chat/scheduling/#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
 Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](https://docs.mindroom.chat/configuration/agents/#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+
+| Request view | Fields |
+| --- | --- |
+| `RequestMessage` | `role` (`system`, `user`, `assistant`, `tool`), `text`, `id` (fresh by default), `tool_calls` (tuple), `tool_call_id`, `tool_name`, `has_media`, `is_context` (MindRoom-added context or notice) |
+| `RequestToolCall` | `id`, `name`, `arguments` (JSON text) |
 
 ### Reply memory exposures
 

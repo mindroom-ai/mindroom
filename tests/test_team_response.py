@@ -28,7 +28,14 @@ from mindroom.event_journal.approval_calls import ApprovalCall, approval_argumen
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext, ToolBeforeCallContext
+from mindroom.hooks.context import (
+    AfterAnswerContext,
+    BeforeRequestContext,
+    HookBindings,
+    RequestMessage,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+)
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -95,6 +102,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.hooks.types import HookCallback
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
     from mindroom.tool_system.events import StructuredStreamChunk
@@ -1612,3 +1620,49 @@ async def test_a_resume_whose_history_cannot_be_opened_builds_no_member(
         )
 
     materialize.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_team_loop_hooks_use_leader_and_member_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member running under the leader's room account still uses its own hook filter and context."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegation", "checker", "Inspect"), answer("Finished.")],
+        checker=[answer("Checked.")],
+    )
+    observed: list[tuple[str, str]] = []
+
+    def callbacks(agent: str) -> tuple[HookCallback, HookCallback]:
+        @hook("turn:before_request", name=f"rewrite-{agent}", agents=[agent])
+        async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+            observed.append((agent, ctx.agent_name))
+            return (*ctx.messages, RequestMessage(role="user", text=f"Only for {agent}"))
+
+        @hook("turn:after_answer", name=f"finished-{agent}", agents=[agent])
+        async def finished(ctx: AfterAnswerContext) -> None:
+            observed.append((ctx.answer, ctx.agent_name))
+
+        return rewrite, finished
+
+    plugins = publish_hook_plugin(
+        team.config,
+        team.runtime_paths,
+        "team-loop",
+        [*callbacks("squad"), *callbacks("checker")],
+    )
+    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    await team.respond()
+    assert observed == [
+        ("squad", "squad"),
+        ("checker", "checker"),
+        ("Checked.", "checker"),
+        ("squad", "squad"),
+        ("Finished.", "squad"),
+    ]
+    for name in ("checker", "squad"):
+        model = team.models["default" if name == "squad" else "checker-model"]
+        assert all(r.messages[-1].content == f"Only for {name}" for r in model.requests)
