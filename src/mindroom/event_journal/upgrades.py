@@ -16,6 +16,7 @@ from .legacy_approval_failures import upgrade_failure_kind
 from .legacy_approval_records import upgrade_approval_records
 from .legacy_response_attempts import upgrade_continuation_identity
 from .legacy_schema import (
+    upgrade_hydration_recovery_revision,
     upgrade_hydration_walk_version,
     upgrade_legacy_journal,
     upgrade_outbox_reply_rows,
@@ -106,6 +107,7 @@ type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]
 
 _JOURNAL_UPGRADES: tuple[_JournalUpgrade, ...] = (
     upgrade_legacy_journal,
+    upgrade_hydration_recovery_revision,
     upgrade_hydration_walk_version,
     upgrade_outbox_reply_rows,
     upgrade_outbox_response_intent,

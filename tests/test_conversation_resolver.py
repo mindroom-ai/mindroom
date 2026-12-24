@@ -47,6 +47,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.thread_utils import get_agents_in_thread
 from mindroom.turn_origin import TurnTrust
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import record_room_history_recovery
 from tests.matrix_state_helpers import room_state_from_room
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -903,6 +904,34 @@ async def test_wake_waiters_share_only_a_fresh_successful_read(  # noqa: PLR0915
         await write("$another-person:localhost", _HUMAN_USER_ID, 5_000_000)
         assert await count() == 0
         assert reads == 8
+
+
+@pytest.mark.asyncio
+async def test_dispatch_counts_the_thread_responder_after_truncated_room_recovery(
+    config: Config,
+    tmp_path: Path,
+) -> None:
+    """A complete thread walk can prove participation even when older room history is missing."""
+    client = _HomeserverWithAThread()
+    async with _resolver_on_a_cold_journal(config, tmp_path, client=client) as resolver:
+        client._child["sender"] = resolver.deps.matrix_id.full_id
+        principal = cast("PrincipalStore", resolver.deps.conversation_reader.store)
+        recovery = await record_room_history_recovery(principal, _ROOM_ID)
+        assert recovery is not None
+        await principal.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=True,
+            attempted_policy_rank=1,
+            expected_membership_epoch=await principal.membership_epoch(_ROOM_ID),
+        )
+
+        context = await resolver.extract_dispatch_context(_room(), _reply_event(), thread_id=_PARENT)
+
+        assert get_agents_in_thread(context.planning_thread_history, config, runtime_paths_for(config)) == [
+            resolver.deps.matrix_id,
+        ]
+        assert not await principal.conversation_is_complete(room_id=_ROOM_ID, thread_id=None)
 
 
 @pytest.mark.asyncio

@@ -857,7 +857,8 @@ async def test_recording_retracts_completeness_for_the_room_and_all_threads(
 
     assert outcome is HistoryRecoveryOutcome.TRUNCATED
     for thread_id in conversations:
-        assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
+        # The room spent its budget. Each thread still owes its own post-gap walk.
+        assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id) is (thread_id is None)
         assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
         coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=thread_id)
         assert coverage is not None
@@ -1029,7 +1030,8 @@ async def test_truncated_settlement_keeps_markers_despite_unreadable_events(prin
     )
 
     assert outcome is HistoryRecoveryOutcome.TRUNCATED
-    assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
+    assert await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=thread_id) is not None
+    assert not await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
     assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
 
 

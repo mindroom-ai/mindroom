@@ -467,6 +467,7 @@ async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _L
     finally:
         await store.close()
     legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN walk_version")
+    legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN recovery_revision")
 
     for _ in range(2):
         store = legacy_database.open()

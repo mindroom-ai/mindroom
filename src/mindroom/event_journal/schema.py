@@ -483,6 +483,9 @@ _TABLES = (
         -- next read instead of being trusted for the rest of the membership.
         -- The two facts above belong to that walk and reset with it.
         walk_version BIGINT NOT NULL DEFAULT 0,
+        -- The room gap visible when a thread walk started. A pre-gap walk
+        -- cannot vouch for replies that sync may have skipped since then.
+        recovery_revision BIGINT,
         PRIMARY KEY (principal_id, room_id, thread_id)
     )
     """,

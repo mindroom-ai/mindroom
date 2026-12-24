@@ -422,6 +422,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
         attempted_policy_rank: int = 0,
         expected_membership_epoch: int,
         expected_projection_generation: int | None = None,
+        recovery_revision: int | None = None,
     ) -> bool:
         """Install a hydration in bounded writes, then publish it once complete.
 
@@ -463,6 +464,7 @@ class HydrationView(_MembershipEpochView, _HydrationMarkerView):
             attempted_policy_rank=attempted_policy_rank,
             expected_membership_epoch=expected_membership_epoch,
             expected_projection_generation=expected_projection_generation,
+            recovery_revision=recovery_revision,
         )
 
     async def install_refetched_revision(

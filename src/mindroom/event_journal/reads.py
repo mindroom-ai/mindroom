@@ -721,6 +721,8 @@ def _current_hydration(
                hydration.attempted_policy_rank AS attempted_policy_rank,
                hydration.walk_version AS walk_version,
                COALESCE(membership.membership_epoch, 0) AS current_epoch,
+               hydration.recovery_revision AS walk_revision,
+               recovery.revision AS gap_revision,
                recovery.state AS recovery_state
         FROM conversation_hydration AS hydration
         LEFT JOIN room_membership AS membership
@@ -743,6 +745,11 @@ def _current_hydration(
     return row
 
 
+def _needs_thread_walk(row: Row, thread_id: str | None) -> bool:
+    """A truncated room walk cannot fill a gap in an older thread marker."""
+    return thread_id is not None and row["gap_revision"] is not None and row["walk_revision"] != row["gap_revision"]
+
+
 def conversation_is_hydrated(
     transaction: Transaction,
     principal_id: str,
@@ -750,8 +757,9 @@ def conversation_is_hydrated(
     room_id: str,
     thread_id: str | None,
 ) -> bool:
-    """Return whether this conversation was hydrated under the current membership."""
-    return _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id) is not None
+    """Return whether the prompt already has a walk under this membership and any outstanding gap."""
+    row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
+    return row is not None and not _needs_thread_walk(row, thread_id)
 
 
 def conversation_is_complete(
@@ -867,11 +875,15 @@ def conversation_hydration_was_truncated(
     correctness is recency, asks this and accepts everything except a proven
     truncation.
 
-    A truncated recovery obligation is likewise a proven suffix, even when the
-    hydration marker's own walk reached its end.
+    A room gap leaves a suffix unless a thread walk after that gap read the
+    entire thread independently. That proves nothing about the room timeline.
     """
     row = _current_hydration(transaction, principal_id, room_id=room_id, thread_id=thread_id)
-    return row is not None and (not bool(row["complete"]) or row["recovery_state"] is not None)
+    if row is None:
+        return False
+    if not row["complete"]:
+        return True
+    return row["recovery_state"] is not None if thread_id is None else _needs_thread_walk(row, thread_id)
 
 
 def mark_conversation_hydrated(
@@ -884,15 +896,16 @@ def mark_conversation_hydrated(
     attempted_policy_rank: int,
     expected_membership_epoch: int,
     expected_projection_generation: int,
+    recovery_revision: int | None,
 ) -> bool:
-    """Publish a completed hydration, unless membership moved under it.
+    """Publish a completed hydration unless membership or the gap moved under it.
 
     Projection chunks remain untrusted until this final marker commits. Each
     chunk claims the same epoch before writing, and this transaction claims it
     once more before publishing coverage, so a fence between any two commits
     deletes the earlier rows and makes every later step refuse the stale epoch.
 
-    Coverage only ever grows within one membership epoch and walk version. Two
+    Coverage only grows within one membership epoch, walk version and gap. Two
     hydrators can finish in either order, and a narrower walk finishing last
     cannot overwrite the wider walk's proof that it reached the end or
     attempted a stronger policy. A later membership is a different view and
@@ -907,6 +920,15 @@ def mark_conversation_hydrated(
         expected_projection_generation=expected_projection_generation,
     ):
         return False
+    if thread_id is not None:
+        # Recording a new gap takes the same membership lock. An earlier walk
+        # finishing late must not replace a marker earned after that gap.
+        gap = transaction.fetchone(
+            "SELECT revision FROM room_history_recovery WHERE principal_id = ? AND room_id = ? AND state <> 'repaired'",
+            (principal_id, room_id),
+        )
+        if (gap["revision"] if gap is not None else None) != recovery_revision:
+            return False
     publish_conversation_hydration(
         transaction,
         principal_id,
@@ -915,6 +937,7 @@ def mark_conversation_hydrated(
         complete=complete,
         attempted_policy_rank=attempted_policy_rank,
         membership_epoch=expected_membership_epoch,
+        recovery_revision=recovery_revision,
     )
     return True
 
@@ -928,19 +951,23 @@ def publish_conversation_hydration(
     complete: bool,
     attempted_policy_rank: int,
     membership_epoch: int,
+    recovery_revision: int | None = None,
 ) -> None:
     """Publish hydration after the caller has claimed ``membership_epoch``."""
     transaction.execute(
         """
         INSERT INTO conversation_hydration (
-            principal_id, room_id, thread_id, membership_epoch, complete, attempted_policy_rank, walk_version
+            principal_id, room_id, thread_id, membership_epoch, complete, attempted_policy_rank, walk_version,
+            recovery_revision
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (principal_id, room_id, thread_id) DO UPDATE SET
             membership_epoch = excluded.membership_epoch,
             complete = CASE
                 WHEN conversation_hydration.membership_epoch = excluded.membership_epoch
                      AND conversation_hydration.walk_version = excluded.walk_version
+                     AND (excluded.recovery_revision IS NULL
+                          OR conversation_hydration.recovery_revision = excluded.recovery_revision)
                      AND conversation_hydration.complete <> 0
                 THEN conversation_hydration.complete
                 ELSE excluded.complete
@@ -948,11 +975,14 @@ def publish_conversation_hydration(
             attempted_policy_rank = CASE
                 WHEN conversation_hydration.membership_epoch = excluded.membership_epoch
                      AND conversation_hydration.walk_version = excluded.walk_version
+                     AND (excluded.recovery_revision IS NULL
+                          OR conversation_hydration.recovery_revision = excluded.recovery_revision)
                      AND conversation_hydration.attempted_policy_rank > excluded.attempted_policy_rank
                 THEN conversation_hydration.attempted_policy_rank
                 ELSE excluded.attempted_policy_rank
             END,
-            walk_version = excluded.walk_version
+            walk_version = excluded.walk_version,
+            recovery_revision = excluded.recovery_revision
         """,
         (
             principal_id,
@@ -962,6 +992,7 @@ def publish_conversation_hydration(
             int(complete),
             attempted_policy_rank,
             _walk_version(thread_id),
+            recovery_revision,
         ),
     )
 
