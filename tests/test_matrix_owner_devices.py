@@ -57,6 +57,7 @@ _ACCESS = "test-owner-device-access"
 class _Server:
     url: str = ""
     ids: list[str] = field(default_factory=list)
+    sync_queries: list[dict[str, str]] = field(default_factory=list)
     fingerprints: dict[str, str] = field(default_factory=dict)
     events: dict[str, dict[str, Any]] = field(default_factory=dict)
     uploads: dict[str, bytes] = field(default_factory=dict)
@@ -64,6 +65,8 @@ class _Server:
     fail_login_after_creating: bool = False
     logout_offline: bool = False
     removed: bool = False
+    soft_logout: bool = False
+    first_poll: asyncio.Event = field(default_factory=asyncio.Event)
     wake_sync: asyncio.Event = field(default_factory=asyncio.Event)
     logged_out: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -94,12 +97,17 @@ class _Server:
                 self.fingerprints[device_id] = device["keys"][f"ed25519:{device_id}"]
             return web.json_response({"one_time_key_counts": {"signed_curve25519": 50}})
         if action == "sync":
+            self.sync_queries.append(dict(request.query))
+            self.first_poll.set()
             assert request.query["set_presence"] == "offline"
             if request.query.get("timeout"):
                 await self.wake_sync.wait()
                 self.wake_sync.clear()
-            if self.removed:
-                return web.json_response({"errcode": "M_UNKNOWN_TOKEN", "error": "Removed"}, status=401)
+            if self.removed or self.soft_logout:
+                return web.json_response(
+                    {"errcode": "M_UNKNOWN_TOKEN", "error": "Removed", "soft_logout": self.soft_logout},
+                    status=401,
+                )
             return web.json_response({"next_batch": "s1", "device_one_time_keys_count": {"signed_curve25519": 50}})
         if action == "logout":
             if self.logout_offline:
@@ -109,7 +117,8 @@ class _Server:
         if action == "m.room.encryption":
             if self.encryption == 200:
                 return web.json_response({"algorithm": "m.megolm.v1.aes-sha2"})
-            return web.json_response({"errcode": "M_FORBIDDEN", "error": "Unavailable"}, status=self.encryption)
+            code = "M_NOT_FOUND" if self.encryption == 404 else "M_FORBIDDEN"
+            return web.json_response({"errcode": code, "error": "Unavailable"}, status=self.encryption)
         if action == "config" and "/media/" in request.path:
             return web.json_response({"m.upload.size": 5_000_000})
         if action == "joined_members":
@@ -176,6 +185,18 @@ async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Se
         assert on.fingerprint == server.fingerprints[on.device_id]
         assert await first.turn_on(AGENT, OWNER) == on
         assert server.ids == [on.device_id]
+        (record,) = list((paths.storage_root / "matrix_owner_devices").rglob("device.json"))
+        assert record.parent.stat().st_mode & 0o777 == 0o700
+        assert record.stat().st_mode & 0o777 == 0o600
+        assert (record.parent / "crypto" / "olm.db").stat().st_mode & 0o777 == 0o600
+        assert _ACCESS not in record.read_text()
+        async with asyncio.timeout(3):
+            await server.first_poll.wait()
+        assert server.sync_queries[0]["full_state"] == "true"
+        assert json.loads(server.sync_queries[0]["filter"])["room"]["timeline"]["types"] == [
+            "m.room.member",
+            "m.room.encryption",
+        ]
         async with first.client(AGENT, "@other:example.com") as client:
             assert client is None
         await second.sync(config)
@@ -283,7 +304,13 @@ async def test_tool_removal_ends_an_active_loan(tmp_path: Path, server: _Server)
 
 
 @pytest.mark.asyncio
-async def test_tool_reads_and_sends_through_its_own_encrypted_device(tmp_path: Path, server: _Server) -> None:
+@pytest.mark.parametrize("stale_cache", [False, True], ids=["unsynced", "stale-plaintext-cache"])
+async def test_tool_reads_and_sends_through_its_own_encrypted_device(
+    tmp_path: Path,
+    server: _Server,
+    *,
+    stale_cache: bool,
+) -> None:
     """Only the owner can read or send ciphertext; an unsynced room must not get a plaintext send."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
@@ -291,6 +318,12 @@ async def test_tool_reads_and_sends_through_its_own_encrypted_device(tmp_path: P
         await devices.sync(config)
         await devices.turn_on(AGENT, OWNER)
         toolkit = owner_toolkit(config, paths)
+        if stale_cache:
+            async with devices.client(AGENT, OWNER) as device:
+                assert device is not None
+                server.encryption = 404
+                assert not await device.confirm_room_encryption(ROOM)
+                server.encryption = 200
         with owner_turn(config, paths, requester_id="@other:example.com"):
             denied = json.loads(await toolkit.matrix_user_read("messages", room_id=ROOM))
         assert "Only the agent's owner" in denied["message"]
@@ -443,5 +476,50 @@ async def test_device_api_refuses_other_users_and_administrators(
             assert "do-not-echo" not in malformed.text
             assert malformed.status_code == 422
             assert (await client.delete(route, headers=headers(OWNER))).json()["state"] == "off"
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["MATRIX_USER_APPSERVICE_TOKEN", "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"])
+async def test_missing_prerequisite_is_not_a_startup_failure(tmp_path: Path, server: _Server, missing: str) -> None:
+    """An operator can enable the feature but owners cannot log in until both secrets are configured."""
+    settings = {
+        "MATRIX_HOMESERVER": server.url,
+        "MATRIX_USER_APPSERVICE_TOKEN": TOKEN,
+        "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"test-key" * 4).decode(),
+    }
+    del settings[missing]
+    paths = owner_runtime_paths(tmp_path, **settings)
+    config = owner_config(paths)
+    config.matrix_user.encrypted_rooms = True
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        status = devices.status(AGENT)
+        assert status.state == "off"
+        assert not status.allowed
+        with pytest.raises(OwnerDeviceError, match=missing):
+            await devices.turn_on(AGENT, OWNER)
+        assert server.ids == []
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_soft_logout_preserves_keys(tmp_path: Path, server: _Server) -> None:
+    """A soft logout is a failure, not confirmation that the owner's device was removed."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        on = await devices.turn_on(AGENT, OWNER)
+        server.soft_logout = True
+        server.wake_sync.set()
+        async with asyncio.timeout(3):
+            while devices.status(AGENT).state != "error":  # noqa: ASYNC110 - poll public state
+                await asyncio.sleep(0.01)
+        assert list(paths.storage_root.rglob("*.db"))
+        assert server.ids == [on.device_id]
     finally:
         await devices.close()

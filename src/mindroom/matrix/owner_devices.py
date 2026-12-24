@@ -72,6 +72,7 @@ class _Record(BaseModel):
     agent: str
     owner: str
     device_id: str
+    homeserver: str
     off: bool = False
     credential: str | None = Field(default=None, repr=False)
 
@@ -115,7 +116,7 @@ class OwnerDevices:
     def __init__(self, runtime_paths: RuntimePaths) -> None:
         self._paths = runtime_paths
         self._root = runtime_paths.storage_root / "matrix_owner_devices"
-        self._homeserver = runtime_matrix_homeserver(runtime_paths)
+        self._homeserver = runtime_matrix_homeserver(runtime_paths).rstrip("/")
         self._config: Config | None = None
         self._devices: dict[str, _Device] = {}
         self._unavailable: set[str] = set()
@@ -184,7 +185,10 @@ class OwnerDevices:
                 self._restore(record_path)
             for device in list(self._devices.values()):
                 try:
-                    if not device.record.off and self._allowed_reason(device.record.agent, device.record.owner):
+                    if not device.record.off and (
+                        device.record.homeserver != self._homeserver
+                        or self._allowed_reason(device.record.agent, device.record.owner)
+                    ):
                         await run_coroutine_until_complete(self._turn_off(device))
                     elif device.task is None:
                         self._start(device)
@@ -226,9 +230,10 @@ class OwnerDevices:
                         release_file_lock(lock)
                     msg = "The Matrix device store is unavailable."
                     raise OwnerDeviceError(msg)
-                record = _Record(agent=agent, owner=owner, device_id=uuid4().hex)
+                record = _Record(agent=agent, owner=owner, device_id=uuid4().hex, homeserver=self._homeserver)
                 device = _Device(directory, lock, record)
                 try:
+                    (directory / "lock").chmod(0o600)
                     device.save(record)
                 except BaseException:
                     release_file_lock(lock)
@@ -344,13 +349,13 @@ class OwnerDevices:
     async def _access_token(self, device: _Device) -> str:
         record = device.record
         key = self._credentials_key()
-        scope = f"matrix-owner-device:{record.agent}:{record.owner}:{record.device_id}"
+        scope = f"matrix-owner-device:{record.homeserver}:{record.agent}:{record.owner}:{record.device_id}"
         if record.credential is not None:
             credential = decrypt_credentials_payload(record.credential.encode(), service=scope, key=key)
             return str(credential["access_token"])
         token = user_appservice_token(self._paths)
-        if token is None:
-            msg = "Matrix appservice token unavailable."
+        if token is None or record.homeserver != self._homeserver:
+            msg = "Matrix appservice token unavailable for this homeserver."
             raise OwnerDeviceError(msg)
         config = self._config
         name = (
@@ -400,6 +405,7 @@ class OwnerDevices:
                     await asyncio.sleep(backoff)
                     backoff = min(60, backoff * 2)
         finally:
+            device.attempted.set()
             if device.client is not None:
                 device.client.begin_process_shutdown_transport_fence()
                 for loan in device.loans:
@@ -432,12 +438,16 @@ class OwnerDevices:
             store_path=store_dir,
             pickle_key=base64.urlsafe_b64encode(pickle_key.digest()).decode(),
         )
-        client.restore_login(record.owner, record.device_id, access_token)
+        try:
+            client.restore_login(record.owner, record.device_id, access_token)
+        except Exception:
+            await client.close()
+            raise
         return client
 
     async def _logout(self, device: _Device) -> None:
         access = await self._access_token(device)
-        client = create_matrix_http_client(self._homeserver, self._paths, device.record.owner)
+        client = create_matrix_http_client(device.record.homeserver, self._paths, device.record.owner)
         client.same_origin_redirects_only = True
         client.access_token = access
         try:

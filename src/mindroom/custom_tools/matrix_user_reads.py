@@ -102,7 +102,7 @@ _TOO_MANY_ROOMS = (
     'This account has too many rooms to list at once. Ask your owner for the room\'s ID and use action "room".'
 )
 _NO_FILE = "That message has no file."
-_ENCRYPTED = "That message is encrypted and cannot be read."
+_ENCRYPTED = "That message is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 _NOT_FETCHED = (
     "The file could not be fetched (refused, unreachable, or larger than "
     f"{RETAINED_MEDIA_MAX_BYTES // (1024 * 1024)} MiB)."

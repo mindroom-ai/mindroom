@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -87,6 +88,14 @@ class OwnerDeviceClient(MarkedMatrixClient):
         """The device's ed25519 key, to be verified by the owner before cross-signing."""
         assert self.olm is not None
         return self.olm.account.identity_keys["ed25519"]
+
+    async def receive_response(self, response: nio.Response) -> None:
+        """Keep server-supplied error bodies out of tool results and delivery logs."""
+        if isinstance(response, nio.ErrorResponse):
+            response.message = "The Matrix device request failed."
+            if response.status_code is not None and not re.fullmatch(r"M_[A-Z_]+", str(response.status_code)):
+                response.status_code = None
+        await super().receive_response(response)
 
     async def upload_identity(self) -> None:
         """Publish this device's public keys before offering it for verification."""
