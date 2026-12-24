@@ -15986,6 +15986,13 @@ namespaces:
       regex: "@.*:example.com"
 ```
 
+```yaml
+personal_agents:
+  mind:
+    agent:
+      tools:
+        - matrix_user
+```
 
 ### Encrypted rooms
 
@@ -15994,21 +16001,14 @@ This requires the application-service token configured above and a valid `MINDRO
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
 If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
-Import a Matrix room-key export and its passphrase through those controls to give the device access to older messages; do not paste either into a chat.
+Import a Matrix room-key export (up to 16 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
+The Connections import endpoint is not available over Matrix HTTP.
 Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
 The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
 
 Only enable this for an agent you trust with your encrypted rooms: instructions embedded in messages or other content can steer the agent to read them, and these reads do not ask for approval.
 Use an approval rule for `matrix_user_write` if you want a confirmation before the agent sends as you.
 You can turn the device off or remove it from your Matrix account, and after restoring a MindRoom backup, turn the device off and back on and verify its new fingerprint.
-
-```yaml
-personal_agents:
-  mind:
-    agent:
-      tools:
-        - matrix_user
-```
 
 ## Related Matrix Runtime Features
 
@@ -21125,6 +21125,7 @@ Only the primary reads it, from its own environment or from the file `MATRIX_USE
 Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
 Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
 Turning it off erases the local key store immediately and retries Matrix logout when offline; backups made before turn-off may still hold keys.
+Missing deployment credentials pause the device without erasing its keys, and a pending logout does not prevent an owner from enabling a replacement device.
 The tool returns decrypted content to the owner's turn, so ordinary model, history, and attachment handling can retain that content even after the device is removed.
 OAuth app client configurations (`*_oauth_client`) live in the primary's own store for every worker scope, so a worker's store never supplies one.
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.

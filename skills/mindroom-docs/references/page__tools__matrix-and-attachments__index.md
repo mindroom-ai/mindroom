@@ -452,6 +452,13 @@ namespaces:
       regex: "@.*:example.com"
 ```
 
+```yaml
+personal_agents:
+  mind:
+    agent:
+      tools:
+        - matrix_user
+```
 
 ### Encrypted rooms
 
@@ -460,21 +467,14 @@ This requires the application-service token configured above and a valid `MINDRO
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
 If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
-Import a Matrix room-key export and its passphrase through those controls to give the device access to older messages; do not paste either into a chat.
+Import a Matrix room-key export (up to 16 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
+The Connections import endpoint is not available over Matrix HTTP.
 Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
 The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
 
 Only enable this for an agent you trust with your encrypted rooms: instructions embedded in messages or other content can steer the agent to read them, and these reads do not ask for approval.
 Use an approval rule for `matrix_user_write` if you want a confirmation before the agent sends as you.
 You can turn the device off or remove it from your Matrix account, and after restoring a MindRoom backup, turn the device off and back on and verify its new fingerprint.
-
-```yaml
-personal_agents:
-  mind:
-    agent:
-      tools:
-        - matrix_user
-```
 
 ## Related Matrix Runtime Features
 

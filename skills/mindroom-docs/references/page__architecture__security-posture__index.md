@@ -95,6 +95,7 @@ Only the primary reads it, from its own environment or from the file `MATRIX_USE
 Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
 Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
 Turning it off erases the local key store immediately and retries Matrix logout when offline; backups made before turn-off may still hold keys.
+Missing deployment credentials pause the device without erasing its keys, and a pending logout does not prevent an owner from enabling a replacement device.
 The tool returns decrypted content to the owner's turn, so ordinary model, history, and attachment handling can retain that content even after the device is removed.
 OAuth app client configurations (`*_oauth_client`) live in the primary's own store for every worker scope, so a worker's store never supplies one.
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
