@@ -432,7 +432,7 @@ async def test_claude_merges_user_turns_around_an_update_when_the_answer_does_no
 async def test_claude_uses_the_held_prefix_for_on_demand_compaction_then_restarts_at_the_checkpoint(
     tmp_path: Path,
 ) -> None:
-    """Read-only forks keep the update; a checkpoint that consumes it also replaces the held prompt."""
+    """A checkpoint replaces the held prompt; later updates depend only on its replayed tail."""
     signed = {
         "type": "compaction",
         "content": "Earlier decisions.",
@@ -469,11 +469,27 @@ async def test_claude_uses_the_held_prefix_for_on_demand_compaction_then_restart
         answer.message,
         provider_data={**(answer.message.provider_data or {}), AFTER_CHECKPOINT_KEY: checkpoint},
     )
-    await claude_turn(model, _next_prompt(edited, anchor, prompt="Third"))
+    after_checkpoint = _next_prompt(edited, anchor, prompt="Third")
+    reply = await claude_turn(model, after_checkpoint)
     replayed = wire.body()
     assert _system_texts(replayed) == [_VIOLET]
     assert _updates(replayed) == []
     assert replayed["messages"][0]["content"] == [signed]
+
+    changed = _next_prompt(after_checkpoint, reply.message, prompt="Fourth", rule=_GREEN)
+    reply = await claude_turn(model, changed)
+    updated = wire.body()
+    [(_index, update)] = _updates(updated)
+    assert f"+{_GREEN}" in update.splitlines()
+
+    following = _next_prompt(changed, reply.message, prompt="Fifth")
+    system, older_user, *tail = following.messages
+    older_edit = replace(older_user, content="An edit to the question already covered by the checkpoint.")
+    await claude_turn(model, replace(following, messages=(system, older_edit, *tail)))
+    latest = wire.body()
+    assert json.dumps(latest["system"]) == json.dumps(updated["system"])
+    assert _updates(latest) == _updates(updated)
+    assert [turn["role"] for turn in _extends(latest, updated, _assistant())] == ["user"]
 
 
 def _extra_body(**body: Any) -> dict[str, Any]:  # noqa: ANN401 - any wire values

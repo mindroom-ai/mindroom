@@ -10,8 +10,8 @@ This applies to eligible Claude Opus models on Anthropic's direct API and OpenRo
 
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
 written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
-messages as the request, and every anchor it stores (the digest of the first replayed message, and of the messages before
-each update) matches the request's messages. Any other request is sent exactly as it was built, and the hold starts
+messages as the request, and every anchor it stores (the digest of the first replayed message, and of the replayed
+messages before each update) matches. Any other request is sent exactly as it was built, and the hold starts
 over from it if it can be fingerprinted.
 So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
 the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
@@ -174,13 +174,7 @@ def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -
     return None
 
 
-def _continued(
-    state: _State,
-    route: str,
-    system: Sequence[Message],
-    rest: Sequence[Message],
-    first: str | None,
-) -> _Plan | None:
+def _continued(state: _State, route: str, system: Sequence[Message], rest: Sequence[Message]) -> _Plan | None:
     """Return the plan of a request that continues the hold ``state``, or None when the hold must start over."""
     if state["route"] != route:
         return None
@@ -189,7 +183,7 @@ def _continued(
     # A hold main wrote kept only the first text it was last told, and held the others as they were.
     current = [current, *held[1:]] if isinstance(current, str) else current
     lengths = [length for length, _, _ in updates]
-    anchors = _anchors(rest, lengths)
+    first, *anchors = _anchors(rest, [1, *lengths])
     if (
         len(held) != len(system)
         # A route leaves an empty text out, where an update could not say its lines go.
@@ -252,22 +246,23 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     route = inner.context_key(replace(request, messages=(), tool_choice=None))
     if route is None:
         return None
-    messages = request.messages
-    system, rest = _split(messages)
-    texts = [message.content for message in system]
-    # A native checkpoint replaces the conversation prefix even though canonical history still holds it.
+    system, rest = _split(request.messages)
+    # Native checkpoints replace the prefix on the wire, not in canonical history.
     replay = request.native_compaction
-    replayed = rest if replay is None else native_replay(rest, replay.route).messages
-    first = _anchors(replayed, [1])[0]
+    boundary = max(0, native_replay(rest, replay.route).boundary) if replay is not None else 0
+    prefix, rest = rest[:boundary], rest[boundary:]
     if state is not None:
         with suppress(KeyError, TypeError, ValueError, IndexError):
-            continued = _continued(state, route, system, rest, first)
+            continued = _continued(state, route, system, rest)
             # A read-only request continues the hold only as it is, without an update it would have to add.
             if continued is not None and (continued[1] is state or request.prompt_hold_pin is None):
-                return continued
+                sent, recorded = continued
+                return (*sent[: len(system)], *prefix, *sent[len(system) :]), recorded
     if request.prompt_hold_pin is not None:
         return None
-    return messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
+    texts = [message.content for message in system]
+    first = _anchors(rest, [1])[0]
+    return request.messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
 
 
 def _identities(inner: ModelProvider, request: ModelRequest, sent: ModelRequest) -> list[str | None]:
