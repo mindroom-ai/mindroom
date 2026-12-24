@@ -9,6 +9,8 @@ max_text_chars  # Composer status JSON response field (src/mindroom/api/composer
 max_instruction_chars  # Composer status JSON response field (src/mindroom/api/composer.py)
 _._canonical_tool_tags  # Pydantic field validator (src/mindroom/config/ai_policy.py)
 _._require_restrictions  # Pydantic model validator (src/mindroom/config/ai_policy.py)
+sender_claimed_keys  # Matrix key export TypedDict key read by subscript (src/mindroom/matrix/owner_device_keys.py)
+forwarding_curve25519_key_chain  # Matrix key export TypedDict key read by subscript (src/mindroom/matrix/owner_device_keys.py)
 _.validate_personal_rooms  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_personal_agent_templates  # Pydantic model validator (src/mindroom/config/main.py)
 _.children_exhausted  # Public RunCostBudget property used by headless callers (src/mindroom/budgets/run_budget.py)

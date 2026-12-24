@@ -123,8 +123,8 @@ class OwnerDeviceClient(MarkedMatrixClient):
                 partial(
                     save_megolm_sessions,
                     self.store.database_path,
-                    self.user_id,
-                    self.device_id,
+                    self.store.user_id,
+                    self.store.device_id,
                     self.store.pickle_key,
                     list(selected.values()),
                 ),
