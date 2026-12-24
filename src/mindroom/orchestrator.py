@@ -2307,11 +2307,16 @@ async def _run_api_server(  # noqa: C901, PLR0915
 
     starting_runs = create_logged_task(start_runs(), name="start_api_runs", failure_message="API run recovery failed")
 
-    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
+    async def stop_runs() -> None:
         await cancel_logged_task(starting_runs)
         await runs.close()
+
+    async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
         orchestrator.matrix_http_target = None
-        await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
+        await asyncio.gather(
+            stop_runs(),
+            target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace),
+        )
 
     server = _SignalAwareUvicornServer(config, shutdown_requested, on_started=on_started, on_stopping=drain_matrix_http)
     logger.info("embedded_api_server_starting", **api_server.log_context())

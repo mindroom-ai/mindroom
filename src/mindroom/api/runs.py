@@ -95,6 +95,7 @@ async def _submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - or
         ):
             return error_response(403, "Requester is not authorized for this agent", code="permission_denied")
     except ReplyMembershipPendingError:
+        await app_state(request.app).runtime.refresh_agent_reply_memberships_when_needed()
         return error_response(503, "Room membership is still loading; try again", error_type="server_error")
     try:
         row, created = await run_coroutine_until_complete(service.submit(*caller, key, body.agent, body.input))
@@ -143,7 +144,7 @@ async def _events(request: Request, run_id: str) -> JSONResponse | StreamingResp
     if isinstance(found, JSONResponse):
         return found
     try:
-        after = int(request.query_params.get("after", request.headers.get("Last-Event-ID", "0")))
+        after = max(int(request.query_params.get("after", "0")), int(request.headers.get("Last-Event-ID", "0")))
     except ValueError:
         after = -1
     if not 0 <= after <= MAX_EVENT_NUMBER:
@@ -173,10 +174,12 @@ async def _follow(service: RunService, row: ApiRun, after: int) -> AsyncIterator
             heartbeat = monotonic() + 15
             for event in await service.store.events(row.id, after, through):
                 yield f"id: {event.number}\nevent: {event.kind}\ndata: {json.dumps(event.data)}\n\n"
+                if event.kind == "ended":
+                    return
                 if event.kind == "message":
                     offset = 0
             after = through
-        if text[offset:]:
+        if not done and text[offset:]:
             heartbeat = monotonic() + 15
             yield f"event: text\ndata: {json.dumps({'text': text[offset:]})}\n\n"
             offset = len(text)

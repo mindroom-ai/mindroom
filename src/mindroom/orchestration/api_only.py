@@ -49,7 +49,6 @@ async def initialize_api_only(
 ) -> None:
     """Start the API's dependencies without account preparation or room maintenance."""
     set_runtime_starting("Preparing agents for API requests")
-    require_offline_storage(paths)
     persist_offline_entity_accounts(config, paths)
     await initialize_plugins()
     await sync_mcp(config)
@@ -70,7 +69,6 @@ async def apply_api_only_config(
     services: tuple[RuntimeService, ...],
 ) -> bool:
     """Refresh API dependencies and publish the edit without reconciling the bot fleet."""
-    require_offline_storage(paths)
     persist_offline_entity_accounts(new_config, paths)
     await publish()
     await sync_mcp(new_config)

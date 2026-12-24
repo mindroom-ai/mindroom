@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from mindroom.api.app_state import app_state
+from mindroom.api.response_activity import router as activity_router
 from mindroom.api.run_service import RunService
 from mindroom.api.runs import _follow, router
 from mindroom.config.access import ResponderAccessConfig
@@ -75,7 +76,7 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert events.headers["content-type"].startswith("text/event-stream")
             assert 'id: 1\nevent: message\ndata: {"text": "Done"}' in events.text
             assert "id: 2\nevent: ended\n" in events.text
-            resumed = await client.get(f"{path}/events", headers={**headers, "Last-Event-ID": "1"})
+            resumed = await client.get(f"{path}/events?after=0", headers={**headers, "Last-Event-ID": "1"})
             assert resumed.text.startswith("id: 2\nevent: ended\n")
             run = (await client.get(path, headers=headers)).json()
             assert run["state"] == "completed"
@@ -146,9 +147,12 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
     )
     config = run_config()
     config.agents["general"].access = ResponderAccessConfig(members_of_rooms=["lobby"])
-    waiting, refresh = asyncio.Event(), asyncio.Event()
+    waiting, refresh, asked_again = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def refresh_when_needed() -> None:
+        if waiting.is_set():
+            asked_again.set()
+            return
         waiting.set()
         await refresh.wait()
 
@@ -171,6 +175,7 @@ async def test_pending_room_access_retries_only_the_already_admitted_run(
                 json={"agent": "general", "input": "New work"},
             )
             assert response.status_code == 503
+            assert asked_again.is_set()
         assert not model.requests
         config.agents["general"].access = ResponderAccessConfig(users=[person])
         refresh.set()
@@ -200,6 +205,43 @@ async def test_follower_started_before_takeover_sees_the_run_continue_promptly(
             assert (await anext(frames)).startswith("id: 1\nevent: message\n")
             await service.start()
             assert (await asyncio.wait_for(anext(frames), 5)).startswith("id: 2\nevent: restarted\n")
+    finally:
+        await service.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_visible_run_leaves_no_activity_or_text_after_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAI activity is the task's lifetime and a follower holding its final snapshot sees an end, not live text."""
+    waiting = asyncio.Event()
+
+    async def hold() -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[TextDelta("Partial"), Await(hold)]])})
+    app = openai_compat_app(paths)
+    app.include_router(activity_router)
+    publish_api_config(app, run_config())
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = RunService(app, paths, store.api_runs)
+    try:
+        await service.start()
+        row, _ = await service.submit("caller", None, None, "general", "Start")
+        await asyncio.wait_for(waiting.wait(), 8)
+        live = service.live(row.id)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            active = (await client.get("/api/responses/activity")).json()["active_openai_requests"]
+            await service.cancel(row)
+            inactive = (await client.get("/api/responses/activity")).json()["active_openai_requests"]
+        monkeypatch.setattr(RunService, "live", lambda _self, _id: live)
+        frames = [frame async for frame in _follow(service, row, 0)]
+        assert frames[-1].startswith("id: 1\nevent: ended\n")
+        assert (active, inactive) == (1, 0)
     finally:
         await service.close()
         await store.close()

@@ -261,3 +261,102 @@ def test_no_matrix_refuses_real_matrix_accounts(tmp_path: Path) -> None:
     )
     assert result.exit_code == 1, result.output
     assert "holds a MindRoom instance's Matrix accounts" in result.output
+
+
+_RESTARTABLE_RUN = """
+import asyncio
+from pathlib import Path
+from pytest import MonkeyPatch
+from mindroom.api.app_state import app_state
+from mindroom.api.main import app as api_app
+from mindroom.cli.main import app
+from tests.fakes.scripted_model import Await, ScriptedModel, answer
+from tests.support.turn_mocks import install_model_providers
+
+entered = Path('model-entered')
+async def hold():
+    entered.touch()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        if app_state(api_app).embedded is not None:
+            Path('cancelled-before-unbind').touch()
+
+model = ScriptedModel([answer('Completed after restart.') if entered.exists() else [Await(hold)]])
+install_model_providers(MonkeyPatch(), {'default': model})
+app()
+"""
+
+
+@pytest.mark.timeout(220)
+def test_sigterm_hands_an_active_api_only_run_to_the_next_server(tmp_path: Path) -> None:
+    """The running turn is cancelled before API unbind and taken over with the same run ID."""
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "agents": {"general": {"display_name": "General"}},
+                "models": {"default": {"provider": "openai", "id": "scripted"}},
+                "memory": {"backend": "none"},
+            },
+        ),
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    checkout = Path(__file__).resolve().parents[1]
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "PYTHONPATH": os.pathsep.join((str(checkout / "src"), str(checkout))),
+        "MINDROOM_AUTO_BUILD_FRONTEND": "0",
+        "OPENAI_API_KEY": "unused",
+        "OPENAI_COMPAT_API_KEYS": "test-key",
+    }
+    command = [
+        sys.executable,
+        "-c",
+        _RESTARTABLE_RUN,
+        "run",
+        "--no-matrix",
+        "--api-host",
+        "127.0.0.1",
+        "--api-port",
+        str(port),
+        "--config",
+        str(config),
+        "--storage-path",
+        str(tmp_path / "storage"),
+    ]
+    log = tmp_path / "restart.log"
+    headers = {"Authorization": "Bearer test-key", "Idempotency-Key": "restart"}
+    with log.open("w") as output, httpx.Client(base_url=f"http://127.0.0.1:{port}", headers=headers) as client:
+        run_id = ""
+        for restarted in (False, True):
+            with subprocess.Popen(command, cwd=tmp_path, env=env, stdout=output, stderr=subprocess.STDOUT) as process:
+                try:
+                    _until(process, log, lambda: client.get("/api/ready").status_code == 200)
+                    if restarted:
+                        path = f"/v1/runs/{run_id}"
+                        _until(process, log, lambda path=path: client.get(path).json().get("state") == "completed")
+                        row = client.get(path).json()
+                        assert row["output"] == "Completed after restart."
+                        assert row["restarts"] == 1
+                    else:
+
+                        def submitted() -> bool:
+                            nonlocal run_id
+                            response = client.post("/v1/runs", json={"agent": "general", "input": "Start"})
+                            if response.status_code not in {200, 202}:
+                                return False
+                            run_id = response.json()["id"]
+                            return True
+
+                        _until(process, log, submitted)
+                        _until(process, log, (tmp_path / "model-entered").exists)
+                    process.terminate()
+                    assert process.wait(timeout=25) == 0, log.read_text()
+                    assert (tmp_path / "cancelled-before-unbind").exists()
+                finally:
+                    if process.poll() is None:
+                        process.kill()

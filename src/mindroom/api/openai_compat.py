@@ -56,7 +56,7 @@ from mindroom.api.openai_streaming_protocol import (
     sse_chunk,
 )
 from mindroom.api.response_activity import track_openai_request
-from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
+from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
@@ -112,11 +112,9 @@ __all__ = [
     "requester_allows_model",
     "requester_authority",
     "router",
-    "wait_for_agent_access",
 ]
 
 logger = get_logger(__name__)
-_ACCESS_WAIT_SECONDS = 600  # Room grants may never resolve without Matrix.
 
 
 router = APIRouter(prefix="/v1", tags=["OpenAI Compatible"])
@@ -440,34 +438,6 @@ def agent_is_offered(agent: str, config: Config) -> bool:
     return not (
         agent in RESERVED_MODEL_NAMES or agent.startswith(TEAM_MODEL_PREFIX)
     ) and agent in openai_compatible_agent_names(config)
-
-
-async def wait_for_agent_access(
-    app: FastAPI,
-    agent: str,
-    requester: str | None,
-    paths: RuntimePaths,
-) -> tuple[Config, DetachedRequesterContext | None] | str:
-    """Wait for a retained run's room grant, which might never resolve on a server without Matrix."""
-    refresh = app_state(app).runtime.refresh_agent_reply_memberships_when_needed
-    try:
-        async with asyncio.timeout(_ACCESS_WAIT_SECONDS):
-            while True:
-                config = current_config(app, paths)
-                if config is None or not agent_is_offered(agent, config):
-                    return "Agent is no longer offered on /v1"
-                authority = requester_authority(app, requester, config, paths)
-                if isinstance(authority, JSONResponse):
-                    return "Requester is no longer authorized for the agent"
-                try:
-                    allowed = requester_allows_model(agent, authority, require_resolved_membership=True)
-                except ReplyMembershipPendingError:
-                    await refresh()
-                    await asyncio.sleep(0.25)
-                else:
-                    return (config, authority) if allowed else "Requester is no longer authorized for the agent"
-    except TimeoutError:
-        return "Room membership did not resolve for this requester"
 
 
 async def _resolve_auto_route(

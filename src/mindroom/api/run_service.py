@@ -9,11 +9,20 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from fastapi.responses import JSONResponse
+
 from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api.app_state import app_state
-from mindroom.api.openai_compat import current_config, prepare_agent_turn, wait_for_agent_access
+from mindroom.api.openai_compat import (
+    agent_is_offered,
+    current_config,
+    prepare_agent_turn,
+    requester_allows_model,
+    requester_authority,
+)
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
@@ -32,6 +41,7 @@ from mindroom.llm.runs import RunStatus, joined_texts
 from mindroom.llm.usage import RunMetrics
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
+from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_turn import TurnSinks
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -52,12 +62,42 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
     from mindroom.event_journal.api_runs import ApiRun, ApiRunEvent, ApiRunStore, EndState
     from mindroom.history.run_checkpoint import InterruptedTurn
+    from mindroom.tool_system.runtime_context import DetachedRequesterContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["RunService"]
 
 logger = get_logger(__name__)
 _PROSE_CURSOR = "api_run_prose_after"
+_ACCESS_WAIT_SECONDS = 600  # Room grants may never resolve without Matrix.
+
+
+async def _wait_for_agent_access(
+    app: FastAPI,
+    agent: str,
+    requester: str | None,
+    paths: RuntimePaths,
+) -> tuple[Config, DetachedRequesterContext | None] | str:
+    """Wait for a retained run's room grant, which might never resolve on a server without Matrix."""
+    refresh = app_state(app).runtime.refresh_agent_reply_memberships_when_needed
+    try:
+        async with asyncio.timeout(_ACCESS_WAIT_SECONDS):
+            while True:
+                config = current_config(app, paths)
+                if config is None or not agent_is_offered(agent, config):
+                    return "Agent is no longer offered on /v1"
+                authority = requester_authority(app, requester, config, paths)
+                if isinstance(authority, JSONResponse):
+                    return "Requester is no longer authorized for the agent"
+                try:
+                    allowed = requester_allows_model(agent, authority, require_resolved_membership=True)
+                except ReplyMembershipPendingError:
+                    await refresh()
+                    await asyncio.sleep(0.25)
+                else:
+                    return (config, authority) if allowed else "Requester is no longer authorized for the agent"
+    except TimeoutError:
+        return "Room membership did not resolve for this requester"
 
 
 def _call_account(events: Sequence[ApiRunEvent]) -> str:
@@ -253,6 +293,9 @@ class RunService:
 
     async def _drive(self, live: _LiveRun) -> None:
         row = live.row
+        responses = app_state(self.app).openai_responses
+        identity = ActiveResponseIdentity(row.agent, row.requester_id)
+        responses.add(identity)
         try:
             try:
                 ending = await self._attempt(live)
@@ -292,6 +335,7 @@ class RunService:
                 except Exception:
                     logger.exception("Couldn't save API run failure", run_id=row.id)
         finally:
+            responses.discard(identity)
             self._active.pop(row.id, None)
             async with live.condition:
                 live.done = True
@@ -316,7 +360,7 @@ class RunService:
         if isinstance(attempt, _Ending):
             return attempt
         prompt, metadata, prior_cost, prior_unknown, model_calls = attempt
-        access = await wait_for_agent_access(self.app, row.agent, row.requester_id, self.paths)
+        access = await _wait_for_agent_access(self.app, row.agent, row.requester_id, self.paths)
         if isinstance(access, str):
             return _Ending("failed", error=access, cost=prior_cost)
         config, authority = access
