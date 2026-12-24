@@ -89,9 +89,9 @@ class OwnerDeviceClient(MarkedMatrixClient):
     async def receive_response(self, response: nio.Response) -> None:
         """Apply incoming keys outside sends; ignore any room or device-list state."""
         if isinstance(response, nio.SyncResponse):
-            response.rooms, response.device_list = Rooms({}, {}, {}), DeviceList([], [])
+            keys_only = replace(response, rooms=Rooms({}, {}, {}), device_list=DeviceList([], []))
             async with self._crypto_lock:
-                await super().receive_response(response)
+                await super().receive_response(keys_only)
             return
         if isinstance(response, (nio.KeysQueryResponse, nio.KeysClaimResponse, nio.KeysQueryError, nio.KeysClaimError)):
             check_device_response(response)
