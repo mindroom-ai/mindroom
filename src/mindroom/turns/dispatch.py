@@ -1080,7 +1080,6 @@ class TurnDispatcher:
             ),
             name=f"inbox_response:{turn.event.event_id}",
             room_id=turn.room.room_id,
-            recovery_proof_ready=lambda: self.deps.turn_store.response_recovery_ready(handled_turn),
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
             claim=claim,

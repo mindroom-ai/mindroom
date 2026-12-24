@@ -603,7 +603,6 @@ class AgentBot:
                 legacy_responses_file=legacy_responses_file_path(self.storage_path, self.agent_name),
                 state_writer=self._conversation_state_writer,
                 tool_runtime=self._tool_runtime_support,
-                response_recovery_state=principal.response_recovery_state,
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
             ),
         )
@@ -2329,13 +2328,10 @@ class AgentBot:
             if not await self._journal_dispatcher.wait_stopped(timeout_seconds=shutdown_budget.remaining_seconds()):
                 msg = "journal callback cleanup exceeded bounded finalization"
                 raise ResponseShutdownTimeoutError(msg)
-            self._deferred_stop_phase = DeferredStopPhase.RECOVERY_PROOF
-            recoverable = await self._response_runner.inbox.finish_process_shutdown_recovery(
+            self._deferred_stop_phase = DeferredStopPhase.WAITING_FOR_REPLIES
+            await self._response_runner.inbox.finish_process_shutdown(
                 timeout_seconds=shutdown_budget.remaining_seconds(),
             )
-            if not recoverable:
-                msg = "deferred response cleanup lacks durable recovery proof"
-                raise ResponseShutdownTimeoutError(msg)
             failures: list[BaseException] = []
             await self._release_stopped_resources(failures, shutdown_intent=shutdown_intent)
             if failures:
@@ -2487,7 +2483,6 @@ class AgentBot:
                 agent_name=self.agent_name,
                 active_response_count=self.in_flight_response_count,
                 pending_response_count=pending_response_count,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 restart_reason_category=restart_reason_category_for(shutdown_intent),
             )
         post_drain_background_tasks_completed = await wait_for_background_tasks(
@@ -2509,7 +2504,6 @@ class AgentBot:
                 callbacks_drained=callbacks_drained,
                 coalescing_drain_completed=drain_result.completed,
                 responses_drained=responses_drained,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 post_drain_background_tasks_completed=post_drain_background_tasks_completed,
                 released_reservation_count=drain_result.released_reservation_count,
                 cancelled_unready_count=drain_result.cancelled_unready_count,

@@ -6370,7 +6370,6 @@ async def test_unconsumed_edit_physical_tombstone_settles_checkpoint(
             legacy_responses_file=None,
             state_writer=Mock(),
             tool_runtime=Mock(),
-            response_recovery_state=AsyncMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )

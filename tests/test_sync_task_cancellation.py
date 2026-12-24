@@ -75,7 +75,6 @@ from mindroom.orchestration.runtime import (
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_turn.inbox import InboxResponses, _InboxResponseOwnership
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ENTITY_REMOVED_SHUTDOWN,
@@ -780,7 +779,6 @@ async def test_process_shutdown_signals_responses_before_coalescing_drain() -> N
     response_task = runner.inbox.track_inbox_response(
         response(),
         name="test_early_process_shutdown_response",
-        recovery_proof_ready=lambda: True,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(response_started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
@@ -2184,7 +2182,6 @@ async def test_prepare_then_stop_reuses_one_total_shutdown_budget() -> None:
         inbox=MagicMock(
             drain_inbox_responses=AsyncMock(side_effect=drain_responses),
             pending_inbox_response_count=0,
-            incomplete_inbox_responses_recoverable=True,
         ),
         in_flight_response_count=0,
     )
@@ -3437,7 +3434,7 @@ async def test_orchestrator_stop_retains_shared_journal_while_response_owner_is_
     bot.running = True
     bot.quiesce_matrix_ingestion = AsyncMock()
     bot.pending_response_owner_count = 1
-    bot.pending_response_phase_counts = {"recovery_proof": 1}
+    bot.pending_response_phase_counts = {"ended": 1}
     bot.stop = AsyncMock(side_effect=response_failure)
     journal = AsyncMock()
     journal.close = AsyncMock()
@@ -3462,7 +3459,7 @@ async def test_orchestrator_stop_retains_shared_journal_while_response_owner_is_
     log_warning.assert_any_call(
         "orchestrator_shared_journal_close_deferred",
         live_response_owner_count=1,
-        pending_response_phase_counts={"recovery_proof": 1},
+        pending_response_phase_counts={"ended": 1},
     )
 
 
@@ -3529,7 +3526,7 @@ async def test_orchestrator_logs_response_phases_before_blocking_deferred_cleanu
 async def test_deferred_agent_stop_exposes_each_real_resource_release_phase() -> None:
     """A blocked real release keeps one fixed deferred-stop phase observable."""
     phases = (
-        "recovery_proof",
+        "waiting_for_replies",
         "journal_dispatcher",
         "ingestion_session",
         "matrix_client",
@@ -3544,13 +3541,12 @@ async def test_deferred_agent_stop_exposes_each_real_resource_release_phase() ->
 
         return gated
 
-    async def finish_recovery(*, timeout_seconds: float) -> bool:
+    async def finish_process_shutdown(*, timeout_seconds: float) -> None:
         assert 0 < timeout_seconds <= 0.1
-        await gated_call("recovery_proof")()
-        return True
+        await gated_call("waiting_for_replies")()
 
     runner = MagicMock()
-    runner.inbox.finish_process_shutdown_recovery = AsyncMock(side_effect=finish_recovery)
+    runner.inbox.finish_process_shutdown = AsyncMock(side_effect=finish_process_shutdown)
     dispatcher = MagicMock()
     dispatcher.stop = AsyncMock(side_effect=gated_call("journal_dispatcher"))
     dispatcher.wait_stopped = AsyncMock(return_value=True)
@@ -3626,10 +3622,10 @@ async def test_ordinary_agent_stop_exposes_real_resource_release_phase() -> None
 
 
 @pytest.mark.asyncio
-async def test_deferred_agent_stop_clears_phase_after_failed_recovery_proof() -> None:
+async def test_deferred_agent_stop_clears_phase_after_a_reply_outlives_it() -> None:
     """A terminal failed bot cannot masquerade as another bot's live phase."""
     runner = MagicMock()
-    runner.inbox.finish_process_shutdown_recovery = AsyncMock(return_value=False)
+    runner.inbox.finish_process_shutdown = AsyncMock(side_effect=ResponseShutdownTimeoutError("still running"))
     bot = object.__new__(AgentBot)
     bot._journal_dispatcher = MagicMock(
         spec=JournalDispatcher,
@@ -3895,42 +3891,30 @@ async def test_orchestrator_stop_retries_response_cleanup_after_late_owner_relea
 
 
 @pytest.mark.asyncio
-async def test_deferred_agent_stop_waits_for_retained_proof_before_resources() -> None:
-    """The real bot finalizer cannot release resources ahead of its proof owner."""
+async def test_deferred_agent_stop_waits_for_a_live_reply_before_resources() -> None:
+    """The real bot finalizer cannot release resources a reply still uses."""
     runner = runner_for(MagicMock())
     response_started = asyncio.Event()
-    proof_started = asyncio.Event()
-    proof_cancelled = asyncio.Event()
-    release_proof = asyncio.Event()
+    release_response = asyncio.Event()
 
-    async def interrupted_response() -> None:
+    async def resistant_response() -> None:
         response_started.set()
-        await asyncio.Event().wait()
-
-    async def retained_proof() -> bool:
-        proof_started.set()
-        while not release_proof.is_set():
-            try:
-                await release_proof.wait()
-            except asyncio.CancelledError:
-                proof_cancelled.set()
-        return True
+        while not release_response.is_set():
+            with suppress(asyncio.CancelledError):
+                await release_response.wait()
 
     response_task = runner.inbox.track_inbox_response(
-        interrupted_response(),
+        resistant_response(),
         name="test_deferred_agent_stop_response",
-        recovery_proof_ready=retained_proof,
         room_id="!room:example.org",
     )
     await response_started.wait()
     runner.inbox.begin_process_shutdown()
-    with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
+    with pytest.raises(ResponseShutdownTimeoutError, match="did not stop"):
         await runner.inbox.drain_inbox_responses(
             cancel_after_seconds=0.01,
             shutdown_intent=ORDERLY_SHUTDOWN,
         )
-    await proof_started.wait()
-    await proof_cancelled.wait()
 
     bot = object.__new__(AgentBot)
     bot._journal_dispatcher = MagicMock(
@@ -3955,106 +3939,9 @@ async def test_deferred_agent_stop_waits_for_retained_proof_before_resources() -
     assert not finalizing.done()
     bot._release_stopped_resources.assert_not_awaited()
 
-    release_proof.set()
+    release_response.set()
     await asyncio.wait_for(finalizing, timeout=SETTLE_TIMEOUT_SECONDS)
 
-    bot._release_stopped_resources.assert_awaited_once_with([], shutdown_intent=ORDERLY_SHUTDOWN)
-    assert not bot.deferred_stop_required
-    assert runner.inbox.pending_inbox_response_count == 0
-    await asyncio.gather(response_task, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_deferred_agent_stop_replaces_settled_cancelling_proof() -> None:  # noqa: PLR0915
-    """A proof cancelled by phase one must settle before phase two replaces it."""
-    runner = runner_for(MagicMock())
-    response_started = asyncio.Event()
-    first_proof_started = asyncio.Event()
-    first_proof_cancelled = asyncio.Event()
-    release_first_proof = asyncio.Event()
-    proof_calls = 0
-
-    async def interrupted_response() -> None:
-        response_started.set()
-        await asyncio.Event().wait()
-
-    async def retryable_proof() -> bool:
-        nonlocal proof_calls
-        proof_calls += 1
-        if proof_calls > 1:
-            return True
-        first_proof_started.set()
-        try:
-            await release_first_proof.wait()
-        except asyncio.CancelledError:
-            first_proof_cancelled.set()
-            await release_first_proof.wait()
-            raise
-
-    response_task = runner.inbox.track_inbox_response(
-        interrupted_response(),
-        name="test_deferred_agent_stop_cancelling_proof",
-        recovery_proof_ready=retryable_proof,
-        room_id="!room:example.org",
-    )
-    await response_started.wait()
-    runner.inbox.begin_process_shutdown()
-    with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
-        await runner.inbox.drain_inbox_responses(
-            cancel_after_seconds=0.01,
-            shutdown_intent=ORDERLY_SHUTDOWN,
-        )
-    await first_proof_started.wait()
-    await first_proof_cancelled.wait()
-
-    bot = object.__new__(AgentBot)
-    bot._journal_dispatcher = MagicMock(
-        spec=JournalDispatcher,
-        wait_stopped=AsyncMock(return_value=True),
-        pending_task_count=0,
-    )
-    bot._hook_registry_state = HookRegistryState(HookRegistry.empty()).lifetime()
-    bot._deferred_stop_required = True
-    bot._response_runner = runner
-    bot._release_stopped_resources = AsyncMock()
-    bot.logger = MagicMock()
-    deferred_ensure_called = asyncio.Event()
-    original_ensure = InboxResponses._ensure_recovery_proof_task
-
-    def observe_deferred_ensure(
-        inbox_self: InboxResponses,
-        response_task: asyncio.Task[None],
-        ownership: _InboxResponseOwnership,
-    ) -> asyncio.Task[bool]:
-        deferred_ensure_called.set()
-        return original_ensure(
-            inbox_self,
-            response_task,
-            ownership,
-        )
-
-    with patch.object(
-        InboxResponses,
-        "_ensure_recovery_proof_task",
-        new=observe_deferred_ensure,
-    ):
-        finalizing = asyncio.create_task(
-            AgentBot.finish_deferred_stop(
-                bot,
-                shutdown_intent=ORDERLY_SHUTDOWN,
-                timeout_seconds=0.1,
-            ),
-        )
-        await deferred_ensure_called.wait()
-
-        assert not finalizing.done()
-        assert proof_calls == 1
-        bot._release_stopped_resources.assert_not_awaited()
-
-        release_first_proof.set()
-        await asyncio.wait_for(finalizing, timeout=SETTLE_TIMEOUT_SECONDS)
-
-    assert proof_calls == 2
     bot._release_stopped_resources.assert_awaited_once_with([], shutdown_intent=ORDERLY_SHUTDOWN)
     assert not bot.deferred_stop_required
     assert runner.inbox.pending_inbox_response_count == 0
@@ -4120,33 +4007,26 @@ async def test_orchestrator_deferred_stop_keeps_journal_open_for_resistant_owner
 
 
 @pytest.mark.asyncio
-async def test_deferred_agent_stop_deadline_keeps_resources_under_live_proof() -> None:
+async def test_deferred_agent_stop_deadline_keeps_resources_under_a_live_reply() -> None:
     """The explicit finalization deadline fails without releasing live owners."""
     runner = runner_for(MagicMock())
     response_started = asyncio.Event()
-    proof_started = asyncio.Event()
-    release_proof = asyncio.Event()
+    release_response = asyncio.Event()
 
-    async def interrupted_response() -> None:
+    async def resistant_response() -> None:
         response_started.set()
-        await asyncio.Event().wait()
-
-    async def resistant_proof() -> bool:
-        proof_started.set()
-        while not release_proof.is_set():
+        while not release_response.is_set():
             with suppress(asyncio.CancelledError):
-                await release_proof.wait()
-        return True
+                await release_response.wait()
 
     response_task = runner.inbox.track_inbox_response(
-        interrupted_response(),
+        resistant_response(),
         name="test_deferred_agent_stop_deadline_response",
-        recovery_proof_ready=resistant_proof,
         room_id="!room:example.org",
     )
     await response_started.wait()
     runner.inbox.begin_process_shutdown()
-    with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
+    with pytest.raises(ResponseShutdownTimeoutError, match="did not stop"):
         await runner.inbox.drain_inbox_responses(
             cancel_after_seconds=0.01,
             shutdown_intent=ORDERLY_SHUTDOWN,
@@ -4165,7 +4045,7 @@ async def test_deferred_agent_stop_deadline_keeps_resources_under_live_proof() -
     bot.logger = MagicMock()
 
     try:
-        with pytest.raises(ResponseShutdownTimeoutError, match="recovery proof"):
+        with pytest.raises(ResponseShutdownTimeoutError, match="did not stop"):
             # Below the default finalization budget, so a stop that drops its explicit budget fails.
             await asyncio.wait_for(
                 AgentBot.finish_deferred_stop(
@@ -4175,11 +4055,10 @@ async def test_deferred_agent_stop_deadline_keeps_resources_under_live_proof() -
                 ),
                 timeout=RESPONSE_FINALIZATION_TIMEOUT_SECONDS / 2,
             )
-        assert proof_started.is_set()
         bot._release_stopped_resources.assert_not_awaited()
         assert bot.deferred_stop_required
     finally:
-        release_proof.set()
+        release_response.set()
         await asyncio.gather(response_task, return_exceptions=True)
         await asyncio.sleep(0)
 
