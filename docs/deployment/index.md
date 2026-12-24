@@ -21,13 +21,15 @@ Each option links to the page with its setup steps.
 | [Approved Egress](approved-egress.md) | Require static allowlists or human approval before Kubernetes workers reach external hostnames |
 | [Trusted upstream browser auth](trusted-upstream-auth.md) | Hosted multi-user private agents behind an authenticated access layer |
 
+If clients only need the API, see [running without Matrix](../cli.md#api-without-matrix).
+
 ## Required Configuration
 
 The full stack needs only a model provider key in its `.env`; see [Full Stack Docker Compose](../getting-started.md#full-stack-docker-compose).
 
 Direct and single-container deployments need:
 
-1. **Matrix homeserver** - Set `MATRIX_HOMESERVER` and give MindRoom a way to create agent accounts (see [Matrix account provisioning](../getting-started.md#matrix-account-provisioning)).
+1. **Matrix homeserver**, except with `--no-matrix` - Set `MATRIX_HOMESERVER` and give MindRoom a way to create agent accounts (see [Matrix account provisioning](../getting-started.md#matrix-account-provisioning)).
 2. **Model credentials** - Configure credentials for the selected provider, using an API key or a supported CLI login (see [Model Configuration](../configuration/models.md#environment-variables)); containers must mount or provide the matching auth state.
 3. **Persistent storage** - Mount the storage directory (`mindroom_data/` by default) so agent state survives restarts (see [Data Storage](storage.md#data-persistence)).
 

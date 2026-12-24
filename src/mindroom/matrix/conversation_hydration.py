@@ -772,6 +772,8 @@ class ConversationHydrator:
         """Walk one conversation and install it, returning the walk, or None if the current membership refused it."""
         epoch = await self.store.membership_epoch(room_id)
         generation = await self.store.projection_generation(room_id)
+        # Only a thread walk started after the gap can prove which replies it contains.
+        recovery = await self.store.room_history_recovery(room_id) if thread_id is not None else None
         walk = (
             await self._fetch_thread(room_id, thread_id, edits_of=edits_of)
             if thread_id is not None
@@ -791,10 +793,10 @@ class ConversationHydrator:
             attempted_policy_rank=self.policy,
             expected_membership_epoch=epoch,
             expected_projection_generation=generation,
+            recovery_revision=recovery.revision if recovery is not None else None,
         )
         if not installed:
-            # Membership moved while the fetch was in flight, so this view is of
-            # a room the bot is no longer in the same relationship with.
+            # Membership or the room gap moved while the fetch was in flight.
             logger.info("conversation_hydration_superseded", room_id=room_id, thread_id=thread_id)
             return None
         return walk

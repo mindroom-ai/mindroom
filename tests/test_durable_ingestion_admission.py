@@ -537,6 +537,45 @@ async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: E
 
 
 @pytest.mark.asyncio
+async def test_a_redacted_membership_snapshot_is_a_duplicate_without_its_thread(
+    journal_database: Callable[[], EventJournalStore],
+) -> None:
+    """A redaction keeps a membership event but removes its relations, and must not block ingestion."""
+    store = journal_database()
+    source = {
+        "type": "m.room.member",
+        "state_key": "@alice:example.org",
+        "sender": "@alice:example.org",
+        "event_id": "$member",
+        "origin_server_ts": 1,
+    }
+    threaded = {"membership": "join", "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}
+    redaction = {"type": "m.room.redaction", "sender": "@alice:example.org", "event_id": "$redaction"}
+    arrival = SyncRecord(
+        RecordKind.TIMELINE,
+        ROOM,
+        source | {"content": threaded},
+        provenance=nio.TimelineEventProvenance.LIVE,
+    )
+    snapshot = SyncRecord(
+        RecordKind.STATE,
+        ROOM,
+        source | {"content": {"membership": "join"}, "unsigned": {"redacted_because": redaction}},
+    )
+    stream = uuid4()
+    principal = await principal_for(store, stream)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (arrival,))), principal, account_id=ACCOUNT)
+
+    session = Session(SyncBatch(stream, 2, (snapshot, message("$later"))))
+    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+
+    assert facts is not None
+    assert [batch.sequence for batch in session.acked] == [2]
+    assert [event.event_id for event in await principal.pending()] == ["$member", "$later"]
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_redelivery_matches_a_legacy_sqlite_thread_id(tmp_path: Path) -> None:
     """Read and deduplicate an old SQLite row whose Matrix thread target contained a NUL."""
     store = EventJournalStore.open_sqlite(tmp_path / "journal.db")

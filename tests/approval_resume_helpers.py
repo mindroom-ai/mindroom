@@ -16,10 +16,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.config.main import Config
 from mindroom.custom_tools.calculator import CalculatorTools
-from mindroom.delegation import records
-from mindroom.delegation.audit import start_child_record
-from mindroom.delegation.sessions import reserve_subagent_turn
-from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import paused_attempt_from_response
@@ -174,20 +170,6 @@ async def setup_resume(
     paused = store.get_run(run_id)
     assert isinstance(paused, RunRecord)
     assert paused.status is RunStatus.paused
-    for child in DelegationState.from_metadata(paused.metadata).children:
-        _open_dump("helper", config, paths, child_execution_identity(child), f"agent_helper__before_{run_id}")
-        # The run dumps do not include the primary-owned subagent session from the paused capture.
-        await reserve_subagent_turn(child, owner=identity, runtime_paths=paths)
-        # The child's audit record is on disk beside its store; the capture started it on its frozen clock.
-        monkeypatch.setattr(records, "_utc_timestamp", lambda: "2027-01-15T08:26:00+00:00")
-        await start_child_record(
-            child,
-            parent_run_id=run_id,
-            config=config,
-            runtime_paths=paths,
-            caller_execution_identity=identity,
-            parent_delegation_id=None,
-        )
     helper = helper or scripted("helper-model")
     ScriptedAgents({"code": code, "helper": helper}).install(monkeypatch)
     executed: list[tuple[float, float]] = []
@@ -238,14 +220,6 @@ AGENT_RESUMES = {
                 "I did not multiply, because the call was declined.",
                 usage(260, 9, time_to_first_token=0.25),
             ),
-        ),
-        AgentResume(
-            "$delegation-approved",
-            "run-delegation-approved",
-            approve=True,
-            prompt="Ask the helper to multiply 6 by 7.",
-            code=answer("The helper found 42.", usage(330, 6, time_to_first_token=0.25)),
-            helper=answer("42", usage(100, 1, time_to_first_token=0.25)),
         ),
     )
 }

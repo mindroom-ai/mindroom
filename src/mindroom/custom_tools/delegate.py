@@ -37,10 +37,9 @@ from mindroom.delegation.steering import (
     find_owned_steering_channel,
 )
 from mindroom.delegation.storage import delegation_storage_matches
-from mindroom.delegation.targets import minimal_mode_refusal, resolve_follow_up_target, resolve_run_subagent_target
+from mindroom.delegation.targets import lookup_follow_up_target, minimal_mode_refusal, resolve_run_subagent_target
 from mindroom.delegation.workers import (
     dedicated_worker_refusal,
-    parse_delegation_sandbox,
     resource_profiles_available,
     sandbox_workers_available,
     validate_sandbox_target,
@@ -57,7 +56,6 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
-from mindroom.workers.backend_kinds import project_scratch_sandbox
 from mindroom.workers.models import ScriptResourceProfileName  # noqa: TC001 - the tool schema reads it at runtime.
 
 if TYPE_CHECKING:
@@ -213,16 +211,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             parameters=parameters,
             literal_arguments=function.literal_arguments | literal,
             strict_boolean_arguments=function.strict_boolean_arguments + flags,
-            project_delegation_arguments=self._plan_scratch_placement if self._scratch_workers else None,
         )
-
-    def _plan_scratch_placement(self, arguments: dict[str, Any]) -> dict[str, Any] | str:
-        """Require the empty sandbox in the checkpoint even if a sibling pauses before this call starts."""
-        placement = parse_delegation_sandbox(arguments, runtime_paths=self._runtime_paths)
-        if isinstance(placement, str):
-            return placement
-        _, _, sandbox = placement
-        return project_scratch_sandbox(arguments, scratch_placement=sandbox is not None)
 
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
@@ -240,12 +229,16 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if self._background_jobs_available():
             instructions += "\n" + self._config.get_prompt("DELEGATE_BACKGROUND_JOB_INSTRUCTIONS")
+            if self._delegation_depth:
+                instructions += (
+                    " Your subagents run only while your turn is active. A message from your caller, a blocker from "
+                    'any subagent, or any unreported subagent ending can end a job(action="wait") call.'
+                )
         return instructions
 
     def _background_jobs_available(self) -> bool:
         return (
             self._calls_as_jobs
-            and self._delegation_depth == 0
             and self._execution_identity is not None
             and self._execution_identity.channel == "matrix"
             and get_background_runtime(self._runtime_paths) is not None
@@ -255,7 +248,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         """Build the model-facing function description with this caller's allowlist."""
         available_targets = ", ".join(self._delegate_to)
         matrix = self._execution_identity is None or self._execution_identity.channel == "matrix"
-        mode = "" if self._background_jobs_available() else "Waits inline. "
+        as_job = self._background_jobs_available()
+        mode = "" if as_job else "Waits inline. "
         if matrix:
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
         workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
@@ -263,7 +257,11 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             f"New child; allowed: {available_targets}. "
             f"Keeps configured tools/workspace/memory{workspace}, not this conversation. "
             f"{mode}Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. "
-            + ("Matrix approvals pause the child." if matrix else "")
+            + (
+                "Matrix approvals pause the child."
+                if as_job
+                else "Tools needing approval are unavailable to the child."
+            )
         )
 
     async def run_subagent(
@@ -349,6 +347,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         subagent_id: str,
         message: str,
         model: str | None = None,
+        max_cost_usd: float | None = None,
     ) -> str | ToolOutcome | ToolOutputFileHandled:
         """Send a follow-up to an existing subagent and wait for its answer.
 
@@ -358,6 +357,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             subagent_id: Subagent ID (or unique >=8-hex prefix) from run_subagent/continue_subagent.
             message: Follow-up instructions or question.
             model: Switch this child from this turn on (name or name@level, as in run_subagent).
+            max_cost_usd: Optional USD limit for this turn and its descendants, checked between model requests.
 
         Returns:
             The child's answer, stable subagent ID, and this turn's audit reference, or an error.
@@ -365,7 +365,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         """
         return await self._run_direct(
             CONTINUE_SUBAGENT,
-            {"subagent_id": subagent_id, "message": message, "model": model},
+            {
+                "subagent_id": subagent_id,
+                "message": message,
+                "model": model,
+                "max_cost_usd": max_cost_usd,
+            },
         )
 
     async def steer_subagent(self, subagent_id: str, message: str) -> str:
@@ -514,13 +519,17 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     async def _target(self, function_name: str, arguments: Mapping[str, object]) -> DelegationTarget | str:
         """Resolve the child a call of ``function_name`` starts or continues, or return why it cannot."""
         if function_name == CONTINUE_SUBAGENT:
-            return await resolve_follow_up_target(
+            follow_up = await lookup_follow_up_target(
                 arguments,
                 owner=self._caller_identity(),
                 config=self._config,
                 runtime_paths=self._runtime_paths,
                 depth=self._delegation_depth,
             )
+            if follow_up.target is not None:
+                return follow_up.target
+            assert follow_up.refusal is not None
+            return follow_up.refusal
         return await resolve_run_subagent_target(
             arguments,
             caller_name=self._agent_name,
@@ -616,8 +625,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if isinstance(prepared, str):
             return ToolOutcome(content=prepared, is_error=True)
         executor = self._delegation_executor
-        if executor is None or executor.run_direct_child is None:
-            msg = "Direct delegation requires a direct child response runner"
+        if executor is None:
+            msg = "Direct delegation requires a child response runner"
             raise RuntimeError(msg)
         child, config, parent_run_id, fork = prepared
         try:
@@ -630,7 +639,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 config=config,
                 runtime_paths=self._runtime_paths,
                 refresh_scheduler=self._refresh_scheduler,
-                run_child=executor.run_direct_child,
+                run_child=executor.run_child,
             )
         except (SessionForkError, SubagentSessionError) as error:
             return ToolOutcome(content=str(error), is_error=True)

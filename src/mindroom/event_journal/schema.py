@@ -302,6 +302,38 @@ APPROVAL_TABLES = (
 
 _TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS api_runs (
+        id TEXT PRIMARY KEY NOT NULL,
+        caller TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        requester_id TEXT,
+        agent TEXT NOT NULL,
+        input TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'running',
+        cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+        owner TEXT NOT NULL,
+        restarts INTEGER NOT NULL DEFAULT 0,
+        idle_restarts INTEGER NOT NULL DEFAULT 0,
+        last_event BIGINT NOT NULL DEFAULT 0,
+        output TEXT,
+        error TEXT,
+        cost_usd DOUBLE PRECISION,
+        created_at TEXT NOT NULL,
+        ended_at {ordered_text},
+        UNIQUE (caller, idempotency_key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS api_run_events (
+        run_id TEXT NOT NULL REFERENCES api_runs(id) ON DELETE CASCADE,
+        number BIGINT NOT NULL,
+        kind TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (run_id, number)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS conversation_goals (
         room_id TEXT NOT NULL,
         thread_id TEXT NOT NULL,
@@ -484,6 +516,9 @@ _TABLES = (
         -- next read instead of being trusted for the rest of the membership.
         -- The two facts above belong to that walk and reset with it.
         walk_version BIGINT NOT NULL DEFAULT 0,
+        -- The room gap visible when a thread walk started. A pre-gap walk
+        -- cannot vouch for replies that sync may have skipped since then.
+        recovery_revision BIGINT,
         PRIMARY KEY (principal_id, room_id, thread_id)
     )
     """,
@@ -784,6 +819,7 @@ _TABLES = (
 
 
 _INDEXES = (
+    "CREATE INDEX IF NOT EXISTS api_runs_by_end ON api_runs (ended_at)",
     "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)

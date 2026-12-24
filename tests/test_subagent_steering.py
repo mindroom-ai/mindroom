@@ -23,6 +23,7 @@ from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.hooks.decorators import hook
 from mindroom.llm.events import RunFinished
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_parent_steering_message
@@ -36,6 +37,7 @@ from tests.delegation_helpers import registered_report_tool, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers
 from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, JobApprovalCards, answer_of, delegating_config, wait_for_status
@@ -44,6 +46,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
 
 
@@ -197,8 +200,8 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timing", ["streaming", "finishing", "cap"])
-async def test_steer_at_text_exit(  # noqa: PLR0915
+@pytest.mark.parametrize("timing", ["streaming", "finishing", "cap", "hook"])
+async def test_steer_at_text_exit(  # noqa: C901, PLR0915 - exercise four distinct steering boundaries
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     timing: str,
@@ -215,7 +218,17 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
     config.agents["code"].max_tool_calls_per_turn = 1  # Three model requests, including two extra steps.
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
     text = answer("Draft")
-    if timing == "finishing":
+    if timing == "hook":
+        await conversation.open(text, answer("Revised"))
+
+        @hook("turn:after_answer", agents=["code"])
+        async def stop(ctx: AfterAnswerContext) -> None:
+            if ctx.answer == "Draft":
+                await hold()
+            ctx.stop()
+
+        publish_hook_plugin(config, conversation.paths, "stop", [stop])
+    elif timing == "finishing":
         observe = observe_child_event
 
         async def observe_terminal(event: RunEvent) -> None:
@@ -247,8 +260,8 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
             resume.set()
         await wait_for_status(conversation.runtime, job_id, "completed")
         requests = _child_model(conversation).requests
-        assert len(requests) == {"streaming": 2, "finishing": 1, "cap": 3}[timing]
-        if timing == "streaming":
+        assert len(requests) == {"streaming": 2, "finishing": 1, "cap": 3, "hook": 2}[timing]
+        if timing in {"streaming", "hook"}:
             first, second = requests[:2]
             assert second.messages[: len(first.messages)] == first.messages
             assert second.messages[-2].content == "Draft"
@@ -256,6 +269,7 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
         notes = [event["data"] for event in _audit_events(tmp_path) if event["kind"] == "parent_steering"]
         assert [note["delivered"] for note in notes] == {
             "streaming": [True],
+            "hook": [True],
             "finishing": [],
             "cap": [False],
         }[timing]
@@ -347,7 +361,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         assert wait_mode(job_tool, depth=0, context=context) == "native"
         assert set(function.parameters["properties"]) == {"subagent_id", "message"}
         for depth, owner, jobs in [
-            (1, _IDENTITY, True),
+            (1, _IDENTITY, False),
             (0, replace(_IDENTITY, channel="headless"), True),
             (0, _IDENTITY, False),
         ]:

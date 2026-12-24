@@ -82,8 +82,13 @@ def strip_enrichment_blocks(text: str) -> str:
     return "\n\n".join(piece for piece in pieces if piece)
 
 
-def runtime_enrichment_message(key: str, text: str, *, event: Literal["notice", "handoff", "continuation"]) -> Message:
-    """Wrap one volatile enrichment item as a one-shot runtime context message."""
+def runtime_enrichment_message(
+    key: str,
+    text: str,
+    *,
+    event: Literal["notice", "handoff", "continuation", "attempt"],
+) -> Message:
+    """Wrap one volatile enrichment item as a runtime context message."""
     item = EnrichmentItem(key=key, text=text, cache_policy="volatile", persist=False)
     content = render_transient_context((render_enrichment_block([item]),))
     return Message(role="user", content=content, is_turn_context=True, meta=MessageMeta(runtime_event=event))

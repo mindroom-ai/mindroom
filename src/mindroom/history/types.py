@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast
 
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
@@ -444,6 +444,8 @@ class ResolvedReplayPlan:
     add_history_to_context: bool
     num_history_runs: int | None = None
     num_history_messages: int | None = None
+    # A schedule can also use mode="limited", but that history must not be widened.
+    cut_to_fit: bool = False
 
 
 NO_STORED_HISTORY = ResolvedReplayPlan(mode="disabled", estimated_tokens=0, add_history_to_context=False)
@@ -665,9 +667,8 @@ class PreparedHistoryState:
 
     replay_plan: ResolvedReplayPlan | None = None
     replays_persisted_history: bool = False
-    compaction_decision: CompactionDecision = field(
-        default_factory=lambda: CompactionDecision(mode="none", reason="unclassified"),
-    )
+    # None means no compaction was planned, as when restoring a paused request.
+    compaction_decision: CompactionDecision | None = None
     compaction_reply_outcome: CompactionReplyOutcome = "none"
     # The size of the run's first request as preparation found it.
     prepared_context_tokens: int | None = None

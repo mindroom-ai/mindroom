@@ -9,7 +9,6 @@ import pytest
 
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.state import DelegationState
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -18,11 +17,11 @@ from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
+    approval_calls_for,
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     respond_team,
     resume,
@@ -38,7 +37,7 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("execution", ["direct", "native", "team"])
+@pytest.mark.parametrize("execution", ["direct", "inline", "team"])
 @pytest.mark.parametrize("target", ["omitted", "null", "empty", "not_allowed"])
 async def test_default_subagent_target_keeps_caller_scope_and_policy(
     tmp_path: Path,
@@ -48,13 +47,13 @@ async def test_default_subagent_target_keeps_caller_scope_and_policy(
 ) -> None:
     """Omitted/null targets run self, including after approval; empty/disallowed targets cannot execute."""
     allowed = ["other"] if target == "not_allowed" else ["leader"]
-    config = native_delegation_config(
+    config = inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", tools=["calculator"], delegate_to=allowed),
             "other": AgentConfig(display_name="Other"),
         },
         teams={"squad": TeamConfig(display_name="Squad", role="Delegates.", agents=["leader"], mode="coordinate")},
-        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]}
+        tool_approval={"rules": [{"match": "run_subagent", "action": "require_approval"}]}
         if execution != "direct"
         else {},
     )
@@ -98,30 +97,24 @@ async def test_default_subagent_target_keeps_caller_scope_and_policy(
             if execution == "team"
             else await respond("leader", "Delegate", **options, run_id="parent-run")
         )
-        if expect_child:
-            assert isinstance(reply, PausedAttempt)
-            stored = stored_run(entity, reply.run_id, **options)
-            assert stored.status is RunStatus.paused
-            state = DelegationState.from_metadata(stored.metadata)
-            assert state.children[0].child_agent_name == "leader"
-            assert state.children[0].caller_agent_name == "leader"
-            approvals = _saved_approval_calls(state)
-            decisions = {call.tool_call_id: True for call in approvals}
-            result = (
-                await resume_team("squad", reply, approvals, **options, decisions=decisions)
-                if execution == "team"
-                else await resume(
-                    approval_executor(config, paths),
-                    reply,
-                    approvals,
-                    agent_name="leader",
-                    **options,
-                    decisions=decisions,
-                )
+        assert isinstance(reply, PausedAttempt)
+        stored = stored_run(entity, reply.run_id, **options)
+        assert stored.status is RunStatus.paused
+        approvals = approval_calls_for(reply, default_agent="leader", toolkit_names={"run_subagent": "delegate"})
+        decisions = {call.tool_call_id: True for call in approvals}
+        result = (
+            await resume_team("squad", reply, approvals, **options, decisions=decisions)
+            if execution == "team"
+            else await resume(
+                approval_executor(config, paths),
+                reply,
+                approvals,
+                agent_name="leader",
+                **options,
+                decisions=decisions,
             )
-            assert isinstance(result, CompletedApprovalRun)
-        else:
-            assert isinstance(reply, str)
+        )
+        assert isinstance(result, CompletedApprovalRun)
         assert stored_run(entity, "parent-run", **options).status is RunStatus.completed
 
     records = list(tmp_path.glob("agents/*/workspace/.mindroom/delegations/*/*/run.json"))

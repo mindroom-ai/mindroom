@@ -328,7 +328,9 @@ class TestAgentBot(AgentBotTestBase):
             ),
         )
 
-        delivery_items = [item for item in prepared.system_enrichment_items if item.key == "silent_schedule_delivery"]
+        delivery_items = [
+            item for item in prepared.transient_enrichment_items if item.key == "silent_schedule_delivery"
+        ]
         assert bool(delivery_items) is expects_quiet_instruction
         if delivery_items:
             instruction = delivery_items[0]

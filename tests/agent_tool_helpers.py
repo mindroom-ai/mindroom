@@ -6,9 +6,8 @@ import asyncio
 import inspect
 import threading
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -16,9 +15,9 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.context import HookBindings
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_system import authoring, progress
+from mindroom.tool_system import progress
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
-from mindroom.tool_system.tool_function import ToolFunction, ToolGate
+from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import toolkit_function
 
@@ -68,19 +67,6 @@ def pause_final_progress(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[
             yield wait_for_drain
         finally:
             release.set()
-
-
-class UnansweredCallTools(authoring.Toolkit):
-    """A toolkit whose ``unanswered`` functions pause for the delegation driver without being delegation functions.
-
-    No toolkit MindRoom accepts offers a call nothing answers, so a test reaches a run paused on one this way.
-    """
-
-    unanswered: ClassVar[frozenset[str]] = frozenset()
-
-    def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Give each unanswered function the delegation gate."""
-        return replace(function, gate=ToolGate.DELEGATION) if function.name in self.unanswered else function
 
 
 def toolkit_offers(toolkit: Toolkit, name: str) -> ToolFunction:

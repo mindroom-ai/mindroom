@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "THREAD_HISTORY_DEGRADED_DIAGNOSTIC",
+    "THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC",
     "THREAD_HISTORY_SOURCE_DEGRADED",
     "THREAD_HISTORY_SOURCE_DIAGNOSTIC",
     "is_thread_history_degraded",
@@ -27,6 +28,8 @@ __all__ = [
 THREAD_HISTORY_SOURCE_DIAGNOSTIC = "thread_read_source"
 THREAD_HISTORY_SOURCE_DEGRADED = "degraded"
 THREAD_HISTORY_DEGRADED_DIAGNOSTIC = "thread_read_degraded"
+# A room gap may hide redactions even if the thread walk was complete for a turn.
+THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC = "thread_room_recovery_truncated"
 
 
 @runtime_checkable

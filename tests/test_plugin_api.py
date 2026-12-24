@@ -70,6 +70,8 @@ _EXPORTS = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AFTER_ANSWER",
+    "EVENT_TURN_BEFORE_REQUEST",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -79,6 +81,7 @@ _EXPORTS = [
     "ROUTER_AGENT_NAME",
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_PREFIX",
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
@@ -91,6 +94,7 @@ _EXPORTS = [
     "AtlassianConnectionConfig",
     "Audio",
     "AutomationContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
@@ -170,6 +174,8 @@ _EXPORTS = [
     "PublicFetchError",
     "PublicFetchResult",
     "ReactionReceivedContext",
+    "RequestMessage",
+    "RequestToolCall",
     "ResolvedWorkerTarget",
     "ResponseDraft",
     "ResponseResult",
@@ -455,6 +461,10 @@ _SIGNATURES = {
     "InteractiveAnswerResult": "(status)",
     "InteractivePrompt": "(creator_agent, question_text, options, option_labels, source_event_id, recommended_key)",
     "ToolApprovalDecisionResult": "(status)",
+    "AfterAnswerContext": f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, session_id, messages, message_received_depth, answer, continuations)",
+    "BeforeRequestContext": f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, session_id, messages, message_received_depth, model_name, token_limit)",
+    "RequestMessage": "(*, role, text, id, tool_calls, tool_call_id, tool_name, has_media, is_context)",
+    "RequestToolCall": "(*, id, name, arguments)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
         f"({_TOOL_HOOK}, calls, agent_name, room_id, thread_id, requester_id, session_id, message_received_depth, shown)"
@@ -680,6 +690,8 @@ _MEMBERS = {
     "mindroom.plugin_api.ScheduleFiredContext": {"send_message": _SEND_MESSAGE},
     "mindroom.plugin_api.MessageEnrichContext": {"add_metadata": "(self, key, text, *, cache_policy, persist)"},
     "mindroom.plugin_api.SystemEnrichContext": {"add_instruction": "(self, key, text, *, cache_policy)"},
+    "mindroom.plugin_api.AfterAnswerContext": {"continue_with": "(self, text)", "stop": "(self)"},
+    "mindroom.plugin_api.BeforeRequestContext": {"count_tokens": "(self, messages)"},
     "mindroom.plugin_api.ToolBatchCall": {"decline": "(self, reason)", "set_stage": "(self, stage)"},
     "mindroom.plugin_api.ToolBeforeCallContext": {"chat_preview": "(self)", "decline": "(self, reason)"},
     "mindroom.plugin_api.ToolAfterCallContext": {"chat_preview": "(self)"},
@@ -845,6 +857,8 @@ _CONSTANTS = {
     "EVENT_TOOL_BEFORE_CALL": "tool:before_call",
     "EVENT_TOOL_ENVIRONMENT": "tool:environment",
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
+    "EVENT_TURN_AFTER_ANSWER": "turn:after_answer",
+    "EVENT_TURN_BEFORE_REQUEST": "turn:before_request",
     "EVENT_TURN_ENDED": "turn:ended",
     "EVENT_TURN_PAUSED": "turn:paused",
     "EVENT_TURN_RESOLVE_PLAN": "turn:resolve_plan",
@@ -945,7 +959,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 72), "53b1de6da4ef72a4b4e4b4130560d3e08c3062553c7aca70247e535573bb3851")
+_PINNED_VERSION = ((1, 73), "22c6c32547cf511e26fed9e535111c38e0c2f292312c776ec0faa4453992ce8d")
 
 
 def _is_enum(obj: object) -> bool:

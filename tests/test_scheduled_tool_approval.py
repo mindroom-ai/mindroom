@@ -39,6 +39,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, CallKey, approva
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
 from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim, scheduled_call_run_id
+from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings, ToolAfterCallContext, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
@@ -52,7 +53,7 @@ from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome
-from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, prepare_scheduled_call
+from mindroom.scheduling.scheduled_tool_calls import bind_live_tools, prepare_scheduled_call, unschedulable_reason
 from mindroom.scheduling.tasks import (
     ScheduledTaskRecord,
     ScheduledWorkflow,
@@ -2535,7 +2536,7 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
     auxiliary: bool,
 ) -> None:
     """Spend an actual scheduled worker card and carry its exact placement into the live call."""
-    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+    from mindroom.approval.placement import _approval_tool_digest  # noqa: PLC0415
 
     class Shell(Toolkit):
         def __init__(self) -> None:
@@ -2588,7 +2589,7 @@ async def test_scheduled_worker_admission_gets_the_spent_placement_binding(
         assert checked == [
             (
                 None,
-                approval_tool_digest(
+                _approval_tool_digest(
                     binding.tool_name,
                     json.loads(binding.arguments_json),
                     manager.runtime_paths,
@@ -2797,7 +2798,6 @@ async def test_an_expired_scheduled_matrix_send_can_be_approved_at_firing(
                     [],
                     approved=ready.calls,
                     denied={},
-                    external_results={},
                     context=loop.context,
                     hooks=NO_HOOKS,
                     persist=None,
@@ -3615,6 +3615,15 @@ async def test_a_function_generated_for_the_agent_is_never_a_scheduled_call() ->
             execute_at="2030-01-02T09:00:00-05:00",
             description="Search later",
         )
+
+
+def test_both_start_goal_offers_reject_scheduling() -> None:
+    """The refusing offer has the same schema but cannot be scheduled any more than the real tool can."""
+    (real,) = START_GOAL_TOOL_OFFER.toolkit.functions
+    (refusing,) = REFUSED_GOAL_START_TOOL_OFFER.toolkit.functions
+    assert real.definition() == refusing.definition()
+    for function in (real, refusing):
+        assert unschedulable_reason("start_goal", function) is not None
 
 
 def test_outside_an_agent_run_no_call_can_be_stored(tmp_path: Path) -> None:

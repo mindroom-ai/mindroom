@@ -16,7 +16,6 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import resolve_runtime_paths
 from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RunMetrics, TokenCounts
@@ -29,11 +28,10 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.usage.stats import collect_admin_usage
 from tests.session_storage.agno_layout import write_agno_database
 from tests.support.sessions import persist_runs
+from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from mindroom.constants import RuntimePaths
 
 _AGENT = HistoryScope(kind="agent", scope_id="code")
 _TEAM = HistoryScope(kind="team", scope_id="crew")
@@ -145,14 +143,6 @@ def _dump(store: ConversationStore) -> list[str]:
         return list(connection.iterdump())
 
 
-def _paths(tmp_path: Path) -> RuntimePaths:
-    return resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
-
-
 def _config() -> Config:
     return Config(agents={"code": AgentConfig(display_name="Code")})
 
@@ -164,7 +154,7 @@ def _version(store: ConversationStore) -> int:
 
 def test_a_baseline_keeps_the_report_of_a_compacted_session(tmp_path: Path) -> None:
     """Totals that counted compacted history report as before: the stored totals plus helper usage."""
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     root = paths.storage_root / "agent_state" / "agents" / "code"
     store = _store(root)
     persist_runs(store, _session(), _run("r1", 5), _run("r2", 3))
@@ -206,7 +196,7 @@ def test_a_baseline_keeps_the_report_of_a_compacted_session(tmp_path: Path) -> N
 
 def test_a_baseline_holds_each_counter_above_the_run_rows(tmp_path: Path) -> None:
     """A counter stored below what the runs count adds nothing, and then reports the runs' larger count."""
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
     root = paths.storage_root / "agent_state" / "agents" / "code"
     store = _store(root)
     persist_runs(store, _session(), _run("r1", 8, 2))

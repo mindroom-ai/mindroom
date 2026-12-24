@@ -144,7 +144,7 @@ class TestDelegateTools:
         else:
             with (
                 tool_runtime_context(_delegate_runtime_context(config, runtime_paths)),
-                pytest.raises(RuntimeError, match="Direct delegation requires a direct child response runner"),
+                pytest.raises(RuntimeError, match="Direct delegation requires a child response runner"),
             ):
                 await tools.run_subagent(agent_name="code", task="Do work")
 
@@ -204,7 +204,7 @@ class TestDelegateTools:
         """Continuation has two required string arguments, without a conditional target."""
         function = toolkit_offers(tools, "continue_subagent")
         assert function.parameters["required"] == ["subagent_id", "message"]
-        assert set(function.parameters["properties"]) == {"subagent_id", "message", "model"}
+        assert set(function.parameters["properties"]) == {"subagent_id", "message", "model", "max_cost_usd"}
         assert function.parameters["properties"]["subagent_id"]["type"] == "string"
         assert function.parameters["properties"]["message"]["type"] == "string"
         assert "as in run_subagent" in function.parameters["properties"]["model"]["description"]

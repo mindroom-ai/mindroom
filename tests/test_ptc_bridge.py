@@ -192,7 +192,7 @@ PY
     with tool_runtime_context(runtime):
         response = await ai.ai_response(_turn(runtime, "minimal"), runtime.runtime_paths, runtime.config)
     assert "done" in response.text
-    assert offered_tools(provider.requests[0]) == ["bash"]
+    assert offered_tools(provider.requests[0]) == ["bash", "start_goal"]
     output = _tool_output(provider)
     assert json.loads(output.strip()) == {"answer": 42}, output
     assert not running_api._owners

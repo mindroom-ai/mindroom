@@ -166,14 +166,16 @@ async def test_interrupted_unconfirmed_result_is_retrieved_after_runtime_reconst
             storage_factory=unavailable_storage,
         )
 
+        prompt = "Retrieve retained work"
+
         async def interrupted_attempt(
             _run: TurnRunState,
-            state: TurnContinuationRunState,
+            _state: TurnContinuationRunState,
         ) -> AsyncIterator[AttemptResolved]:
             response = await run_job_turn(
                 controls,
                 interrupted_model,
-                state.active_prompt,
+                prompt,
                 run_id="interrupted",
                 session_id=context.session_id,
                 store=interrupted_storage,
@@ -191,7 +193,7 @@ async def test_interrupted_unconfirmed_result_is_retrieved_after_runtime_reconst
             interrupted_task = asyncio.create_task(
                 _drive_jobs_turn(
                     interrupted_attempt,
-                    prompt="Retrieve retained work",
+                    prompt=prompt,
                     load_scope=lambda: crash_scope,
                     entity_label="leader",
                     session_id=context.session_id,

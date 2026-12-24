@@ -471,7 +471,6 @@ async def test_a_model_switch_keeps_its_result_and_continuation_when_a_hook_rewr
     assert outcome.stop_after_call
     decision = continuation_decision_from_tools(
         [ReportedCall(tool_call_id="c1", tool_name="thread_model", tool_args={}, result=outcome.content)],
-        original_prompt="hi",
         continuation_count=0,
     )
     assert decision.continuation is not None

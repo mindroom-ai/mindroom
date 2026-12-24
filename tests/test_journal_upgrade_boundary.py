@@ -18,6 +18,7 @@ from mindroom.event_journal import turn_rows, upgrades
 from mindroom.event_journal.models import (
     EventClass,
     EventKind,
+    HydrationPolicy,
     IngestionBatchAdmission,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
@@ -25,6 +26,7 @@ from mindroom.event_journal.models import (
 from mindroom.event_journal.schema import schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from tests.journal_helpers import record_room_history_recovery
 from tests.support.postgres import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
@@ -467,6 +469,7 @@ async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _L
     finally:
         await store.close()
     legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN walk_version")
+    legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN recovery_revision")
 
     for _ in range(2):
         store = legacy_database.open()
@@ -490,3 +493,46 @@ async def test_upgrade_adds_room_history_generation(legacy_database: _LegacyData
     for _ in range(2):
         await legacy_database.open().close()
         assert legacy_database.query("SELECT membership_epoch, history_generation FROM room_membership") == [(7, 0)]
+
+
+@pytest.mark.asyncio
+async def test_hydration_upgrade_preserves_markers_only_outside_a_gap(legacy_database: _LegacyDatabase) -> None:
+    """A legacy walk version still stands, but cannot prove a walk followed the outstanding gap."""
+    healthy_room, gapped_room = "!healthy:example.org", "!gapped:example.org"
+    store = legacy_database.open()
+    try:
+        principal = store.principal("agent@alice")
+        recovery = await record_room_history_recovery(principal, gapped_room)
+        assert recovery is not None
+        await principal.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=False,
+            attempted_policy_rank=HydrationPolicy.PROMPT,
+            expected_membership_epoch=await principal.membership_epoch(gapped_room),
+        )
+        for room_id, thread_id in ((healthy_room, None), (healthy_room, "$thread"), (gapped_room, "$thread")):
+            assert await principal.install_hydrated_conversation(
+                room_id=room_id,
+                thread_id=thread_id,
+                events=(),
+                complete=True,
+                expected_membership_epoch=await principal.membership_epoch(room_id),
+                recovery_revision=recovery.revision if room_id == gapped_room else None,
+            )
+            assert await principal.conversation_is_hydrated(room_id=room_id, thread_id=thread_id)
+    finally:
+        await store.close()
+    legacy_database.execute("ALTER TABLE conversation_hydration DROP COLUMN recovery_revision")
+
+    store = legacy_database.open()
+    try:
+        principal = store.principal("agent@alice")
+        assert await principal.conversation_is_complete(room_id=healthy_room, thread_id=None)
+        assert await principal.conversation_is_complete(room_id=healthy_room, thread_id="$thread")
+        assert not await principal.conversation_is_hydrated(room_id=gapped_room, thread_id="$thread")
+        page = await principal.read_conversation(room_id=gapped_room, thread_id="$thread", limit=1)
+        assert page.hydration_truncated
+        assert page.room_recovery_truncated
+    finally:
+        await store.close()

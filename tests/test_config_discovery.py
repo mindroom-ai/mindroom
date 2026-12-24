@@ -53,11 +53,12 @@ _DETACHED_EXECUTION_IDENTITY_ALLOWLIST = {
     "src/mindroom/tool_system/runtime_context.py",
     "src/mindroom/tool_system/worker_routing.py",
 }
-# Runners without a Matrix conversation: OpenAI-compatible agent turns, detached team turns, headless runs,
+# Runners without a Matrix conversation: OpenAI-compatible agent turns, API runs, detached team turns, headless runs,
 # the MCP gateway, and their delegated children.
 _DETACHED_TOOL_SCOPE_ALLOWLIST = {
     "src/mindroom/ai.py",
     "src/mindroom/api/openai_compat.py",
+    "src/mindroom/api/run_service.py",
     "src/mindroom/headless.py",
     "src/mindroom/mcp_gateway/tools.py",
     "src/mindroom/teams/envelope.py",
