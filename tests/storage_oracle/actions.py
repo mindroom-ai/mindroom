@@ -176,8 +176,6 @@ NAMED: dict[str, Scenario] = {
         Action("resume"),
         Action("add"),
     ),
-    # A minimal-mode turn whose Bash call delegates, then completes.
-    # A paused run's delegation state is saved, and saved again after the run continued and a summary covered it.
     # A stale paused copy of a run that completed is saved again.
     "stale_paused_copy": _scenario(
         "agent",
