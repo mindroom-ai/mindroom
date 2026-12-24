@@ -30,7 +30,7 @@ from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.continuation import _calls_account
+from mindroom.delegation.continuation import checkpoint_tool_trace
 from mindroom.delegation.hooks import after_delegation as hooks_after_delegation
 from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
 from mindroom.delegation.lifecycle import reserve_child_turn
@@ -42,6 +42,7 @@ from mindroom.delegation.targets import lookup_follow_up_target
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
+from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
@@ -793,7 +794,7 @@ def test_subagent_continuation_recovers_bounded_previews_for_retired_calls(targe
         ],
     )
 
-    instruction, account = _calls_account(run, config)
+    instruction, account = stopped_attempt_account(checkpoint_tool_trace(run, config), partial_text="")
     assert "Failed calls did not complete successfully and may have had partial side effects" in instruction
     assert "a read-only call whose shortened result is not enough may run again" in instruction
     assert f'finished with input preview "action=get_item" and output preview "{"x" * 63}…"' in account

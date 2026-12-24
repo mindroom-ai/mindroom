@@ -165,8 +165,14 @@ class _Scenario:
                 storage=storage,
                 key=_KEY,
                 toolkits=[_AppendTool()],
+                max_cost_usd=1,
             ) as session:
-                plan = await session.send(_PROMPT, key="plan", max_model_calls=2)
+                plan = await session.send(
+                    _PROMPT,
+                    key="plan",
+                    max_model_calls=2,
+                    max_cost_usd=0.00001 if self.restarting else None,
+                )
                 if not self.restarting:
                     self.report(model, plan)
                     await hold_for_kill()
@@ -258,6 +264,7 @@ async def test_keyed_plan_is_reused_before_second_send(tmp_path: Path) -> None:
     assert plan == json.loads((tmp_path / "first.json").read_text())["results"][0]
     assert report["requests"] == done["model_calls"] == 1
     assert done["text"] == _ANSWER
+    assert done["run_metadata"]["run_cost_budget"]["run_spend_usd"] == pytest.approx(0.00078)
     assert (tmp_path / "lines").read_text().splitlines() == ["first", "second"]
 
 
