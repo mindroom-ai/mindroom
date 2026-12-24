@@ -41,6 +41,7 @@ __all__ = [
     "load_paused_child_tools",
     "load_retained_subagent_turn",
     "load_subagent",
+    "owned_subagent_ids",
     "reserve_subagent_turn",
     "resolve_subagent_id",
     "subagent_liveness",
@@ -130,6 +131,18 @@ def _owned_prefix_matches(
             ):
                 matches.append(candidate)
     return matches
+
+
+async def owned_subagent_ids(owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> list[str]:
+    """Find the direct children the detached turn can continue."""
+    return await asyncio.to_thread(
+        _owned_prefix_matches,
+        "",
+        owner=owner,
+        runtime_paths=runtime_paths,
+        depth=0,
+        exclude_workflow=True,
+    )
 
 
 def _unavailable_error(prefix: str, owned: list[str]) -> SubagentSessionError:

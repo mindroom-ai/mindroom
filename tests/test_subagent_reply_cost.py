@@ -349,6 +349,70 @@ async def test_child_cost_cap_drops_unsent_continuation_notice(conversation: _Co
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", _MODES, indirect=True)
+@pytest.mark.parametrize("capped", [True, False], ids=["capped", "omitted"])
+async def test_follow_up_cost_limit_counts_only_this_turn_and_its_descendants(
+    conversation: _Conversation,
+    capped: bool,
+) -> None:
+    """The follow-up gets its own limit and stops once its work and the leaf's reach it."""
+    cap = 2 * _CHILD_USD
+    await conversation.open(
+        mid=[
+            answer("Initial answer", usage(5_000, 0)),
+            calls(tool_call("run_subagent", "nested", agent_name="leaf", task="Dig"), metrics=_CHILD_REQUEST),
+            answer("Follow-up answer", _CHILD_REQUEST),
+        ],
+        leaf=[answer("Leaf answer", _CHILD_REQUEST)],
+    )
+    await conversation.reply(_delegate("delegate", "mid", max_cost_usd=0.005), answer("Started"))
+    [first] = conversation.saved_children()
+    assert first.cost_usd == pytest.approx(0.005)
+
+    args = {"max_cost_usd": cap} if capped else {}
+    await conversation.reply(
+        calls(tool_call("continue_subagent", "follow", subagent_id=first.subagent_id, message="Dig deeper", **args)),
+        answer("Done"),
+    )
+
+    children = {child.child_agent_name: child for child in conversation.saved_children()}
+    child = children["mid"]
+    assert child.previous_delegation_id == first.delegation_id
+    assert child.subagents_cost_usd == pytest.approx(_CHILD_USD)
+    assert child.budget_stopped is capped
+    assert child.max_cost_usd == (cap if capped else None)
+    assert child.cost_usd == pytest.approx(cap if capped else cap + _CHILD_USD)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", _MODES, indirect=True)
+async def test_follow_up_refuses_an_invalid_cost_limit_like_a_fresh_call(conversation: _Conversation) -> None:
+    """Both tools refuse the same invalid cap before admitting a child."""
+    await conversation.open(mid=[answer("Initial answer", _CHILD_REQUEST)])
+    await conversation.reply(_delegate("delegate", "mid"), answer("Started"))
+    [first] = conversation.saved_children()
+
+    for call in (
+        _delegate("invalid-run", "mid", max_cost_usd=-1),
+        calls(
+            tool_call(
+                "continue_subagent",
+                "invalid-follow",
+                subagent_id=first.subagent_id,
+                message="More",
+                max_cost_usd=-1,
+            ),
+        ),
+    ):
+        await conversation.reply(call, answer("Done"))
+        leader = conversation.agents.models["leader"]
+        assert isinstance(leader, ScriptedModel)
+        result = [msg.content for msg in leader.requests[-1].messages if msg.role == "tool"][-1]
+        assert result == "max_cost_usd must be a positive amount in USD."
+        assert conversation.saved_children() == [first]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", _MODES, indirect=True)
 async def test_a_reply_reports_its_subagent_s_cost_beside_its_own(conversation: _Conversation) -> None:
     """A reply that ran a subagent on a priced model reports the subagent's cost apart from its own."""
     await conversation.open(mid=[answer("Mid answer", _CHILD_REQUEST)])

@@ -342,7 +342,7 @@ async def set_manual_thread_summary(
         try:
             thread_history = await load_complete_thread_history(conversation_reader, room_id, thread_id)
         except TruncatedThreadHistoryError as exc:
-            msg = "Thread history is longer than one page, so its message count cannot be established."
+            msg = "Complete thread history is unavailable, so its message count cannot be established."
             raise ThreadSummaryWriteError(msg) from exc
         except Exception as exc:
             msg = "Failed to fetch thread history for the target thread."

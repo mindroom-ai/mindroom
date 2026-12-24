@@ -26,6 +26,7 @@ from . import (
     tool_jobs,
     turn_rows,
 )
+from .api_runs import ApiRunStore
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
 from .identity import agent_of_principal
@@ -231,6 +232,11 @@ class EventJournalStore:
     def goals(self) -> GoalStore:
         """The conversation slot is shared across all responders."""
         return GoalStore(self.backend)
+
+    @property
+    def api_runs(self) -> ApiRunStore:
+        """The journal tables owned by the detached run API."""
+        return ApiRunStore(self.backend)
 
     def principal(self, principal_id: str) -> PrincipalStore:
         """Return the bound view for one bot."""

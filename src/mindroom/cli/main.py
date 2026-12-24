@@ -138,9 +138,10 @@ def version() -> None:
         ("mindroom run --provider anthropic", "Skip the provider question on first run"),
         ("mindroom run --service", "Run in the background at login"),
         ("mindroom run --no-api", "Start without the dashboard"),
+        ("mindroom run --no-matrix", "Serve only API turns, without Matrix"),
     ),
 )
-def run(
+def run(  # noqa: C901 - first-run setup and option validation
     provider: str | None = typer.Option(
         None,
         "--provider",
@@ -186,6 +187,7 @@ def run(
         help="Start the bundled dashboard/API server alongside the bot",
         rich_help_panel="Dashboard",
     ),
+    no_matrix: bool = typer.Option(False, "--no-matrix", help="Serve the API without Matrix pairing, bots, or rooms"),
     api_port: int = typer.Option(
         DEFAULT_API_PORT,
         "--api-port",
@@ -221,7 +223,11 @@ def run(
     When no config exists, MindRoom creates a starter config, asking for the Matrix server (defaulting to MindRoom Chat) and model provider in a terminal, or using mindroom.chat and --provider without one.
     An install using hosted or local provisioning that is not paired yet pairs this machine with your account, and a first run in a terminal offers to keep running in the background at login (see --service).
     MindRoom then creates the agent accounts and rooms from config.yaml, keeps room memberships in sync, and starts the dashboard and API (disable with --no-api).
+    Use --no-matrix to skip Matrix setup and run the API without bots or rooms.
     """
+    if no_matrix and (not api or service):
+        typer.echo(f"--no-matrix cannot be combined with {'--no-api' if not api else '--service'}.", err=True)
+        raise typer.Exit(2)
     if bootstrap_config_bundle_revision is not None and bootstrap_config_bundle is None:
         typer.echo("--bootstrap-config-bundle-revision requires --bootstrap-config-bundle.", err=True)
         raise typer.Exit(2)
@@ -230,6 +236,7 @@ def run(
         config_path is None
         and storage_path is None
         and api
+        and not no_matrix
         and api_host == DEFAULT_API_HOST
         and api_port == DEFAULT_API_PORT
         and api_socket_holder is None
@@ -254,7 +261,7 @@ def run(
     first_run = not ensure_writable_config_path(runtime_paths=runtime_paths) and (interactive or provider is not None)
     if first_run:
         try:
-            create_first_run_config(runtime_paths, provider=provider, interactive=interactive)
+            create_first_run_config(runtime_paths, provider=provider, interactive=interactive, no_matrix=no_matrix)
         except (OSError, ValueError) as exc:
             print_literal("[red]Error:[/red] ", exc)
             raise typer.Exit(1) from None
@@ -271,7 +278,7 @@ def run(
         check_env_keys(config, runtime_paths=runtime_paths)
     paired = False
     try:
-        if local_pairing_required(runtime_paths):
+        if not no_matrix and local_pairing_required(runtime_paths):
             paired = True
             import mindroom.cli.connect as cli_connect  # noqa: PLC0415
             from mindroom.api.startup_probes import serve_startup_probes  # noqa: PLC0415
@@ -315,6 +322,7 @@ def run(
             api_host=api_host,
             api_socket_holder=api_socket_holder,
             runtime_paths=None if paired else runtime_paths,
+            no_matrix=no_matrix,
         ),
     )
 
@@ -386,6 +394,7 @@ async def _run(
     api_host: str,
     api_socket_holder: Path | None = None,
     runtime_paths: RuntimePaths | None = None,
+    no_matrix: bool = False,
 ) -> None:
     """Run the multi-agent system with friendly error handling."""
     from mindroom.startup_errors import (  # noqa: PLC0415
@@ -433,6 +442,7 @@ async def _run(
             api_port=api_port,
             api_host=api_host,
             api_socket_holder=api_socket_holder,
+            no_matrix=no_matrix,
         )
     except KeyboardInterrupt:
         console.print("\nStopped")
