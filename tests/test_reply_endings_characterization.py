@@ -185,6 +185,7 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import (
         AfterAnswerContext,
         AfterResponseContext,
+        BeforeRequestContext,
         BeforeResponseContext,
         CancelledResponseContext,
         FinalResponseTransformContext,
@@ -5577,6 +5578,57 @@ async def test_stop_during_after_answer_hook_cannot_be_swallowed(
     assert caught.is_set()
     assert (await turn.reply()).state is rl.ReplyState.CANCELLED
     assert len(turn.models["default"].requests) == 1
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+async def test_stop_while_a_continuation_request_is_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dispatched: bool,
+) -> None:
+    """Keep the continuation note in stored history only if the interrupted request actually started."""
+    entered = asyncio.Event()
+    notice = "Check the second page."
+
+    async def wait() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [answer("Partial"), [Await(wait)]]},
+    )
+
+    @hook("turn:after_answer", agents=["general"])
+    async def continue_review(ctx: AfterAnswerContext) -> None:
+        ctx.continue_with(notice)
+
+    @hook("turn:before_request", agents=["general"])
+    async def before_request(ctx: BeforeRequestContext) -> None:
+        if not dispatched and notice in ctx.messages[-1].text:
+            await wait()
+
+    registry = publish_hook_plugin(
+        turn.bot.config,
+        turn.bot.runtime_paths,
+        "continue-hook",
+        [
+            continue_review,
+            before_request,
+        ],
+    ).hooks
+    turn.bot.orchestrator.hook_registry_state.registry = registry
+    response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    await _wait_shown(turn, "Partial")
+    assert await _stop(turn)
+    assert await asyncio.wait_for(response, timeout=10) == Owned()
+    assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+    assert len(turn.models["default"].requests) == (2 if dispatched else 1)
+    [run] = turn.agent_runs()
+    assert any(notice in m.authored_text() for m in run.messages) is dispatched
 
 
 async def test_docs_loop_plugins_in_room_goal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -612,6 +612,10 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
         completed = True
     finally:
         # Settle before the caller persists the record, even when the stream is cancelled or closed.
+        # A dispatched request can end without appending an assistant message (for example after Steer).
+        results_unsent = record.model_calls == calls_at_last_answer
+        if results_unsent and continuation is not None and continuation.notice is not None:
+            messages[:] = [message for message in messages if message is not continuation.notice]
         if hooks.on_loop_end is not None:
             hooks.on_loop_end(
                 messages,
@@ -619,8 +623,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                 run,
                 paused=completed and progress.paused,
                 interrupted=not completed or stop_reason == "interrupted",
-                # A dispatched request can end without appending an assistant message (for example after Steer).
-                results_unsent=record.model_calls == calls_at_last_answer,
+                results_unsent=results_unsent,
             )
     yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
@@ -740,8 +743,6 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         return StopText()
     for hook in hooks.continue_after_text:
         decision = await hook(state, turn)
-        if _interrupted(hooks):
-            return StopText()
         if isinstance(decision, PassText):
             continue
         if isinstance(decision, ContinueText):
