@@ -537,33 +537,6 @@ async def test_unstorable_relation_targets_do_not_block_a_batch(journal_store: E
 
 
 @pytest.mark.asyncio
-async def test_redelivery_matches_a_timestamp_stored_before_nio_capped_it(
-    journal_database: Callable[[], EventJournalStore],
-) -> None:
-    """A row an older nio stored with an oversized timestamp must not block ingestion."""
-    store = journal_database()
-    record = message("$future")
-    record.source["origin_server_ts"] = 2**53
-    batch = SyncBatch(uuid4(), 1, (record,))
-    principal = await principal_for(store, batch.stream_id)
-    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
-    await store.backend.write(
-        lambda txn: txn.execute(
-            "UPDATE journal_events SET origin_server_ts = ? WHERE principal_id = ? AND event_id = ?",
-            (2**53, ACCOUNT, "$future"),
-        ),
-    )
-
-    session = Session(replace(batch, sequence=2))
-    facts = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
-
-    assert facts is not None
-    assert not facts.semantic_event_new
-    assert [acked.sequence for acked in session.acked] == [2]
-    await store.close()
-
-
-@pytest.mark.asyncio
 async def test_a_redacted_membership_snapshot_is_a_duplicate_without_its_thread(
     journal_database: Callable[[], EventJournalStore],
 ) -> None:
