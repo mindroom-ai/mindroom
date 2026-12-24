@@ -172,6 +172,7 @@ class _ProcessShutdownMatrixClient(Protocol):
 logger = get_logger(__name__)
 
 _ROOM_SETUP_INVITE_WAIT_SECONDS = 2
+_ROOM_SETUP_INVITE_POLL_SECONDS = 0.05
 
 __all__ = ["AgentBot", "create_bot_for_entity"]
 
@@ -1858,12 +1859,10 @@ class AgentBot:
         """Give sync a brief chance to record the inviter before joining."""
         if (client := self.client) is None:
             return
-        progress = self._ingestion_admission_progress
         try:
             async with asyncio.timeout(_ROOM_SETUP_INVITE_WAIT_SECONDS):
-                while missing := room_ids - client.invited_rooms.keys() - client.rooms.keys():
-                    progress.clear()
-                    await progress.wait()
+                while missing := room_ids - client.invited_rooms.keys() - client.rooms.keys():  # noqa: ASYNC110 - do not clear membership admission progress.
+                    await asyncio.sleep(_ROOM_SETUP_INVITE_POLL_SECONDS)
         except TimeoutError:
             logger.info("room_setup_invite_sync_timed_out", agent=self.agent_name, room_ids=sorted(missing))
 

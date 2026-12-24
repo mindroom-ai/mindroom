@@ -3015,15 +3015,13 @@ class TestMultiAgentOrchestrator:
         )
         bot.client = make_matrix_client_mock(user_id=user_id)
         bot.client.rooms = {}
-        progress = bot._ingestion_admission_progress
-        wait_for_progress = progress.wait
+        sleep = asyncio.sleep
         invite_seen_on_join = []
 
-        async def sync_progress() -> bool:
+        async def sync_while_waiting(_delay: float) -> None:
+            await sleep(0)
             if case == "delayed-sync":
                 bot.client.invited_rooms[room_id] = nio.MatrixInvitedRoom(room_id, user_id)
-                progress.set()
-            return await wait_for_progress()
 
         async def join_rooms() -> None:
             invite_seen_on_join.append(room_id in bot.client.invited_rooms)
@@ -3043,17 +3041,17 @@ class TestMultiAgentOrchestrator:
             patch("mindroom.orchestration.rooms.get_joined_rooms", new=AsyncMock(return_value=[room_id])),
             patch("mindroom.orchestration.rooms.get_room_members", new=AsyncMock(return_value=members)),
             patch("mindroom.bot._ROOM_SETUP_INVITE_WAIT_SECONDS", 0 if case == "timeout" else 2),
-            patch.object(progress, "wait", side_effect=sync_progress) as wait,
+            patch("mindroom.bot.asyncio.sleep", side_effect=sync_while_waiting) as poll,
         ):
             await setup.setup([bot])
 
         assert invite_seen_on_join == [case == "delayed-sync"]
         if case == "already-invited":
             owner.room_invite.assert_not_awaited()
-            wait.assert_not_awaited()
+            poll.assert_not_awaited()
         else:
             owner.room_invite.assert_awaited_once_with(room_id, user_id, reason=None)
-            wait.assert_awaited_once()
+            poll.assert_awaited_once_with(0.05)
 
     @pytest.mark.asyncio
     async def test_ensure_room_invitations_invites_authorized_users(self, tmp_path: Path) -> None:
