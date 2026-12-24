@@ -336,9 +336,9 @@ def with_silent_schedule_delivery(
             key=enrichment_key,
             minimal_required=True,
             text=(
-                f"Return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} when this check completes "
-                "routinely without findings. Report findings or failures normally, and do not include "
-                f"{SILENT_SCHEDULE_NO_REPLY_TOKEN} with a report."
+                f"For the automated message just before this guidance, return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} "
+                "if the check completes routinely without findings. Report findings or failures normally without "
+                f"{SILENT_SCHEDULE_NO_REPLY_TOKEN}."
             ),
             persist=False,
         ),

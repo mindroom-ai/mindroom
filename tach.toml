@@ -2038,7 +2038,6 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.interactive",
     "mindroom.reply_turn.request",
-    "mindroom.reply_turn.enrichment",
     "mindroom.matrix.presence",
     "mindroom.matrix.thread_forks",
     "mindroom.attachments.storage",
@@ -6837,7 +6836,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.response_runner",
-    "mindroom.approval.continuation_runner",
     "mindroom.response_payload_preparation",
     "mindroom.edit_regenerator",
 ]

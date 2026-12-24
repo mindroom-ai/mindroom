@@ -134,7 +134,6 @@ from mindroom.reply_scope import (
     pause_decision,
     pause_write,
 )
-from mindroom.reply_turn.enrichment import with_silent_schedule_delivery
 from mindroom.reply_turn.request import (
     ResponseRequest,
     correlation_id_for_request,
@@ -1594,15 +1593,10 @@ class ApprovalContinuationRunner:
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
-        # The agent's or team's new runs get the hook's instructions and, after them, a silent schedule's quiet-delivery
-        # guidance, as its turn did; a run that paused keeps the system prompt it stored.
+        # New runs get the hook's system instructions; the paused run keeps its stored prompt and turn context.
         request = await self.deps.request_preparer.with_system_enrichment(
             request,
             target_member_names=continuation.team_member_names or None,
-        )
-        system_enrichment_items = with_silent_schedule_delivery(
-            request.system_enrichment_items,
-            request.response_envelope,
         )
         paused_answer = _paused_answer()
         with approval_receipt_context((*continuation.earlier_calls, *continuation.calls), run_id=continuation.run_id):
@@ -1642,7 +1636,7 @@ class ApprovalContinuationRunner:
                             show_tool_calls=continuation.show_tool_calls,
                             turn_recorder=recorder,
                             progress=progress,
-                            system_enrichment_items=system_enrichment_items,
+                            system_enrichment_items=request.system_enrichment_items,
                             quiet=request.allows_no_report,
                             allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(
@@ -1656,7 +1650,7 @@ class ApprovalContinuationRunner:
                         tool_context=tool_context,
                         turn_recorder=recorder,
                         progress=progress,
-                        system_enrichment_items=system_enrichment_items,
+                        system_enrichment_items=request.system_enrichment_items,
                         quiet=request.allows_no_report,
                         cli_approval_scope=self._cli_approval_handler_scope(
                             request=request,

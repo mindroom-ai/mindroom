@@ -31,7 +31,7 @@ from mindroom.approval.auto_approve_windows import end_auto_approve, start_auto_
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import AwaitingApproval, Completed, FinalDeliveryOutcome, TurnProgress
@@ -647,6 +647,31 @@ async def _resume_claimed(
             identity=runner.locked.build_lifecycle(request, response_kind="ai").identity,
         )
         return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_silent_turn_gets_quiet_delivery_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Minimal mode must still put the quiet guidance on the wire, outside its system prompt."""
+    runtime = _helper_runtime(tmp_path, cli_registry=TurnToolRegistry(), tools=["shell"])
+    model = ScriptedModel([answer("Found a change.")])
+    bot, request, ctx = _approval_reply(runtime, model, "minimal", monkeypatch)
+    paths = runtime.runtime_paths
+    state_root = resolve_agent_storage("helper", runtime.config, paths, runtime.execution_identity).state_root
+    set_agent_mode(paths, state_root, "helper", ctx.session_id, "minimal")
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    origin = message_origin(sender_id=runtime.requester_id, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request = replace(
+        request,
+        correlation_id=runtime.correlation_id,
+        response_envelope=replace(request.response_envelope, origin=origin),
+    )
+
+    assert await runner.generate_response(request) == Owned()
+    [sent] = model.requests
+    assert "bash" in offered_tools(sent)
+    assert 'key="silent_schedule_delivery"' not in system_text(sent.messages)
+    assert sum(m.get_content_string().count('key="silent_schedule_delivery"') for m in sent.messages) == 1
 
 
 @pytest.mark.asyncio

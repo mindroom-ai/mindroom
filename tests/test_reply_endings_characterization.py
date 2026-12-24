@@ -202,7 +202,7 @@ _BARE_PROMPT = f'<msg event_id="{_SOURCE}" from="{_REQUESTER}"><![CDATA[hello]]>
 _TEAM_HEADER = "🤝 **Team Response** (Writer, Checker):\n\n"
 _EDIT_INTERVAL = 0.0
 _TEAM_MEMBERS = "**Writer**: Writer fact.\n\n**Checker**: Checker fact."
-_QUIET_DELIVERY = "Return exactly NO_REPLY when this check completes routinely without findings."
+_QUIET_DELIVERY = 'key="silent_schedule_delivery"'
 
 
 class _EchoTools(Toolkit):
@@ -3067,7 +3067,11 @@ async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_rep
     assert not turn.homeserver.audits
     assert (await turn.reply()).event_id not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     turn.bot.client.room_typing.assert_not_awaited()
-    assert _QUIET_DELIVERY in system_text(turn.models["default"].requests[-1].messages)
+    requests = turn.models["default"].requests
+    for sent in requests:
+        assert sent.tools == requests[0].tools
+        assert _QUIET_DELIVERY not in system_text(sent.messages)
+        assert sum(m.get_content_string().count(_QUIET_DELIVERY) for m in sent.messages) == 1
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -3242,9 +3246,12 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
-    _first, *after_pause = turn.models["default"].requests
-    assert len(after_pause) == len(resumed)
-    assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
+    requests = turn.models["default"].requests
+    assert len(requests) == 1 + len(resumed)
+    for sent in requests:
+        assert sent.tools == requests[0].tools
+        assert _QUIET_DELIVERY not in system_text(sent.messages)
+        assert sum(m.get_content_string().count(_QUIET_DELIVERY) for m in sent.messages) == 1
 
 
 @pytest.mark.usefixtures("echo_tool")
