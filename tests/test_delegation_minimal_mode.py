@@ -39,7 +39,7 @@ from mindroom.runtime_state import clear_api_server_address, set_api_server_addr
 from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import JobSpec
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_call_progress_sink, note_call_refusal, tool_runtime_context
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from mindroom.workers.runtime import idle_worker_cleanup_owner
@@ -974,10 +974,16 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
         receipts[name] = await settled_receipt(owner, str(call_id))
         return str(receipts[name]["outcome"])
 
+    async def report_child_progress() -> None:
+        assert get_call_progress_sink() is None
+        note_call_refusal()
+
     models = {
         name: ScriptedModel([calls(tool_call("bash", f"{name}-bash", command="delegate")), answer(f"{name} done")])
         for name in chain[:-1]
     }
+    for name in chain[1:-1]:
+        models[name].turns[0].insert(0, Await(report_child_progress))
     install_scripted_shell(monkeypatch, run_shell_command)
     ScriptedAgents(models).install(monkeypatch)
     turn = _leader_turn(identity, agent_mode="minimal")
@@ -993,6 +999,8 @@ async def test_minimal_delegation_through_cli_records_parents_and_stops_at_depth
             assert "delegate" in receipts[name]["outcome"]
         else:
             assert receipts[name]["status"] == "completed", receipts[name]
+            assert receipts[name]["progress"] is None
+            assert receipts[name]["error_kind"] is None
             assert f"{targets[name]} done" in str(model.requests[-1].messages)
 
     parent_id = None

@@ -113,7 +113,8 @@ def _only_run(tmp_path: Path) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_stopped_direct_child_keeps_finished_tool_and_cost(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Continue a stopped child with its finished work in history and its stopped turn priced."""
     tools, config, paths = _tools(tmp_path)
@@ -145,7 +146,11 @@ async def test_stopped_direct_child_keeps_finished_tool_and_cost(
         record = _only_run(tmp_path)
         subagent_id = str(record["subagent_id"])
         stopped = await load_subagent(
-            subagent_id, owner=context.execution_identity, config=config, runtime_paths=paths, depth=0
+            subagent_id,
+            owner=context.execution_identity,
+            config=config,
+            runtime_paths=paths,
+            depth=0,
         )
         assert stopped.status == "cancelled"
         assert "Continued" in str(await tools.continue_subagent(subagent_id, "What did you finish?"))

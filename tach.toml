@@ -15600,6 +15600,7 @@ depends_on = [
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.sessions",
     "mindroom.response_turn",
+    "mindroom.tool_system.runtime_context",
     "mindroom.failure_text",
     "mindroom.logging_config",
     "mindroom.redaction",

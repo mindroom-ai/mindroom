@@ -68,7 +68,6 @@ from mindroom.tool_system.agent_tool_calls import (
     UnknownToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
-    structured_result_preview,
 )
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
@@ -76,7 +75,6 @@ from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.progress import (
     display_progress,
-    structured_result_requested,
     structured_tool_result,
     tool_progress_reporter,
 )
@@ -889,7 +887,7 @@ class LiveTurnTools(TurnToolBridge):
             # Sync calls must finish before the owning operation's lifetime ends.
             return await wait_for_future_until_complete(asyncio.create_task(asyncio.to_thread(entrypoint, **arguments)))
 
-    async def _execute(  # noqa: C901 - one call through its approval waits and its delegation
+    async def _execute(
         self,
         binding: PreparedAgentToolBinding,
         call_id: str,
@@ -922,24 +920,6 @@ class LiveTurnTools(TurnToolBridge):
                         waiting = event.requirement
                     yield event
             if waiting is None:
-                return
-            if waiting.needs_external_execution and binding.key.toolkit == "delegate" and parent is not None:
-                async with self._delegation:
-                    delegated = self._execute_delegation(
-                        binding,
-                        waiting,
-                        call_id=call_id,
-                        parent=parent,
-                        authorize=authorize,
-                    )
-                    async with closing_async_stream(delegated):
-                        async for event in delegated:
-                            if structured_result_requested() and isinstance(text := event.call.result, str):
-                                shown = replace(event, call=replace(event.call, result=structured_result_preview(text)))
-                            else:
-                                shown = event
-                            emit_cli_tool_event(shown, parent)
-                            yield event
                 return
             if not waiting.needs_confirmation or waiting.needs_external_execution:
                 msg = "CLI approval contains an unsupported non-confirmation requirement"

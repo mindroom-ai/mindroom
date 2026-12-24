@@ -933,10 +933,9 @@ def _apply_tool_approval_capability(
     confirmation may ask, as well as alias-gated functions unless their approval alias explicitly opts into
     non-resumable passthrough (wrapping those so only calls triggering approval rules are refused). Otherwise each
     function an approval rule gates pauses the run for its approval, or, with ``approvals_as_jobs``, asks for it as
-    the first phase of its call's job when the call can become one. Without ``approvals_as_jobs`` the delegation
-    functions pause for their native driver, which owns the policy gate and the exact child wait; with it they are
-    ordinary calls whose subagents run as jobs. ``tools`` is the registry the toolkit was built from, whose approval
-    aliases let another function's rules gate its functions too.
+    the first phase of its call's job when the call can become one. Delegation functions ask for their own approval on the calling turn.
+    ``tools`` is the registry the toolkit was built from, whose approval aliases let another function's rules gate
+    its functions too.
     """
 
     def offered_non_resumable(function: ToolFunction, *, own_may_gate: bool, may_gate: bool) -> ToolFunction | None:
@@ -964,8 +963,6 @@ def _apply_tool_approval_capability(
         if not resumable and not inline_approval:
             return offered_non_resumable(function, own_may_gate=own_may_gate, may_gate=may_gate)
         delegation = is_delegation_function(function)
-        if delegation and resumable and not approvals_as_jobs:
-            return replace(function, gate=ToolGate.DELEGATION)
         # A function that asks for its own confirmation keeps it; a rule may gate any other.
         if function.gate is ToolGate.CONFIRM or not may_gate:
             return function

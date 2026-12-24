@@ -19,6 +19,7 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import ResponsePausedForApproval
+from mindroom.tool_system.runtime_context import call_progress_sink_scope
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
@@ -74,15 +75,16 @@ async def run_direct_child_turn(
                 caller_execution_identity=owner,
             )
             async with child_run_context(child, config=config, runtime_paths=runtime_paths) as observation:
-                response = await run_child(
-                    child,
-                    prompt=child.task,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    refresh_scheduler=refresh_scheduler,
-                    supports_native_tool_approval=False,
-                    approval_config=approval_config,
-                )
+                with call_progress_sink_scope(None):
+                    response = await run_child(
+                        child,
+                        prompt=child.task,
+                        config=config,
+                        runtime_paths=runtime_paths,
+                        refresh_scheduler=refresh_scheduler,
+                        supports_native_tool_approval=False,
+                        approval_config=approval_config,
+                    )
         except asyncio.CancelledError:
             await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
             raise

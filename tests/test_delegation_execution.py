@@ -12,7 +12,7 @@ import asyncio
 import json
 import re
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -29,7 +29,7 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_con
 from mindroom.approval.response import require_ordered_pause_presentation
 from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.attachments.storage import register_local_attachment
-from mindroom.config.agent import AgentConfig, AgentPrivateConfig
+from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, CompactionConfig, DefaultsConfig, ModelConfig, ModelPricing
@@ -85,12 +85,14 @@ from tests.delegation_helpers import (
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
+    offered_tools,
     pause_parent,
     recall_memories,
     registered_hand_off_tool,
     registered_metadata_probe_tool,
     registered_report_tool,
     respond,
+    respond_team,
     resume,
     subagent_id_from_result,
 )
@@ -1440,55 +1442,105 @@ def test_detached_delegate_retains_inline_execution() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delegate_policy_denial_never_starts_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """External execution must retain the policy gate on run_subagent itself."""
+@pytest.mark.parametrize("approved", [False, True])
+async def test_inline_delegation_uses_the_parent_policy_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved: bool,
+) -> None:
+    """One approval waits on the parent call itself; denial never starts the child."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths, child_tools=(), gate_delegation=True)
     identity = _leader_identity()
     leader = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "policy-gated", agent_name="code", task="Write report")),
-            answer("Denied safely"),
-        ],
+        [calls(tool_call("run_subagent", "policy-gated", agent_name="code", task="Write report")), answer("Done")],
     )
-    ScriptedAgents({"leader": leader, "code": ScriptedModel([])}).install(monkeypatch)
+    child = ScriptedModel([answer("Child answer")])
+    ScriptedAgents({"leader": leader, "code": child}).install(monkeypatch)
 
-    paused = await respond(
-        "leader",
-        "delegate",
-        config=config,
-        runtime_paths=paths,
-        identity=identity,
-        run_id="parent-run",
-    )
-
+    paused = await respond("leader", "delegate", config=config, runtime_paths=paths, identity=identity)
     assert isinstance(paused, PausedAttempt)
-    stored = _parent_record(config, paths, identity, "parent-run")
-    state = DelegationState.from_metadata(stored.metadata)
-    assert state.children == []
-    assert state.pending_tools[0]["tool_call_id"] == "policy-gated"
-    assert [tool.tool_call_id for tool in paused.tools] == ["policy-gated"]
-    assert paused.toolkit_owners[("leader", "run_subagent")] == "delegate"
-
+    assert not child.requests
+    [card] = approval_calls_for(paused, default_agent="leader", toolkit_names={"run_subagent": "delegate"})
+    assert (card.tool_call_id, card.tool_name) == ("policy-gated", "run_subagent")
     result = await resume(
         approval_executor(config, paths),
         paused,
-        _saved_approval_calls(state),
+        (card,),
         agent_name="leader",
         identity=identity,
         config=config,
         runtime_paths=paths,
-        decisions={"policy-gated": False},
-        denial_reasons={"policy-gated": "No"},
+        decisions={card.tool_call_id: approved},
+        denial_reasons={card.tool_call_id: "Requester declined"} if not approved else None,
+    )
+    assert isinstance(result, CompletedApprovalRun)
+    assert len(child.requests) == int(approved)
+    [tool_result] = [message for message in leader.requests[-1].messages if message.tool_call_id == card.tool_call_id]
+    assert ("Child answer" if approved else "Requester declined") in str(tool_result.content)
+
+
+@pytest.mark.asyncio
+async def test_inline_siblings_run_concurrently_without_child_approval_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both children reach the model before either returns, without being offered an approval-gated tool."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths)
+    leader = ScriptedModel(
+        [
+            calls(*(tool_call("run_subagent", task, agent_name="code", task=task) for task in ("First", "Second"))),
+            answer("Done"),
+        ],
+    )
+    both_started = asyncio.Event()
+    started = 0
+
+    async def wait_for_sibling() -> None:
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), 5)
+
+    child = ScriptedModel([[Await(wait_for_sibling), *answer(text)] for text in ("First answer", "Second answer")])
+    ScriptedAgents({"leader": leader, "code": child}).install(monkeypatch)
+    with registered_report_tool() as report:
+        result = await respond("leader", "delegate", config=config, runtime_paths=paths, identity=_leader_identity())
+        assert report.written == []
+
+    assert isinstance(result, str) and result.endswith("\n\nDone")
+    assert len(child.requests) == 2
+    assert all("write_report" not in tools for tools in offered_tools(child))
+    results = [message for message in leader.requests[-1].messages if message.role == "tool"]
+    assert {message.tool_call_id for message in results} == {"First", "Second"}
+    assert Counter(json.loads(str(message.content))["result"] for message in results) == Counter(
+        ["First answer", "Second answer"],
     )
 
-    assert isinstance(result, CompletedApprovalRun)
-    resumed = _parent_record(config, paths, identity, "parent-run")
-    assert resumed.status is RunStatus.completed
-    assert DelegationState.from_metadata(resumed.metadata).children == []
-    assert "child was not executed" in str(
-        next(message.content for message in resumed.messages if message.tool_call_id == "policy-gated"),
+
+@pytest.mark.asyncio
+async def test_team_member_delegates_inline_with_jobs_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The member receives its child's answer, and the team receives the member's answer."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=())
+    config.teams["squad"] = TeamConfig(display_name="Squad", role="Coordinate", agents=["leader"])
+    entity_ids(config, paths)
+    team = ScriptedModel(
+        [calls(tool_call("delegate_task_to_member", "member", member_id="leader", task="Ask code")), answer("Done")],
     )
+    member = ScriptedModel(
+        [calls(tool_call("run_subagent", "child", agent_name="code", task="Help")), answer("Member answer")],
+    )
+    child = ScriptedModel([answer("Child answer")])
+    ScriptedAgents({"leader": member, "code": child}, team=team).install(monkeypatch)
+    identity = replace(_leader_identity(), agent_name="squad")
+    result = await respond_team("squad", "Delegate", config=config, runtime_paths=paths, identity=identity)
+    assert isinstance(result, str) and result.endswith("\n\nDone")
+    assert len(child.requests) == 1
+    assert "Child answer" in str(member.requests[-1].messages[-1].content)
+    assert team.requests[-1].messages[-1].content == "Member answer"
 
 
 @pytest.mark.asyncio
