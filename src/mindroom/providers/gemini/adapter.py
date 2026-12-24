@@ -225,7 +225,6 @@ class GeminiProvider:
             parts,
             tools=() if request.tool_free_text else self._generation_config(request, None).get("tools", ()),
             server_tool_parts=self._sends_server_tool_parts(request),
-            media_model=None if self._client_params()["vertexai"] else self.identity,
             static=not start,
             fallback_model=request.fallback_model,
         )
@@ -255,7 +254,6 @@ class GeminiProvider:
                 MediaRoute(provider, upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
-                media_model=None if client.vertexai else self.identity,
                 fallback_model=request.fallback_model,
             )
             routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
@@ -387,7 +385,7 @@ class GeminiProvider:
         return config
 
     def _sends_server_tool_parts(self, request: ModelRequest) -> bool:
-        """Return whether ``request`` asks for server-side tool invocations, independent of video navigation."""
+        """Return whether ``request`` replays stored server-side tool parts; a decision request asks for none."""
         return self._sends_search_beside_tools(request) and not disables_tools(request.tool_choice)
 
     def _sends_search_beside_tools(self, request: ModelRequest) -> bool:

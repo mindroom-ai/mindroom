@@ -68,7 +68,6 @@ from mindroom.providers.ollama.adapter import build_provider as build_ollama_pro
 from mindroom.providers.pipeline import fallback as fallback_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
-from mindroom.token_counting.requests import RequestParts
 from tests.agent_loop.helpers import run_loop, spec
 from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.gemini_ollama_support import (
@@ -1742,59 +1741,6 @@ async def test_gemini_empty_output_limit_does_not_retry_after_hosted_tool_work(t
         await run_loop(agent, [Message(role="user", content=f"Summarize {url}.")], hooks=hooks)
 
     assert len(wire.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_gemini_replays_media_processing_without_search_only_on_its_own_route(tmp_path: Path) -> None:
-    """Helium returns signed video navigation even without a server-side tool invocation request."""
-    helium = {**GEMINI, "id": "gemini-helium"}
-    question = Message(role="user", content="What happens in the video?")
-    answer = {"text": "It rains."}
-    response = gemini_sse(
-        _gemini_chunk({"toolCall": {"toolType": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMQ=="}, finish=None),
-        _gemini_chunk({"toolResponse": {"toolType": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMg=="}, answer),
-    )
-    _, events = await run_adapter(helium, _request(question), tmp_path, response)
-    live = _completed(events).message
-    reply = Message.from_dict(live.to_dict())
-    assert live.meta.model is not None
-    assert reply.meta.model == live.meta.model
-    when = Message(role="user", content="When?")
-    follow_up = _request(question, reply, when)
-    unstamped = replace(reply, meta=MessageMeta())
-    malformed = replace(reply, provider_data={"gemini_parts": [{"tool_call": None}, answer]})
-
-    expected = [
-        {"toolCall": {"tool_type": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMQ=="},
-        {"toolResponse": {"tool_type": "MEDIA_PROCESSING"}, "thoughtSignature": "c2lnMg=="},
-        answer,
-    ]
-    for config, request, replay in [
-        (helium, follow_up, True),
-        ({**GEMINI, "id": "gemini-2.5-flash"}, follow_up, False),
-        (helium, _request(question, live, when, tools=(WEATHER,), tool_choice="none"), True),
-        (helium, _request(question, unstamped, when), False),
-        (helium, _request(question, malformed, when), False),
-        (_config(helium, search=True), _request(question, unstamped, when, tools=(WEATHER,)), False),
-        (helium, replace(follow_up, fallback_model="backup"), False),
-        ({**GEMINI_VERTEX, "id": helium["id"], "provider": helium["provider"]}, follow_up, False),
-    ]:
-        wire = Wire(gemini_sse(_gemini_chunk({"text": "At noon."})))
-        adapter = build_adapter(config, tmp_path, wire.respond)
-        _completed([event async for event in adapter.stream(request)])
-        assert wire.body()["contents"][1]["parts"] == (expected if replay else [answer])
-
-        counted = RequestParts(adapter.token_counter)
-        if replay:
-            counted.value({"tool_call": {"tool_type": "MEDIA_PROCESSING"}})
-            counted.value({"tool_response": {"tool_type": "MEDIA_PROCESSING"}})
-            counted.cost(reply.metrics.tokens.reasoning_tokens)
-        counted.text("It rains.")
-        counted.text("When?")
-        assert adapter.request_tokens(request, start=1) == counted.counted()
-
-    ollama, _ = await run_adapter(OLLAMA, follow_up, tmp_path, ollama_ndjson(_ollama_done()))
-    assert ollama["body"]["messages"][1] == {"role": "assistant", "content": "It rains."}
 
 
 @pytest.mark.asyncio
