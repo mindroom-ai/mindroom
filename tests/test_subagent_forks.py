@@ -40,7 +40,7 @@ from tests.delegation_helpers import (
     registered_report_tool,
     subagent_id_from_result,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - the fixture starts the minimal CLI endpoint
 from tests.test_delegation_direct_audit import _identity
@@ -702,6 +702,32 @@ async def test_delegated_history_keeps_its_scope_during_lookup(
     new_store = open_child_storage(live, f.paths, child_execution_identity(source))
     assert (len(model.requests) + len(other.requests), new_store.list_updated_sessions(since=0)) == (1, [])
     assert "Subagent storage scope changed; start a new subagent." in result
+
+
+@pytest.mark.asyncio
+async def test_running_subagent_cannot_be_forked(fork_tools: _ForkTools, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fork cannot copy an active turn's history or reserve a new handle."""
+    f = fork_tools
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        started.set()
+        await release.wait()
+
+    model = ScriptedModel([[Await(hold), *answer("Source answer")]])
+    ScriptedAgents({"worker": model}).install(monkeypatch)
+    with tool_runtime_context(f.context):
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(f.tools.run_subagent("Start", agent_name="worker"))
+            try:
+                await asyncio.wait_for(started.wait(), 10)
+                [handle] = (f.paths.storage_root / "subagent_sessions").glob("*.json")
+                result = await f.tools.run_subagent("Branch", agent_name="worker", fork_of=handle.stem)
+                assert direct_failure_text(result).startswith("Subagent is busy or awaiting approval.")
+                assert list(handle.parent.glob("*.json")) == [handle]
+                assert len(model.requests) == 1
+            finally:
+                release.set()
 
 
 @pytest.mark.asyncio
