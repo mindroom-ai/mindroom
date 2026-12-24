@@ -19,16 +19,16 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - A summary cut off by the output limit, a content filter, or a tool call is never stored.
   A route that reports no stop reason cannot show a cut-off, so its summaries count as complete.
 - Replay never drops a saved summary, so a summary that would not fit beside the rest of the request is not stored.
-- A compaction never changes the cached system prompt and tools.
 - A fold survives a crash of its turn: the restarted attempt replays its summary and knows which tool calls already ran and what they returned.
-- An edit of an answered message, or the redaction of any message, also removes every summary that covers it.
-  Summaries written when compaction deleted runs are the exception to this and to the first guarantee (see [Cuts](#cuts)).
+- Regenerating the reply to an edited message removes every summary that covers the message, and so does the scope's next ordinary reply, `/compact`, or idle compaction after a redaction.
+  An approval resume only blanks the deleted message's text, because a cut would also remove the waiting run (see [Redaction](bot-runtime.md#redaction)).
+  Summaries written when compaction deleted runs are an exception to this and to the first guarantee (see [Cuts](#cuts)).
 
 ## Stored history
 
 - Runs are saved whole from in-memory snapshots, so a stale save can arrive after a compaction or a redaction has moved on.
   A full save is therefore refused once the run, or a member's team run, has completed, or once a cut has removed it.
-  Only an interrupted record, which holds what the user saw or heard, replaces a completed run.
+  Only an interrupted record, which holds what the user saw or heard, or the blanking of deleted messages before an approval resumes replaces a completed run.
   Facts added after a run ends, such as its reply event or delegation state, are patched onto its stored row.
 - A compaction, a redaction, and an approval's completion can overlap on one scope, so each append checks, under the write lock, that the history it summarized is still the stored history.
 - Compaction appends a summary row positioned after the newest run it covers instead of moving runs into a second store.
@@ -44,10 +44,11 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 - Barriers survive cuts, so retired summaries never replay again.
 - A cut removes a run whole: when a removed run folded into an earlier summary row, the cut starts at that row.
   The running run of every removed fold row is fenced: a turn still running after the cut stores nothing more.
-- Retiring summaries also removes every run that folded mid-turn, because its stored part starts mid-turn and would replay without what it built on.
 - Summaries written when compaction deleted runs cannot be split by run.
   While such a summary is in force, redacting an event it may contain cuts at it, removing every run and summary row of the scope.
+  Redacting any other stored event cuts there and also retires every summary of the scope with a barrier, because the event ids recorded for such a summary may be incomplete.
   An edit leaves such a summary in force, even when it may contain the edited message.
+- Retiring summaries also removes every run that folded mid-turn, because its stored part starts mid-turn and would replay without what it built on.
 
 ## Manual requests
 
@@ -81,7 +82,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 
 ## Where the summary replays
 
-- The summary is the first history message instead of part of the system prompt, so the cached prefix stays unchanged and minimal agents with a string system message see it too.
+- The summary is the first history message instead of part of the system prompt, so adding it changes neither the system prompt nor the tools, and minimal agents with a string system message see it too.
+  A compaction can still end a held system prompt or a kept `MEMORY.md` copy, and then instruction or memory edits made since enter the system prompt.
 - After a fold it follows that turn's durable prompt and standing turn context instead, in the rewritten request, its resume, and later turns while that run replays first.
   A fast model that reads the prompt last restarts the request even when the summary records it finished (evidence in `docs/dev/2026-10-10-compaction-unification-design.md`).
   The stored messages before the summary are marked, so approval resumes and later turns reproduce the prefix byte for byte.
@@ -92,9 +94,9 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 
 - History is fitted once before a reply, and the mid-turn hook checks every model request of the reply, the first included.
   Both use the same sizer and the same limit, but neither passes its size to the other, because they size different requests: the provisional first request, and the one that is sent, with its receipt and notices.
-- Between the trigger and the limit, an active native route owns the history, but a client-triggered one falls back to text when the request is still over the trigger after its checkpoint attempt.
-  Without a native route, the check before a reply compacts at the trigger, unless the request would still reach it with the summary as its only history, because that would rewrite the summary on every reply.
-  The hook compacts at the limit, or on a client-triggered native route at the trigger once the turn has an exchange to fold.
+- Above the limit, the check before a reply compacts as text whenever automatic compaction is available, unless a cheaper step, such as replacing old tool outputs with placeholders or an on-demand checkpoint, is enough.
+- Between the trigger and the limit, native compaction comes first, so that check compacts as text only without an active native route, or when a client-triggered one leaves the request over the trigger.
+  It skips a trigger that the request would still reach with the summary as its only history, because compacting there would rewrite the summary on every reply.
 - A provider-reported size wins even when the estimate is larger.
   The estimate carries a family margin that counts most text high (see [token counting](token-counting.md#evidence)), so taking the larger count would compact conversations early on every reply.
 - Trimming still uses estimates, since only they can size a candidate subset of runs; when the reported size is larger than the estimate, the room shrinks by that ratio.
@@ -117,9 +119,7 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   A model can read several large files in one parallel batch, and a batch larger than one summary input would be cut short and lose the later results.
   Each tool result therefore names its own tool and arguments, which also covers providers whose calls carry no ids.
 - A fold stores its summary row and the messages it took in one transaction, because a run is otherwise stored only when it ends.
-  Those messages and the member runs that had ended are flagged with the row.
-  A flagged message never replays again, whichever copy of the run is saved later.
-  The running run sorts after the row, and one that has no row yet gets a cancelled one.
+  A folded message never replays again, whichever copy of the run is saved later.
 - The row keeps the event ids the running run had answered and read at the fold, so a cut finds what the fold summarized even after that run's row is gone.
 - The fold's in-memory effects and its success notice happen together with its commit, even when the turn is cancelled meanwhile, so a stopped reply never reports a stored fold as failed.
 - An interrupted record leaves out exactly the calls the stored summary holds.
@@ -134,7 +134,6 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
 ## Native checkpoints
 
 - A native checkpoint stands in for the transcript before it only on its own route, and the response that created it was billed for that transcript.
-  Before any checkpoint, a native request sends the same history as any other.
 - Text compaction starts from the latest readable native checkpoint, because the provider already summarized everything its request replayed.
   Re-summarizing that history after a model switch took a local model over an hour.
 - The summary input holds the checkpoint's own run from the checkpoint on, as native replay sends it.
