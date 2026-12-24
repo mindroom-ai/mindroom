@@ -155,9 +155,7 @@ def format_claude_messages(
     """
     turns: list[dict[str, Any]] = []
     anchor_block = None
-    for message in messages:
-        if message.role == "system":
-            continue
+    for message in (message for message in messages if message.role != "system"):
         if message.meta.prompt_update:
             turns.append({"role": "system", "content": message.content})
             continue
@@ -183,14 +181,15 @@ def format_claude_messages(
         merged = _merged_turns(_without_earlier_thinking(merged))
     if append_trailing_user_message and merged and merged[-1]["role"] == "assistant":
         merged.append({"role": "user", "content": [{"type": "text", "text": _TRAILING_USER_MESSAGE}]})
-    anchor_turn = _turn_holding(merged, anchor_block)
-    return FormattedConversation(messages=merged, system=system_texts(messages), cache_anchor_turn=anchor_turn)
-
-
-def _turn_holding(turns: list[dict[str, Any]], anchor: dict[str, Any] | None) -> int | None:
-    """Return the index of the turn that holds the ``anchor`` block itself, None without one."""
-    held = (index for index, turn in enumerate(turns) if any(block is anchor for block in turn["content"]))
-    return next(held, None)
+    anchor = (
+        None
+        if anchor_block is None
+        else next(
+            (index for index, turn in enumerate(merged) if any(block is anchor_block for block in turn["content"])),
+            None,
+        )
+    )
+    return FormattedConversation(messages=merged, system=system_texts(messages), cache_anchor_turn=anchor)
 
 
 def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
