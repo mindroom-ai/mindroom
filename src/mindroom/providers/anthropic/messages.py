@@ -566,6 +566,11 @@ class ClaudeProvider:
             params["output_config"] = {**(params.get("output_config") or {}), "format": output_format}
         return params
 
+    @staticmethod
+    def _takes_system_update(request: ModelRequest) -> bool:
+        """The configured system breakpoint is sent unless the request turns off caching."""
+        return request.overrides.prompt_cache
+
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate what ``request`` gives the model, from the body ``stream`` sends for it."""
         if self.settings.has_body_overrides(("messages",)):
@@ -1186,12 +1191,18 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, sent_model_id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
-    if not checks_thinking_prefix(sent_model_id, route):
-        return provider
-    return replace(
-        provider,
-        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
-    )
+    if checks_thinking_prefix(sent_model_id, route):
+        capabilities = replace(capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix)
+    if (
+        route == "anthropic"
+        and endpoint == ANTHROPIC_BASE_URL_DEFAULT
+        and sent_model_id in {"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"}
+        and settings.cache_system_prompt
+        and settings.effective_cache_ttl() == "1h"
+        and not settings.has_body_overrides(("system", "messages", "cache_control"))
+    ):
+        capabilities = replace(capabilities, system_updates=provider._takes_system_update)
+    return replace(provider, capabilities=capabilities)
 
 
 def _warn_unrecognized_claude(route: ClaudeRouteKind, model_id: str) -> None:

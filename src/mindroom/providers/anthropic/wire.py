@@ -143,7 +143,8 @@ def format_claude_messages(
 ) -> FormattedConversation:
     """Turn the conversation into Claude's alternating ``user``/``assistant`` turns.
 
-    System messages are extracted, each its own system text. Consecutive same-role turns merge into one, dropping
+    System messages are extracted, each its own system text; prompt updates stay in place as system turns.
+    Consecutive same-role user or assistant turns merge into one, dropping
     the earlier assistant turn's thinking: the API verifies an assistant message's thinking sequence against one
     original response. Without ``earlier_thinking``, the turns before the current tool loop replay without their
     thinking (``_without_earlier_thinking``). A conversation that ends with an assistant turn gets a trailing
@@ -153,6 +154,9 @@ def format_claude_messages(
     turns: list[dict[str, Any]] = []
     for message in messages:
         if message.role == "system":
+            continue
+        if message.meta.prompt_update:
+            turns.append({"role": "system", "content": message.content})
             continue
         if message.role == "user":
             content = _user_blocks(message, provider)
@@ -178,7 +182,7 @@ def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive same-role turns; two assistant turns share one message only without the earlier thinking."""
     merged: list[dict[str, Any]] = []
     for turn in turns:
-        if merged and merged[-1]["role"] == turn["role"]:
+        if merged and turn["role"] != "system" and merged[-1]["role"] == turn["role"]:
             previous = merged[-1]["content"]
             if turn["role"] == "assistant":
                 previous = [block for block in previous if block.get("type") not in _THINKING_BLOCK_TYPES]

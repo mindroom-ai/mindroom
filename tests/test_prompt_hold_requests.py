@@ -1,4 +1,4 @@
-"""The whole requests a conversation that holds its system prompt sends, as OpenRouter receives them for Claude."""
+"""The whole requests a conversation that holds its system prompt sends, as Claude receives them."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import httpx2
 import pytest
 
 from mindroom.ai import ai_response
@@ -39,7 +40,8 @@ from tests.approval_continuation_helpers import RECEIPT_CALLS
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.history_helpers import _make_config, compact_runs
-from tests.providers.golden_support import Wire, pipeline_provider, sse_response
+from tests.providers.anthropic_family_support import provider_for, sse_reply
+from tests.providers.golden_support import Wire, httpx2_transport, pipeline_provider, sse_response
 from tests.providers.openai_family_support import openai_family_adapter
 from tests.runtime_fixture_helpers import bind_runtime_paths
 from tests.support.turn_mocks import install_model_providers, make_turn_context
@@ -61,6 +63,8 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, StreamEvent
     from mindroom.response_turn import PausedAttempt, ResponseTurnContext
 
+_DIRECT = ("anthropic", "vertexai_claude", "bedrock_claude")
+_DIRECT_OPUS = "claude-opus-5-6"
 _OPUS = "anthropic/claude-opus-5.6"
 _HAIKU = "anthropic/claude-haiku-5.5"
 _HEADER = "MindRoom system prompt update."
@@ -120,10 +124,11 @@ def _extends(later: dict[str, Any], earlier: dict[str, Any], reply: dict[str, An
     assert {key: item for key, item in _plain(later).items() if key != "messages"} == {
         key: item for key, item in _plain(earlier).items() if key != "messages"
     }
-    before = [*_plain(earlier["messages"]), reply]
+    before = _plain(earlier["messages"])
     after = _plain(later["messages"])
     assert json.dumps(after[: len(before)]) == json.dumps(before)
-    return after[len(before) :]
+    assert after[len(before)] == reply
+    return after[len(before) + 1 :]
 
 
 @dataclass
@@ -148,14 +153,14 @@ class _Conversation:
     ) -> _Conversation:
         """Start a conversation whose agent inlines its workspace's ``AGENTS.md`` and may use a calculator."""
         extra = {"api_key": "test-key"}
-        if provider == "openrouter":
+        if provider in (*_DIRECT, "openrouter"):
             extra.update(cache_system_prompt=True, extended_cache_time=True)
         model = ModelConfig(provider=provider, id=model_id, extra_kwargs=extra, context_window=200_000)
         config, runtime_paths = _make_config(tmp_path, models={"default": model})
         config.agents["test_agent"].tools = ["calculator"]
         config.agents["test_agent"].context_files = ["AGENTS.md"]
         config.memory.backend = "file"
-        conversation = cls(config, runtime_paths, Wire(*(replies or (_answer(),))))
+        conversation = cls(config, runtime_paths, Wire(*(replies or (_default_answer(provider),))))
         conversation.write_rules(_AMBER)
         conversation.memory.write_text("# Memory\nFact one.\n", encoding="utf-8")
         conversation.install(monkeypatch)
@@ -172,7 +177,12 @@ class _Conversation:
         def build(config: Config, _paths: object, model_name: str = "default", **_kwargs: object) -> ModelProvider:
             model = config.models[model_name].model_dump(exclude_none=True)
             root = Path(tempfile.mkdtemp(dir=self.runtime_paths.storage_root))
-            provider = pipeline_provider(openai_family_adapter(model, root, self.respond))
+            adapter = (
+                provider_for(model, root, httpx2.AsyncClient(transport=httpx2_transport(self.respond)))
+                if model["provider"] in _DIRECT
+                else openai_family_adapter(model, root, self.respond)
+            )
+            provider = pipeline_provider(adapter)
             return provider if observe is None else WrappedProvider(provider, observe)
 
         monkeypatch.setattr(provider_registry, "build_model_provider", build)
@@ -180,7 +190,7 @@ class _Conversation:
     def respond(self, request: httpx.Request) -> httpx.Response:
         """Answer with the next scripted reply, or ``ok`` once they ran out."""
         if len(self.wire.replies) == 1:
-            self.wire.replies.append(_answer())
+            self.wire.replies.append(_default_answer(self.config.models["default"].provider))
         return self.wire.respond(request)
 
     @property
@@ -255,16 +265,23 @@ def _assistant(text: str = "ok") -> dict[str, Any]:
 
 
 def _system_texts(body: dict[str, Any]) -> list[str]:
-    return [part["text"] for part in body["messages"][0]["content"]]
+    return [part["text"] for part in (body["system"] if "system" in body else body["messages"][0]["content"])]
+
+
+def _default_answer(provider: str) -> httpx.Response:
+    return sse_reply(_assistant()["content"]) if provider in _DIRECT else _answer()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model_id"), [("openrouter", _OPUS), ("anthropic", _DIRECT_OPUS)])
 async def test_an_edited_file_reaches_a_warm_conversation_as_one_system_message_after_its_input(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
 ) -> None:
     """The request after an edit repeats the one before it byte for byte and adds one system message in place."""
-    conversation = _Conversation.start(tmp_path, monkeypatch)
+    conversation = _Conversation.start(tmp_path, monkeypatch, provider=provider, model_id=model_id)
     [first] = await conversation.turn("First question")
     assert _AMBER in _system_texts(first)[0]
     assert _updates(first) == []
@@ -289,7 +306,11 @@ async def test_an_edited_file_reaches_a_warm_conversation_as_one_system_message_
         "```",
     ]
     # The cache ladder marks the held prompt and the newest input, never the update.
-    assert second["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    system = second["system"] if "system" in second else second["messages"][0]["content"]
+    assert system[0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    if provider == "anthropic":
+        assert json.dumps(second["system"]) == json.dumps(first["system"])
+        assert second["messages"][index] == {"role": "system", "content": update}
     assert "cache_control" in second["messages"][index - 1]["content"][0]
 
     # A turn without an edit tells nothing new, and the update stays where it was sent.
