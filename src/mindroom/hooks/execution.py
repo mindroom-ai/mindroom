@@ -765,18 +765,45 @@ async def emit_tool_result_transform(
         _EMIT_DEPTH.reset(token)
 
 
-def _orphaned_tools(messages: Sequence[RequestMessage]) -> Counter[tuple[str, str | None]]:
-    calls: Counter[str | None] = Counter(call.id for message in messages for call in message.tool_calls)
-    results = Counter(message.tool_call_id for message in messages if message.role == "tool")
+def _tool_replay_issues(messages: Sequence[RequestMessage]) -> Counter[tuple[str, str | None]]:
+    calls: Counter[str | None] = Counter()
+    results: Counter[str | None] = Counter()
+    ordered: Counter[str | None] = Counter()
+    adjacent: Counter[str | None] = Counter()
+    pending: Counter[str | None] = Counter()
+    batch: Counter[str | None] = Counter()
+    for message in messages:
+        if message.role != "tool":
+            batch = Counter(call.id for call in message.tool_calls)
+            calls.update(batch)
+            pending.update(batch)
+            continue
+        call_id = message.tool_call_id
+        results[call_id] += 1
+        if pending[call_id]:
+            ordered[call_id] += 1
+            pending[call_id] -= 1
+        if batch[call_id]:
+            adjacent[call_id] += 1
+            batch[call_id] -= 1
+        else:
+            batch.clear()
+    paired = calls & results
     return Counter(
         {
-            **{("call", id_): count for id_, count in (calls - results).items()},
-            **{("result", id_): count for id_, count in (results - calls).items()},
+            (issue, call_id): count
+            for issue, counts in (
+                ("call", calls - results),
+                ("result", results - calls),
+                ("reversed", paired - ordered),
+                ("separated", ordered - adjacent),
+            )
+            for call_id, count in counts.items()
         },
     )
 
 
-def _request_rewrite(
+def _request_rewrite(  # noqa: PLR0911 - reject each invalid shape without rendering it
     value: object,
     previous: tuple[RequestMessage, ...],
     originals: Mapping[str, RequestMessage],
@@ -787,13 +814,20 @@ def _request_rewrite(
         messages = tuple(value)
         if not all(isinstance(m, RequestMessage) and isinstance(m.text, str) for m in messages):
             return None
+        if messages == previous:
+            return messages
         if not any(message.role != "system" for message in messages):
             return None
         for message in messages:
             original = originals.get(message.id)
-            if original is not None and replace(message, text=original.text) != original:
+            if original is not None:
+                if replace(message, text=original.text) != original:
+                    return None
+            elif message.role not in ("system", "user", "assistant", "tool") or any(
+                not isinstance(json.loads(call.arguments), dict) for call in message.tool_calls
+            ):
                 return None
-        return None if _orphaned_tools(messages) - _orphaned_tools(previous) else messages
+        return None if _tool_replay_issues(messages) - _tool_replay_issues(previous) else messages
     except Exception:
         # Malformed views and custom sequence objects are hook failures too.
         return None
@@ -806,6 +840,12 @@ async def emit_before_request(
     """Pass each valid rewrite to the next hook, or return None if none supplied one."""
     depth = _EMIT_DEPTH.get()
     if depth >= _MAX_EMIT_DEPTH:
+        logger.warning(
+            "Dropping nested hook emission after recursion limit",
+            event_name=context.event_name,
+            correlation_id=context.correlation_id,
+            max_depth=_MAX_EMIT_DEPTH,
+        )
         return None
     token = _EMIT_DEPTH.set(depth + 1)
     try:
@@ -829,6 +869,12 @@ async def emit_after_answer(registry: HookRegistry, context: AfterAnswerContext)
     """Return the first successful continuation or stop decision."""
     depth = _EMIT_DEPTH.get()
     if depth >= _MAX_EMIT_DEPTH:
+        logger.warning(
+            "Dropping nested hook emission after recursion limit",
+            event_name=context.event_name,
+            correlation_id=context.correlation_id,
+            max_depth=_MAX_EMIT_DEPTH,
+        )
         return None
     token = _EMIT_DEPTH.set(depth + 1)
     try:

@@ -33,6 +33,7 @@ from mindroom.hooks.context import (
     BeforeRequestContext,
     HookBindings,
     RequestMessage,
+    RequestToolCall,
     ToolAfterCallContext,
     ToolBeforeBatchContext,
     ToolBeforeCallContext,
@@ -194,8 +195,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monk
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
     ]
-    assert _stages(agent.continue_after_text) == ["_answer_plugins", "queued_notice_on_text_continuation"]
-    assert _stages(leader.continue_after_text) == ["_answer_plugins"]
+    assert _stages(agent.continue_after_text) == ["answer_plugins", "queued_notice_on_text_continuation"]
+    assert _stages(leader.continue_after_text) == ["answer_plugins"]
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None
     assert agent.rewrite_tool_calls is resolve_call_tool_calls
@@ -763,11 +764,24 @@ async def test_waiting_messages_intercept_only_proposed_prose_continuations(
 
 
 @pytest.mark.asyncio
-async def test_no_rewrite_hook_keeps_the_prepared_request_object(tmp_path: Path) -> None:
-    """Installing the plugin boundary without a plugin does not copy a request."""
+@pytest.mark.parametrize("echo", [False, True])
+async def test_no_op_rewrite_keeps_the_prepared_request_object(tmp_path: Path, echo: bool) -> None:
+    """A missing hook and an exact echo leave the request object alone."""
     paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
     model = ScriptedModel([answer("Done")])
-    hooks = agent_loop_hooks(_agent_build(model), _hook_turn(bind_runtime_paths(Config(), paths), paths))
+    build = _agent_build(model)
+    seen = []
+
+    @hook("turn:before_request")
+    async def echo_messages(ctx: BeforeRequestContext) -> list[RequestMessage]:
+        seen.extend(ctx.messages)
+        return list(ctx.messages)
+
+    if echo:
+        plugins = publish_hook_plugin(config, paths, "echo", [echo_messages])
+        build = replace(build, tool_hook_registry=plugins.hooks)
+    hooks = agent_loop_hooks(build, _hook_turn(config, paths))
     rewrite = hooks.rewrite_request
     assert rewrite is not None
     checked = []
@@ -779,6 +793,7 @@ async def test_no_rewrite_hook_keeps_the_prepared_request_object(tmp_path: Path)
 
     await run_loop(spec(model), [Message(role="user", content="Start")], hooks=replace(hooks, rewrite_request=check))
     assert model.requests[0].messages is checked[0].messages
+    assert bool(seen) is echo
 
 
 @pytest.mark.asyncio
@@ -878,3 +893,44 @@ async def test_queued_steer_intercepts_a_plugin_continuation(tmp_path: Path) -> 
         assert reply_ended_for_follow_up()
     assert [m.event_id for m in queue.pending_message_snapshot()] == ["$follow-up"]
     assert [m.content for m in messages] == ["Start", "Progress"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["role", "array", "null", "malformed", "reversed", "separated", "existing"])
+async def test_invalid_rewrite_cannot_introduce_non_replayable_messages(tmp_path: Path, change: str) -> None:
+    """Reject new malformed messages or split batches, without rejecting a preexisting odd shape."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    model = ScriptedModel([answer("Done")])
+    user, call, result = (
+        Message(role="user", content="Start"),
+        Message(role="assistant", tool_calls=[tool_call("read", "call")]),
+        Message(role="tool", tool_call_id="call", content="Found"),
+    )
+    tail = Message(role="user", content="Finish")
+    original = [user, call, tail, result] if change == "existing" else [user, call, result, tail]
+
+    @hook("turn:before_request")
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        first, second, third, fourth = ctx.messages
+        if change == "role":
+            return (*ctx.messages, RequestMessage(role="developer", text="bad"))  # type: ignore[arg-type]
+        if change == "reversed":
+            return first, third, second, fourth
+        if change == "separated":
+            return first, second, fourth, third
+        if change == "existing":
+            return replace(first, text="Reworded"), second, third, fourth
+        args = {"array": "[]", "null": "null", "malformed": "{"}[change]
+        new = RequestToolCall(id="another", name="read", arguments=args)
+        return (
+            *ctx.messages,
+            RequestMessage(role="assistant", tool_calls=(new,)),
+            RequestMessage(role="tool", tool_call_id=new.id, text="Another result"),
+        )
+
+    plugins = publish_hook_plugin(config, paths, "replay-shape", [rewrite])
+    hooks = agent_loop_hooks(replace(_agent_build(model), tool_hook_registry=plugins.hooks), _hook_turn(config, paths))
+    await run_loop(spec(model), list(original), hooks=hooks)
+    expected = [replace(user, content="Reworded"), *original[1:]] if change == "existing" else original
+    assert list(model.requests[0].messages) == expected
