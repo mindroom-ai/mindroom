@@ -250,7 +250,8 @@ def _check_terminal_context_rejection(event: TurnCompleted, provider: ModelProvi
 
 
 def _fallback_turn(event: TurnCompleted, model_name: str, *, omitted_optional_tail: bool) -> TurnCompleted:
-    event.message.meta = replace(event.message.meta, attempt_rewritten=True, fallback_model=model_name)
+    meta = event.message.meta
+    event.message.meta = replace(meta, attempt_rewritten=True, fallback_model=model_name, request_identity=None)
     return replace(event, omitted_optional_tail=True) if omitted_optional_tail else event
 
 

@@ -132,6 +132,7 @@ class FormattedConversation:
 
     messages: list[dict[str, Any]]
     system: tuple[str, ...]
+    cache_anchor_turn: int | None = None
 
 
 def format_claude_messages(
@@ -140,10 +141,12 @@ def format_claude_messages(
     append_trailing_user_message: bool,
     earlier_thinking: bool,
     provider: str,
+    cache_anchor_id: str | None = None,
 ) -> FormattedConversation:
     """Turn the conversation into Claude's alternating ``user``/``assistant`` turns.
 
-    System messages are extracted, each its own system text. Consecutive same-role turns merge into one, dropping
+    System messages are extracted, each its own system text; prompt updates stay in place as system turns.
+    Consecutive same-role user or assistant turns merge into one, dropping
     the earlier assistant turn's thinking: the API verifies an assistant message's thinking sequence against one
     original response. Without ``earlier_thinking``, the turns before the current tool loop replay without their
     thinking (``_without_earlier_thinking``). A conversation that ends with an assistant turn gets a trailing
@@ -151,8 +154,10 @@ def format_claude_messages(
     shows. An attachment file that cannot be read raises ``InvalidRequest`` naming ``provider``.
     """
     turns: list[dict[str, Any]] = []
-    for message in messages:
-        if message.role == "system":
+    anchor_block = None
+    for message in (message for message in messages if message.role != "system"):
+        if message.meta.prompt_update:
+            turns.append({"role": "system", "content": message.content})
             continue
         if message.role == "user":
             content = _user_blocks(message, provider)
@@ -160,6 +165,11 @@ def format_claude_messages(
             content = replayed_blocks(message)
             if not content:
                 continue
+            if cache_anchor_id is not None and message.id == cache_anchor_id:
+                anchor_block = next(
+                    (block for block in content if block.get("type") not in _THINKING_BLOCK_TYPES),
+                    None,
+                )
         elif message.role == "tool":
             content = [_tool_result_block(tool_result_view(message))]
         else:
@@ -171,19 +181,34 @@ def format_claude_messages(
         merged = _merged_turns(_without_earlier_thinking(merged))
     if append_trailing_user_message and merged and merged[-1]["role"] == "assistant":
         merged.append({"role": "user", "content": [{"type": "text", "text": _TRAILING_USER_MESSAGE}]})
-    return FormattedConversation(messages=merged, system=system_texts(messages))
+    anchor = (
+        None
+        if anchor_block is None
+        else next(
+            (index for index, turn in enumerate(merged) if any(block is anchor_block for block in turn["content"])),
+            None,
+        )
+    )
+    return FormattedConversation(messages=merged, system=system_texts(messages), cache_anchor_turn=anchor)
 
 
 def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge consecutive same-role turns; two assistant turns share one message only without the earlier thinking."""
+    """Merge same-role turns; any system updates between user turns stay after the merged user turn."""
     merged: list[dict[str, Any]] = []
+    prior_turn = -1
     for turn in turns:
-        if merged and merged[-1]["role"] == turn["role"]:
-            previous = merged[-1]["content"]
-            if turn["role"] == "assistant":
+        role = turn["role"]
+        if role == "system":
+            # An empty or thinking-only answer can leave updates between two user turns.
+            merged.append(turn)
+            continue
+        if prior_turn >= 0 and merged[prior_turn]["role"] == role:
+            previous = merged[prior_turn]["content"]
+            if role == "assistant":
                 previous = [block for block in previous if block.get("type") not in _THINKING_BLOCK_TYPES]
-            merged[-1] = {"role": turn["role"], "content": [*previous, *turn["content"]]}
+            merged[prior_turn] = {"role": role, "content": [*previous, *turn["content"]]}
         else:
+            prior_turn = len(merged)
             merged.append(turn)
     return merged
 
