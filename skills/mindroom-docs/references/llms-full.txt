@@ -26681,6 +26681,7 @@ Send `POST /v1/runs/{id}/approvals/{approval_id}` with `{"decision":"approved"}`
 The endpoint returns the run with `200 OK`, including on a retry of the same decision.
 A new decision returns `409 Conflict` after expiry, cancellation, or a different answer.
 An `approval_decided` event reports the `approval_id`, `decision` (`approved`, `denied`, or `expired`), and `reason`.
+Background shell commands the agent left running stop when the run starts waiting for an answer.
 Pending requests and saved decisions survive restarts.
 If the server dies while executing approved calls, the agent may ask again for any approved call that had not started instead of running it automatically.
 
