@@ -140,8 +140,10 @@ class OwnerDeviceClient(MarkedMatrixClient):
     ) -> nio.RoomSendResponse | nio.RoomSendError:
         """Recheck uncached plaintext at send time, including rooms joined but not yet seen in sync."""
         room = self.rooms.get(room_id)
-        if room is None or not room.encrypted:
-            await self.confirm_room_encryption(room_id)
+        if (room is None or not room.encrypted) and await self.confirm_room_encryption(room_id):
+            # A previously prepared media upload may be plaintext. Do not carry it over into ciphertext.
+            msg = "Room encryption changed during preparation. Retry the send."
+            raise nio.LocalProtocolError(msg)
         return await super().room_send(room_id, message_type, content, tx_id, ignore_unverified_devices)
 
     async def close(self) -> None:

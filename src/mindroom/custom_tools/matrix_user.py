@@ -25,6 +25,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     search_messages,
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
+from mindroom.matrix.owner_devices import get_owner_devices
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -130,6 +131,20 @@ class MatrixUserTools(Toolkit):
         except MatrixUserRefused as refused:
             return self._payload("error", action=action, message=str(refused))
         try:
+            devices = get_owner_devices(self._runtime_paths)
+            # The gateway can still use the HTTP-only reads, but has no conversation to lend a device to.
+            if devices is not None and get_tool_runtime_context() is not None:
+                async with devices.client(actor.agent_name, actor.person_user_id) as client:
+                    if client is not None:
+                        fields = await run(client, actor)
+                        return self._payload("ok", action=action, **fields)
+            return await self._masquerade(action, run, actor)
+        except REQUEST_FAILURES as failed:
+            return self._payload("error", action=action, message=request_failure(failed))
+
+    async def _masquerade(self, action: str, run: _Run, actor: MatrixUserActor) -> str:
+        """Use the HTTP-only client when the agent has no active owner device."""
+        try:
             token = user_appservice_token(self._runtime_paths)
         except ValueError as misconfigured:
             # It names the variables and the token file, never the token.
@@ -144,8 +159,6 @@ class MatrixUserTools(Toolkit):
         )
         try:
             fields = await run(client, actor)
-        except REQUEST_FAILURES as failed:
-            return self._payload("error", action=action, message=request_failure(failed))
         finally:
             await client.close()
         return self._payload("ok", action=action, **fields)

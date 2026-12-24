@@ -80,7 +80,7 @@ THREAD_PATH = f"/_matrix/client/v1/rooms/{ROOM}/relations/$root/m.thread"
 # An alias, which the homeserver's directory resolves.
 ALIAS = "#planning:example.com"
 DIRECTORY_PATH = f"{CLIENT}/directory/room/{ALIAS}"
-ENCRYPTED = "The room is encrypted, and nothing is sent as your owner into an encrypted room."
+ENCRYPTED = "The room is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 REACTION_KEY = "emoji must be one emoji, at most 8 characters and without spaces."
 MEGOLM = {"algorithm": "m.megolm.v1.aes-sha2"}
 # What a send to Bob, who has no DM with the owner, answers.

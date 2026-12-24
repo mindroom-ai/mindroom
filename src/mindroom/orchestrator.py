@@ -81,6 +81,7 @@ from mindroom.listening.service import ListeningService
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.health import reset_matrix_sync_health
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.owner_devices import OwnerDevices
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
@@ -437,8 +438,11 @@ class _MultiAgentOrchestrator:
     )
     agent_reply_membership_sync: AgentReplyMembershipSync = field(init=False, repr=False)
 
+    _owner_devices: OwnerDevices = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
         """Build the runtime's collaborators around its paths and published config."""
+        self._owner_devices = OwnerDevices(self.runtime_paths)
         self.hook_registry_state.room_hook_owner = partial(runs_room_hooks, self)
         self._hook_lifetime = self.hook_registry_state.lifetime()
         self.fleet = EntityFleet(
@@ -841,6 +845,7 @@ class _MultiAgentOrchestrator:
 
     async def _start_runtime_support(self) -> None:
         """Bind live-callback support, then start the job and script runtimes that deliver through the started bots."""
+        await self._owner_devices.sync(self.config)
         self._bind_started_runtime_support_services()
         await self._tool_job_runtime.sync()
         await self._script_runtime.start()
@@ -1795,7 +1800,7 @@ class _MultiAgentOrchestrator:
         self._bind_trigger_runtimes()
         await self._emit_config_reloaded(plan, changed_entities)
 
-    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
+    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:  # noqa: PLR0915
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
@@ -1817,6 +1822,7 @@ class _MultiAgentOrchestrator:
                             unsettled_removals = await self.fleet.remove(plan.remove)
                             await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
                     self._publish_config(plan, staged)
+                    await self._owner_devices.sync(self.config)
                 await self._skill_reviews.on_config_reload(current_config, plan.new_config)
                 await self._plugin_lifespans.apply_published()
                 # Now that the removal is published, recovery can judge the removed owners as gone.
@@ -2078,6 +2084,7 @@ class _MultiAgentOrchestrator:
         self._computer_runtime.unbind()
         # Join startup maintenance before tearing down the runtime support it can publish.
         await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
+        await run_shutdown_step("matrix_owner_devices", self._owner_devices.close())
         await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
