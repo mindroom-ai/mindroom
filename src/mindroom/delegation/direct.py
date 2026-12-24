@@ -52,7 +52,6 @@ async def run_direct_child_turn(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     run_child: DirectChildResponseRunner,
-    approval_config: Config | None = None,
 ) -> _DirectChildResult:
     """Reserve, run, and settle one child turn.
 
@@ -83,7 +82,6 @@ async def run_direct_child_turn(
                         runtime_paths=runtime_paths,
                         refresh_scheduler=refresh_scheduler,
                         supports_native_tool_approval=False,
-                        approval_config=approval_config,
                     )
         except asyncio.CancelledError:
             await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)

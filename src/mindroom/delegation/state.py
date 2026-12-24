@@ -451,7 +451,7 @@ class ChildResponseRunner(Protocol):
 
 
 class DirectChildResponseRunner(Protocol):
-    """Run a child turn with control over native approval pausing and the approval config."""
+    """Run a child inside its caller's tool call without pausing for approvals."""
 
     async def __call__(
         self,
@@ -461,10 +461,9 @@ class DirectChildResponseRunner(Protocol):
         config: Config,
         runtime_paths: RuntimePaths,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
-        supports_native_tool_approval: bool = True,
-        approval_config: Config | None = None,
+        supports_native_tool_approval: bool,
     ) -> str:
-        """Execute the child response in its retained scope with the supplied approval policy."""
+        """Execute the child response in its own session."""
         ...
 
 
@@ -496,5 +495,5 @@ class DelegationExecutor:
     """Execution callbacks supplied by the caller for the delegation paths its build supports."""
 
     run_child: ChildResponseRunner
-    run_direct_child: DirectChildResponseRunner | None = None
+    run_direct_child: DirectChildResponseRunner
     build_job: _DelegationJobBuilder | None = None

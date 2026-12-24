@@ -621,7 +621,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         if isinstance(prepared, str):
             return ToolOutcome(content=prepared, is_error=True)
         executor = self._delegation_executor
-        if executor is None or executor.run_direct_child is None:
+        if executor is None:
             msg = "Direct delegation requires a direct child response runner"
             raise RuntimeError(msg)
         child, config, parent_run_id, fork = prepared

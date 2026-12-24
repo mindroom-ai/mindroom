@@ -27,7 +27,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import resume_owner_run
-from mindroom.response_turn import CompletedApprovalRun, pause_without_approval_error, paused_attempt_from_response
+from mindroom.response_turn import CompletedApprovalRun, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.leader import LeaderRun, seed_team_resume_ai_run
@@ -462,12 +462,12 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
                     if attempt.apply(event, baseline=baseline) and progress is not None:
                         await progress(attempt.chunk(finished=False))
         continued = attempt.terminal_record()
-        paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
-        if paused is not None:
+        if continued.status is RunStatus.paused:
+            paused = paused_attempt_from_response(continued, toolkit_owners=built.spec.tool_owners())
             return continued_team_pause(attempt.pause_document(continued, baseline=baseline), paused)
         if continued.status is not RunStatus.completed:
-            # Fail when the paused run has no approval to ask for, as an agent resume does.
-            raise pause_without_approval_error(continued, entity_label="team")
+            msg = f"Team run {continued.run_id!r} ended after approval with status {continued.status.value}"
+            raise RuntimeError(msg)
         presentation = presentation.document(progress=False)
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
         member_runs = (row for row in storage.session.runs if row.parent_run_id == run_id)

@@ -61,7 +61,6 @@ from mindroom.response_turn import (
     detached_turn_context,
     discard_empty_reply_messages,
     is_empty_reply,
-    pause_without_approval_error,
     paused_attempt_from_response,
     publish_error_run_metadata,
     replays_as_turn,
@@ -841,8 +840,6 @@ class _TeamTurn:
         The pause freezes that document; the approval card says what it waits for.
         """
         paused = paused_attempt_from_response(record, toolkit_owners=attempt.team.tool_owners())
-        if paused is None:
-            raise pause_without_approval_error(record, entity_label="team")
         return replace(
             continued_team_pause(attempt.pause_document(record), paused),
             runtime_model_name=attempt.runtime_model_name,

@@ -26,7 +26,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import MAX_DELEGATION_DEPTH, resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.legacy_snapshots import migrate_subagent_sessions
 from mindroom.delegation.lifecycle import prepare_child_turn, reload_stopped_child_result
@@ -414,21 +413,13 @@ async def test_minimal_subagent_requests_only_bash_and_follow_ups_keep_its_mode(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize(
-    ("caller", "bash_runs"),
-    [("direct", True), ("native", True), ("approval_overlay", True), ("stale_approval_overlay", False)],
-)
+@pytest.mark.parametrize("caller", ["direct", "native"])
 async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caller: str,
-    bash_runs: bool,
 ) -> None:
-    """A reload after the caller's turn began leaves a fresh minimal child its Bash, not the caller's stale snapshot.
-
-    A pre-approval overlay is not part of the config a reload is checked against, but
-    its base is: an overlay built before a reload leaves a child whose tools that reload revokes.
-    """
+    """A fresh minimal child uses the live config, not the caller's stale snapshot."""
     config = _config(helper_tools=["shell"])
     snapshot = config.model_copy(deep=True)
     _add_reranker(snapshot)
@@ -464,57 +455,21 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     )
 
     with tool_runtime_context(live):
-        if caller in {"approval_overlay", "stale_approval_overlay"}:
-            base = snapshot if caller == "stale_approval_overlay" else config
-            child_turn = prepare_child_turn(
-                "leader",
-                "helper",
-                "Report",
-                owner=identity,
-                config=config,
-                runtime_paths=paths,
-                depth=0,
-                budget_monitor=None,
-                model=None,
-                agent_mode="minimal",
-                previous=None,
-                persona=None,
-            )
-            overlay = base.model_copy(
-                update={
-                    "tool_approval": ToolApprovalConfig(
-                        rules=[ApprovalRuleConfig(match="sleep", action="require_approval")],
-                    ),
-                },
-            )
-            completed = await run_direct_child_turn(
-                child_turn,
-                owner=identity,
-                parent_run_id=None,
-                config=base,
-                runtime_paths=paths,
-                refresh_scheduler=None,
-                approval_config=overlay,
-                run_child=ai.run_delegated_child_response,
-            )
-            result = completed.text
-        else:
-            result = await _delegate(
-                toolkit,
-                snapshot,
-                paths,
-                "run_subagent",
-                leader=leader if caller == "native" else None,
-                task="Report",
-                agent_name="helper",
-                minimal=True,
-            )
+        result = await _delegate(
+            toolkit,
+            snapshot,
+            paths,
+            "run_subagent",
+            leader=leader if caller == "native" else None,
+            task="Report",
+            agent_name="helper",
+            minimal=True,
+        )
 
-    assert ("Child answer" in result) is bash_runs, result
-    assert len(listings) == int(bash_runs)
-    # A child whose tools the reload refuses stops at its first call, without another request.
-    assert ("so the turn stopped" in result) is not bash_runs
-    assert len(child.requests) == 1 + int(bash_runs)
+    assert "Child answer" in result
+    assert len(listings) == 1
+    assert "so the turn stopped" not in result
+    assert len(child.requests) == 2
 
 
 def _add_reranker(config: Config) -> None:

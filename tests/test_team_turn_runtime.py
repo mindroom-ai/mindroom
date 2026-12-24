@@ -1038,7 +1038,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The team resumes the persisted member shell call before running its follow-up."""
-    from mindroom.approval.placement import approval_tool_digest  # noqa: PLC0415
+    from mindroom.approval.placement import _approval_tool_digest  # noqa: PLC0415
     from mindroom.event_journal.approval_calls import ApprovalCall  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
@@ -1097,7 +1097,9 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             tool_name="run_worker_command",
             invoking_agent="checker",
             toolkit_name="shell",
-            arguments_digest=approval_tool_digest("run_worker_command", args, team.runtime_paths, toolkit_name="shell"),
+            arguments_digest=_approval_tool_digest(
+                "run_worker_command", args, team.runtime_paths, toolkit_name="shell"
+            ),
             expires_at_ns=2**62,
         )
         result = await team.resume(paused, approved=True, approvals=(call,))

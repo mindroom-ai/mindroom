@@ -219,7 +219,11 @@ async def test_follow_up_target_resolves_unique_prefix_once_to_full_id(tmp_path:
         config,
         tmp_path,
         execution_identity=owner,
-        delegation_executor=DelegationExecutor(run_child=run_delegated_child_response, build_job=capture),
+        delegation_executor=DelegationExecutor(
+            run_child=run_delegated_child_response,
+            run_direct_child=run_delegated_child_response,
+            build_job=capture,
+        ),
     )
     with tool_runtime_context(context):
         result = await toolkit.managed_job(

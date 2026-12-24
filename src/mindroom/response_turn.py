@@ -140,7 +140,6 @@ __all__ = [
     "detached_turn_context",
     "discard_empty_reply_messages",
     "is_empty_reply",
-    "pause_without_approval_error",
     "paused_attempt_from_response",
     "publish_error_run_metadata",
     "replays_as_turn",
@@ -762,21 +761,15 @@ async def collect_streamed_response_content[ChunkT: StreamInputChunk](
     return presentation.final_text(), presentation.tool_trace
 
 
-def pause_without_approval_error(record: AnyRunRecord, *, entity_label: str) -> RuntimeError:
-    """Return the error for a paused run with no approval to ask for."""
-    pending = [item.tool_execution.tool_name for item in record.requirements if item.needs_confirmation]
-    msg = f"{entity_label} run {record.run_id!r} paused on {pending} without an approval to ask for"
-    return RuntimeError(msg)
-
-
 def paused_attempt_from_response(
     record: AnyRunRecord,
     *,
     toolkit_owners: Mapping[tuple[str, str], str],
-) -> PausedAttempt | None:
-    """Extract confirmation requirements from one paused run record, which names its run and session."""
+) -> PausedAttempt:
+    """Extract the confirmation requirements of a paused run, which must name its run and session."""
     if record.status is not RunStatus.paused:
-        return None
+        msg = f"Run {record.run_id!r} is not paused"
+        raise RuntimeError(msg)
     if record.session_id is None:
         msg = f"Paused run {record.run_id!r} names no session"
         raise RuntimeError(msg)
@@ -786,7 +779,8 @@ def paused_attempt_from_response(
         msg = "Paused approval requirements contain duplicate tool-call IDs"
         raise RuntimeError(msg)
     if not pending:
-        return None
+        msg = f"Run {record.run_id!r} paused without an approval to ask for"
+        raise RuntimeError(msg)
     runtime = get_tool_runtime_context()
     return PausedAttempt(
         session_id=record.session_id,

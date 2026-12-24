@@ -518,7 +518,7 @@ def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
     return decode_provider_calls({"provider_calls": value}).value or None
 
 
-class ThreadWorkerPlacementChangedError(ValueError):
+class _ThreadWorkerPlacementChangedError(ValueError):
     """A paused run cannot continue on a different automatic thread route."""
 
 
@@ -535,7 +535,7 @@ class RunRecord(_RunRecordCommon):
         """Refuse to continue a run on, off, or between automatic thread workers."""
         if self.thread_worker_key != current_key:
             msg = "The thread worker placement changed while this run was paused; retry the request."
-            raise ThreadWorkerPlacementChangedError(msg)
+            raise _ThreadWorkerPlacementChangedError(msg)
 
     @property
     def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:
@@ -718,7 +718,6 @@ __all__ = [
     "RunRequirement",
     "RunStatus",
     "TeamRunRecord",
-    "ThreadWorkerPlacementChangedError",
     "ToolExecution",
     "decode_provider_calls",
     "denial_note_for",

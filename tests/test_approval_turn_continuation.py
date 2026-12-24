@@ -17,7 +17,7 @@ import pytest
 import mindroom.approval.execution as approval_execution_module
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
-from mindroom.approval.placement import approval_tool_digest
+from mindroom.approval.placement import _approval_tool_digest
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.response import continuation_target, plan_approval_calls
 from mindroom.approval.tool_owners import required_approval_tool_names
@@ -449,7 +449,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
                     2**62,
                     decision=ApprovalDecision.APPROVED,
                     toolkit_name="shell",
-                    arguments_digest=approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell"),
+                    arguments_digest=_approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell"),
                 )
                 for call_id, args in batch.items()
             ),
