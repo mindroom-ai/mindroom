@@ -673,7 +673,6 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
-    "mindroom.api.run_approvals",
     "mindroom.api.run_service",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.approval.placement",
@@ -3434,7 +3433,7 @@ depends_on = [
     "mindroom.approval.placement",
     "mindroom.approval.response",
     "mindroom.approval.tool_owners",
-    "mindroom.event_journal",
+    "mindroom.background_tasks",
     "mindroom.response_turn",
     "mindroom.tool_system.plugins",
     "mindroom.turn_model",
@@ -3451,7 +3450,9 @@ depends_on = [
     "mindroom.api.run_approvals",
     "mindroom.approval.tool_approval",
     "mindroom.authorization",
+    "mindroom.background_tasks",
     "mindroom.budgets.pricing",
+    "mindroom.shell.background_scope",
     "mindroom.cancellation",
     "mindroom.delegation.continuation",
     "mindroom.delegation.cost",
@@ -19405,6 +19406,7 @@ visibility = [
 path = "mindroom.shell.background_scope"
 depends_on = ["mindroom.shell.registry", "mindroom.background_tasks"]
 visibility = [
+    "mindroom.api.run_service",
     "mindroom.api.sandbox_runner",
     "mindroom.delegation.lifecycle",
     "mindroom.matrix_rtc.call_tools",

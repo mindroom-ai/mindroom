@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 
+from mindroom.api import run_approvals
 from mindroom.api.app_state import app_state
 from mindroom.api.response_activity import router as activity_router
 from mindroom.api.run_service import RunService
 from mindroom.api.runs import _follow, router
+from mindroom.approval import manager
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.store import EventJournalStore
@@ -245,7 +247,7 @@ async def test_http_rejects_a_future_event_cursor(tmp_path: Path, monkeypatch: p
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize("mode", ["answer", "oversized", "expiry", "cancel", "access"])
+@pytest.mark.parametrize("mode", ["answer", "oversized", "redaction", "expiry", "cancel", "access"])
 async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -260,7 +262,9 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
             "OPENAI_COMPAT_API_KEY_REQUESTERS": f'{{"first":"{PERSON}","second":"@other:example.org"}}',
         },
     )
-    config = gated_run_config(timeout_days=0.000025 if mode == "expiry" else 1)
+    config = gated_run_config()
+    if mode == "redaction":
+        monkeypatch.setattr(manager, "redact_sensitive_data", lambda *_a, **_kw: {"__redaction_failed__": "failed"})
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
     secret = "sk-" + "Ab3Z" * 6
     model = ScriptedModel(
@@ -291,7 +295,7 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
                 assert set(call) == {"approval_id", "tool", "agent", "arguments", "expires_at"}
                 assert (call["tool"], call["agent"]) == ("read_file", "general")
                 assert datetime.fromisoformat(call["expires_at"]).tzinfo is not None
-                assert call["arguments"] == (None if mode == "oversized" else {"path": "⟦secret-1⟧"})
+                assert call["arguments"] == (None if mode in {"oversized", "redaction"} else {"path": "⟦secret-1⟧"})
                 assert (await client.get("/api/responses/activity")).json()["active_openai_requests"] == 0
                 approve, deny = {"decision": "approved"}, {"decision": "denied", "reason": "Not today"}
                 if mode == "answer":
@@ -302,7 +306,7 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
                     assert (await client.post(approval, json=approve)).status_code == 200
                     assert (await client.post(approval, json=approve)).status_code == 200
                     assert (await client.post(approval, json=deny)).status_code == 409
-                elif mode == "oversized":
+                elif mode in {"oversized", "redaction"}:
                     assert (await client.post(approval, json=approve)).status_code == 409
                     assert (await client.post(approval, json=deny)).status_code == 200
                 elif mode == "access":
@@ -313,6 +317,11 @@ async def test_run_approval_http(  # noqa: PLR0915 - one shared HTTP lifecycle
                     if mode == "cancel":
                         assert (await client.post(f"{path}/cancel")).json()["state"] == "cancelled"
                     else:
+                        live = service.live(run_id)
+                        assert live is not None
+                        async with live.condition:
+                            monkeypatch.setattr(run_approvals, "time", lambda: float("inf"))
+                            live.condition.notify_all()
                         ended = await wait_ended(journal.api_runs, row)
                         assert ended.output == "Done"
                     assert (await client.post(approval, json=deny)).status_code == 409

@@ -26,6 +26,7 @@ from mindroom.api.openai_compat import (
 from mindroom.api.run_approvals import ask_for_approvals, pending_approval_ids, resume_approved_turn, wait_for_approvals
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
 from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
 from mindroom.delegation.continuation import continuation_prompt
@@ -47,6 +48,7 @@ from mindroom.redaction import redact_sensitive_text
 from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_turn import ResponsePausedForApproval, TurnResume, TurnSinks
 from mindroom.session_storage.lanes import run_session_storage_operation
+from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import ToolTraceEntry, format_tool_combined
@@ -60,7 +62,7 @@ if TYPE_CHECKING:
 
     from fastapi import FastAPI
 
-    from mindroom.ai import AIStreamChunk
+    from mindroom.ai import AIStreamChunk, TurnResult
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
     from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, ApprovalAnswer, EndState
@@ -68,7 +70,6 @@ if TYPE_CHECKING:
     from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["LiveRun", "RunService"]
 
@@ -133,6 +134,7 @@ class LiveRun:
     task: asyncio.Task[None] = field(init=False)
     turn: asyncio.Task[_Ending] = field(init=False)
     spoke: bool = False
+    shell: ShellBackgroundScope = field(default_factory=ShellBackgroundScope)
 
     async def emit(self, kind: str, data: dict) -> None:
         """Publish a durable event and wake the followers."""
@@ -157,7 +159,7 @@ class LiveRun:
             self.condition.notify_all()
         return outcome
 
-    async def _prose(self, event: AIStreamChunk) -> None:
+    async def prose(self, event: AIStreamChunk) -> None:
         """Accumulate the visible prose of a stream."""
         if isinstance(event, ToolStarted | RunFinished) or (isinstance(event, TextDelta) and event.separate):
             await self.flush()
@@ -166,14 +168,11 @@ class LiveRun:
                 self.spoke = True
                 self.text += storable_run_text(event.text)
                 self.condition.notify_all()
-        elif isinstance(event, RunFinished) and not self.spoke and (text := event.record.content):
-            self.spoke = True
-            await self.emit("message", {"text": text})
 
-    async def flush(self) -> None:
-        """Save a completed span of prose."""
-        if self.text:
-            await self.emit("message", {"text": self.text})
+    async def flush(self, fallback: str | None = None) -> None:
+        """Save a span of prose, using terminal text only if this leg streamed none."""
+        if text := self.text or (None if self.spoke else fallback):
+            await self.emit("message", {"text": text})
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,10 +229,25 @@ class _Resumed(NamedTuple):
     paused: RunRecord | None = None
 
 
-async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity) -> _Recovered:
+def _ending(result: TurnResult, unknown: bool) -> _Ending:
+    wire, completed = result.run_metadata, result.completed
+    budget = reply_cost_usd(wire, completed=completed is not None)
+    unknown |= wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
+    cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
+    if completed is not None and completed.status is not RunStatus.error:
+        return _Ending("completed", cost=cost, budget_cost=budget)
+    error = result.text if completed else "Agent execution failed"
+    if result.failed:
+        error = redact_sensitive_text(failure_text(result.failed.reply.error))
+    return _Ending("failed", error, cost, budget)
+
+
+async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
     scope = HistoryScope("agent", row.agent)
 
     def read(store: ConversationStore) -> _Recovered:
+        if paused and (session := store.load_session(row.session_id)) is not None:
+            store.save_interrupted_record(session, replace(paused, status=RunStatus.cancelled))
         attempt = recover_interrupted_turn(store, row.session_id, scope, {row.id}, natively=True)
         records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
         calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
@@ -246,16 +260,16 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, identity: T
                 break
         receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
         latest = records[-1] if records else None
-        paused = latest if isinstance(latest, RunRecord) and latest.status is RunStatus.paused else None
+        pending = latest if isinstance(latest, RunRecord) and latest.status is RunStatus.paused else None
         total = _total_cost(None if unknown else cost, receipts)
-        return _Recovered(attempt, receipts, cost, total, unknown, answer, paused)
+        return _Recovered(attempt, receipts, cost, total, unknown, answer, pending)
 
     open_store = partial(
         create_scope_session_storage,
         scope=scope,
         config=config,
         runtime_paths=paths,
-        execution_identity=identity,
+        execution_identity=api_execution_identity(row.agent, row.requester_id, row.session_id, paths),
     )
     return await run_session_storage_operation(open_store, read, session_id=row.session_id)
 
@@ -348,23 +362,28 @@ class RunService:
 
     async def _drive(self, live: LiveRun) -> None:
         row = live.row
-        responses = app_state(self.app).openai_responses
         try:
-            await asyncio.wait((live.turn,))
+            try:
+                await asyncio.wait((live.turn,))
+            finally:
+                await run_coroutine_until_complete(live.shell.close())
             if live.turn.cancelled():
-                if (
-                    not self.ready
-                    or (saved := await self.store.get(row.id, row.caller)) is None
-                    or saved.owner != row.owner
-                ):
+                saved = await self.store.get(row.id, row.caller) if self.ready else None
+                if saved is None or saved.owner != row.owner:
                     return
                 ending = _Ending("failed", error="The agent's turn was cancelled")
-                if self.ready and saved.cancel_requested:
+                if saved.cancel_requested:
                     ending = await self._resume(live, saved, current_config(self.app, self.paths))
                     assert isinstance(ending, _Ending)
             elif (error := live.turn.exception()) is not None:
                 logger.error("API run failed", run_id=row.id, exc_info=error)
-                ending = _Ending("failed", error=redact_sensitive_text(failure_text(error)))
+                config = current_config(self.app, self.paths)
+                cost = (
+                    (await _recover(row, config, self.paths)).cost
+                    if config and agent_is_offered(row.agent, config)
+                    else None
+                )
+                ending = _Ending("failed", redact_sensitive_text(failure_text(error)), cost)
             else:
                 ending = live.turn.result()
             events = await self.store.events(row.id, 0)
@@ -395,7 +414,7 @@ class RunService:
                 except Exception:
                     logger.exception("Couldn't save API run failure", run_id=row.id)
         finally:
-            responses.discard(live.activity)
+            app_state(self.app).openai_responses.discard(live.activity)
             self._active.pop(row.id, None)
             async with live.condition:
                 live.condition.notify_all()
@@ -409,40 +428,36 @@ class RunService:
         attempt = await self._resume(live, row, config_provider())
         if isinstance(attempt, _Ending):
             return attempt
-        paused, cost = attempt.paused, attempt.cost
-        if paused is None:
+        if attempt.paused is None:
             attempt.metadata[_PROSE_CURSOR] = live.last_event
-        responses = state.openai_responses
         while True:
-            if paused is not None:
+            if attempt.paused:
                 await wait_for_approvals(live)
-                live.spoke = True
-            responses.add(live.activity)
+            if live.shell.closed:
+                live.shell = ShellBackgroundScope()
+            live.spoke = False
+            state.openai_responses.add(live.activity)
             access = await _wait_for_agent_access(self.app, row.agent, row.requester_id, paths)
             if isinstance(access, str):
-                return _Ending("failed", error=access, cost=cost)
+                return _Ending("failed", error=access, cost=attempt.cost)
             config, authority = access
             with (
                 detached_requester_context(authority),
                 live_config_context(config_provider),
                 detached_tool_scope(identity),
+                bind_shell_background_scope(live.shell),
             ):
                 turn = await prepare_agent_turn(identity, config, paths, attempt.prompt, state.runtime)
-                # The budget decides on the model again here, as it does when a crashed run goes on.
                 model = turn.active_model_name
-                resume = (
-                    await resume_approved_turn(live, paused, config, paths, identity, model_name=model)
-                    if paused
-                    else None
-                )
+                resume = await resume_approved_turn(live, attempt.paused, config, paths, identity, model)
+                approver = resolve_tool_approval_approver(config, paths, row.requester_id)
                 turn = replace(
                     turn,
-                    matrix_run_metadata=paused.metadata if paused else attempt.metadata,
+                    matrix_run_metadata=attempt.metadata,
                     recovered_model_calls=attempt.model_calls,
                     show_tool_calls=False,
-                    run_id=paused.run_id if paused is not None else None,
-                    supports_native_tool_approval=resolve_tool_approval_approver(config, paths, row.requester_id)
-                    is not None,
+                    run_id=attempt.paused.run_id if attempt.paused else None,
+                    supports_native_tool_approval=approver is not None,
                 )
                 try:
                     with recording_tool_calls(_Calls(live, config.defaults.tool_trace_preview.to_limits())):
@@ -451,30 +466,24 @@ class RunService:
                             paths,
                             config,
                             sinks=TurnSinks(persist_interrupted=False),
-                            on_update=live._prose,
+                            on_update=live.prose,
                             resume=TurnResume(paused=resume, include_folded_tool_outputs=resume is None),
                         )
                 except ResponsePausedForApproval as suspension:
-                    await live.flush()
-                    responses.discard(live.activity)
+                    state.openai_responses.discard(live.activity)
+                    recovered = await _recover(row, config, paths)
+                    pending = recovered.paused
+                    assert pending is not None
+                    prior = attempt.paused.content if attempt.paused else None
+                    await live.flush(pending.handover_after(prior))
                     await ask_for_approvals(live, suspension.paused, config, paths)
-                    recovered = await _recover(row, config, paths, identity)
-                    paused, cost = recovered.paused, recovered.cost
-                    assert paused is not None
+                    metadata = pending.metadata or {}
+                    attempt = attempt._replace(metadata=metadata, cost=recovered.cost, paused=pending)
                 else:
                     break
-        await live.flush()
-        wire = result.run_metadata
-        budget_cost = reply_cost_usd(wire, completed=result.completed is not None)
-        unknown = attempt.unknown or wire.get(keys.AI_RUN_METADATA_KEY, {}).get("cost_unknown", False)
-        cost = _total_cost(None if unknown else reply_cost_usd(wire, completed=False), result.subagent_cost)
-        if result.completed is not None:
-            status = "failed" if result.completed.status is RunStatus.error else "completed"
-            return _Ending(status, result.text if status == "failed" else None, cost, budget_cost)
-        error = "Agent execution failed"
-        if result.failed is not None:
-            error = redact_sensitive_text(failure_text(result.failed.reply.error))
-        return _Ending("failed", error=error, cost=cost, budget_cost=budget_cost)
+        record = result.completed.record if result.completed and not attempt.paused else None
+        await live.flush(record.content if record else None)
+        return _ending(result, attempt.unknown)
 
     async def _resume(  # noqa: C901, PLR0911, PLR0912 - ordered recovery outcomes
         self,
@@ -495,7 +504,7 @@ class RunService:
         if not (row.restarts or row.cancel_requested or row.state == "waiting"):
             return _Resumed(prompt, metadata)
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
-        recovered = await _recover(row, config, self.paths, identity)
+        recovered = await _recover(row, config, self.paths)
         if row.cancel_requested:
             return _Ending("cancelled", cost=recovered.cost, budget_cost=recovered.model_cost)
         if recovered.answer is not None:
@@ -510,15 +519,14 @@ class RunService:
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         last = next((event.kind for event in reversed(events) if event.kind != "restarted"), None)
-        if (
-            recovered.paused is not None
-            and last in {"approval_requested", "approval_decided"}
-            and (ids := pending_approval_ids(recovered.paused))
-            and len(await self.store.approval_answers(row.id, tuple(ids))) == len(ids)
-        ):
-            return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, paused=recovered.paused)
+        if (paused := recovered.paused) and last in {"approval_requested", "approval_decided"}:
+            ids = tuple(pending_approval_ids(paused))
+            if ids and len(await self.store.approval_answers(row.id, ids)) == len(ids):
+                return _Resumed(prompt, paused.metadata or {}, recovered.cost, recovered.unknown, paused=paused)
         if row.state == "waiting":
             return _Ending("failed", "Could not recover the run's approval pause", cost=recovered.cost)
+        if paused:
+            recovered = await _recover(row, config, self.paths, paused)
         attempt = recovered.attempt
         account = _call_account(calls)
         if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
@@ -530,10 +538,5 @@ class RunService:
                 config,
             )
         carried = {**metadata, keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **recovered.receipts.to_metadata()}
-        return _Resumed(
-            prompt,
-            with_prior_usage(carried, attempt.usage) or carried,
-            recovered.cost,
-            recovered.unknown,
-            attempt.model_calls,
-        )
+        metadata = with_prior_usage(carried, attempt.usage) or carried
+        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, attempt.model_calls)

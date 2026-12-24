@@ -141,10 +141,7 @@ async def _decide(request: Request, run_id: str, approval_id: str) -> JSONRespon
     if isinstance(found, JSONResponse):
         return found
     service, row = found
-    if row.requester_id is None:
-        return error_response(404, "Approval not found")
-    config = bind_current_request_snapshot(request).runtime_config
-    if not service.ready or config is None:
+    if (config := bind_current_request_snapshot(request).runtime_config) is None:
         return error_response(503, "Run service is not ready", error_type="server_error")
     try:
         body = _Decision.model_validate_json(await request.body())

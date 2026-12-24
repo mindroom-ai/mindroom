@@ -18,6 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.history import run_checkpoint
 from mindroom.llm.runs import RunStatus, joined_texts
 from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -40,6 +41,7 @@ async def _hold() -> None:
     await asyncio.Event().wait()
 
 
+_IN_FLIGHT_APPROVALS = {"approval_running", "approval_failed_checkpoint"}
 _CHILD_MODES = {"child", "child_term", "child_cancel"}
 
 
@@ -59,7 +61,7 @@ class _AppendTool(Toolkit):
             stream.write(text + "\n")
         if text == "second" and self.hold_second:
             self.inside_second.set()
-            if self.mode in {"during", "approval_running"} or self.mode in _CHILD_MODES - {"child_cancel"}:
+            if self.mode in _IN_FLIGHT_APPROVALS | {"during"} or self.mode in _CHILD_MODES - {"child_cancel"}:
                 await _hold()
             else:
                 await asyncio.Event().wait()
@@ -294,7 +296,7 @@ async def test_cancel_while_a_subagent_works_reports_unknown_cost(tmp_path: Path
     await _child(tmp_path, "child_cancel", restart=False)
 
 
-async def _approval_child(root: Path, mode: str, stage: str) -> None:
+async def _approval_child(root: Path, mode: str, stage: str) -> None:  # noqa: PLR0915 - explicit crash barriers
     paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
     config = gated_run_config("append_line")
     config.agents["general"].access = ResponderAccessConfig(users=[PERSON])
@@ -304,7 +306,7 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
     journal = EventJournalStore.open_sqlite(root / "journal.sqlite3")
     service = RunService(app, paths, journal.api_runs)
     _AppendTool.path = root / "lines"
-    _AppendTool.hold_second = mode == "approval_running" and stage == "start"
+    _AppendTool.hold_second = mode in _IN_FLIGHT_APPROVALS and stage == "start"
     _AppendTool.inside_second, _AppendTool.mode = asyncio.Event(), mode
     first = [calls(tool_call("append_line", "one", text="second"), content="Before.")] if stage == "start" else []
     final = [] if stage != "start" and mode in {"approval_answer", "approval_idle"} else [answer("Done")]
@@ -313,6 +315,11 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
     async def stop_before_call(*_args: object, **_kwargs: object) -> tuple[str, ...]:
         await _hold()
         raise AssertionError
+
+    async def fail_checkpoint(*_args: object) -> None:
+        (root / "checkpoint-refused").touch()
+        msg = "Checkpoint write refused"
+        raise OSError(msg)
 
     try:
         with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
@@ -332,6 +339,8 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
                 (approval,) = await wait_approvals(service.store, row)
                 if mode == "approval_waiting" and stage == "start":
                     await _hold()
+                if mode == "approval_failed_checkpoint" and stage == "start":
+                    patch.setattr(run_checkpoint, "save_run_checkpoint", fail_checkpoint)
                 assert await service.decide(row, approval["approval_id"], "approved", None) == "accepted"
             ended = await wait_ended(service.store, row)
             if mode == "approval_idle":
@@ -349,7 +358,7 @@ async def _approval_child(root: Path, mode: str, stage: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "restarts"),
-    [("approval_waiting", 0), ("approval_saved", 2), ("approval_running", 1)],
+    [("approval_waiting", 0), ("approval_saved", 2), ("approval_running", 1), ("approval_failed_checkpoint", 1)],
 )
 async def test_exact_approval_survives_sigkill(tmp_path: Path, mode: str, restarts: int) -> None:
     """One saved answer runs once; a call in flight at a crash stays unknown instead of being replayed."""
@@ -361,6 +370,7 @@ async def test_exact_approval_survives_sigkill(tmp_path: Path, mode: str, restar
             assert not (tmp_path / "lines").exists()
         await _finish_process(tmp_path, mode)
     assert (tmp_path / "lines").read_text().splitlines() == ["second"]
+    assert (tmp_path / "checkpoint-refused").exists() is (mode == "approval_failed_checkpoint")
     journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
     try:
         row = await journal.api_runs.get((tmp_path / "id").read_text(), PERSON)
@@ -369,10 +379,10 @@ async def test_exact_approval_survives_sigkill(tmp_path: Path, mode: str, restar
         events = await journal.api_runs.events(row.id, 0)
         assert [e.kind for e in events if e.kind.startswith("approval_")] == ["approval_requested", "approval_decided"]
         assert [e.kind for e in events if e.kind.startswith("tool_")] == (
-            ["tool_started"] if mode == "approval_running" else ["tool_started", "tool_finished"]
+            ["tool_started"] if mode in _IN_FLIGHT_APPROVALS else ["tool_started", "tool_finished"]
         )
         assert [call["tool"] for call in await journal.api_runs.unknown_calls(row)] == (
-            ["append_line"] if mode == "approval_running" else []
+            ["append_line"] if mode in _IN_FLIGHT_APPROVALS else []
         )
     finally:
         await journal.close()

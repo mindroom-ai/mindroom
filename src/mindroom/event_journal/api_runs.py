@@ -277,23 +277,16 @@ class ApiRunStore:
             )
             if row is None or (resolved_by is not None and row["approver_user_id"] != resolved_by):
                 return "missing", None
-            if row["decision"] is not None:
+            if row["decision"] is not None or row["cancel_requested"]:
                 same_answer = (
                     resolved_by is not None and row["resolved_by"] == resolved_by and row["decision"] == status
                 )
                 return ("accepted" if same_answer else "conflict"), None
-            if row["cancel_requested"]:
-                return "conflict", None
             now = time.time_ns()
-            if (
-                status == "approved"
-                and now < row["expires_at_ns"]
-                and not any(
-                    item["approval_id"] == approval_id and item["arguments"] is not None
-                    for item in _open_approvals(tx, run_id)
-                )
-            ):
-                return "conflict", None
+            if status == "approved" and now < row["expires_at_ns"]:
+                arguments = {item["approval_id"]: item["arguments"] for item in _open_approvals(tx, run_id)}
+                if arguments.get(approval_id) is None:
+                    return "conflict", None
             fenced = tx.fetchone(
                 """UPDATE api_runs SET last_event=last_event+1
                    WHERE id=? AND owner=? AND state='waiting' AND NOT cancel_requested RETURNING last_event""",
@@ -327,12 +320,8 @@ class ApiRunStore:
 
     async def approval_answers(self, run_id: str, pause_ids: tuple[str, ...]) -> tuple[ApprovalCall, ...]:
         """Read the matching calls of a persisted pause, including ones still open."""
-        rows = await self.backend.read(
-            lambda tx: tx.fetchall(
-                "SELECT * FROM approval_calls WHERE owner_id=? AND generation=0 ORDER BY call_ordinal",
-                (run_id,),
-            ),
-        )
+        sql = "SELECT * FROM approval_calls WHERE owner_id=? AND generation=0 ORDER BY call_ordinal"
+        rows = await self.backend.read(lambda tx: tx.fetchall(sql, (run_id,)))
         return tuple(
             approval_calls.reply_call({**row, "human_approval_required": row["resolved_by"] is not None})
             for row in rows

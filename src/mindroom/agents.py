@@ -1319,6 +1319,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
+    # Roomless resumes use inline gates because jobs and native delegation gates need a room.
     inline_approval = inline_approval or (supports_native_tool_approval and not room_tools)
     detached = get_detached_requester_context()
     headless_workflow = (

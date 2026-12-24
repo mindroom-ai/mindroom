@@ -13,7 +13,7 @@ from mindroom.approval.manager import build_full_event_arguments
 from mindroom.approval.placement import approval_card_arguments
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.approval.tool_owners import required_approval_tool_names
-from mindroom.event_journal.approval_calls import approval_arguments_digest
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.response_turn import PausedAnswer, PausedRun, own_approved_calls
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.turn_model import ModelScope, resolve_turn_model
@@ -42,12 +42,14 @@ async def ask_for_approvals(live: LiveRun, paused: PausedAttempt, config: Config
         room_id=None,
         thread_id=None,
     )
+    if plan.waiting_text is not None:
+        await run_coroutine_until_complete(live.shell.close())
     calls = []
     for tool, call in zip(plan.tools, plan.calls, strict=True):
         assert tool.pause_id is not None
         full = None
         if call.decision is None:
-            arguments, digest = approval_card_arguments(
+            arguments, _ = approval_card_arguments(
                 tool.tool_name,
                 tool.tool_args,
                 paths,
@@ -55,9 +57,9 @@ async def ask_for_approvals(live: LiveRun, paused: PausedAttempt, config: Config
                 agent_name=call.invoking_agent,
                 worker_options=tool.worker_approval_options,
             )
-            if (digest or approval_arguments_digest(tool.tool_args)) == call.arguments_digest:
-                redacted = build_full_event_arguments(arguments, {})
-                full = redacted if redacted is not None and "__redaction_failed__" not in redacted else None
+            full = build_full_event_arguments(arguments, {})
+            if full is not None and "__redaction_failed__" in full:
+                full = None
         calls.append((replace(call, tool_call_id=tool.pause_id), full))
     async with live.condition:
         live.last_event = await live.store.ask(row.id, row.owner, row.requester_id, calls)
@@ -89,18 +91,18 @@ def pending_approval_ids(record: RunRecord) -> dict[str, str]:
 
 async def resume_approved_turn(
     live: LiveRun,
-    record: RunRecord,
+    record: RunRecord | None,
     config: Config,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity,
-    *,
     model_name: str | None,
-) -> PausedRun:
+) -> PausedRun | None:
     """Translate pause IDs back to the provider calls of this attempt and check current toolkit access."""
+    if record is None:
+        return None
     ids = pending_approval_ids(record)
     answers = await live.store.approval_answers(live.row.id, tuple(ids))
     assert len(answers) == len(ids)
-    assert all(call.decision is not None for call in answers)
     calls = tuple(replace(call, tool_call_id=ids[call.tool_call_id]) for call in answers)
     required = await required_approval_tool_names(
         identity.agent_name,
