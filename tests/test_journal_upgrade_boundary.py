@@ -482,6 +482,20 @@ async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _L
 
 
 @pytest.mark.asyncio
+async def test_upgrade_adds_room_history_generation(legacy_database: _LegacyDatabase) -> None:
+    """Existing room tenures start with no history imports on either backend."""
+    await legacy_database.open().close()
+    legacy_database.execute("""
+        ALTER TABLE room_membership DROP COLUMN history_generation;
+        INSERT INTO room_membership (principal_id, room_id, membership_epoch)
+        VALUES ('@bot:example.org', '!room:example.org', 7);
+    """)
+    for _ in range(2):
+        await legacy_database.open().close()
+        assert legacy_database.query("SELECT membership_epoch, history_generation FROM room_membership") == [(7, 0)]
+
+
+@pytest.mark.asyncio
 async def test_hydration_upgrade_preserves_markers_only_outside_a_gap(legacy_database: _LegacyDatabase) -> None:
     """A legacy walk version still stands, but cannot prove a walk followed the outstanding gap."""
     healthy_room, gapped_room = "!healthy:example.org", "!gapped:example.org"

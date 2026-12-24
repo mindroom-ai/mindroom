@@ -1389,6 +1389,38 @@ def _oauth_connection_required_response(
     return ExecuteResponse(ok=True, result=oauth_connection_required_payload(exc))
 
 
+def _build_prepared_toolkit(
+    prepared: PreparedSandboxRunnerExecuteRequest,
+    *,
+    runtime_paths: RuntimePaths,
+    config: Config,
+    tools: ToolRegistry,
+    execution_identity: ToolExecutionIdentity | None,
+    credentials_manager: CredentialsManager | None = None,
+) -> tuple[Toolkit, Callable[..., object]]:
+    """Build the toolkit and entrypoint ``prepared`` names, without binding ``execution_identity``."""
+    return _resolve_entrypoint(
+        runtime_paths=runtime_paths,
+        config=config,
+        tools=tools,
+        tool_name=prepared.tool_name,
+        function_name=prepared.function_name,
+        execution_identity=execution_identity,
+        credential_overrides=prepared.credential_overrides or None,
+        tool_config_overrides=prepared.tool_config_overrides or None,
+        tool_init_overrides=prepared.tool_init_overrides or None,
+        runtime_overrides=prepared.runtime_overrides or None,
+        credentials_manager=credentials_manager,
+        worker_scope=prepared.worker_scope,
+        routing_agent_name=prepared.routing_agent_name,
+        private_agent_names=_freeze_private_agent_names(prepared.private_agent_names),
+        tool_output_workspace_root=(
+            Path(prepared.tool_output_workspace_root) if prepared.tool_output_workspace_root is not None else None
+        ),
+        sandbox=prepared.sandbox,
+    )
+
+
 def _resolve_prepared_entrypoint(
     prepared: PreparedSandboxRunnerExecuteRequest,
     runtime_paths: RuntimePaths,
@@ -1402,28 +1434,14 @@ def _resolve_prepared_entrypoint(
         if prepared.execution_identity is not None
         else None
     )
-    private_agent_names = _freeze_private_agent_names(prepared.private_agent_names)
-    tool_output_workspace_root = (
-        Path(prepared.tool_output_workspace_root) if prepared.tool_output_workspace_root is not None else None
-    )
     with bind_detached_execution_identity(execution_identity):
-        toolkit, entrypoint = _resolve_entrypoint(
+        toolkit, entrypoint = _build_prepared_toolkit(
+            prepared,
             runtime_paths=runtime_paths,
             config=config,
             tools=tools,
-            tool_name=prepared.tool_name,
-            function_name=prepared.function_name,
             execution_identity=execution_identity,
-            credential_overrides=prepared.credential_overrides or None,
-            tool_config_overrides=prepared.tool_config_overrides or None,
-            tool_init_overrides=prepared.tool_init_overrides or None,
-            runtime_overrides=prepared.runtime_overrides or None,
             credentials_manager=credentials_manager,
-            worker_scope=prepared.worker_scope,
-            routing_agent_name=prepared.routing_agent_name,
-            private_agent_names=private_agent_names,
-            tool_output_workspace_root=tool_output_workspace_root,
-            sandbox=prepared.sandbox,
         )
     return execution_identity, toolkit, entrypoint
 
@@ -1644,24 +1662,12 @@ def _shell_launch[Launch](
     route = call.route
     prepared = _prepare_execute_request(call)
     shell = prepared.request
-    toolkit, _ = _resolve_entrypoint(
+    toolkit, _ = _build_prepared_toolkit(
+        shell,
         runtime_paths=prepared.runtime_paths,
         config=route.config,
         tools=call.tools,
-        tool_name=shell.tool_name,
-        function_name=shell.function_name,
         execution_identity=route.identity,
-        credential_overrides=shell.credential_overrides or None,
-        tool_config_overrides=shell.tool_config_overrides or None,
-        tool_init_overrides=shell.tool_init_overrides or None,
-        runtime_overrides=shell.runtime_overrides or None,
-        worker_scope=shell.worker_scope,
-        routing_agent_name=shell.routing_agent_name,
-        private_agent_names=_freeze_private_agent_names(shell.private_agent_names),
-        tool_output_workspace_root=(
-            Path(shell.tool_output_workspace_root) if shell.tool_output_workspace_root is not None else None
-        ),
-        sandbox=shell.sandbox,
     )
     if not isinstance(toolkit, SupportsTerminalLaunch):
         raise TerminalError(400, "This shell cannot start a terminal.")
@@ -2439,24 +2445,12 @@ async def _execute_worker_browser(
         browser_request_budget_seconds(payload.tool_name, payload.function_name),
     )
     with bind_detached_execution_identity(route.identity):
-        toolkit, current_entrypoint = _resolve_entrypoint(
+        toolkit, current_entrypoint = _build_prepared_toolkit(
+            prepared,
             runtime_paths=browser_paths,
             config=config,
             tools=call.tools,
-            tool_name=payload.tool_name,
-            function_name=payload.function_name,
             execution_identity=route.identity,
-            credential_overrides=prepared.credential_overrides or None,
-            tool_config_overrides=prepared.tool_config_overrides or None,
-            tool_init_overrides=prepared.tool_init_overrides or None,
-            runtime_overrides=prepared.runtime_overrides or None,
-            worker_scope=prepared.worker_scope,
-            routing_agent_name=prepared.routing_agent_name,
-            private_agent_names=_freeze_private_agent_names(prepared.private_agent_names),
-            tool_output_workspace_root=(
-                Path(prepared.tool_output_workspace_root) if prepared.tool_output_workspace_root is not None else None
-            ),
-            sandbox=prepared.sandbox,
         )
         browser_toolkit = provider.validate_toolkit(toolkit)
 

@@ -166,6 +166,7 @@ class IngestionRecordDisposition(StrEnum):
     SEMANTIC_EVENT = "semantic_event"
     ROOM_LIFECYCLE = "room_lifecycle"
     HISTORY_LOSS = "history_loss"
+    ROOM_HISTORY = "room_history"
     COMPATIBILITY_ONLY = "compatibility_only"
 
 

@@ -185,7 +185,7 @@ async def test_stop_pairs_start_hooks_when_environment_is_waiting(
     collecting = asyncio.Event()
     events: list[ToolBeforeCallContext | ToolAfterCallContext] = []
 
-    @hook(EVENT_TOOL_ENVIRONMENT)
+    @hook(EVENT_TOOL_ENVIRONMENT, timeout_ms=int(SETTLE_TIMEOUT_SECONDS * 1000))
     async def environment(_ctx: ToolEnvironmentContext) -> None:
         collecting.set()
         await asyncio.Future()
@@ -365,7 +365,7 @@ async def test_replay_joins_saved_run_before_plugins_and_never_reads_changed_fil
     turn, stack = direct
     ready = asyncio.Event()
 
-    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE, timeout_ms=int(SETTLE_TIMEOUT_SECONDS * 1000))
     async def before(_ctx: BeforeResponseContext) -> None:
         if not ready.is_set():
             ready.set()
