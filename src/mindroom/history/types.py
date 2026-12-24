@@ -78,7 +78,7 @@ CompactionAvailabilityReason = Literal[
     "non_positive_summary_input_budget",
     "summary_input_budget_without_retry_headroom",
 ]
-_ReplayPlanMode = Literal["configured", "limited", "disabled"]
+_ReplayPlanMode = Literal["configured", "limited", "disabled", "scheduled"]
 
 
 class _HistoryScopeMetadata(TypedDict):

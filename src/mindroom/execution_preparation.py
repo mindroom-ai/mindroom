@@ -26,6 +26,7 @@ from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import scheduled_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history, with_media
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import (
@@ -728,25 +729,14 @@ def prepared_history_with_scheduled_limit(
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
     """Limit persisted replay for this scheduled turn without permitting sticky pruning."""
-    prepared_history = replace(prepared_history, allow_tool_output_pruning=False)
-    if max_persisted_messages <= 0:
-        return replace(
-            prepared_history,
-            replay_plan=NO_STORED_HISTORY,
-            replays_persisted_history=False,
-        )
     plan = prepared_history.replay_plan
-    if plan is None or not plan.add_history_to_context or plan.mode == "disabled":
-        return prepared_history
-    if plan.num_history_messages is not None and plan.num_history_messages <= max_persisted_messages:
-        return prepared_history
+    if plan is not None or max_persisted_messages <= 0:
+        plan = scheduled_replay_plan(plan or NO_STORED_HISTORY, max_persisted_messages)
     return replace(
         prepared_history,
-        replay_plan=replace(
-            plan,
-            mode="limited",
-            num_history_messages=max_persisted_messages,
-        ),
+        allow_tool_output_pruning=False,
+        replay_plan=plan,
+        replays_persisted_history=prepared_history.replays_persisted_history and max_persisted_messages > 0,
     )
 
 

@@ -26,8 +26,9 @@ from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import drive_delegation_stream, resume_from_approval
 from mindroom.delegation.state import member_call_id, member_delegation_card, pending_call_slot
 from mindroom.helper_usage import helper_usage_context
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.native import restore_native_history, with_native_history
-from mindroom.history.replay import configured_replay_plan
+from mindroom.history.replay import configured_replay_plan, scheduled_replay_plan
 from mindroom.history.session_context import load_scope_session, resolve_bound_team_scope
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks.enrichment import render_system_enrichment_block
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from mindroom.approval.resume import ResumeDecisions
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.dispatch_source import ScheduledHistoryBudget
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.turn_recorder import TurnRecorder
@@ -370,6 +372,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
     replay_stored_history: bool = True,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
 
@@ -476,6 +479,11 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             estimated_tokens=0,
             add_history_to_context=replay_stored_history,
         )
+        if scheduled_history_budget is not None:
+            plan = scheduled_replay_plan(
+                plan,
+                scheduled_history_budget.limit - len(stored_turn_input(persisted.messages).context),
+            )
         native = restore_native_history(
             built.spec.leader.model,
             persisted_run=persisted,
@@ -521,6 +529,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     prompt_id=None,
                     execution_identity=execution_identity,
                     checkpoints=False,
+                    allow_tool_output_pruning=scheduled_history_budget is None,
                     continue_after_text=owner_effects.continue_after_text,
                     model_call_budget=budget,
                     on_login_fallback=attempt.login_fallback.note,

@@ -43,6 +43,7 @@ __all__ = [
     "log_replay_plan",
     "plan_replay_that_fits",
     "prompt_visible_history",
+    "scheduled_replay_plan",
     "scope_visible_runs",
 ]
 
@@ -258,7 +259,7 @@ def log_replay_plan(
     current_history_tokens: int,
 ) -> None:
     """Explain a budget-driven reduction of persisted replay."""
-    if replay_plan.mode == "configured":
+    if replay_plan.mode in ("configured", "scheduled"):
         return
 
     if replay_plan.mode == "limited":
@@ -280,6 +281,16 @@ def log_replay_plan(
         fitted_tokens=replay_plan.estimated_tokens,
         available_history_budget=available_history_budget,
     )
+
+
+def scheduled_replay_plan(plan: ResolvedReplayPlan, max_messages: int) -> ResolvedReplayPlan:
+    """Mark an authored schedule cap so plugins never widen it as a window-guard cut."""
+    if max_messages <= 0:
+        return replace(NO_STORED_HISTORY, mode="scheduled")
+    if plan.add_history_to_context and plan.mode != "disabled":
+        limit = plan.num_history_messages
+        plan = replace(plan, num_history_messages=max_messages if limit is None else min(limit, max_messages))
+    return replace(plan, mode="scheduled")
 
 
 def configured_replay_plan(
