@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 import nio
 from nio.store import SqliteStore
+from nio.store.models import MegolmInboundSessions
 
-from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context
+from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context, single_attempt_transport
 from mindroom.matrix.marked_client import MarkedMatrixClient
 from mindroom.matrix.state_failures import StateFailure, state_failure
 
@@ -30,7 +31,10 @@ _FILTER = {
         "ephemeral": {"types": []},
         "account_data": {"types": []},
         "timeline": {"types": ["m.room.member", "m.room.encryption"], "limit": 50},
-        "state": {"types": ["m.room.encryption", "m.room.member", "m.room.history_visibility"]},
+        "state": {
+            "types": ["m.room.encryption", "m.room.member", "m.room.history_visibility"],
+            "lazy_load_members": True,
+        },
     },
 }
 
@@ -41,11 +45,19 @@ class OwnerDeviceRevoked(Exception):  # noqa: N818
 
 def check_device_response(response: nio.Response) -> None:
     """Distinguish removal from a recoverable failure without retaining the server's message."""
-    if isinstance(response, nio.ErrorResponse):
-        if response.status_code == "M_UNKNOWN_TOKEN" and not response.soft_logout:
-            raise OwnerDeviceRevoked
+    if (
+        isinstance(response, nio.ErrorResponse)
+        and response.status_code == "M_UNKNOWN_TOKEN"
+        and not response.soft_logout
+    ):
+        raise OwnerDeviceRevoked
+    if (
+        isinstance(response, nio.ErrorResponse)
+        or (response.transport_response is not None and response.transport_response.status >= 400)
+        or (isinstance(response, (nio.KeysQueryResponse, nio.KeysClaimResponse)) and response.failures)
+    ):
         msg = "The Matrix device request failed."
-        raise ValueError(msg)  # noqa: TRY004 - a valid response reported a remote failure
+        raise ValueError(msg)
 
 
 class OwnerDeviceClient(MarkedMatrixClient):
@@ -77,9 +89,6 @@ class OwnerDeviceClient(MarkedMatrixClient):
                 pickle_key=pickle_key,
                 # A sync token must not be acknowledged after a crash if its to-device keys were not saved.
                 store_sync_tokens=False,
-                max_timeouts=0,
-                max_limit_exceeded=0,
-                request_timeout=15,
             ),
             ssl=maybe_ssl_context(homeserver, runtime_paths),
         )
@@ -95,6 +104,8 @@ class OwnerDeviceClient(MarkedMatrixClient):
 
     async def receive_response(self, response: nio.Response) -> None:
         """Keep the cached credential on soft logout so a retry does not log in again as the owner."""
+        if isinstance(response, (nio.KeysQueryResponse, nio.KeysClaimResponse, nio.KeysQueryError, nio.KeysClaimError)):
+            check_device_response(response)
         async with self._response_lock:
             token = self.access_token
             await super().receive_response(response)
@@ -113,7 +124,16 @@ class OwnerDeviceClient(MarkedMatrixClient):
                     break
                 saved: dict[tuple[str, str, str], InboundGroupSession] = {}
                 with self.store.database.atomic():
+                    rows = MegolmInboundSessions.select(
+                        MegolmInboundSessions.session_id,
+                        MegolmInboundSessions.room_id,
+                        MegolmInboundSessions.sender_key,
+                    ).where(MegolmInboundSessions.session_id.in_([session.id for session in batch]))
+                    owners = {sid: (room, sender) for sid, room, sender in rows.tuples().execute(self.store.database)}
                     for session in batch:
+                        scope = session.room_id, session.sender_key
+                        if owners.setdefault(session.id, scope) != scope:
+                            continue
                         key = session.room_id, session.sender_key, session.id
                         known = saved.get(key) or group_store.get(*key)
                         if known is None or session.first_known_index < known.first_known_index:
@@ -128,11 +148,12 @@ class OwnerDeviceClient(MarkedMatrixClient):
     async def upload_identity(self) -> None:
         """Publish this device's public keys before offering it for verification."""
         if self.should_upload_keys:
-            check_device_response(await self.keys_upload())
+            with single_attempt_transport():
+                check_device_response(await self.keys_upload())
 
     async def sync_keys(self) -> None:
         """Poll only state and device traffic; service ordinary nio's crypto queues."""
-        async with asyncio.timeout(50):
+        with single_attempt_transport():
             response = await self.sync(
                 timeout=0 if self._initial_sync else 30_000,
                 sync_filter=_FILTER,
@@ -148,6 +169,29 @@ class OwnerDeviceClient(MarkedMatrixClient):
                 check_device_response(await self.keys_claim(self.get_users_for_key_claiming()))
             for message in list(self.outgoing_to_device_messages):
                 check_device_response(await self.to_device(message))
+
+    async def share_group_session(
+        self,
+        room_id: str,
+        ignore_unverified_devices: bool = False,
+    ) -> nio.ShareGroupSessionResponse | nio.ShareGroupSessionError:
+        """Reject a send if nio marked its session shared despite failed to-device delivery."""
+        if self.should_query_keys:
+            check_device_response(await self.keys_query())
+        response = await super().share_group_session(room_id, ignore_unverified_devices)
+        check_device_response(response)
+        assert self.olm is not None
+        group = self.olm.outbound_group_sessions[room_id]
+        covered = group.users_shared_with | group.users_ignored
+        if any(
+            (user, device.id) not in covered and self.olm.session_store.get(device.curve25519) is not None
+            for user in self.rooms[room_id].users
+            for device in self.olm.device_store.active_user_devices(user)
+        ):
+            self.invalidate_outbound_session(room_id)
+            msg = "The Matrix room keys could not be shared."
+            raise nio.LocalProtocolError(msg)
+        return response
 
     async def confirm_room_encryption(self, room_id: str) -> bool:
         """Verify room encryption against the homeserver before any outbound content is prepared."""
@@ -168,7 +212,10 @@ class OwnerDeviceClient(MarkedMatrixClient):
             room = self.rooms.setdefault(room_id, nio.MatrixRoom(room_id, self.user_id, encrypted=encrypted))
         if encrypted:
             room.encrypted = True
-            self.encrypted_rooms.add(room_id)
+            async with self._response_lock:
+                if room_id not in self.encrypted_rooms and self.store is not None:
+                    self.store.save_encrypted_rooms([room_id])
+                self.encrypted_rooms.add(room_id)
         return encrypted
 
     async def room_send(

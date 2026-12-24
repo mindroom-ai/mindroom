@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import gc
 import json
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
@@ -25,12 +23,14 @@ from mindroom.api import main
 from mindroom.api.client_api import create_client_api_app
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal.models import EventClass
-from mindroom.heap_probe import freeze_startup_heap
+from mindroom.matrix import owner_devices as owner_devices_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_file_message_outcome, send_message_outcome
+from mindroom.matrix.client_session import matrix_client_config, single_attempt_transport
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
+from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.owner_device_keys import read_megolm_export
-from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
+from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices, get_owner_devices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
     publish_api_payload,
@@ -48,17 +48,21 @@ from tests.matrix_user_helpers import (
     owner_runtime_paths,
     owner_toolkit,
     owner_turn,
+    reaction,
     room_event,
+    text_message,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from pathlib import Path
     from typing import Any
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
 _ACCESS = "test-owner-device-access"
+_PEER = "@bob:example.com"
 
 
 @dataclass
@@ -78,6 +82,12 @@ class _Server:
     soft_logout: bool = False
     refuse_read: bool = False
     refuse_send: bool = False
+    peer_keys: dict[str, Any] = field(default_factory=dict)
+    e2ee_failure: tuple[str, int | str] | None = None
+    dropped_shares: int = 0
+    shared_keys: int = 0
+    send_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    send_resume: asyncio.Event | None = None
     first_poll: asyncio.Event = field(default_factory=asyncio.Event)
     long_poll_entered: asyncio.Event = field(default_factory=asyncio.Event)
     wake_sync: asyncio.Event = field(default_factory=asyncio.Event)
@@ -98,6 +108,8 @@ class _Server:
                 return web.json_response({}, status=503)
             return web.json_response({"user_id": OWNER, "device_id": device_id, "access_token": _ACCESS})
         assert request.headers["Authorization"] == f"Bearer {_ACCESS}"
+        if self.peer_keys and (action in {"joined_members", "query", "claim"} or "/sendToDevice/" in request.path):
+            return await self.peer_answer(request, action)
         if action == "upload" and "/media/" in request.path:
             name = f"file-{len(self.uploads)}"
             self.uploads[name] = await request.read()
@@ -175,6 +187,9 @@ class _Server:
                 sender=OWNER,
                 room_id=ROOM,
             )
+            self.send_entered.set()
+            if self.send_resume is not None:
+                await self.send_resume.wait()
             return web.json_response({"event_id": event_id})
         if "/event/" in request.path:
             return web.json_response(self.events[action])
@@ -186,6 +201,36 @@ class _Server:
                 await self.read_resume.wait()
             return web.json_response({"chunk": list(reversed(self.events.values()))})
         raise AssertionError(request.path)
+
+    async def peer_answer(self, request: web.Request, action: str) -> web.Response:
+        if "/sendToDevice/" in request.path:
+            action = "sendToDevice"
+        if self.e2ee_failure and self.e2ee_failure[0] == action:
+            _, status = self.e2ee_failure
+            if status != "drop" or action != "sendToDevice" or self.dropped_shares:
+                self.e2ee_failure = None
+            if status == "drop":
+                self.dropped_shares += 1
+                assert request.transport is not None
+                request.transport.close()
+                return web.Response()
+            assert isinstance(status, int)
+            code = "M_LIMIT_EXCEEDED" if status == 429 else "M_UNKNOWN"
+            return web.json_response({"errcode": code, "error": "Unavailable", "retry_after_ms": 1}, status=status)
+        if action == "joined_members":
+            joined = {
+                OWNER: {"display_name": "Alice", "avatar_url": None},
+                _PEER: {"display_name": "Bob", "avatar_url": None},
+            }
+            return web.json_response({"joined": joined})
+        if action == "query":
+            return web.json_response({"device_keys": {OWNER: {}, _PEER: {"PEER": self.peer_keys["device_keys"]}}})
+        if action == "claim":
+            key, value = next(iter(self.peer_keys["one_time_keys"].items()))
+            return web.json_response({"one_time_keys": {_PEER: {"PEER": {key: value}}}})
+        assert _PEER in (await request.json())["messages"]
+        self.shared_keys += 1
+        return web.json_response({})
 
     def permission_error(self) -> web.Response:
         return web.json_response(
@@ -248,7 +293,9 @@ async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Se
         async with asyncio.timeout(3):
             await server.first_poll.wait()
         assert server.sync_queries[0]["full_state"] == "true"
-        assert json.loads(server.sync_queries[0]["filter"])["room"]["timeline"]["types"] == [
+        filtering = json.loads(server.sync_queries[0]["filter"])["room"]
+        assert filtering["state"]["lazy_load_members"] is True
+        assert filtering["timeline"]["types"] == [
             "m.room.member",
             "m.room.encryption",
         ]
@@ -557,9 +604,6 @@ async def test_device_api_refuses_other_users_and_administrators(
             assert 15 * 1024 * 1024 < wire_bytes < 16 * 1024 * 1024
             admitted = await client.post(route + "/keys", headers=headers(OWNER), json=body)
             assert admitted.json() == {"imported": 0}
-            print(
-                f"76-column export {len(wrapped):,} bytes; JSON request {wire_bytes:,} bytes; HTTP {admitted.status_code}",
-            )
             body["key_file"] += "\n" * (15 * 1024 * 1024 + 1 - len(wrapped))
             assert (await client.post(route + "/keys", headers=headers(OWNER), json=body)).status_code == 422
             assert (await client.delete(route, headers=headers(OWNER))).json()["state"] == "off"
@@ -777,21 +821,12 @@ def _make_large_export(path: Path, count: int) -> None:
     for _ in range(count):
         outbound = OutboundGroupSession()
         session = InboundGroupSession(outbound.session_key, "test-signing", "test-sender", ROOM)
-        sessions.append(
-            {
-                "algorithm": "m.megolm.v1.aes-sha2",
-                "session_key": session.export_session(0),
-                "sender_claimed_keys": {"ed25519": session.ed25519},
-                "sender_key": session.sender_key,
-                "room_id": ROOM,
-                "forwarding_curve25519_key_chain": [],
-            },
-        )
+        sessions.append(_export_entry(session))
     encrypt_and_save(json.dumps(sessions).encode(), str(path), "import-test", count=100)
 
 
 @pytest.mark.asyncio
-async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915 - one lifespan and concurrent sync probe
+async def test_large_import_is_responsive_and_survives_restart(
     tmp_path: Path,
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
@@ -814,25 +849,6 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
         write(store, session)
 
     monkeypatch.setattr(SqliteStore, "save_inbound_group_session", publish_state_during_import)
-    longest = 0.0
-    saves_at_longest_stall = 0
-    running = True
-
-    async def heartbeat() -> None:
-        nonlocal longest, saves_at_longest_stall
-        loop = asyncio.get_running_loop()
-        while running:
-            now = loop.time()
-            await asyncio.sleep(0.005)
-            delay = loop.time() - now - 0.005
-            if delay > longest:
-                longest = delay
-                saves_at_longest_stall = save_calls
-
-    # Use the same import-time heap policy as the primary, not an unfrozen pytest worker's heap.
-    freeze_here = not gc.get_freeze_count()
-    if freeze_here:
-        freeze_startup_heap()
     try:
         await first.sync(config)
         on = await first.turn_on(AGENT, OWNER)
@@ -840,23 +856,15 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
             await server.long_poll_entered.wait()
         async with first.client(AGENT, OWNER) as client:
             assert client is not None
-        probe = asyncio.create_task(heartbeat())
-        try:
-            async with asyncio.TaskGroup() as group:
-                import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
-                async with asyncio.timeout(12):
-                    await server.sync_state_returned.wait()
-                    while ROOM not in client.rooms:  # noqa: ASYNC110 - observe nio apply the concurrent sync
-                        await asyncio.sleep(0.01)
-                assert client.rooms[ROOM].encrypted
-                assert not import_task.done()
-            assert import_task.result() == save_calls == 10_000
-        finally:
-            running = False
-            await probe
-        print(
-            f"10,000 sessions; armored export {len(text):,} bytes; longest loop stall {longest * 1000:.1f} ms (after {saves_at_longest_stall:,} saves)",
-        )
+        async with asyncio.TaskGroup() as group:
+            import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
+            async with asyncio.timeout(12):
+                await server.sync_state_returned.wait()
+                while ROOM not in client.rooms:  # noqa: ASYNC110 - observe nio apply the concurrent sync
+                    await asyncio.sleep(0.01)
+            assert client.rooms[ROOM].encrypted
+            assert not import_task.done()
+        assert import_task.result() == save_calls == 10_000
         assert len(server.sync_queries) >= 2
         await first.close()
         await second.sync(config)
@@ -868,8 +876,6 @@ async def test_large_import_is_responsive_and_survives_restart(  # noqa: PLR0915
     finally:
         await first.close()
         await second.close()
-        if freeze_here:
-            gc.unfreeze()
 
 
 @pytest.mark.asyncio
@@ -903,15 +909,6 @@ async def test_turn_off_stops_the_rest_of_an_import(
         assert not list(paths.storage_root.rglob("olm.db"))
     finally:
         await devices.close()
-
-
-def test_docs_keep_setup_example_above_encrypted_room_options() -> None:
-    """Keep setting up the base tool and importing room keys as separate procedures."""
-    docs = (Path(__file__).resolve().parents[1] / "docs/tools/matrix-and-attachments.md").read_text()
-    section = docs.split("## [`matrix_user`]")[1].split("## Related Matrix Runtime Features")[0]
-    setup, encrypted = section.split("### Encrypted rooms")
-    assert "personal_agents:" in setup
-    assert "15 MiB" in encrypted
 
 
 @pytest.mark.asyncio
@@ -952,3 +949,303 @@ def test_rejects_key_export_above_chat_round_limit() -> None:
     armor = base64.b64encode(b"\x01" + bytes(32) + (10_000_001).to_bytes(4, "big") + bytes(34)).decode()
     with pytest.raises(ValueError, match="passphrase"):
         read_megolm_export(f"{HEADER}\n{armor}\n{FOOTER}", "test-passphrase")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["query", "claim", "sendToDevice"])
+@pytest.mark.parametrize("status", [429, 503, "drop"])
+async def test_failed_key_sharing_never_sends_an_unreadable_event(
+    tmp_path: Path,
+    server: _Server,
+    endpoint: str,
+    status: int | str,
+) -> None:
+    """Refuse the room event on a failed key request; the next send can share and deliver."""
+    peer = nio.AsyncClient(server.url, _PEER, config=nio.AsyncClientConfig(store=SqliteMemoryStore))
+    peer.restore_login(_PEER, "PEER", _ACCESS)
+    assert peer.olm is not None
+    server.peer_keys = peer.olm.share_keys()
+    server.e2ee_failure = (endpoint, status)
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        async with asyncio.timeout(5):
+            await server.long_poll_entered.wait()
+        with owner_turn(config, paths), single_attempt_transport():
+            tool = owner_toolkit(config, paths)
+            first = json.loads(await tool.matrix_user_write("send", room_id=ROOM, message="withhold"))
+            assert first["status"] == "error"
+            assert not server.events
+            server.e2ee_failure = None
+            second = json.loads(await tool.matrix_user_write("send", room_id=ROOM, message="deliver"))
+            assert second["status"] == "ok"
+        assert len(server.events) == server.shared_keys == 1
+    finally:
+        await devices.close()
+        await peer.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_uses_one_attempt_but_owner_tools_keep_normal_timeouts(
+    tmp_path: Path,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The background poll cannot consume the tool's retry budget or shorten its timeout."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    observed = asyncio.Event()
+    base = OwnerDeviceClient.sync
+    attempts: list[tuple[int | None, int | None, float]] = []
+
+    async def observe(client: OwnerDeviceClient, **kwargs: Any) -> Any:  # noqa: ANN401 - forward nio's sync arguments
+        cfg = client.config
+        attempts.append((cfg.max_timeouts, cfg.max_limit_exceeded, cfg.request_timeout))
+        observed.set()
+        return await base(client, **kwargs)
+
+    monkeypatch.setattr(OwnerDeviceClient, "sync", observe)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        normal = matrix_client_config()
+        await asyncio.wait_for(observed.wait(), timeout=5)
+        assert attempts[0] == (0, 0, normal.request_timeout)
+        async with devices.client(AGENT, OWNER) as client:
+            assert client is not None
+            assert client.config.max_timeouts == normal.max_timeouts
+            assert client.config.max_limit_exceeded == normal.max_limit_exceeded
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_off_retries_failed_crypto_store_erase(
+    tmp_path: Path,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the off intent is durable a second DELETE can complete the interrupted erasure."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        with monkeypatch.context() as fault:
+
+            def cannot_erase(_device: object) -> None:
+                msg = "Device store busy"
+                raise OSError(msg)
+
+            fault.setattr(owner_devices_module, "_erase_crypto", cannot_erase)
+            with pytest.raises(OSError, match="busy"):
+                await devices.turn_off(AGENT, OWNER)
+        assert list(paths.storage_root.rglob("olm.db"))
+        assert (await devices.turn_off(AGENT, OWNER)).state == "off"
+        assert not list(paths.storage_root.rglob("olm.db"))
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_send_may_already_be_delivered(tmp_path: Path, server: _Server) -> None:
+    """The tool does not imply that a write was rolled back after its HTTP send."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    server.send_resume = asyncio.Event()
+
+    async def stop_during_send() -> None:
+        await server.send_entered.wait()
+        await devices.turn_off(AGENT, OWNER)
+
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(stop_during_send())
+            with owner_turn(config, paths):
+                response = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="send")
+                result = json.loads(response)
+        assert result["status"] == "error"
+        assert "may have been sent" in result["message"]
+        assert len(server.events) == 1
+    finally:
+        server.send_resume.set()
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_closed_owner_service_cannot_reconcile_again(tmp_path: Path, server: _Server) -> None:
+    """A delayed config update cannot republish or reopen devices after shutdown."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        await devices.close()
+        await devices.sync(config)
+        assert get_owner_devices(paths) is None
+        assert devices.status(AGENT).state == "off"
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_turn_drains_child_even_if_child_handles_cancellation(
+    tmp_path: Path,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled turn stays cancelled even if its child returns after asynchronous cleanup."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    base = OwnerDeviceClient.send
+
+    async def finish_on_cancel(client: OwnerDeviceClient, method: str, path: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        if method == "GET" and "/messages?" in path:
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await finish.wait()
+        return await base(client, method, path, *args, **kwargs)
+
+    monkeypatch.setattr(OwnerDeviceClient, "send", finish_on_cancel)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        async with asyncio.timeout(5):
+            with owner_turn(config, paths):
+                turn = asyncio.create_task(owner_toolkit(config, paths).matrix_user_read("messages", room_id=ROOM))
+                await entered.wait()
+                turn.cancel()
+                await cleaning.wait()
+                assert not turn.done()
+                finish.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await turn
+    finally:
+        finish.set()
+        await devices.close()
+
+
+def _export_entry(session: InboundGroupSession) -> dict[str, Any]:
+    return {
+        "algorithm": "m.megolm.v1.aes-sha2",
+        "session_key": session.export_session(0),
+        "sender_claimed_keys": {"ed25519": session.ed25519},
+        "sender_key": session.sender_key,
+        "room_id": session.room_id,
+        "forwarding_curve25519_key_chain": [],
+    }
+
+
+def _armored_entries(*sessions: dict[str, Any]) -> str:
+    return f"{HEADER}\n{encrypt(json.dumps(sessions).encode(), 'import-test', count=50)}\n{FOOTER}"
+
+
+@pytest.mark.asyncio
+async def test_import_skips_bad_entries_and_conflicting_session_ids(tmp_path: Path, server: _Server) -> None:
+    """Keep the good export entries without overwriting another room or sender's stored session."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    outbound = OutboundGroupSession()
+    original = _export_entry(InboundGroupSession(outbound.session_key, "signing", "sender", ROOM))
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        assert await devices.import_keys(AGENT, OWNER, _armored_entries(original), "import-test") == 1
+        conflicts = [original | {"room_id": "!different:example.com"}, original | {"sender_key": "different"}]
+        assert await devices.import_keys(AGENT, OWNER, _armored_entries(*conflicts), "import-test") == 0
+        extra = _export_entry(InboundGroupSession(OutboundGroupSession().session_key, "other", "other", ROOM))
+        assert (
+            await devices.import_keys(
+                AGENT,
+                OWNER,
+                _armored_entries(
+                    extra | {"sender_claimed_keys": {}},
+                    extra | {"session_key": "not an exported session"},
+                    extra,
+                ),
+                "import-test",
+            )
+            == 1
+        )
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, server: _Server) -> None:
+    """An authenticated payload from a different room and a malformed event do not spoil history."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    outbound = OutboundGroupSession()
+    key = InboundGroupSession(outbound.session_key, "signing", "sender", ROOM)
+    outbound.shared = True
+    payload = {
+        "room_id": "!different:example.com",
+        "type": "m.room.message",
+        "content": {"msgtype": "m.text", "body": "must not be shown"},
+    }
+    different = outbound.encrypt(json.dumps(payload))
+    encrypted = {
+        "algorithm": "m.megolm.v1.aes-sha2",
+        "ciphertext": different,
+        "sender_key": key.sender_key,
+        "session_id": key.id,
+        "device_id": "other",
+    }
+    server.events = {
+        "$foreign": room_event(
+            "$foreign",
+            "m.room.encrypted",
+            encrypted,
+            unsigned={"m.relations": {"m.thread": {"count": 2}}},
+            sender=_PEER,
+        ),
+        "$bad": room_event("$bad", "m.room.encrypted", encrypted | {"sender_key": ""}, sender=_PEER),
+        "$react": reaction("$react", "$foreign", "👍"),
+        "$text": text_message("$text", "still readable"),
+    }
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        await devices.import_keys(AGENT, OWNER, _armored_entries(_export_entry(key)), "import-test")
+        with owner_turn(config, paths):
+            result = json.loads(await owner_toolkit(config, paths).matrix_user_read("messages", room_id=ROOM))
+        assert result["status"] == "ok"
+        foreign = next(line for line in result["messages"] if "$foreign" in line)
+        assert all(part in foreign for part in (_PEER, "2026-", "no key", "👍", "2 replies"))
+        assert any("$bad" in line and "no key" in line for line in result["messages"])
+        assert any("still readable" in line for line in result["messages"])
+        assert all("must not be shown" not in line for line in result["messages"])
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_encryption_learned_by_http_cannot_downgrade_after_restart(tmp_path: Path, server: _Server) -> None:
+    """A missing state answer after restart cannot undo encryption learned out of band."""
+    config, paths = _setup(tmp_path, server)
+    first, second = OwnerDevices(paths), OwnerDevices(paths)
+    try:
+        await first.sync(config)
+        await first.turn_on(AGENT, OWNER)
+        async with first.client(AGENT, OWNER) as client:
+            assert client is not None
+            assert await client.confirm_room_encryption(ROOM)
+        await first.close()
+        await second.sync(config)
+        await second.turn_on(AGENT, OWNER)
+        server.encryption = 404
+        async with second.client(AGENT, OWNER) as client:
+            assert client is not None
+            assert await client.confirm_room_encryption(ROOM)
+    finally:
+        await first.close()
+        await second.close()

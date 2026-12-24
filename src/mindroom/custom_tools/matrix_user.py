@@ -11,6 +11,7 @@ import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor, MatrixUserRefused, matrix_user_actor
 from mindroom.custom_tools.matrix_user_reads import (
@@ -136,12 +137,21 @@ class MatrixUserTools(Toolkit):
             # The gateway can still use the HTTP-only reads, but has no conversation to lend a device to.
             if devices is not None and get_tool_runtime_context() is not None:
                 # The device may cancel its own work, never the turn that asked for it.
-                fields = await asyncio.create_task(self._run_with_device(devices, actor, run))
+                task = asyncio.create_task(self._run_with_device(devices, actor, run))
+
+                def cancel_child() -> None:
+                    if not task.cancelling():
+                        task.cancel()
+
+                fields = await wait_for_future_until_complete(task, on_cancel=cancel_child)
                 if fields is not None:
                     return self._payload("ok", action=action, **fields)
             return await self._masquerade(action, run, actor)
         except OwnerDeviceError as refused:
-            return self._payload("error", action=action, message=str(refused))
+            message = str(refused)
+            if action == "send":
+                message += " The message may have been sent."
+            return self._payload("error", action=action, message=message)
         except REQUEST_FAILURES as failed:
             return self._payload("error", action=action, message=request_failure(failed))
 

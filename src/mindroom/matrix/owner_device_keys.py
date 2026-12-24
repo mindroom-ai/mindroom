@@ -46,18 +46,33 @@ def read_megolm_export(file_text: str, passphrase: str) -> list[InboundGroupSess
             raise ValueError  # noqa: TRY301 - collapse invalid exports into one safe message
         armor = normalized.removeprefix(HEADER).removesuffix(FOOTER)
         sessions = json.loads(_decrypt_export(armor, passphrase))
+        if isinstance(sessions, list):
+            sessions = [
+                item
+                for item in sessions
+                if not isinstance(item, dict)
+                or (
+                    isinstance(claimed := item.get("sender_claimed_keys"), dict)
+                    and isinstance(claimed.get("ed25519"), str)
+                )
+            ]
         validate_json(sessions, Schemas.megolm_key_import)
-        return [
-            InboundGroupSession.import_session(
+    except (ValueError, ValidationError):
+        msg = "Could not read the Matrix key export. Check the file and passphrase."
+        raise ValueError(msg) from None
+    imported = []
+    for item in sessions:
+        if item["algorithm"] != "m.megolm.v1.aes-sha2":
+            continue
+        try:
+            session = InboundGroupSession.import_session(
                 item["session_key"],
                 item["sender_claimed_keys"]["ed25519"],
                 item["sender_key"],
                 item["room_id"],
                 item["forwarding_curve25519_key_chain"],
             )
-            for item in sessions
-            if item["algorithm"] == "m.megolm.v1.aes-sha2"
-        ]
-    except (ValueError, ValidationError, SessionKeyDecodeException):
-        msg = "Could not read the Matrix key export. Check the file and passphrase."
-        raise ValueError(msg) from None
+        except SessionKeyDecodeException:
+            continue
+        imported.append(session)
+    return imported

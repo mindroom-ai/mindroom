@@ -545,10 +545,10 @@ def _file_name(content: dict[str, Any]) -> str:
     return _text(content.get("filename")) or _text(content.get("body")) or "unnamed"
 
 
-def _said(message: dict[str, Any], content: dict[str, Any]) -> tuple[str | None, str | None]:
+def _said(message: dict[str, Any], content: dict[str, Any], *, no_key: bool) -> tuple[str | None, str | None]:
     """Return what a message says, and the note naming its file when it has one."""
     if _encrypted(message):
-        return "[encrypted, not readable]", None
+        return ("[no key for this message]" if no_key else "[encrypted, not readable]"), None
     body = content.get("body")
     if _media_kind(content) is None:
         relation = _relation(message)
@@ -597,6 +597,7 @@ def _message_columns(
     *,
     edited: str = "[edited]",
     thread_page: bool = False,
+    no_key: bool = False,
 ) -> tuple[str, str, str, str]:
     """Return a message's ID, minute, sender, and text, with its latest edit and its reactions folded in.
 
@@ -611,7 +612,7 @@ def _message_columns(
     content = _content(message) if latest is None else _mapping(_content(latest).get("m.new_content"))
     if has_agent_username(message.get("sender")):
         content = tool_markers_in_text(content)
-    text, file_note = _said(message, content)
+    text, file_note = _said(message, content, no_key=no_key)
     notes = [
         text,
         edited if latest else None,
@@ -637,9 +638,9 @@ def _decrypt_event(client: nio.AsyncClient, room_id: str, event: dict[str, Any])
         return event
     try:
         clear = client.decrypt_event(encrypted)
-    except nio.EncryptionError:
+    except (nio.EncryptionError, AssertionError):
         return event
-    if not isinstance(clear, nio.Event):
+    if not isinstance(clear, nio.Event) or clear.source.get("room_id") != room_id:
         return event
     return {**event, "type": clear.source["type"], "content": clear.source["content"]}
 
@@ -688,10 +689,7 @@ def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False, n
     lines: list[str] = []
     for unreadable, run in groupby((event for event in events if _is_message(event)), key=_encrypted):
         messages = list(run)
-        if unreadable and no_key:
-            lines.extend(_line(str(event["event_id"]), "[no key for this message]") for event in messages)
-            continue
-        if unreadable and len(messages) > 1:
+        if unreadable and len(messages) > 1 and not no_key:
             lines.append(f"[{len(messages)} encrypted messages, not readable]")
             continue
         lines.extend(
@@ -701,6 +699,7 @@ def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False, n
                     edits.get(message["event_id"], []),
                     reactions.get(message["event_id"], {}),
                     thread_page=thread_page,
+                    no_key=no_key,
                 ),
             )
             for message in messages

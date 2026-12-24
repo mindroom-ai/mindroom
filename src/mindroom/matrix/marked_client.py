@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 __all__ = ["MarkedMatrixClient"]
 
 # The event creation endpoints; membership and new rooms intentionally are not marked.
-_EVENT_PATH = re.compile(r"/_matrix/client/[^/]*/rooms/[^/]*/(?P<op>send|redact|state)/(?P<type>[^/]*)(?:/[^/]*)?\Z")
+_EVENT_PATH = re.compile(r"/_matrix/client/[^/]*/rooms/[^/]*/(?:send|redact|state)/(?P<type>[^/]*)(?:/[^/]*)?\Z")
 
 
 class MarkedMatrixClient(MindRoomAsyncClient):

@@ -14,7 +14,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-import nio
 from cryptography.exceptions import InvalidTag
 from pydantic import BaseModel, Field
 
@@ -125,6 +124,7 @@ class OwnerDevices:
         self._pending_logout: dict[str, _Device] = {}
         self._unavailable: set[str] = set()
         self._lock = asyncio.Lock()
+        self._closed = False
 
     def _credentials_key(self) -> bytes:
         value = self._paths.process_env.get(CREDENTIALS_ENCRYPTION_KEY_ENV, "")
@@ -185,6 +185,8 @@ class OwnerDevices:
     async def sync(self, config: Config) -> None:
         """Reconcile persisted devices with current config, without waiting for the homeserver."""
         async with self._lock:
+            if self._closed:
+                return
             self._config = config
             self._unavailable.clear()
             try:
@@ -282,11 +284,7 @@ class OwnerDevices:
             if not self.owns(agent, owner):
                 msg = "Only the personal agent's owner can turn off its device."
                 raise OwnerDeviceError(msg)
-            if (
-                (device := self._devices.get(agent)) is not None
-                and not device.record.off
-                and device.record.owner == owner
-            ):
+            if (device := self._devices.get(agent)) is not None and device.record.owner == owner:
                 await run_coroutine_until_complete(self._turn_off(device))
             return self.status(agent)
 
@@ -357,6 +355,7 @@ class OwnerDevices:
     async def close(self) -> None:
         """Unpublish the service, close its clients, and let another process take over the stores."""
         async with self._lock:
+            self._closed = True
             if get_owner_devices(self._paths) is self:
                 del _bound[self._paths.storage_root]
             self._config = None
@@ -436,7 +435,8 @@ class OwnerDevices:
                         break
                     backoff = 1
                 except OwnerDeviceRevoked:
-                    device.save(device.record.model_copy(update={"off": True}))
+                    if not device.record.off:
+                        device.save(device.record.model_copy(update={"off": True}))
                     break
                 except Exception as exc:  # One failed device must not take down the runtime.
                     if device.failure_type is None:
@@ -523,12 +523,6 @@ class OwnerDevices:
         try:
             async with asyncio.timeout(10):
                 response = await client.logout()
-            if (
-                isinstance(response, nio.ErrorResponse)
-                and not response.soft_logout
-                and response.status_code == "M_UNKNOWN_TOKEN"
-            ):
-                return
             check_device_response(response)
         finally:
             await client.close()

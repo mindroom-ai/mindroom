@@ -5392,6 +5392,7 @@ visibility = ["mindroom.custom_tools.matrix_user"]
 [[modules]]
 path = "mindroom.custom_tools.matrix_user"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.matrix.owner_devices",
     "mindroom.config.main",
     "mindroom.custom_tools.matrix_user_authority",
@@ -13268,7 +13269,8 @@ visibility = [
 [[interfaces]]
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
-visibility = ["mindroom.legacy_thread_tags", "mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
+visibility = [
+    "mindroom.matrix.owner_device_client","mindroom.legacy_thread_tags", "mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]

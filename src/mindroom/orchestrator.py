@@ -2084,7 +2084,6 @@ class _MultiAgentOrchestrator:
         self._computer_runtime.unbind()
         # Join startup maintenance before tearing down the runtime support it can publish.
         await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
-        await run_shutdown_step("matrix_owner_devices", self._owner_devices.close())
         await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
@@ -2169,6 +2168,7 @@ class _MultiAgentOrchestrator:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False
                 await release("event_journal", journal.close())
+        await run_shutdown_step("matrix_owner_devices", self._owner_devices.close())
         if failures:
             raise failures[0]
         self.agent_reply_membership_sync.invalidate(self.config, reason="shutdown")
