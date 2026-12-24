@@ -388,7 +388,6 @@ def test_paused_calls_carry_their_pause_flags_and_the_batch_pauses() -> None:
         confirmation.approval_type,
     ) == (
         True,
-        None,
         "mindroom_policy",
     )
     assert batch.paused
