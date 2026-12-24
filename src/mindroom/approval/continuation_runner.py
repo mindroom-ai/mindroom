@@ -1550,13 +1550,17 @@ class ApprovalContinuationRunner:
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
     ) -> CompletedApprovalRun | PausedAttempt:
-        if blanked := await blank_redacted_messages(
+        if deleted := await blank_redacted_messages(
             self._continuation_storage(continuation),
             continuation.session_id,
             partial(self.deps.redacted_history_events, target),
             waiting_run_id=continuation.run_id,
         ):
-            self.deps.logger.info("approval_messages_blanked", approval_id=continuation.approval_id, event_ids=blanked)
+            self.deps.logger.info(
+                "approval_resume_found_deleted_messages",
+                approval_id=continuation.approval_id,
+                event_ids=deleted,
+            )
         execution_identity = continuation.execution_identity
         (
             resumed_attachment_ids,
