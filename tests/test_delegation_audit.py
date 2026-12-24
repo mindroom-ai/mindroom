@@ -178,7 +178,8 @@ async def test_start_child_record_refuses_an_identity_of_another_child(
     runtime_paths = test_runtime_paths(tmp_path)
 
     with pytest.raises(
-        RuntimeError, match=r"^Delegation child execution identity does not match its agent or session$"
+        RuntimeError,
+        match=r"^Delegation child execution identity does not match its agent or session$",
     ):
         await start_child_record(
             child,
