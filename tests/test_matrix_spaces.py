@@ -854,9 +854,9 @@ async def test_root_space_reconciles_admin_power_before_inviting_owner(tmp_path:
         client.room_invite.assert_not_awaited()
     else:
         client.room_create.assert_awaited_once()
-        client.room_invite.assert_awaited_once_with(space_id, owner)
+        client.room_invite.assert_awaited_once_with(space_id, owner, reason=None)
         assert client.mock_calls.index(call.room_put_state(**power_write.kwargs)) < client.mock_calls.index(
-            call.room_invite(space_id, owner),
+            call.room_invite(space_id, owner, reason=None),
         )
 
 
