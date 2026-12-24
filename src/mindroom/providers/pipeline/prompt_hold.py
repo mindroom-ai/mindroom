@@ -6,11 +6,12 @@ update (``Capabilities.system_updates``) is therefore sent the system prompt the
 to any of its leading system messages, such as an edited ``AGENTS.md`` or ``MEMORY.md``, as a system prompt update:
 a system message after the newest user message, which every later request sends again in the same place. So
 a line deleted from the prompt, such as a forgotten memory, stays quoted in the update until the hold starts over.
+This applies to eligible Claude Opus models on Anthropic's direct API and OpenRouter Chat.
 
 One rule decides it, here and nowhere else: a request is sent the held prompt and its updates only if the file was
 written for the same cache route, tools, and settings, was used within the cache lifetime, holds as many system
-messages as the request, and every anchor it stores (the digest of the first message, and of the messages before
-each update) matches the request's messages. Any other request is sent exactly as it was built, and the hold starts
+messages as the request, and every anchor it stores (the digest of the first replayed message, and of the replayed
+messages before each update) matches. Any other request is sent exactly as it was built, and the hold starts
 over from it if it can be fingerprinted.
 So a request whose conversation a compaction or a history limit rewrote sends its own prompt, and one that replays
 the same messages, such as a retry or a resumed run, sends the same held prompt and updates.
@@ -223,11 +224,7 @@ def _split(messages: Sequence[Message]) -> tuple[Sequence[Message], Sequence[Mes
 
 
 def _holds(inner: ModelProvider, request: ModelRequest) -> bool:
-    """Return whether ``request`` may hold a prompt: whether ``inner`` caches its system prompt, which an update keeps.
-
-    Not a request to a route that takes no update, one whose own content turns the cache off, nor one without a
-    leading system text and a message after it.
-    """
+    """Return whether the route caches this request's leading system text and can send an update."""
     system, rest = _split(request.messages)
     takes = inner.capabilities.system_updates
     return (
@@ -249,19 +246,23 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     route = inner.context_key(replace(request, messages=(), tool_choice=None))
     if route is None:
         return None
-    messages = request.messages
-    system, rest = _split(messages)
-    texts = [message.content for message in system]
+    system, rest = _split(request.messages)
+    # Native checkpoints replace the prefix on the wire, not in canonical history.
+    replay = request.native_compaction
+    boundary = max(0, native_replay(rest, replay.route).boundary) if replay is not None else 0
+    prefix, rest = rest[:boundary], rest[boundary:]
     if state is not None:
         with suppress(KeyError, TypeError, ValueError, IndexError):
             continued = _continued(state, route, system, rest)
             # A read-only request continues the hold only as it is, without an update it would have to add.
             if continued is not None and (continued[1] is state or request.prompt_hold_pin is None):
-                return continued
+                sent, recorded = continued
+                return (*sent[: len(system)], *prefix, *sent[len(system) :]), recorded
     if request.prompt_hold_pin is not None:
         return None
+    texts = [message.content for message in system]
     first = _anchors(rest, [1])[0]
-    return messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
+    return request.messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
 
 
 def _identities(inner: ModelProvider, request: ModelRequest, sent: ModelRequest) -> list[str | None]:
