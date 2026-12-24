@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.delegation.targets import _FollowUpLookup
     from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.llm.provider import ModelRequest
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from tests.tool_job_helpers import ProcessRuntime
@@ -462,8 +463,13 @@ def _declined(logs: list) -> list[tuple[str, str]]:
     return [(log["job_id"], log["reason"]) for log in logs if log["event"] == event]
 
 
-def _sent(request: object) -> list[tuple[str, object, str | None]]:
-    return [(m.role, m.content, m.tool_call_id) for m in request.messages if m.role != "system"]  # type: ignore[attr-defined]
+def _sent(request: ModelRequest, *, include_peer_identity: bool = False) -> list[tuple[str, object, str | None]]:
+    return [
+        (m.role, m.content, m.tool_call_id)
+        for m in request.messages
+        if m.role != "system"
+        and (include_peer_identity or not (m.is_turn_context and str(m.content).startswith("Subagent ID: ")))
+    ]
 
 
 @pytest.mark.asyncio
@@ -489,8 +495,10 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
             assert job.adapter["child"]["subagent_id"] == handle["subagent_id"]
             assert job.adapter["restart_continuations"] == 1
             _first, cut_short, continued = conversation.agents.models["code"].requests
-            # The continuation's request extends the cut-short run's last request unchanged, so a prompt cache holds.
-            sent, replayed = _sent(cut_short), _sent(continued)
+            # The continuation extends the last request unchanged, including the peer identity line.
+            sent = _sent(cut_short, include_peer_identity=True)
+            replayed = _sent(continued, include_peer_identity=True)
+            assert sum(str(text).startswith("Subagent ID: ") for _, text, _ in replayed) == 1
             assert replayed[: len(sent)] == sent
             assert [(role, call_id) for role, _content, call_id in replayed[len(sent) :]] == [
                 ("assistant", None),

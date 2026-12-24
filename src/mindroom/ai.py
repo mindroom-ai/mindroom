@@ -1034,7 +1034,7 @@ class _PreparedAgentPrompt:
 
 
 @timed("system_prompt_assembly")
-async def _prepare_agent_and_prompt(
+async def _prepare_agent_and_prompt(  # noqa: PLR0915 - Build and size one request.
     ctx: ResponseTurnContext,
     *,
     runtime_paths: RuntimePaths,
@@ -1190,6 +1190,9 @@ async def _prepare_agent_and_prompt(
         timezone=entity_timezone(config, agent_name),
         pruned_tool_output_version=offered_tool_output_version(build.spec) if owns_scoped_replay else 1,
     )
+    # The replay already tells this child its identity.
+    if peer_context and any(m.is_turn_context and m.content == peer_context[0].content for m in execution.history):
+        execution = replace(execution, turn=replace(execution.turn, transient=execution.turn.transient[:-1]))
     system_messages = await _system_messages_after_compaction(
         system_messages,
         build,
