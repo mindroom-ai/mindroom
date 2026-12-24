@@ -338,6 +338,18 @@ def _install_deterministic_stalls(
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
 
 
+def _stop_at_retry_delay(monkeypatch: pytest.MonkeyPatch, bot: _FakeBot, *, attempt: int) -> None:
+    """Stop the bot only after the supervisor has handled this many failures of a running bot."""
+
+    def retry_delay(current_attempt: int, **_kwargs: float) -> float:
+        if current_attempt == attempt:
+            bot.running = False
+        return 0.0
+
+    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", retry_delay)
+    monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
+
+
 async def _finish_responses_and_stop_transport(
     bot: _ResponseOwningBot,
     *,
@@ -1113,16 +1125,10 @@ async def test_replacement_start_failure_is_visible_and_preserves_response_owner
         msg = "replacement sync start failed"
         raise RuntimeError(msg)
 
-    def stop_at_second_retry_delay(attempt: int, **_kwargs: float) -> float:
-        if attempt == 2:
-            bot.running = False
-        return 0.0
-
     logger = MagicMock()
     monkeypatch.setattr(_SyncIteration, "start", start_iteration)
     monkeypatch.setattr(runtime_helpers, "logger", logger)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", stop_at_second_retry_delay)
-    monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=2)
 
     await sync_forever_with_restart(bot)
 
@@ -1497,7 +1503,6 @@ async def test_startup_timeout_kills_stuck_first_sync(monkeypatch: pytest.Monkey
             await asyncio.Event().wait()  # Never completes
         except asyncio.CancelledError:
             bot.first_call_cancelled = True
-            bot.running = False
             raise
 
     bot.sync_forever = stuck_first_sync
@@ -1505,7 +1510,7 @@ async def test_startup_timeout_kills_stuck_first_sync(monkeypatch: pytest.Monkey
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS", 0.5)
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 0.03)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=1)
 
     await sync_forever_with_restart(bot)
 
@@ -1722,14 +1727,12 @@ async def test_watchdog_cancels_owned_ingestion_progress_past_finite_grace(
                 bot._durable_ingestion_progress_generation = generation
         except asyncio.CancelledError:
             bot.first_call_cancelled = True
-            bot.running = False
             raise
 
     bot.sync_forever = sync_with_unbounded_durable_progress
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.005)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
-    monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=1)
 
     reset_matrix_sync_health()
     try:
@@ -4510,7 +4513,6 @@ async def test_single_failure_no_duplicate_cleanup_logs(
         bot.sync_calls += 1
         # Delay slightly so the watchdog task is still running (not in done).
         await asyncio.sleep(0.01)
-        bot.running = False
         msg = "deliberate test error"
         raise RuntimeError(msg)
 
@@ -4519,7 +4521,7 @@ async def test_single_failure_no_duplicate_cleanup_logs(
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS", 5.0)
     monkeypatch.setattr(runtime_helpers, "MATRIX_SYNC_STARTUP_GRACE_SECONDS", 5.0)
     monkeypatch.setattr(runtime_helpers, "_MATRIX_SYNC_WATCHDOG_POLL_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    _stop_at_retry_delay(monkeypatch, bot, attempt=1)
 
     with capture_logs() as logs:
         await sync_forever_with_restart(bot)
