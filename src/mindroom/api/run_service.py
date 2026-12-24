@@ -194,7 +194,7 @@ class _Recovered(NamedTuple):
     model_cost: float | None
     cost: float | None
     unknown: bool
-    answer: tuple[str, int] | None
+    answer: tuple[str, int, bool] | None
 
 
 class _Resumed(NamedTuple):
@@ -216,8 +216,8 @@ async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, identity: T
         cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
         answer = None
         for record in reversed(records):
-            if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None:
-                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0)
+            if record.status is RunStatus.completed and record.content is not None:
+                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
                 break
         receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
         return _Recovered(attempt, receipts, cost, _total_cost(None if unknown else cost, receipts), unknown, answer)
@@ -423,14 +423,15 @@ class RunService:
         if row.cancel_requested:
             return _Ending("cancelled", cost=recovered.cost, budget_cost=recovered.model_cost)
         if recovered.answer is not None:
-            text, after = recovered.answer
+            text, after, completed = recovered.answer
             text = storable_run_text(text).strip()
             for event in events:
                 if event.number > after and event.kind == "message":
                     text = text.removeprefix(event.data["text"].strip()).lstrip()
             if text:
                 await live.emit("message", {"text": text})
-            return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
+            if completed:
+                return _Ending("completed", cost=recovered.cost, budget_cost=recovered.model_cost or 0.0)
         if row.idle_restarts > 5:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         attempt = recovered.attempt
