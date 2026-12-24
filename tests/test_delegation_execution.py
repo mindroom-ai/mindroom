@@ -13,7 +13,9 @@ from unittest.mock import Mock
 import pytest
 
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
+from mindroom.ai import ai_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
+from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
@@ -23,9 +25,11 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import activity, direct, lifecycle
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.state import DelegationChild
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
+from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ReasoningDelta, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -33,7 +37,8 @@ from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
-from mindroom.tool_system.progress import tool_progress_reporter
+from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
@@ -56,15 +61,24 @@ from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer,
 from tests.fakes.summary_model import summary_model
 from tests.identity_helpers import entity_ids
 from tests.providers.golden_support import pipeline_provider
+from tests.support.turn_mocks import make_turn_context
 from tests.test_delegation_direct_audit import _identity
 from tests.tool_approval_helpers import gated_functions
-from tests.tool_job_helpers import DelegatingLeader, NewerMessageWaits, answer_of, job_child
+from tests.tool_job_helpers import (
+    DelegatingLeader,
+    JobApprovalCards,
+    NewerMessageWaits,
+    answer_of,
+    job_child,
+    tool_job_runtime,
+)
 from tests.usage_helpers import counted_total
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
+    from mindroom.ai import AIStreamChunk
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -111,7 +125,7 @@ def _config(paths: RuntimePaths, *, child_tools: Sequence[str] = ("report",), ga
             # A configured model the child's ``switch_thread_model`` calls can switch to.
             models={"default": ModelConfig(provider="openai", id="test-model")},
             tool_approval={"rules": rules},
-            # These replies pause for approval and delegate through the native delegation driver.
+            # Keep delegations inline unless a test explicitly sets up a job.
             background_tool_jobs=BackgroundToolJobsConfig(enabled=False),
         ),
         "code",
@@ -168,11 +182,11 @@ def _child_record(child: DelegationChild, config: Config, paths: RuntimePaths) -
 
 
 @pytest.mark.asyncio
-async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
+async def test_the_parent_stream_masks_a_long_key_in_child_progress(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A child's report keeps a key longer than the shown output from its first line, so the caller can mask all of it."""
+    """A parent gets progress for its delegation call without exposing a child's oversized key."""
     paths = _runtime_paths(tmp_path)
     config = _config(paths)
     config.tool_approval.rules = []
@@ -186,20 +200,25 @@ async def test_a_childs_activity_keeps_a_long_key_whole_for_its_caller_to_mask(
     )
     code = ScriptedModel([calls(tool_call("write_report", "same-call")), answer(key)])
     ScriptedAgents({"leader": leader, "code": code}).install(monkeypatch)
-    reports: list[str] = []
+    reports: list[ToolProgress] = []
 
-    with registered_report_tool(), tool_progress_reporter(reports.append):
-        result = await respond(
-            "leader",
-            "delegate",
-            config=config,
-            runtime_paths=paths,
-            identity=identity,
-            run_id="parent-run",
-        )
-        assert isinstance(result, str)
+    async def collect(event: AIStreamChunk) -> None:
+        if isinstance(event, ToolProgress):
+            reports.append(event)
 
-    assert reports[-1].endswith(key)
+    runtime = _delegate_runtime_context(config, paths, execution_identity=identity)
+    turn = replace(
+        make_turn_context("leader", session_id=identity.session_id, run_id="parent-run"),
+        prompt="delegate",
+        execution_identity=runtime.execution_identity,
+    )
+    with registered_report_tool(), tool_runtime_context(runtime):
+        result = await ai_response(turn, paths, config, on_update=collect)
+
+    assert result.text.endswith("parent result")
+    assert reports[-1].tool_call_id == "delegate-0"
+    assert reports[-1].text.endswith("***redacted***")
+    assert all("BEGIN PRIVATE KEY" not in report.text and "A" * 64 not in report.text for report in reports)
 
 
 @pytest.mark.asyncio
@@ -361,7 +380,9 @@ async def test_a_child_that_fails_continuing_after_its_own_child_hands_its_paren
     assert isinstance(result, str)
     assert json.loads(result)["result"].startswith("provider connection lost: api_key=")
     assert "example-secret" not in result
-    [child] = _retained_children(paths)
+    child, grandchild = sorted(_retained_children(paths), key=lambda child: child.depth)
+    assert (child.parent_tool_call_id, grandchild.parent_tool_call_id) == ("delegate-0", "nested-0")
+    assert grandchild.result == "grandchild result"
     stored = _child_record(child, config, paths)
     # The loop's own record stands: nothing rewrote the failed run's row after it was stored.
     assert stored.status is RunStatus.error
@@ -522,7 +543,7 @@ async def test_a_later_provider_batch_must_get_its_own_delegation_approval(
     )
     assert isinstance(paused, PausedAttempt)
     [first_card] = paused.tools
-    result = await _approve_the_child_s_pending_call(config, paths, paused, "approval")
+    result = await _approve_the_parent_s_delegation_call(config, paths, paused, "approval")
 
     assert isinstance(result, PausedAttempt)
     [second_card] = result.tools
@@ -727,16 +748,13 @@ async def test_a_child_record_reports_the_usage_of_every_attempt_its_turn_ran(
     assert reported == counted
 
 
-async def _approve_the_child_s_pending_call(
+async def _approve_the_parent_s_delegation_call(
     config: Config,
     paths: RuntimePaths,
     paused: PausedAttempt,
     approval_id: str,
 ) -> CompletedApprovalRun | PausedAttempt:
-    """Approve the child's call the leader's pause waits on, through an executor built after it, as after a restart.
-
-    The executor reads the leader's and the child's paused runs from storage alone.
-    """
+    """Approve the parent's gated delegation through an executor built from the persisted pause."""
     identity = _leader_identity()
     [tool] = paused.tools
     call_id = tool.tool_call_id
@@ -876,30 +894,46 @@ async def test_switched_child_keeps_its_requested_model_on_budget_fallback(
     )
     agents = ScriptedAgents({"leader": leader, "code": code})
     agents.install(monkeypatch)
-    with registered_report_tool() as report:
-        paused = await respond(
-            "leader",
-            "delegate",
-            config=config,
-            runtime_paths=paths,
-            identity=identity,
-            run_id="parent-run",
-        )
-        assert isinstance(paused, PausedAttempt)
-        if switch_after_approval:
-            _parent_record(config, paths, identity, "parent-run")
-            [child] = _retained_children(paths)
-            assert (child.requested_model_name, child.model_name) == ("default", "fallback")
-            paused = await _approve_the_child_s_pending_call(config, paths, paused, "card-before-switch")
-            assert isinstance(paused, PausedAttempt)
-        _parent_record(config, paths, identity, "parent-run")
-        [child] = _retained_children(paths)
-        assert (child.requested_model_name, child.model_name) == ("priced", "fallback")
-        assert "priced" not in agents.built_models
-        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-after-switch")
-        assert isinstance(result, CompletedApprovalRun)
-        assert report.written == ["written"] * (2 if switch_after_approval else 1)
-        assert agents.built_models[-1] == "fallback"
+    config.background_tool_jobs.enabled = True
+    instance = pin_background_tool_jobs(config, paths)
+    runtime = await tool_job_runtime(paths.storage_root)
+    register_background_runtime(paths, runtime)
+    loop = asyncio.get_running_loop()
+    cards = JobApprovalCards(loop.create_future(), runtime.journal)
+    monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+    try:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            with registered_report_tool() as report:
+                replying = tasks.create_task(
+                    respond(
+                        "leader",
+                        "delegate",
+                        config=config,
+                        runtime_paths=paths,
+                        identity=identity,
+                        run_id="parent-run",
+                    ),
+                )
+                models = [("default", "fallback")] if switch_after_approval else []
+                for requested, effective in [*models, ("priced", "fallback")]:
+                    await cards.posted.wait()
+                    [child] = _retained_children(paths)
+                    assert (child.requested_model_name, child.model_name) == (requested, effective)
+                    decision = cards.decision
+                    cards.decision = loop.create_future()
+                    cards.posted.clear()
+                    decision.set_result(BackgroundApprovalDecision("approved", None))
+                assert isinstance(await replying, str)
+                assert (
+                    report.written
+                    == ["written"] * len(cards.requested)
+                    == ["written"] * (2 if switch_after_approval else 1)
+                )
+    finally:
+        await runtime.shutdown()
+        release_background_tool_jobs(paths, instance)
+    assert "priced" not in agents.built_models
+    assert agents.built_models[-1] == "fallback"
 
 
 @pytest.mark.asyncio

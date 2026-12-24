@@ -1,4 +1,4 @@
-"""Rejected native subagent calls settle their visible Matrix tool traces."""
+"""Rejected inline subagent calls settle their visible Matrix tool traces."""
 
 from __future__ import annotations
 
@@ -38,9 +38,9 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize(
     ("rejection", "expected_result"),
     [
-        ("arguments", "task must be a string"),
+        ("arguments", "Input should be a valid string"),
         ("authorization", "Cannot delegate to 'child'"),
-        ("policy", "denied by requester"),
+        ("policy", "Not approved by requester"),
         ("plugin", "Subagents disabled by plugin"),
         ("private", "Cannot delegate to 'child': a private agent runs only for a person or bot account."),
     ],
@@ -64,6 +64,8 @@ async def test_rejected_subagent_closes_streaming_tool_trace(
             "rules": [{"match": "run_subagent", "action": "require_approval"}] if rejection == "policy" else [],
         },
     )
+    if rejection == "authorization":
+        config.agents["leader"].delegate_to = ["leader"]
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
     identity = _identity()
@@ -77,19 +79,37 @@ async def test_rejected_subagent_closes_streaming_tool_trace(
         if rejection == "plugin":
             context.decline("Subagents disabled by plugin")
 
-    _delegate_runtime_context(
-        config,
-        paths,
-        execution_identity=identity,
-        hook_registry=HookRegistry.from_plugins([_plugin("subagent-policy", [before])]),
-    )
+    registry = HookRegistry.from_plugins([_plugin("subagent-policy", [before])])
+    task = 42 if rejection == "arguments" else "Do work"
     parent_model = ScriptedModel(
-        [calls(tool_call("run_subagent", "delegate", agent_name="child", task="Do work")), answer("Parent done")],
+        [calls(tool_call("run_subagent", "delegate", agent_name="child", task=task)), answer("Parent done")],
     )
     child_model = ScriptedModel([])
     ScriptedAgents({"child": child_model}, by_session={identity.session_id: parent_model}).install(monkeypatch)
 
-    result = await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity)
+    result = await respond(
+        "leader",
+        "Delegate",
+        config=config,
+        runtime_paths=paths,
+        identity=identity,
+        hook_registry=registry,
+    )
+    if rejection == "policy":
+        assert isinstance(result, PausedAttempt)
+        calls_for_pause = approval_calls_for(result, default_agent="leader", toolkit_names={"run_subagent": "delegate"})
+        finished = await resume(
+            approval_executor(config, paths),
+            result,
+            calls_for_pause,
+            agent_name="leader",
+            identity=identity,
+            config=config,
+            runtime_paths=paths,
+            decisions={"delegate": False},
+        )
+        assert isinstance(finished, CompletedApprovalRun)
+        result = finished.response_text
     assert isinstance(result, str)
     assert result.endswith("Parent done")
     [refused] = [message for message in parent_model.requests[-1].messages if message.role == "tool"]
