@@ -29,7 +29,6 @@ from mindroom.ai_run_metadata import (
     prepared_context_tokens_from_metadata,
 )
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, reply_ended_for_follow_up
-from mindroom.approval.receipt_readers import add_approval_receipt_reader
 from mindroom.approval.resume import approval_decisions, resume_from_session
 from mindroom.approval.tool_owners import validate_approval_tool_owners
 from mindroom.config.models import split_model_reference
@@ -1411,8 +1410,6 @@ async def _prepare_paused_agent_run(
             runtime_paths,
         )
         decisions = approval_decisions(paused.calls, record.requirements, runtime_paths)
-        if decisions.approved or decisions.denied:
-            add_approval_receipt_reader(record.run_id)
         return resume_from_session(
             inputs.spec,
             record,

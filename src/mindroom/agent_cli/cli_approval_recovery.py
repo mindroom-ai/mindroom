@@ -200,11 +200,9 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     try:
         if runtime_context.turn_restrictions.no_tools:
             result = NO_TOOLS_DENIAL_MESSAGE
-            if requirement is not None:
-                denied = replace(requirement.tool_execution.call, result=result, is_error=True)
-                presentation.complete_tool(denied, origin=call_origin())
+            denied = replace(requirement.tool_execution.call, result=result, is_error=True)
+            presentation.complete_tool(denied, origin=call_origin())
         elif not call_approved or call_id == payload.parent_bash_call_id:
-            assert requirement is not None
             # An approval for the outer Bash itself never authorizes replaying its script.
             if not call_approved:
                 result = requirement.denial_note

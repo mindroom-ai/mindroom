@@ -61,7 +61,7 @@ from mindroom.response_turn import (
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.tool_jobs.control import job_owns_execution, job_stopped_by_shutdown
+from mindroom.tool_jobs.control import job_stopped_by_shutdown
 from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.tool_system.context_scope import (
     get_detached_requester_context,
@@ -296,7 +296,7 @@ async def _execute_child(
                 required_tool_names=required_tool_names,
                 answer=PausedAnswer(text=persisted.content or ""),
                 replay_history=True,
-                checkpoints=job_owns_execution(),
+                checkpoints=True,
                 before_resume=check_budget,
             ),
         )

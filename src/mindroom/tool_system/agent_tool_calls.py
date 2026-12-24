@@ -269,7 +269,7 @@ class PreparedAgentToolCatalog:
         binding: PreparedAgentToolBinding,
         authorize: Callable[[], Awaitable[None]] | None,
         *,
-        exclusive: bool = True,
+        exclusive: bool,
         admit: Callable[[], AgentToolCallStep | AgentToolCallWaiting | None] | None = None,
     ) -> AsyncIterator[AgentToolCallStep | AgentToolCallWaiting | None]:
         """Run ``admit`` under the authority gate; yield its early event, if any, while pinning the catalog."""

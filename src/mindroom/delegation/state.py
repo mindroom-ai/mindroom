@@ -191,30 +191,24 @@ class DelegationChild:
     # None for a child that runs its configured agent's own prompt.
     persona: SubagentPersona | None
     # LEGACY_COMPAT: Delegation child snapshots stored before a subagent could ask for a dedicated worker.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `dedicated_worker` and `worker_resource_profile`.
+    # Legacy format: Subagent session files or job adapters without `dedicated_worker` and `worker_resource_profile`.
     # Last legacy release: v2026.11.119; the next, still unreleased, release writes both fields.
-    # Handling: The defaults read such a child as running on its normal worker with no resource profile, which is how
-    # it ran. They stay on the model, because run metadata is rewritten only by a conversation layout step.
+    # Handling: Default to the normal worker with no resource profile.
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did,
     # tests/test_delegation_dedicated_workers.py::test_child_snapshot_without_worker_fields_runs_on_its_normal_worker.
     # Whether the child's worker-routed calls run in a worker of its own, and the resource profile that worker gets.
     dedicated_worker: bool = False
     worker_resource_profile: ScriptResourceProfileName | None = None
     # LEGACY_COMPAT: Delegation child snapshots stored before a subagent could run in a Kubernetes sandbox.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `worker_sandbox`.
+    # Legacy format: Subagent session files or job adapters without `worker_sandbox`.
     # Last legacy release: v2026.11.690; the release with this change writes `worker_sandbox`.
-    # Handling: The default reads such a child as unsandboxed (`None`), which is how it ran. It stays on the model
-    # because run metadata is rewritten only by a conversation layout step.
+    # Handling: Default to unsandboxed (`None`).
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     worker_sandbox: WorkerSandboxConfig | None = None
     # LEGACY_COMPAT: Delegation child snapshots stored before a settled child kept its cost.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `cost_usd` and `subagents_cost_usd`.
+    # Legacy format: Subagent session files or job adapters without `cost_usd` and `subagents_cost_usd`.
     # Last legacy release: v2026.11.361; the next, still unreleased, release writes both.
-    # Handling: The defaults read such a child as of unknown cost, so the turn that receives its result adds nothing
-    # for it, as those releases' replies reported no subagent cost. They stay on the model for the reason above.
+    # Handling: Default to no known cost; the receiving turn adds no spend for this result.
     # Coverage: tests/test_subagent_reply_cost.py::test_a_child_snapshot_keeps_its_cost_and_one_saved_without_it_reads_as_unknown,
     # tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     # What the settled turn cost: its own priced usage plus that of the subagent turns it received, None while unsettled
@@ -229,41 +223,33 @@ class DelegationChild:
     # What the subagent turns whose results the turn received cost so far, across its pauses, None for none of known cost.
     subagents_cost_usd: float | None = None
     # LEGACY_COMPAT: Delegation child snapshots stored before a child kept that a subagent's cost was unknown.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `subagents_cost_unknown`.
+    # Legacy format: Subagent session files or job adapters without `subagents_cost_unknown`.
     # Last legacy release: v2026.11.444; the next, still unreleased, release writes it.
-    # Handling: The default reads such a child as having received no turn of unknown cost, as those releases did.
-    # It stays on the model for the reason above.
+    # Handling: Default to having no received child turn flagged as unknown cost.
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     # Whether the turn received a subagent turn whose cost nobody knows, which makes the sum above a lower bound.
     subagents_cost_unknown: bool = False
     # LEGACY_COMPAT: Delegation child snapshots stored before a child kept when its running tool calls started.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `tool_started_at`.
+    # Legacy format: Subagent session files or job adapters without `tool_started_at`.
     # Last legacy release: v2026.11.370; the next, still unreleased, release writes it.
-    # Handling: The default reads such a child as having no call started, so a call it resumes after a pause is
-    # reported as started when it is announced again, as those releases' progress named no start at all. It stays on
-    # the model for the reason above.
+    # Handling: Default to no known start times. A call gets a start time when it is announced again.
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did,
     # tests/test_delegation_execution.py::test_a_call_resumed_after_its_approval_keeps_its_first_start_in_the_caller_s_progress.
     # Unix seconds when each of the turn's tool calls that has not completed was first announced, across its pauses,
     # by call id; the caller's progress and the feed's row name it.
     tool_started_at: dict[str, float] = field(default_factory=dict)
     # LEGACY_COMPAT: Delegation child snapshots stored before a subagent call named a title.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `title`.
+    # Legacy format: Subagent session files or job adapters without `title`.
     # Last legacy release: v2026.11.445; the next, still unreleased, release writes it.
-    # Handling: The default reads such a child as untitled, so its rows show its task, as those releases' did. It
-    # stays on the model for the reason above.
+    # Handling: Default to untitled; displays use the task.
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     # What people watching the run see it as, from the call that started it; follow-ups keep it.
     title: str = ""
     # LEGACY_COMPAT: Delegation child snapshots stored before a workflow run could run agents.
-    # Legacy format: A child snapshot in a subagent session file, a run's `mindroom_delegation` metadata, or a
-    # background job's adapter that lacks `workflow_run_id`, `workflow_node_key` and `workflow_generation`.
+    # Legacy format: Subagent session files or job adapters without
+    # `workflow_run_id`, `workflow_node_key` and `workflow_generation`.
     # Last legacy release: v2026.11.444; the next, still unreleased, release writes all three.
-    # Handling: The defaults read such a child as a subagent of no run, which it was. They stay on the model for the
-    # reason above.
+    # Handling: Default to a subagent outside any workflow run.
     # Coverage: tests/test_workflow_targets.py::test_old_child_snapshot_reads_without_the_new_fields,
     # tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     # The workflow run whose script runs this turn, with the node of that call and its generation; None for a
@@ -275,7 +261,7 @@ class DelegationChild:
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
     workflow_fork_policy: str | None = None
     # LEGACY_COMPAT: Older child snapshots have no subagent fork provenance.
-    # Legacy format: Child handle, run, or job snapshots without forked_from_subagent_id and forked_at_turn.
+    # Legacy format: Subagent session files or job adapters without `forked_from_subagent_id` and `forked_at_turn`.
     # Last legacy release: v2026.12.617; the next, unreleased format writes both fields.
     # Handling: Missing fields default to None, preserving an ordinary subagent's lineage.
     # Coverage: tests/test_legacy_delegation_snapshots.py::test_every_reader_reads_a_rewritten_snapshot_as_the_release_before_the_rewrite_did.
@@ -347,9 +333,10 @@ class DelegationChild:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:
-        """Read a snapshot written by ``dataclasses.asdict``; ``legacy_snapshots`` rewrites older ones at startup.
+        """Decode a child snapshot from a subagent session file or job adapter.
 
-        The worker fields (see ``LEGACY_COMPAT``) and the cost-limit fields default on the model when absent.
+        The startup migration fills older required fields in session files. Both readers use model defaults for
+        later optional fields, so missing fields need no rewrite.
         """
         fields: dict[str, Any] = dict(data)
         # LEGACY_COMPAT: Finished child handles and job snapshots carried the old parent wait ID.

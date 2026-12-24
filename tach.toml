@@ -978,7 +978,6 @@ depends_on = [
     "mindroom.agents",
     "mindroom.ai_run_metadata",
     "mindroom.ai_runtime",
-    "mindroom.approval.receipt_readers",
     "mindroom.approval.resume",
     "mindroom.approval.tool_owners",
     "mindroom.config.models",
@@ -1953,7 +1952,6 @@ visibility = ["mindroom.loop_hooks"]
 path = "mindroom.approval.receipt_readers"
 depends_on = []
 visibility = [
-    "mindroom.ai",
     "mindroom.approval.execution",
     "mindroom.approval.receipt",
     "mindroom.approval.continuation_runner",
