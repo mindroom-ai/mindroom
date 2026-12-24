@@ -60,6 +60,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
+from mindroom.llm.events import ToolCompleted
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_continuation_notice, is_media_follow_up
@@ -98,10 +99,11 @@ from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers, make_turn_context
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
+    from mindroom.ai import AIStreamChunk
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
@@ -140,6 +142,7 @@ async def _respond(
     sinks: TurnSinks | None = None,
     owner_run: OwnerRun | None = None,
     recovered_model_calls: int = 0,
+    on_update: Callable[[AIStreamChunk], Awaitable[None]] | None = None,
 ) -> TurnResult:
     ctx = replace(
         make_turn_context(
@@ -153,7 +156,7 @@ async def _respond(
         owner_run=owner_run,
         recovered_model_calls=recovered_model_calls,
     )
-    return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks)
+    return await ai_response(ctx, runtime_paths_for(config), config, sinks=sinks, on_update=on_update)
 
 
 def _thinking_call(call: dict[str, Any], *, signature: str) -> list[Any]:
@@ -467,6 +470,45 @@ async def test_a_killed_turn_recovers_its_finished_calls_and_answers_the_one_in_
     # A second recovery finds nothing to do, and the turn stays in history.
     assert _recover(crashed) == [checkpoint.run_id]
     assert _only_run(crashed).messages == run.messages
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery keeps the finished call from a batch whose other call was still running."""
+    config = _config(tmp_path)
+    model = ScriptedModel(
+        [calls(tool_call("read_file", "read", path="a"), tool_call("save_file", "save", file_name="b"))],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    finished = asyncio.Event()
+
+    async def on_update(chunk: AIStreamChunk) -> None:
+        if isinstance(chunk, ToolCompleted) and chunk.call.tool_call_id == "read":
+            finished.set()
+
+    turn = asyncio.create_task(_respond(config, on_update=on_update))
+    try:
+        await asyncio.wait_for(ProbeTools.running.wait(), 10)
+        await asyncio.wait_for(finished.wait(), 10)
+        assert not turn.done()
+        store = _store(config)
+        session = store.load_session(_SESSION)
+        assert session is not None
+        [checkpoint] = session.runs
+        assert checkpoint.status is RunStatus.cancelled
+        assert checkpoint.messages[-1].role == "assistant"
+        assert recover_interrupted_run(store, session, checkpoint)
+        assert [(msg.tool_call_id, msg.content) for msg in _only_run(config).messages if msg.role == "tool"] == [
+            ("read", "contents of a"),
+            ("save", INTERRUPTED_CALL_RESULT),
+        ]
+    finally:
+        turn.cancel()
+        with suppress(asyncio.CancelledError):
+            await turn
 
 
 @pytest.mark.asyncio

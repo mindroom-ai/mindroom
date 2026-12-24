@@ -328,6 +328,8 @@ class LoopHooks:
     - ``before_dispatch``: awaited with the loop state, whose messages end with the batch's assistant message and
       whose record holds the batch's executions, and the planned calls before any call of the batch runs (minimal
       mode's checkpoint of the batch); a resume awaits it with each approved call before that call runs.
+    - ``after_partial_dispatch``: awaited with the same loop state after each result while peers or later stages
+      remain. Peers can keep updating the live record while the hook waits.
     - ``tool_middleware``: wraps every tool call the loop executes, outermost first (job admission, the hook bridge).
     - ``after_tool_batch``: awaited in order with the live messages and the batch's result messages after the
       results and any media follow-up are appended, before the loop continues; a batch that stops the run, by a
@@ -358,6 +360,7 @@ class LoopHooks:
     rewrite_tool_calls: RewriteToolCalls | None = None
     plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
+    after_partial_dispatch: Callable[[LoopState], Awaitable[None]] | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
@@ -963,6 +966,7 @@ async def _dispatch_waves(
     waves: dict[int, list[PlannedCall]] = {}
     for call in planned:
         waves.setdefault(call.stage, []).append(call)
+    last_stage = max(waves, default=-1)
     # The record already holds every native gate, including ones in later waves. Only this wave's gates and
     # requirements left by tools that ran (e.g. a delegation's paused member) can stop it.
     native_gates = {id(call.execution) for call in planned if call.execution.is_paused}
@@ -970,6 +974,7 @@ async def _dispatch_waves(
     try:
         for stage, wave in sorted(waves.items()):
             current_stage = stage
+            remaining = sum(not call.execution.is_paused for call in wave)
             finished = dispatch_tool_calls(wave, run=state.run, middleware=hooks.tool_middleware)
             async with closing_async_stream(finished):
                 async for item in finished:
@@ -978,6 +983,10 @@ async def _dispatch_waves(
                         continue
                     call, result = item
                     executed.append(result)
+                    remaining -= 1
+                    # Save in dispatch order, without adding these answers to the provider history yet.
+                    if hooks.after_partial_dispatch is not None and (remaining or stage < last_stage):
+                        await hooks.after_partial_dispatch(state)
                     yield ToolCompleted(call.execution.call)
             if any(call.execution.is_paused for call in wave) or any(
                 id(req.tool_execution) not in native_gates and not req.is_resolved()

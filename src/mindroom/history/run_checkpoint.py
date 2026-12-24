@@ -11,6 +11,7 @@ prose or called a tool; a run its user stopped, once a response of it had begun.
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -63,10 +64,11 @@ _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while 
 
 
 class CheckpointHooks(NamedTuple):
-    """Checkpoint the accepted work before a request and the tool calls before dispatch."""
+    """Checkpoint the accepted work before requests, before dispatch, and during a tool batch."""
 
     before_request: BeforeRequestHook
     before_dispatch: BeforeDispatchHook
+    after_partial_dispatch: Callable[[LoopState], Awaitable[None]]
 
 
 async def save_run_checkpoint(store: ConversationStore, session: ConversationSession, run: AnyRunRecord) -> SaveOutcome:
@@ -93,17 +95,19 @@ def checkpoint_hooks(
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
     each further request, so it holds settled usage, accepted prose and tool results, including a subagent's answer
-    the run paused for. A checkpoint a reply can do without: a failed save is logged. ``on_saved``, when given, runs after
-    each checkpoint whose row is written.
+    the run paused for. While a batch is in flight, the hooks save results in the record as calls finish. A checkpoint
+    a reply can do without: a failed save is logged. ``on_saved``, when given, runs after each checkpoint whose row is written.
     """
     if storage is None or storage.store is None or storage.usage_kind is not None:
         return None
     store, session = storage.store, storage.session
 
-    async def checkpoint(state: LoopState) -> None:
-        # The run's task waits here, so nothing changes the live record and messages the copy shares.
+    async def checkpoint(state: LoopState, *, during_dispatch: bool = False) -> None:
         run = replace(state.record, messages=list(state.history_messages))
         try:
+            if during_dispatch:
+                # Siblings can change executions while the storage lane is writing the row.
+                run = deepcopy(run)
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:
             logger.warning("run_checkpoint_failed", run_id=run.run_id, exc_info=True)
@@ -124,7 +128,10 @@ def checkpoint_hooks(
     async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
-    return CheckpointHooks(before_request, before_dispatch)
+    async def after_partial_dispatch(state: LoopState) -> None:
+        await checkpoint(state, during_dispatch=True)
+
+    return CheckpointHooks(before_request, before_dispatch, after_partial_dispatch)
 
 
 def is_recovered_run(run: AnyRunRecord) -> bool:

@@ -225,7 +225,10 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         async def before_dispatch(_state: LoopState, _planned: Any) -> None:  # noqa: ANN401
             return None
 
-        return CheckpointHooks(before_request, before_dispatch)
+        async def after_partial_dispatch(_state: LoopState) -> None:
+            pytest.fail("A single-call batch must not save between results")
+
+        return CheckpointHooks(before_request, before_dispatch, after_partial_dispatch)
 
     monkeypatch.setattr(loop_hooks, "mid_turn_compaction_hook", fake_compaction)
     monkeypatch.setattr(loop_hooks, "checkpoint_hooks", fake_checkpoint)
