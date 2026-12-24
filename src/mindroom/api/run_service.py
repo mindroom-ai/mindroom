@@ -259,9 +259,8 @@ class RunService:
         """Close admission and interrupt tasks without recording a terminal outcome."""
         async with self._admission:
             self.ready = False
-            tasks = []
+            tasks = [live.task for live in self._active.values()]
             for live in self._active.values():
-                tasks.append(live.task)
                 if not (live.turn.done() or live.turn.cancelling()):
                     request_task_cancel(live.turn, process_shutdown=True)
         if tasks:

@@ -104,7 +104,7 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 ### API without Matrix
 
 Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](https://docs.mindroom.chat/configuration/#dashboard-and-api) without pairing, bot accounts, or rooms.
-Use a separate `--storage-path` if your usual storage holds Matrix accounts.
+Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
 This mode requires the API and cannot be installed with `--service`.
 
 ### Debug logging

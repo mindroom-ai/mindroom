@@ -815,6 +815,7 @@ _TABLES = (
 
 
 _INDEXES = (
+    "CREATE INDEX IF NOT EXISTS api_runs_by_end ON api_runs (ended_at)",
     "CREATE INDEX IF NOT EXISTS reply_messages_by_id ON reply_messages (reply_id)",
     """
     CREATE INDEX IF NOT EXISTS approval_card_scopes_scope ON approval_card_scopes (principal_id, scope_key)

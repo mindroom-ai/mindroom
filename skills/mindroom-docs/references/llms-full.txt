@@ -26656,7 +26656,9 @@ Keys longer than 255 characters return `400 Bad Request`.
 A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
 A run is `running`, then ends as `completed`, `failed`, or `cancelled`.
 Submission is unavailable while the runtime starts or stops.
-Ended runs disappear after 30 days, but the agent's conversation stays in its session store.
+Ended runs are kept for 30 days, then removed when another run is submitted, but the agent's conversation stays in its session store.
+An `Idempotency-Key` stops matching 30 days after its run ended, so a retry after that starts a new run.
+Removing a bearer key does not stop the runs it started; cancel them first.
 
 ## Follow events
 
@@ -27477,7 +27479,7 @@ The full stack needs only a model provider key in its `.env`; see [Full Stack Do
 
 Direct and single-container deployments need:
 
-1. **Matrix homeserver** - Set `MATRIX_HOMESERVER` and give MindRoom a way to create agent accounts (see [Matrix account provisioning](https://docs.mindroom.chat/getting-started/#matrix-account-provisioning)).
+1. **Matrix homeserver**, except with `--no-matrix` - Set `MATRIX_HOMESERVER` and give MindRoom a way to create agent accounts (see [Matrix account provisioning](https://docs.mindroom.chat/getting-started/#matrix-account-provisioning)).
 2. **Model credentials** - Configure credentials for the selected provider, using an API key or a supported CLI login (see [Model Configuration](https://docs.mindroom.chat/configuration/models/#environment-variables)); containers must mount or provide the matching auth state.
 3. **Persistent storage** - Mount the storage directory (`mindroom_data/` by default) so agent state survives restarts (see [Data Storage](https://docs.mindroom.chat/deployment/storage/#data-persistence)).
 
@@ -32224,7 +32226,7 @@ If MindRoom cannot write a required key there, make `.env` writable, supply a ke
 ### API without Matrix
 
 Run `mindroom run --no-matrix` to serve [the OpenAI-compatible API](https://docs.mindroom.chat/configuration/#dashboard-and-api) without pairing, bot accounts, or rooms.
-Use a separate `--storage-path` if your usual storage holds Matrix accounts.
+Give this mode a `--storage-path` of its own: it refuses a storage that holds Matrix accounts, and `mindroom run` with its default password accounts cannot start on a storage this mode used.
 This mode requires the API and cannot be installed with `--service`.
 
 ### Debug logging

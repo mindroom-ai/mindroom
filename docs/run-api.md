@@ -20,7 +20,9 @@ Keys longer than 255 characters return `400 Bad Request`.
 A caller is the mapped requester when there is one, otherwise the key itself; other callers' runs return `404 Not Found`.
 A run is `running`, then ends as `completed`, `failed`, or `cancelled`.
 Submission is unavailable while the runtime starts or stops.
-Ended runs disappear after 30 days, but the agent's conversation stays in its session store.
+Ended runs are kept for 30 days, then removed when another run is submitted, but the agent's conversation stays in its session store.
+An `Idempotency-Key` stops matching 30 days after its run ended, so a retry after that starts a new run.
+Removing a bearer key does not stop the runs it started; cancel them first.
 
 ## Follow events
 
