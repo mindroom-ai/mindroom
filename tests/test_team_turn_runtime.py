@@ -2540,6 +2540,45 @@ async def test_a_team_continues_after_a_member_s_delegation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visible_check", "opening"),
+    [
+        pytest.param(False, "Asking the writer.", id="blocking-message"),
+        pytest.param(True, "No", id="visible-check"),
+    ],
+)
+async def test_a_team_reply_keeps_the_leaders_opening_when_it_has_no_more_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    visible_check: bool,
+    opening: str,
+) -> None:
+    """An automatic delegation can end with only the leader's text from before the inline delegation, even a held `No`."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[
+            calls(
+                tool_call("delegate_task_to_member", "call-team", member_id="writer", task="Research it"),
+                content=opening,
+                metrics=usage(40, 4),
+            ),
+            [TurnCompleted(message=Message(role="assistant", content=None), stop_reason="end")],
+        ],
+        writer=[_delegate_to_helper("Dig"), answer("")],
+        helper=[answer("Helper found it.")],
+    )
+
+    text = await team.reply(stream=visible_check, show_tool_calls=False, allow_standalone_no_report=visible_check)
+
+    record, _, state = _delegation_state(team)
+    assert (record.status, record.content) == (RunStatus.completed, opening)
+    assert [child.status for child in state] == ["completed"]
+    assert text == f"{HEADER}\n**Team Consensus**:\n\n{opening}"
+    assert team.recorder.assistant_text == text
+
+
+@pytest.mark.asyncio
 async def test_a_team_reply_shows_what_a_member_wrote_before_and_after_its_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
