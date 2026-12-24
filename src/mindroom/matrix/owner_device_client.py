@@ -93,7 +93,18 @@ class OwnerDeviceClient(MarkedMatrixClient):
             async with self._crypto_lock:
                 await super().receive_response(keys_only)
             return
-        if isinstance(response, (nio.KeysQueryResponse, nio.KeysClaimResponse, nio.KeysQueryError, nio.KeysClaimError)):
+        if isinstance(
+            response,
+            (
+                nio.KeysQueryResponse,
+                nio.KeysQueryError,
+                nio.KeysClaimResponse,
+                nio.KeysClaimError,
+                nio.ShareGroupSessionResponse,
+                nio.ToDeviceResponse,
+            ),
+        ):
+            # An empty proxy error can parse as an acknowledgement; do not let nio apply it.
             check_device_response(response)
         token = self.access_token
         await super().receive_response(response)

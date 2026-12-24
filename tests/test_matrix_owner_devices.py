@@ -16,6 +16,7 @@ import pytest_asyncio
 from aiohttp import web
 from nio.crypto.key_export import FOOTER, HEADER, encrypt, encrypt_and_save
 from nio.crypto.sessions import InboundGroupSession, OutboundGroupSession
+from nio.event_builders import ToDeviceMessage
 from nio.store import SqliteMemoryStore, SqliteStore
 from structlog.testing import capture_logs
 
@@ -239,7 +240,7 @@ class _Server:
             return web.json_response({"chunk": list(reversed(self.events.values()))})
         raise AssertionError(request.path)
 
-    async def peer_answer(self, request: web.Request, action: str) -> web.Response:  # noqa: C901 - fake endpoint dispatch
+    async def peer_answer(self, request: web.Request, action: str) -> web.Response:  # noqa: C901, PLR0911, PLR0912 - fake endpoint dispatch
         if "/sendToDevice/" in request.path:
             action = "sendToDevice"
         if self.e2ee_failure and self.e2ee_failure[0] == action:
@@ -251,6 +252,8 @@ class _Server:
                 assert request.transport is not None
                 request.transport.close()
                 return web.Response()
+            if status == "html":
+                return web.Response(status=502, text="<html>Bad Gateway</html>", content_type="text/html")
             assert isinstance(status, int)
             code = "M_LIMIT_EXCEEDED" if status == 429 else "M_UNKNOWN"
             return web.json_response({"errcode": code, "error": "Unavailable", "retry_after_ms": 1}, status=status)
@@ -1441,11 +1444,15 @@ async def test_partial_key_query_excludes_devices_from_dead_federation(tmp_path:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ["joined_members", "query", "sendToDevice"])
+@pytest.mark.parametrize(
+    ("endpoint", "failure"),
+    [("joined_members", 503), ("query", 503), ("sendToDevice", 503), ("sendToDevice", "html")],
+)
 async def test_recipient_failure_retires_previously_shared_session(
     tmp_path: Path,
     server: _Server,
     endpoint: str,
+    failure: int | str,
 ) -> None:
     """A fresh lookup failure cannot reuse a previously shared session or post a room event."""
     config, paths = _setup(tmp_path, server)
@@ -1459,7 +1466,7 @@ async def test_recipient_failure_retires_previously_shared_session(
         assert await _peer_decrypt(server, phone, before) == "before failure"
         if endpoint == "sendToDevice":
             laptop = _real_peer(server, _PEER, "LAPTOP")
-        server.e2ee_failure = (endpoint, 503)
+        server.e2ee_failure = (endpoint, failure)
         assert (await _own_send(config, paths, "refused"))["status"] == "error"
         assert len(server.events) == 1
         recovered = _wire_event(server, await _own_send(config, paths, "recovered"))
@@ -1472,3 +1479,29 @@ async def test_recipient_failure_retires_previously_shared_session(
         await phone.close()
         if laptop is not None:
             await laptop.close()
+
+
+@pytest.mark.asyncio
+async def test_proxy_error_does_not_acknowledge_queued_to_device_message(tmp_path: Path, server: _Server) -> None:
+    """An HTML gateway failure must leave the message in the queue to be sent again."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    peer = _real_peer(server, _PEER, "PHONE")
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        await asyncio.wait_for(server.long_poll_entered.wait(), timeout=5)
+        async with devices.client(AGENT, OWNER) as client:
+            assert client is not None
+            message = ToDeviceMessage("m.dummy", _PEER, "PHONE", {})
+            client.outgoing_to_device_messages.append(message)
+            server.e2ee_failure = ("sendToDevice", "html")
+            with pytest.raises(ValueError, match="Matrix device request failed"):
+                await client.to_device(message)
+            assert message in client.outgoing_to_device_messages
+            await client.to_device(message)
+            assert not client.outgoing_to_device_messages
+            assert server.shared_keys == 1
+    finally:
+        await devices.close()
+        await peer.close()
