@@ -323,7 +323,10 @@ async def test_unpriced_received_grandchild_attempt_is_reported_without_granting
         *,
         tool_evidence: ChildToolEvidence | None = None,
     ) -> Decoded[RunRecord | None]:
-        if unreadable and isinstance(child, DelegationChild) and child.child_agent_name == "writer":
+        agent = (
+            child.child_agent_name if isinstance(child, DelegationChild) else child["execution_identity"]["agent_name"]
+        )
+        if unreadable and agent == "writer":
             msg = "Child evidence could not be read"
             raise OSError(msg)
         return await read_child_evidence(child, config, paths, tool_evidence=tool_evidence)

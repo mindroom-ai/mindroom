@@ -19,9 +19,10 @@ from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import sessions
 from mindroom.durable_write import write_json_file_durable
+from mindroom.history.session_context import create_scope_session_storage
+from mindroom.history.types import HistoryScope
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
-from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -230,7 +231,12 @@ async def test_followup_reuses_child_history_after_parent_reconstruction(  # noq
             if runtime is not None:
                 assert await runtime.list_jobs(owner=identity, depth=0) == []
             if execution == "team":
-                store = create_session_storage(entity, config, paths, replace(identity, agent_name=entity))
+                store = create_scope_session_storage(
+                    scope=HistoryScope(kind="team", scope_id=entity),
+                    config=config,
+                    runtime_paths=paths,
+                    execution_identity=identity,
+                )
                 session = store.load_session(identity.session_id)
                 assert session is not None
                 [member] = [run for run in session.runs if run.parent_run_id == record.run_id]

@@ -322,7 +322,7 @@ async def test_a_delegated_child_hands_over_the_failing_tool_diagnostic(
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     delivered = json.loads(result)["result"]
     cause, partial = delivered.split("\n\nPartial text (not a final answer):\n")
-    assert cause.startswith("Delegation to 'code' failed: Stopped: tool write_report failed")
+    assert cause.startswith("Stopped: tool write_report failed")
     assert "Could not write" in cause
     assert "example-secret" not in result
     assert partial == "I will write it."
@@ -359,7 +359,7 @@ async def test_a_child_that_fails_continuing_after_its_own_child_hands_its_paren
     parent = _parent_record(config, paths, identity, "parent-run")
     result = next(message.content for message in parent.messages if message.tool_call_id == "delegate-0")
     assert isinstance(result, str)
-    assert json.loads(result)["result"].startswith("Delegation to 'code' failed: provider connection lost: api_key=")
+    assert json.loads(result)["result"].startswith("provider connection lost: api_key=")
     assert "example-secret" not in result
     [child] = _retained_children(paths)
     stored = _child_record(child, config, paths)
