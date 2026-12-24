@@ -4433,6 +4433,64 @@
       }
     ]
   },
+  "tinyfish": {
+    "overrides": {
+      "all": true,
+      "enable_fetch": true,
+      "enable_search": true
+    },
+    "instructions": null,
+    "guidance": null,
+    "functions": [
+      {
+        "name": "tinyfish",
+        "description": "Search the web or read pages with TinyFish and return JSON.\n- `search`: Ranked web results for `query` (optional two-letter `location` country and `language`).\n- `fetch`: Read `urls` (http or https) as Markdown; failed URLs come back with a reason.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "search",
+                "fetch"
+              ]
+            },
+            "query": {
+              "type": "string"
+            },
+            "location": {
+              "type": "string"
+            },
+            "language": {
+              "type": "string"
+            },
+            "urls": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "mindroom_output_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      }
+    ]
+  },
   "trafilatura": {
     "overrides": {
       "all": true,

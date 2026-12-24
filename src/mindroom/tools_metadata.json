@@ -13993,8 +13993,7 @@
       "executes_code": false,
       "file_access": "none",
       "function_names": [
-        "tinyfish_search",
-        "tinyfish_fetch"
+        "tinyfish"
       ],
       "helper_text": null,
       "icon": "FaSearch",

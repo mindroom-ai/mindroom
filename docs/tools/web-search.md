@@ -19,7 +19,7 @@ Use these tools to give agents general web search, news search, answer-style sea
 | [`serper`] | API key | Paid Google web, news, and Scholar results plus a webpage scrape call. |
 | [`searxng`] | Your SearXNG `host` | Self-hosted search, including image, IT, map, music, science, news, and video categories. |
 | [`linkup`] | API key | Raw results or a sourced answer from one call. |
-| [`tinyfish`] | API key | Ranked web results from TinySearch and up to ten pages read as Markdown with TinyFetch. |
+| [`tinyfish`] | API key | Ranked web results from TinySearch and pages read as Markdown with TinyFetch, on one key. |
 
 ## Setup
 
@@ -310,23 +310,20 @@ agents:
 
 ## [`tinyfish`]
 
-`tinyfish` provides `tinyfish_search(query, location=None, language=None)` and `tinyfish_fetch(urls)` on one TinyFish API key.
-`tinyfish_search()` uses TinySearch, a web search API built for agents, and returns JSON results with `position`, `title`, `url`, `snippet`, and `site_name` and `date` when known.
-With no location and no language, results are for the US in English.
-`tinyfish_fetch()` uses TinyFetch to read one to ten URLs as Markdown and returns JSON `pages` plus `errors` for URLs it could not read, with TinyFetch's reason (such as `page_not_found` or `bot_blocked`).
-Errors come back as `Error: ...` text that never contains the key.
-Requests send a fixed `X-TF-Client-Name: mindroom` header with no user data.
-Queries and fetched URLs are sent to TinyFish, which keeps each search with its query and results ([runs API](https://docs.tinyfish.ai/tinysearch/api/runs)).
+`tinyfish` provides `tinyfish(action, query=None, location=None, language=None, urls=None)` (`search`, `fetch`) on one TinyFish API key.
+`tinyfish(action="search", query=...)` uses TinySearch, a web search API built for agents, and returns JSON results with `position`, `title`, `url`, `snippet`, `site_name`, and `date` when known.
+A call that passes `location` or `language` uses only its own values; with neither set anywhere, results are for the US in English.
+`tinyfish(action="fetch", urls=[...])` uses TinyFetch to read URLs as Markdown and returns JSON `pages` plus `errors` for URLs it could not read, with TinyFetch's reason (such as `page_not_found` or `bot_blocked`).
 
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `api_key` | `password` | `null` | TinyFish API key; required unless `TINYFISH_API_KEY` is set. |
-| `location` | `text` | `null` | Default two-letter country code for searches, such as `US`; a call's own `location` wins. |
-| `language` | `text` | `null` | Default two-letter language code for searches, such as `en`; a call's own `language` wins. |
+| `location` | `text` | `null` | Default two-letter country code for searches, such as `US`. |
+| `language` | `text` | `null` | Default two-letter language code for searches, such as `en`. |
 | `max_content_length` | `number` | `20000` | Characters kept per fetched page. |
-| `timeout` | `number` | `60` | Request timeout in seconds; page reads end 2 seconds earlier so their errors come back. |
-| `enable_search` | `boolean` | `true` | Enable `tinyfish_search()`. |
-| `enable_fetch` | `boolean` | `true` | Enable `tinyfish_fetch()`. |
+| `timeout` | `number` | `60` | Request timeout in seconds. |
+| `enable_search` | `boolean` | `true` | Enable `tinyfish(action="search")`. |
+| `enable_fetch` | `boolean` | `true` | Enable `tinyfish(action="fetch")`. |
 | `all` | `boolean` | `false` | Enable all functions. |
 
 ```yaml

@@ -304,6 +304,7 @@ _TEXT_ERROR_PREFIXES = {
     "serpapi": ("Error searching for the query ",),
     "sleep": ("Sleep duration must be between ",),
     "spider": ("Error: ", "Error fetching results from spider: ", "Error fetching content from spider: "),
+    "tinyfish": ("Error: ",),
     "todo": ("Error: ", "Invalid status '", "Invalid priority '"),
     "twilio": ("Twilio rejected the SMS (HTTP ",),
     "unsplash": ("Error: ", "Error executing Unsplash "),
