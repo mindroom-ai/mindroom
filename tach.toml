@@ -673,7 +673,6 @@ depends_on = [
     "mindroom.turn_restrictions",
 ]
 visibility = [
-    "mindroom.api.runs",
     "mindroom.api.run_service",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.approval.placement",
