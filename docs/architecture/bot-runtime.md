@@ -187,9 +187,9 @@ The user-visible history behavior is on [Conversation history](../configuration/
 - Deleting a human message that a route answers for deletes that route, hidden or an old visible relay (the router relayed visibly in every release before the router-free change, v2026.11.459 the newest when written): the routed reply ends, and its approval wait with it, exactly as for a directly sent message, because reply discovery matches exact logical ids and the redacted alias is resolved to its sources first.
 - Nothing durable records that history cleanup is owed: every response derives it from the recorded redactions, so a crash between redaction and cleanup, or a redacted event no turn owns, needs no recovery path.
 - Approval creation and source-redaction admission serialize, so an approval cannot acquire a source that a deletion already settled.
-- Redacted replay can stay in local session storage until the next ordinary reply in its history scope cuts it.
+- Redacted replay can stay in local session storage until the next ordinary reply, manual compaction, or idle compaction in its history scope cuts it.
   An approval continuation blanks deleted message text in the stored runs without cutting the history, because a cut would also remove the waiting run.
-  Manual compaction and voice-call turns do not run the redaction check.
+  Voice-call turns do not run the redaction check.
 - Semantic memory backends such as Mem0 keep their own lifecycle and are not changed by this cleanup.
 
 ## Approval Event Client Contract
