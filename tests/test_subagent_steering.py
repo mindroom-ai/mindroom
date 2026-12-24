@@ -15,11 +15,13 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution, lifecycle
+from mindroom.delegation.audit import open_child_audit
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import observe_child_event
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.steering import STEERING_UNAVAILABLE, steering_channel
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.execution_preparation import prepare_execution_context
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
@@ -89,7 +91,7 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
     starting: asyncio.Queue[str] = asyncio.Queue()
     preparing_history: asyncio.Queue[None] = asyncio.Queue()
     release_starts, release_history = asyncio.Event(), asyncio.Event()
-    run_child, open_audit, prepare = execution._run_child, lifecycle.open_child_audit, ai.prepare_execution_context
+    run_child = execution._run_child
 
     async def enter_attempt(child: DelegationChild, **kwargs: Any) -> execution._ChildOutcome:  # noqa: ANN401 - Forward the real attempt arguments.
         waiting.put_nowait(child.subagent_id)
@@ -98,12 +100,12 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
     async def hold_start(child: DelegationChild, **kwargs: Any) -> ChildAudit:  # noqa: ANN401 - Forward the real audit arguments.
         starting.put_nowait(child.subagent_id)
         await release_starts.wait()
-        return await open_audit(child, **kwargs)
+        return await open_child_audit(child, **kwargs)
 
     async def hold_history(ctx: ResponseTurnContext, **kwargs: Any) -> PreparedExecutionContext:  # noqa: ANN401 - Forward the real preparation arguments.
         preparing_history.put_nowait(None)
         await release_history.wait()
-        return await prepare(ctx, **kwargs)
+        return await prepare_execution_context(ctx, **kwargs)
 
     monkeypatch.setattr(ai, "prepare_execution_context", hold_history)
     monkeypatch.setattr(execution, "_run_child", enter_attempt)
