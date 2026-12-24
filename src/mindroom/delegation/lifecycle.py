@@ -148,7 +148,6 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
-    "child_job_reminder_hook",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
@@ -171,6 +170,7 @@ __all__ = [
     "receiving_budget_status",
     "record_child_budget_stop",
     "reload_stopped_child_result",
+    "remind_lead_about_jobs",
     "report_child_approval_wait",
     "reported_context_peak",
     "reserve_child_turn",
@@ -218,7 +218,8 @@ class ChildJobTurn:
             ):
                 continue
             child = DelegationChild.from_dict(job.adapter["child"])
-            self.cost.record_receipt(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
+            if child.has_job_cost(job.adapter):
+                self.cost.record_receipt(child.delegation_id, child.cost_usd, unknown=child.cost_unknown)
         self.child.subagents_cost_usd, self.child.subagents_cost_unknown = self.cost.usd, self.cost.unknown
 
     def release_budget(self) -> None:
@@ -963,37 +964,33 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
     return inject
 
 
-def child_job_reminder_hook() -> ContinueAfterTextHook:
+async def remind_lead_about_jobs(state: LoopState) -> TextContinuation:
     """Give a lead one chance to collect its jobs before its answer ends their turn."""
-
-    async def remind(state: LoopState, _turn: TurnCompleted) -> TextContinuation:
-        observation = _CHILD_RUN.get()
-        if (
-            observation is None
-            or not observation.owns(state.record)
-            or (lead := observation.job_turn) is None
-            or lead.reminded
-            or not state.can_request
-            or state.no_tools
-        ):
-            return PassText()
-        owner = child_execution_identity(lead.child)
-        running, unread = lead.runtime.owned_job_counts(owner, lead.child.depth, lead.child.delegation_id)
-        if not (running or unread):
-            return PassText()
-        lead.reminded = True
-        return ContinueText(
-            Message(
-                role="user",
-                content=(
-                    f"Subagents still running: {running}. Unread results: {unread}. "
-                    'Use job(action="wait") or job(action="collect") if you need them, '
-                    "or answer again to stop any remaining jobs."
-                ),
+    observation = _CHILD_RUN.get()
+    if (
+        observation is None
+        or not observation.owns(state.record)
+        or (lead := observation.job_turn) is None
+        or lead.reminded
+        or not state.can_request
+        or state.no_tools
+    ):
+        return PassText()
+    owner = child_execution_identity(lead.child)
+    running, unread = lead.runtime.owned_job_counts(owner, lead.child.depth, lead.child.delegation_id)
+    if not (running or unread):
+        return PassText()
+    lead.reminded = True
+    return ContinueText(
+        Message(
+            role="user",
+            content=(
+                f"Subagents still running: {running}. Unread results: {unread}. "
+                'Use job(action="wait") or job(action="collect") if you need them, '
+                "or answer again to stop any remaining jobs."
             ),
-        )
-
-    return remind
+        ),
+    )
 
 
 def child_steering_continue_hook() -> ContinueAfterTextHook:

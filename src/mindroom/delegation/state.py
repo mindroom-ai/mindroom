@@ -31,6 +31,7 @@ __all__ = [
     "DELEGATE_TOOLKIT_FUNCTIONS",
     "DELEGATION_FUNCTIONS",
     "DELEGATION_STATE_KEY",
+    "DELEGATION_VETOED_KEY",
     "PARENT_DELEGATION_ID_KEY",
     "RESTART_INTERRUPTION_REASON",
     "RUN_SUBAGENT",
@@ -64,6 +65,7 @@ __all__ = [
 ]
 
 DELEGATION_STATE_KEY = "mindroom_delegation"
+DELEGATION_VETOED_KEY = "delegation_vetoed"
 
 # The functions of the ``delegate`` toolkit, each of which runs one child turn.
 RUN_SUBAGENT = "run_subagent"
@@ -354,6 +356,10 @@ class DelegationChild:
     def cost_unknown(self) -> bool:
         """Whether this turn or one of its received children has incomplete spend."""
         return self.own_cost_unknown or self.subagents_cost_unknown
+
+    def has_job_cost(self, adapter: Mapping[str, object]) -> bool:
+        """A vetoed job has no cost unless it carries spend from an earlier attempt."""
+        return adapter.get(DELEGATION_VETOED_KEY) is not True or self.cost_usd is not None or self.cost_unknown
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:

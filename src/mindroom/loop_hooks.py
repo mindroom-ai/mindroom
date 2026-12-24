@@ -25,7 +25,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom import ai_runtime
-from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
+from mindroom.agent_loop.model_loop import LoopHooks, PassText, SendRequest, StopText, StreamSteerHook
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
@@ -35,10 +35,10 @@ from mindroom.budgets.run_budget import current_run_cost_budget
 from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
-    child_job_reminder_hook,
     child_steering_before_request_hook,
     child_steering_continue_hook,
     child_usage_hook,
+    remind_lead_about_jobs,
     running_child_job_turn,
     running_child_run,
 )
@@ -82,6 +82,7 @@ if TYPE_CHECKING:
         ModelCallBudget,
         OptionalInputHook,
         PlanToolBatchHook,
+        TextContinuation,
         TurnLoopControl,
         TurnProgressHook,
     )
@@ -98,7 +99,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason, TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
@@ -188,7 +189,7 @@ def agent_loop_hooks(
         queued_notices=queued_notices,
         steering=steering,
         before_compaction=(child_steering_before_request_hook(),),
-        continue_after_text=(child_job_reminder_hook(), child_steering_continue_hook()),
+        continue_after_text=(child_steering_continue_hook(),),
         mail_hooks=peer_mail_hooks(
             build,
             config=turn.config,
@@ -399,11 +400,16 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     )
     hook_agent = hook_agent_name or scope.scope_id
     after_answer, skip_goal = answer_plugins(turn, hook_agent, tool_hook_registry, check_queue)
-    # An explicit plugin stop also skips a lead's job reminder.
+
+    async def remind(state: LoopState, answer: TurnCompleted) -> TextContinuation:
+        # Honor an explicit plugin stop without changing how pending steering is handled.
+        if isinstance(await skip_goal(state, answer), StopText):
+            return PassText()
+        return await remind_lead_about_jobs(state)
+
     if running_child_job_turn() is not None:
-        text_hooks = (skip_goal, *continue_after_text, *turn.continue_after_text)
-    else:
-        text_hooks = (*continue_after_text, skip_goal, *turn.continue_after_text)
+        continue_after_text = (remind, *continue_after_text)
+    text_hooks = (*continue_after_text, skip_goal, *turn.continue_after_text)
     if check_queue is not None:
         text_hooks = tuple(map(check_queue, text_hooks))
     if control is None:

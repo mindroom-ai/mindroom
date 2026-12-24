@@ -19,7 +19,7 @@ from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.budgets.limits import validate_max_cost_usd
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.run_budget import BudgetLimit, lookup_workflow_budget_binding, run_cost_budget_scope
-from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import SubagentCost, received_delegation_ids, stored_direct_runs, stored_receipts
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.fork_policy import SessionForkError, fork_policy, validate_fork_policy
@@ -38,6 +38,7 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.recovery import read_child_checkpoint, read_child_evidence
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,
+    DELEGATION_VETOED_KEY,
     RESTART_INTERRUPTION_REASON,
     RUN_SUBAGENT,
     SPENT_RUNS_KEY,

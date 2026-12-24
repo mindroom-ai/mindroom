@@ -17,7 +17,7 @@ from mindroom.approval.resume import ResumeDecisions, approval_decisions, forwar
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.delegation.audit import record_undelivered_child_steering
-from mindroom.delegation.background import DELEGATION_VETOED_KEY, child_snapshot, delegation_job, delegation_outcome
+from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.cost import SubagentCost, receive_subagent_cost, subagent_cost_metadata
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.forking import seed_fork_child
@@ -53,6 +53,7 @@ from mindroom.delegation.sessions import SubagentSessionError, load_retained_sub
 from mindroom.delegation.state import (
     DELEGATION_FUNCTIONS,
     DELEGATION_STATE_KEY,
+    DELEGATION_VETOED_KEY,
     DelegationChild,
     DelegationPendingTool,
     DelegationState,
@@ -930,17 +931,19 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 await interrupt_stopped_child(child, config=config, runtime_paths=runtime_paths)
             raise
         except Exception as error:
-            await end_paused_turn()
             # What the failed child hands its caller, credentials redacted, however its cleanup ends.
             primary_error = redact_sensitive_text(failure_text(error))
             try:
-                await interrupt_child(
-                    child,
-                    config=config,
-                    runtime_paths=runtime_paths,
-                    reason=primary_error,
-                    status="failed",
-                )
+                try:
+                    await end_paused_turn()
+                finally:
+                    await interrupt_child(
+                        child,
+                        config=config,
+                        runtime_paths=runtime_paths,
+                        reason=primary_error,
+                        status="failed",
+                    )
             except Exception as cleanup_error:
                 return failed_unsettled(primary_error, "cleanup", cleanup_error)
         try:

@@ -350,6 +350,8 @@ async def _add_interrupted_subagents(
     async def add(parent: DelegationChild, receipts: SubagentCost) -> None:
         for job in by_parent.get(parent.delegation_id, ()):
             child = delegation_child(job)
+            if not child.has_job_cost(job.adapter):
+                continue
             usd, unknown = child.cost_usd, child.cost_unknown
             if job.status == "interrupted" and child.delegation_id in by_parent:
                 # A finished child already includes all its descendants. A restart can cut off that settlement.

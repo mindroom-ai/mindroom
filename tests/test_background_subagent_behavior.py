@@ -2461,7 +2461,7 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
     config.agents["code"].delegate_to.append("reader")
     config.models["default"] = ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1))
     conversation = _Conversation(tmp_path, monkeypatch, config)
-    held, paid = asyncio.Event(), asyncio.Event()
+    held, refuse = asyncio.Event(), asyncio.Event()
 
     async def stop_here() -> None:
         held.set()
@@ -2470,12 +2470,30 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
     async def children_ready() -> None:
         await held.wait()
         await wait_for_status(conversation.runtime, _child_job(conversation, "review").job_id, "completed")
-        paid.set()
+        refuse.set()
+        [refused] = [
+            job for job in conversation.runtime.retained_jobs() if job.tool_name == "reader" and not job.consumed
+        ]
+        await wait_for_status(conversation.runtime, refused.job_id, "failed")
 
+    async def veto(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401 - Match the hook's keyword arguments.
+        state = await hooks_before_delegation(**kwargs)
+        if kwargs["arguments"].get("task") == "Refuse this":
+            await refuse.wait()
+            state.blocked_result = "Refused"
+        return state
+
+    monkeypatch.setattr(delegation_execution, "before_delegation", veto)
     await conversation.open(
-        calls(_spawn("reader"), _spawn("research", background_after=0), _spawn("review", background_after=0)),
+        calls(
+            _spawn("reader"),
+            _spawn("research", background_after=0),
+            _spawn("review", background_after=0),
+            tool_call("run_subagent", "refused", task="Refuse this", agent_name="reader", background_after=0),
+        ),
         [Await(children_ready), *answer("Provisional")],
         answer("Final"),
+        answer("Follow-up"),
     )
     _script(
         conversation,
@@ -2493,12 +2511,18 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
         model.identity = model_identity(config.models["default"])
     try:
         record = await conversation.reply(_delegate("lead"), answer("Done"))
-        assert paid.is_set()
         assert json.loads(str(answer_of(record, "lead").content))["result"] == "Final"
-        assert "Subagents still running: 1. Unread results: 1." in _request_text(conversation, "code")
+        assert "Subagents still running: 1. Unread results: 2." in _request_text(conversation, "code")
         assert len(conversation.agents.models["code"].requests) == 3
         assert _child_job(conversation, "research").status == "cancelled"
-        assert delegation_child(_child_job(conversation, "code")).subagents_cost_usd == pytest.approx(0.6)
+        lead = delegation_child(_child_job(conversation, "code"))
+        assert lead.subagents_cost_usd == pytest.approx(0.6)
+        assert not lead.subagents_cost_unknown
+        follow_up = await conversation.reply(
+            calls(tool_call("continue_subagent", "again", subagent_id=lead.subagent_id, message="One more thing")),
+            answer("Done again"),
+        )
+        assert json.loads(str(answer_of(follow_up, "again").content))["result"] == "Follow-up"
     finally:
         await conversation.close()
 

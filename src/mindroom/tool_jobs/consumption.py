@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.run_budget import binding_budget_facts, current_run_cost_budget
-from mindroom.delegation.background import DELEGATION_VETOED_KEY, delegation_child
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.delegation.lifecycle import receiving_budget_status, running_child_id
 from mindroom.delegation.parent_updates import (
@@ -470,12 +470,7 @@ class StagedConsumptions:
                 # A subagent's jobs are charged to the turn that started them, not to later readers.
                 and ((parent := job.adapter.get(PARENT_DELEGATION_ID_KEY)) is None or parent == running_child_id())
                 and (child := delegation_child(job))
-                # A vetoed continuation can still carry spend from the turn it was continuing.
-                and (
-                    job.adapter.get(DELEGATION_VETOED_KEY) is not True
-                    or child.cost_usd is not None
-                    or child.cost_unknown
-                )
+                and child.has_job_cost(job.adapter)
                 else None
             )
             if (
