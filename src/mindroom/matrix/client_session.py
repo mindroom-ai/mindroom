@@ -899,6 +899,9 @@ def create_matrix_http_client(
 ) -> MindRoomAsyncClient:
     """Create an HTTP-only client that cannot open the managed crypto store."""
     runtime_paths = require_runtime_paths_arg(runtime_paths)
+    if runtime_paths.no_matrix:
+        msg = "Matrix clients are unavailable with --no-matrix"
+        raise ValueError(msg)
     client = MindRoomAsyncClient(
         homeserver,
         user_id,

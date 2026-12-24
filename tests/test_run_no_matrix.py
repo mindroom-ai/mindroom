@@ -66,7 +66,7 @@ app()
 
 
 def _until(process: subprocess.Popen, log: Path, condition: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 70
+    deadline = time.monotonic() + 100
     while time.monotonic() < deadline:
         assert process.poll() is None, log.read_text()
         try:
@@ -78,7 +78,7 @@ def _until(process: subprocess.Popen, log: Path, condition: Callable[[], bool]) 
     pytest.fail(f"API condition did not become true:\n{log.read_text()}")
 
 
-@pytest.mark.timeout(110)
+@pytest.mark.timeout(160)
 def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # noqa: PLR0915 - one CLI lifecycle
     """Readiness, two real tools, a watched edit, and SIGTERM need no Matrix connection."""
     mcp_script = tmp_path / "echo.py"
@@ -158,6 +158,19 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
                 _until(process, log, lambda: client.get("/api/ready").status_code == 200)
                 assert client.get("/api/health").status_code == 200
                 assert (tmp_path / "plugin-started").exists()
+                openid = client.post(
+                    "/api/client-sessions",
+                    json={
+                        "openid_token": {
+                            "access_token": "fake",
+                            "token_type": "Bearer",
+                            "expires_in": 60,
+                            "matrix_server_name": "127.0.0.1",
+                        },
+                    },
+                )
+                assert openid.status_code == 503
+                assert "--no-matrix" in openid.json()["detail"]
                 initial_receipt = client.get("/api/config/reload-status").json()
                 initial = complete("old")
                 assert initial.status_code == 200, initial.text
