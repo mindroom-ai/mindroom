@@ -109,7 +109,7 @@ The panel needs [live updates](https://docs.mindroom.chat/streaming/#live-update
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
 When a subagent job needs approval for a tool, the card appears in the source room and thread and the job continues after the decision.
 Subagents started in the same step can run concurrently.
-When background jobs are off or `delegate` is excluded, subagents run inside the call and are not offered tools that need approval.
+When background jobs are off, `delegate` is excluded, or an agent of a workflow run starts them, subagents run inside the call and are not offered tools that need approval.
 An approval rule for `run_subagent` or `continue_subagent` can still ask for approval of the call itself.
 A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
 These jobs run only until the subagent's turn ends, including while it waits for approval; the other tools of a subagent still run inline.
@@ -131,7 +131,7 @@ If MindRoom restarts while a chat reply's child works as a background job, the c
 Its own subagent jobs are interrupted; it hears which ones stopped and can continue them.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
 A call that finished just before a crash, before its result was saved, is reported to the child as one that may have partly run; the child is told to check before repeating it, and nothing enforces that.
-A child that was waiting for an approval, another decision of a person, or an inline subagent, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
+A child that was waiting for an approval or another decision of a person, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
 So is a child whose parent reply was stopped: a Stop leaves a working child running, but no restart continues it.
 Its job's result then says that the user stopped it and tells the parent not to continue it unless the user asks.
 That is an instruction to the parent, not a guarantee: a follow-up the parent sends anyway is not refused.
