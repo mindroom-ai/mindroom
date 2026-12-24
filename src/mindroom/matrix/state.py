@@ -21,6 +21,7 @@ __all__ = [
     "MatrixState",
     "get_room_alias_from_id",
     "get_room_id",
+    "has_real_matrix_accounts",
     "load_rooms",
     "matrix_state_for_runtime",
     "resolve_room_aliases",
@@ -168,6 +169,14 @@ def matrix_state_for_runtime(
         current_domain = _current_runtime_domain(runtime_paths)
     state_file = constants.matrix_state_file(runtime_paths=runtime_paths)
     return _load_matrix_state_file_cached(*_matrix_state_cache_key(state_file), current_domain=current_domain)
+
+
+def has_real_matrix_accounts(runtime_paths: constants.RuntimePaths) -> bool:
+    """Distinguish persisted Matrix credentials from identities made for offline runs."""
+    return any(
+        account.password or account.access_token
+        for account in matrix_state_for_runtime(runtime_paths).accounts.values()
+    )
 
 
 def load_rooms(runtime_paths: constants.RuntimePaths) -> dict[str, MatrixRoom]:

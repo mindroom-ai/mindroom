@@ -432,6 +432,24 @@
           }
         },
         {
+          "name": "start_goal",
+          "description": "Propose goal mode for multi-step tasks that benefit from autonomous work until you call complete_goal.\n\nDo not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.\n",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "goal": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000
+              }
+            },
+            "required": [
+              "goal"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
           "name": "tool_search",
           "description": "Search deferred functions by name or keywords and return their full definitions, or list them.\nCall a returned function with call_tool(name, arguments).",
           "parameters": {

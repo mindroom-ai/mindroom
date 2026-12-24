@@ -61,7 +61,7 @@ from mindroom.execution_preparation import (
     transient_turn_messages,
 )
 from mindroom.failure_text import failure_text
-from mindroom.goal_mode import START_GOAL_TOOL_OFFER, is_goal_start
+from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER, is_goal_start
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import restore_native_history, with_native_history
@@ -184,6 +184,7 @@ if TYPE_CHECKING:
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.response_turn import TurnRunState
     from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -1011,6 +1012,29 @@ def _offered_request(build: AgentBuild) -> ModelRequest:
     return replace(build.request_template, tools=tools)
 
 
+def _goal_start_offer(ctx: ResponseTurnContext) -> OwnerToolOffer | None:
+    """Keep the wire schema without the goal authority when this conversation can offer goals on other turns."""
+    if ctx.owner_run is not None:
+        return None
+    if ctx.goal_start_invocation is not None:
+        return START_GOAL_TOOL_OFFER
+    identity = ctx.execution_identity
+    matrix_reply = ctx.room_id is not None and identity is not None and identity.channel == "matrix"
+    if matrix_reply and ctx.supports_native_tool_approval and ctx.delegation_depth == 0:
+        return REFUSED_GOAL_START_TOOL_OFFER
+    return None
+
+
+def _matches_goal_start_offer(build: AgentBuild, ctx: ResponseTurnContext) -> bool:
+    offered = build.spec.model_functions.get("start_goal")
+    expected = _goal_start_offer(ctx)
+    if expected is not None:
+        return offered is not None and offered.entrypoint is expected.toolkit.functions[0].entrypoint
+    return not is_goal_start(offered) and (
+        offered is None or offered.entrypoint is not REFUSED_GOAL_START_TOOL_OFFER.toolkit.functions[0].entrypoint
+    )
+
+
 def build_turn_agent(
     ctx: ResponseTurnContext,
     config: Config,
@@ -1025,6 +1049,7 @@ def build_turn_agent(
     require_persona_tool_routes: bool = True,
 ) -> AgentBuild:
     """Build the agent and its tool surface from the response it owns."""
+    goal_offer = _goal_start_offer(ctx)
     return create_agent(
         ctx.entity_label,
         config,
@@ -1050,11 +1075,7 @@ def build_turn_agent(
         worker_sandbox=ctx.worker_sandbox,
         owns_run_tools=owns_run_tools,
         required_tool_names=required_tool_names,
-        owner_tool_offers=(
-            (START_GOAL_TOOL_OFFER,)
-            if ctx.goal_start_invocation is not None and ctx.owner_run is None
-            else owner_effects.owner_tool_offers
-        ),
+        owner_tool_offers=(goal_offer,) if goal_offer is not None else owner_effects.owner_tool_offers,
         delegation_executor=DelegationExecutor(
             run_child=run_delegated_child_response,
             run_direct_child=partial(
@@ -1269,7 +1290,6 @@ async def _prepare_agent_run_context(
     model_name = continuation.active_model_name or ctx.active_model_name
     owner = continuation.owner_run if ctx.delegation_depth == 0 else None
     owner_effects = resolve_owner_run(owner)
-    reusable = ctx.reusable_build
     can_continue = model_call_budget is None or (
         model_call_budget.limit is None or model_call_budget.started + 1 < model_call_budget.limit
     )
@@ -1278,10 +1298,6 @@ async def _prepare_agent_run_context(
         if ctx.delegation_depth == 0 and owner is None and continuation_count < TURN_CONTINUATION_LIMIT and can_continue
         else None
     )
-    if reusable is not None and (proposal is not None) != is_goal_start(
-        reusable.spec.model_functions.get("start_goal"),
-    ):
-        reusable = None
     ctx = replace(
         ctx,
         runtime_context_messages=(*ctx.runtime_context_messages, *run.take_retry_messages()),
@@ -1289,12 +1305,14 @@ async def _prepare_agent_run_context(
         if not continuation_count and not ctx.delegation_depth and model_name == ctx.active_model_name
         else None,
         active_model_name=model_name,
-        reusable_build=reusable
+        reusable_build=ctx.reusable_build
         if not owner_effects.owner_tool_offers and model_name == ctx.active_model_name
         else None,
         owner_run=owner,
         goal_start_invocation=proposal,
     )
+    if ctx.reusable_build is not None and not _matches_goal_start_offer(ctx.reusable_build, ctx):
+        ctx = replace(ctx, reusable_build=None)
     ctx = continuation.attempt_context(ctx, folded=run.record.prompt_folded)
     pipeline_timing = ctx.pipeline_timing
     if pipeline_timing is not None:

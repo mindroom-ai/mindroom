@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import nio
@@ -19,7 +19,9 @@ from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
 from mindroom.hooks.context import (
+    AfterAnswerContext,
     AgentLifecycleContext,
+    BeforeRequestContext,
     BeforeResponseContext,
     CustomEventContext,
     FinalResponseDraft,
@@ -33,7 +35,14 @@ from mindroom.hooks.context import (
     SystemEnrichContext,
 )
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
+from mindroom.hooks.execution import (
+    emit,
+    emit_after_answer,
+    emit_before_request,
+    emit_collect,
+    emit_final_response_transform,
+    emit_transform,
+)
 from mindroom.hooks.matrix_admin import build_hook_matrix_admin
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
@@ -1008,3 +1017,49 @@ async def test_service_scope_skipped_on_per_bot_ready(tmp_path: Path) -> None:
     await emit(registry, EVENT_BOT_READY, ready("router"), service=True)
 
     assert calls == ["agent:code", "service:router"]
+
+
+@pytest.mark.asyncio
+async def test_nested_loop_hook_skips_log_the_events(tmp_path: Path) -> None:
+    """A depth-limited rewrite or answer decision leaves an observable warning."""
+    event = _custom_event_context(tmp_path)
+    results: list[object] = []
+
+    async def count_tokens(_messages: object) -> int:
+        return 0
+
+    common: dict[str, Any] = {
+        "config": event.config,
+        "runtime_paths": event.runtime_paths,
+        "correlation_id": "loop",
+        "agent_name": "code",
+        "room_id": None,
+        "requester_id": None,
+        "thread_id": None,
+        "session_id": None,
+        "messages": (),
+    }
+
+    @hook("todo:item_added")
+    async def nested(ctx: CustomEventContext) -> None:
+        if (depth := int(ctx.payload["depth"])) < 2:
+            await emit(registry, ctx.event_name, replace(ctx, payload={"depth": depth + 1}))
+        else:
+            results.append(
+                await emit_before_request(
+                    registry,
+                    BeforeRequestContext(**common, model_name="default", token_limit=None, _count_tokens=count_tokens),
+                ),
+            )
+            results.append(
+                await emit_after_answer(registry, AfterAnswerContext(**common, answer="Done", continuations=0)),
+            )
+
+    registry = HookRegistry.from_plugins([_plugin("nested", [nested])])
+    with capture_logs() as logs:
+        await emit(registry, event.event_name, event)
+    assert results == [None, None]
+    assert [log["event_name"] for log in logs if log["log_level"] == "warning"] == [
+        "turn:before_request",
+        "turn:after_answer",
+    ]

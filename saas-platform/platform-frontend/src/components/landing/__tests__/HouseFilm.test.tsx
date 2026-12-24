@@ -28,7 +28,7 @@ describe('HouseFilm', () => {
     expect(button()).toHaveTextContent('0:55')
     expect(dialog()).not.toHaveAttribute('open')
     expect(film()).toHaveAttribute('preload', 'none')
-    expect(film()).toHaveAttribute('src', 'https://github.com/user-attachments/assets/0e1e5a02-80c4-41bb-8cd8-63553eed1a20')
+    expect(film()).toHaveAttribute('src', 'https://github.com/user-attachments/assets/6a00a502-6fd2-4fab-a4ec-ebc7352edd79')
     expect(film()).not.toHaveAttribute('poster')
     expect(play).not.toHaveBeenCalled()
   })

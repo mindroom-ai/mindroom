@@ -43,6 +43,7 @@ from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, Ca
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
+from mindroom.hooks.context import HookBindings
 from mindroom.live_frames.subagents import _run_meta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
@@ -208,8 +209,10 @@ class _Conversation:
     async def reply(self, *steps: list, **source_turn: str | int | None) -> RunRecord:
         """Run one leader reply whose model takes ``steps``; its subagents run as the leader's real children."""
         self.turns += 1
+        context = _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY)
         context = replace(
-            _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY),
+            context,
+            hooks=HookBindings(registry=context.plugins.hooks),
             membership_turn_id=f"$turn{self.turns}",
             **source_turn,
         )
