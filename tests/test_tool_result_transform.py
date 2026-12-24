@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from mindroom.config.main import Config
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.hooks.context import (
     HookBindings,
@@ -56,6 +55,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_continuation import continuation_decision_from_tools
 from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _hook_plugin
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -65,14 +65,7 @@ _WITHHELD = "The result of fetch_page was withheld because a result check failed
 
 
 def _registry(*callbacks: object) -> HookRegistry:
-    plugin = SimpleNamespace(
-        name="result-check",
-        discovered_hooks=tuple(callbacks),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/result-check", settings={}),
-        plugin_order=0,
-    )
-    return HookRegistry.from_plugins([plugin])
+    return HookRegistry.from_plugins([_hook_plugin("result-check", callbacks)])
 
 
 def _function(value: object, name: str = "fetch_page") -> ToolFunction:
