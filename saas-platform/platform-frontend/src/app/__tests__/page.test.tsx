@@ -33,6 +33,13 @@ const hero = () => within(document.querySelector('section') as HTMLElement)
 const selfHost = () => within(document.getElementById('self-host') as HTMLElement)
 
 describe('LandingPage', () => {
+  it('credits All Purpose in the footer', () => {
+    render(<LandingPage />)
+
+    const footer = within(document.querySelector('footer')!)
+    expect(footer.getByRole('link', { name: 'Supported by All Purpose' })).toHaveAttribute('href', 'https://allpurpose.com/')
+  })
+
   it('links to the public documentation', () => {
     render(<LandingPage />)
 
