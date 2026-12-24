@@ -83,7 +83,6 @@ class FakeOutbox:
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> str | None:
         """Record intent, leaving an already-attempted row's payload alone.
 
@@ -132,7 +131,6 @@ class FakeOutbox:
                 result=dict(result) if result is not None else None,
                 event_type=event_type,
                 edits_event_id=edits_event_id,
-                permanent_failure_reason=permanent_failure_reason,
             )
             return existing.transaction_id
         if delivery_id in self.ended_membership_turn_ids:
@@ -152,7 +150,6 @@ class FakeOutbox:
             edits_event_id=edits_event_id,
             acknowledged_event_id=None,
             created_at_ns=len(self.rows),
-            permanent_failure_reason=permanent_failure_reason,
         )
         return transaction_id
 
@@ -308,7 +305,6 @@ class FakeOutbox:
         result: Mapping[str, object] | None = None,
         event_type: str = "m.room.message",
         edits_event_id: str | None = None,
-        permanent_failure_reason: str | None = None,
     ) -> FinalAnswerEnqueue | None:
         """Record a FINAL answer and hand over its delivery's own source.
 
@@ -328,7 +324,6 @@ class FakeOutbox:
             result=result,
             event_type=event_type,
             edits_event_id=edits_event_id,
-            permanent_failure_reason=permanent_failure_reason,
         )
         if transaction_id is None:
             return None
