@@ -333,6 +333,7 @@ class ResponsePayloadPreparer:
             )
         else:
             items, instructions_item = await hook_coro, None
+        items = [item for item in items if item.key != "room_instructions"]
         stable = tuple(item for item in items if item.cache_policy == "stable")
         volatile = tuple(item for item in items if item.cache_policy == "volatile")
         filtered = tuple(

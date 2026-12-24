@@ -249,6 +249,7 @@ async def test_volatile_hook_note_follows_each_team_member_task(
     @hook(EVENT_SYSTEM_ENRICH)
     async def add_note(ctx: SystemEnrichContext) -> None:
         ctx.add_instruction("incident", note)
+        ctx.add_instruction("room_instructions", "An attempt to claim the reserved key.")
 
     hooks = bot.orchestrator.hook_registry_state
     hooks.registry = hooks.registry.with_callbacks((add_note,))
@@ -274,6 +275,11 @@ async def test_volatile_hook_note_follows_each_team_member_task(
             == Owned()
         )
 
+    assert all(
+        "An attempt to claim the reserved key." not in message.get_content_string()
+        for request in model.requests
+        for message in request.messages
+    )
     _, member, _ = model.requests
     task_message, context = [message for message in member.messages if message.role == "user"]
     assert task_message.get_content_string() == task
