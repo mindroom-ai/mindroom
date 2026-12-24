@@ -12,35 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.knowledge.indexing_config import _VECTOR_STORE_FORMAT, IndexingSettings, storage_key_for_base
+from tests.fakes.knowledge import fake_indexing_settings
 
 if TYPE_CHECKING:
     import pytest
-
-
-def _settings(base_id: str = "docs") -> IndexingSettings:
-    return IndexingSettings(
-        base_id=base_id,
-        storage_root="storage",
-        knowledge_path=f"knowledge/{base_id}",
-        mode="semantic",
-        embedder_provider="openai",
-        embedder_model="text-embedding-3-small",
-        embedder_host="",
-        embedder_dimensions="",
-        chunk_size="5000",
-        chunk_overlap="0",
-        repo_identity="",
-        git_branch="",
-        git_lfs="",
-        git_skip_hidden="",
-        git_include_patterns="",
-        git_exclude_patterns="",
-        include_patterns="()",
-        exclude_patterns="()",
-        include_extensions="",
-        exclude_extensions="()",
-        extra_extensions="()",
-    )
 
 
 def _legacy_metadata() -> dict[str, str]:
@@ -119,13 +94,13 @@ def test_storage_key_for_base_hashes_the_canonical_path_as_given(
 
 def test_indexing_settings_metadata_round_trip() -> None:
     """to_metadata/from_metadata must round-trip without loss."""
-    settings = _settings()
+    settings = fake_indexing_settings()
     assert IndexingSettings.from_metadata(settings.to_metadata()) == settings
 
 
 def test_indexing_settings_from_metadata_rejects_invalid_payloads() -> None:
     """Unknown keys, missing keys, and unknown modes are rejected."""
-    metadata = _settings().to_metadata()
+    metadata = fake_indexing_settings().to_metadata()
     assert IndexingSettings.from_metadata({**metadata, "unexpected": "value"}) is None
     assert IndexingSettings.from_metadata({key: value for key, value in metadata.items() if key != "base_id"}) is None
     assert IndexingSettings.from_metadata({**metadata, "mode": "unknown"}) is None
@@ -146,7 +121,7 @@ def test_indexing_settings_from_metadata_normalizes_legacy_empty_filter_keys() -
 
 def test_files_mode_legacy_empty_patterns_normalize_without_semantic_extensions() -> None:
     """File-mode patterns remain tuple keys while semantic-only extensions stay empty."""
-    metadata = replace(_settings(), mode="files", extra_extensions="").to_metadata()
+    metadata = replace(fake_indexing_settings(), mode="files", extra_extensions="").to_metadata()
     metadata["include_patterns"] = ""
     del metadata["exclude_patterns"]
     metadata["extra_extensions"] = ""
