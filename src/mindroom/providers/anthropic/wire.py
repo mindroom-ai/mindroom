@@ -132,6 +132,7 @@ class FormattedConversation:
 
     messages: list[dict[str, Any]]
     system: tuple[str, ...]
+    cache_anchor_turn: int | None = None
 
 
 def format_claude_messages(
@@ -140,6 +141,7 @@ def format_claude_messages(
     append_trailing_user_message: bool,
     earlier_thinking: bool,
     provider: str,
+    cache_anchor_id: str | None = None,
 ) -> FormattedConversation:
     """Turn the conversation into Claude's alternating ``user``/``assistant`` turns.
 
@@ -151,6 +153,7 @@ def format_claude_messages(
     shows. An attachment file that cannot be read raises ``InvalidRequest`` naming ``provider``.
     """
     turns: list[dict[str, Any]] = []
+    anchor_block = None
     for message in messages:
         if message.role == "system":
             continue
@@ -160,6 +163,11 @@ def format_claude_messages(
             content = replayed_blocks(message)
             if not content:
                 continue
+            if cache_anchor_id is not None and message.id == cache_anchor_id:
+                anchor_block = next(
+                    (block for block in content if block.get("type") not in _THINKING_BLOCK_TYPES),
+                    None,
+                )
         elif message.role == "tool":
             content = [_tool_result_block(tool_result_view(message))]
         else:
@@ -171,7 +179,15 @@ def format_claude_messages(
         merged = _merged_turns(_without_earlier_thinking(merged))
     if append_trailing_user_message and merged and merged[-1]["role"] == "assistant":
         merged.append({"role": "user", "content": [{"type": "text", "text": _TRAILING_USER_MESSAGE}]})
-    return FormattedConversation(messages=merged, system=system_texts(messages))
+    anchor = (
+        None
+        if anchor_block is None
+        else next(
+            (index for index, turn in enumerate(merged) if any(block is anchor_block for block in turn["content"])),
+            None,
+        )
+    )
+    return FormattedConversation(messages=merged, system=system_texts(messages), cache_anchor_turn=anchor)
 
 
 def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
