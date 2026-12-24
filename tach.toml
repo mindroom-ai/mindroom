@@ -1086,7 +1086,6 @@ visibility = [
     "mindroom.approval.resume",
     "mindroom.response_runner",
     "mindroom.teams",
-    "mindroom.delegation.direct",
     "mindroom.delegation.execution",
     "mindroom.agent_cli.cli_approval_waits",
     "mindroom.delegation.job_approvals",
@@ -1955,7 +1954,6 @@ visibility = [
     "mindroom.approval.execution",
     "mindroom.approval.receipt",
     "mindroom.approval.continuation_runner",
-    "mindroom.delegation.execution",
     "mindroom.teams",
     "mindroom.tool_jobs.runtime",
 ]

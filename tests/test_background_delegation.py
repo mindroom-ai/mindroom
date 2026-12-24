@@ -38,7 +38,7 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
-from mindroom.delegation.lifecycle import prepare_child_turn
+from mindroom.delegation.lifecycle import finish_child_turn, prepare_child_turn
 from mindroom.delegation.recovery import interrupt_child, read_child_run
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
@@ -1033,12 +1033,11 @@ async def test_inline_child_failure_retains_liveness_through_settlement(
     leader = DelegatingLeader(config, paths, owner, agents)
     settling, release = asyncio.Event(), asyncio.Event()
     children: list[DelegationChild] = []
-    finish = direct.finish_child_turn
 
     async def held_finish(child: DelegationChild, **kwargs: Any) -> str:  # noqa: ANN401
         settling.set()
         await release.wait()
-        return await finish(child, **kwargs)
+        return await finish_child_turn(child, **kwargs)
 
     async def fail(child: DelegationChild, **_kwargs: object) -> str:
         children.append(child)
