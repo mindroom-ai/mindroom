@@ -407,7 +407,7 @@ async def test_action_binds_its_exact_visible_card_before_its_send_is_acknowledg
 
 
 @pytest.mark.asyncio
-async def test_rejoin_recovery_finds_the_exact_terminal_approval_edit() -> None:
+async def test_recovery_finds_the_exact_terminal_approval_edit() -> None:
     """A sent-before-crash approval edit is adopted instead of retained forever."""
     claimed = MatrixDelivery(
         delivery_id="approval-card-1",

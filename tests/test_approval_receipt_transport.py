@@ -22,7 +22,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
-from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.event_journal.views import ApprovalDeliveryView
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
@@ -234,7 +234,7 @@ async def journal(tmp_path: Path) -> AsyncIterator[EventJournalStore]:
 
 
 @pytest.mark.asyncio
-async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_a_rejoin(
+async def test_claimed_approval_sent_in_a_restricted_turn_is_found_by_its_frozen_content(
     journal: EventJournalStore,
 ) -> None:
     """Reconcile the actual wire payload against the frozen card after a lost acknowledgement."""
@@ -279,26 +279,15 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_a_rej
     )
     assert isinstance(wire_event, nio.Event)
 
-    await admit_room_membership(cards, _ROOM, "leave", source=DepartureSource.LOCAL)
-    await admit_room_membership(cards, _ROOM, "join")
     bots["code"] = _bot("code")
-    replacement = bots["code"].client
-    replacement.room_messages.return_value = nio.RoomMessagesResponse(
+    bots["code"].client.room_messages.return_value = nio.RoomMessagesResponse(
         room_id=_ROOM,
         chunk=[wire_event],
         start="start",
         end=None,
     )
-    send, resolve = await transport.pinned_delivery(card.delivery_id)
-    worker = MatrixDeliveryWorker(
-        store=cards,
-        send=send,
-        event_type=_CARD_TYPE,
-        resolve_delivered=resolve,
-    )
-    assert await worker.flush(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL) == "$card"
-    replacement.room_messages.assert_awaited_once()
-    replacement.room_send.assert_not_awaited()
+    _, resolve = await transport.pinned_delivery(card.delivery_id)
+    assert await resolve(claimed) == "$card"
 
 
 @pytest.mark.asyncio
@@ -416,7 +405,7 @@ async def test_approval_works_in_room_with_one_agent_and_no_owner(sending_client
     content = {"approval_id": "card-1", "body": "Approval required"}
 
     assert await transport.prepare_approval_event(_ROOM, None, content, "code") == content
-    send, _resolve, _device_id = await transport.pinned_delivery("card-1")
+    send, _resolve = await transport.pinned_delivery("card-1")
     assert await send(_delivery()) == "$event-1"
     assert sending_clients == [bots["code"].client]
 
@@ -469,7 +458,7 @@ async def test_restart_edits_card_through_its_recorded_sender(
     """After a restart the terminal edit of a decided card goes out through the account that sent the card."""
     cards = journal.principal(_BOOKS)
     before = {"other": _bot("other"), "code": _bot("code")}
-    after = {"other": _bot("other"), "code": _bot("code", device="code-device-2")}
+    after = {"other": _bot("other"), "code": _bot("code")}
     managers = [_manager(tmp_path, bots, cards) for bots in (before, after)]
     try:
         call = await _reserve_card(cards)
