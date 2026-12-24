@@ -29,7 +29,10 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import (
+    AfterAnswerContext,
+    BeforeRequestContext,
     HookBindings,
+    RequestMessage,
     ToolAfterCallContext,
     ToolBeforeBatchContext,
     ToolBeforeCallContext,
@@ -53,6 +56,9 @@ from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.anthropic.wire import format_claude_messages
+from mindroom.providers.openai.responses_wire import ResponsesWire, responses_request_kwargs
+from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.reply_turn.locked_turn import participation_silence
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
@@ -188,8 +194,8 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path, monk
         "_prune_in_turn_tool_images_hook",
         "mid_turn_compaction_hook",
     ]
-    assert _stages(agent.continue_after_text) == ["queued_notice_on_text_continuation"]
-    assert leader.continue_after_text == ()
+    assert _stages(agent.continue_after_text) == ["_answer_plugins", "queued_notice_on_text_continuation"]
+    assert _stages(leader.continue_after_text) == ["_answer_plugins"]
     assert agent.answer_tool_calls is not None
     assert leader.answer_tool_calls is not None
     assert agent.rewrite_tool_calls is resolve_call_tool_calls
@@ -754,3 +760,121 @@ async def test_waiting_messages_intercept_only_proposed_prose_continuations(
     assert len(model.requests) == (2 if scenario in {"queue", "pause"} else 1)
     assert sum(is_continuation_notice(message) for message in messages) == (scenario == "queue")
     assert sum(is_queued_notice_message(message) for message in messages) == (scenario == "pause")
+
+
+@pytest.mark.asyncio
+async def test_no_rewrite_hook_keeps_the_prepared_request_object(tmp_path: Path) -> None:
+    """Installing the plugin boundary without a plugin does not copy a request."""
+    paths = test_runtime_paths(tmp_path)
+    model = ScriptedModel([answer("Done")])
+    hooks = agent_loop_hooks(_agent_build(model), _hook_turn(bind_runtime_paths(Config(), paths), paths))
+    rewrite = hooks.rewrite_request
+    assert rewrite is not None
+    checked = []
+
+    async def check(state: LoopState, request: ModelRequest) -> ModelRequest:
+        assert await rewrite(state, request) is request
+        checked.append(request)
+        return request
+
+    await run_loop(spec(model), [Message(role="user", content="Start")], hooks=replace(hooks, rewrite_request=check))
+    assert model.requests[0].messages is checked[0].messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["claude", "responses"])
+async def test_assistant_rewrite_reaches_real_adapter_without_stale_provider_text(
+    tmp_path: Path,
+    route: str,
+) -> None:
+    """Both adapters replay stored provider text unless a plugin changed the corresponding message."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    model = ScriptedModel([answer("Done")])
+
+    @hook("turn:before_request")
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        return tuple(replace(m, text="Plugin text") if m.id == "changed" else m for m in ctx.messages)
+
+    def data(text: str) -> dict[str, Any]:
+        if route == "claude":
+            return {"claude_blocks": [{"type": "text", "text": text}]}
+        return {
+            "mindroom_response_output": [
+                {"type": "reasoning", "encrypted_content": f"{text} replay"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]},
+            ],
+        }
+
+    a = Message(role="assistant", id="changed", content="canonical", provider_data=data("stale provider text"))
+    b = Message(
+        role="assistant",
+        content="kept provider text" if route == "responses" else "also canonical",
+        provider_data=data("kept provider text"),
+    )
+    messages = [
+        Message(role="user", content="Start"),
+        a,
+        Message(role="user", content="Next"),
+        b,
+        Message(role="user", content="End"),
+    ]
+    plugins = publish_hook_plugin(config, paths, "rewrite", [rewrite])
+    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
+    await run_loop(spec(model), messages, hooks=agent_loop_hooks(build, _hook_turn(config, paths)))
+    [request] = model.requests
+    assert request.messages[3] is b
+    assert request.messages[1].provider_data is None
+    if route == "claude":
+        body = format_claude_messages(
+            request.messages,
+            append_trailing_user_message=False,
+            earlier_thinking=True,
+            provider="Anthropic",
+        ).messages
+    else:
+        body = responses_request_kwargs(
+            model_id="scripted",
+            request=request,
+            settings=ResponsesSettings(),
+            wire=ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions=""),
+            provider="OpenAI",
+        )["input"]
+    rendered = str(body)
+    assert "Plugin text" in rendered
+    assert "kept provider text" in rendered
+    assert "stale provider text" not in rendered
+    if route == "responses":
+        assert "kept provider text replay" in rendered
+    assert messages[1] is a
+    assert a.authored_text() == "canonical"
+
+
+@pytest.mark.asyncio
+async def test_queued_steer_intercepts_a_plugin_continuation(tmp_path: Path) -> None:
+    """A newer message keeps its pending slot and no plugin notice enters the ended run."""
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(Config(), paths)
+    queue = _Conversation()
+    queue.bind_active_requester("@alice:localhost")
+
+    @hook("turn:after_answer")
+    async def decide(ctx: AfterAnswerContext) -> None:
+        queue.add_waiting_human_message(
+            "$follow-up",
+            text="Use the new draft",
+            requester_id="@alice:localhost",
+            mode=MidTurnMode.STEER,
+        )
+        ctx.continue_with("Work on the old draft")
+
+    model = ScriptedModel([answer("Progress")])
+    plugins = publish_hook_plugin(config, paths, "queue", [decide])
+    build = replace(_agent_build(model), tool_hook_registry=plugins.hooks)
+    hooks = agent_loop_hooks(build, _hook_turn(config, paths), steering=True)
+    messages = [Message(role="user", content="Start")]
+    with queued_message_signal_context(queue):
+        await run_loop(spec(model), messages, hooks=hooks)
+        assert reply_ended_for_follow_up()
+    assert [m.event_id for m in queue.pending_message_snapshot()] == ["$follow-up"]
+    assert [m.content for m in messages] == ["Start", "Progress"]

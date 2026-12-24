@@ -1890,7 +1890,12 @@ depends_on = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.unread_tool_results",
     "mindroom.history.native_compaction_hook",
+    "mindroom.history.policy",
+    "mindroom.history.replay",
+    "mindroom.history.request_messages",
+    "mindroom.history.request_size",
     "mindroom.history.run_checkpoint",
+    "mindroom.history.summary_message",
     "mindroom.history.types",
     "mindroom.llm",
     "mindroom.participation_hook",
@@ -1905,6 +1910,7 @@ depends_on = [
     "mindroom.history.tool_pruning",
     "mindroom.memory.entrypoint_snapshots",
     "mindroom.hooks.context",
+    "mindroom.hooks.enrichment",
     "mindroom.hooks.execution",
     "mindroom.hooks.types",
 ]
@@ -5833,6 +5839,7 @@ visibility = ["mindroom.session_storage.legacy_agno3_conversion"]
 path = "mindroom.history.summary_message"
 depends_on = ["mindroom.llm"]
 visibility = [
+    "mindroom.loop_hooks",
     "mindroom.history.native_checkpoint",
     "mindroom.history.conversation_text",
     "mindroom.history.interrupted_replay",
@@ -5924,6 +5931,7 @@ depends_on = [
     "mindroom.native_compaction",
 ]
 visibility = [
+    "mindroom.loop_hooks",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.execution_preparation",
     "mindroom.history.mid_turn_compaction",
@@ -13854,7 +13862,7 @@ from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom._headless_workflow"]
 
 [[interfaces]]
-expose = ["resolve_tool_batch_hooks", "tool_hook_name"]
+expose = ["resolve_loop_hooks", "tool_hook_name"]
 from = ["mindroom.tool_system.tool_hooks"]
 visibility = ["mindroom.loop_hooks"]
 
@@ -15056,6 +15064,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.loop_hooks",
     "mindroom.history.context_gauge",
     "mindroom.history.native_checkpoint",
     "mindroom.orchestration.idle_compaction_runtime",

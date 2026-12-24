@@ -227,6 +227,7 @@ class StopText:
 type TextContinuation = PassText | ContinueText | StopText
 type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
+type RewriteRequestHook = Callable[[LoopState, ModelRequest], Awaitable[ModelRequest]]
 type OptionalInputHook = Callable[[LoopState], Awaitable[Message | None]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
@@ -306,6 +307,7 @@ class LoopHooks:
     - ``before_request``: awaited in order before every model request, after the request cap; a hook may rewrite
       ``state.messages`` in place (mid-turn compaction), append to them (the approval receipt), or end the loop
       (participation, the skill review's budget).
+    - ``rewrite_request``: replaces only the outgoing request, never the live transcript.
     - ``optional_input``: after request preparation, load a message for this request only. It enters replay only
       if the answering route included it and produced text or tool calls.
     - ``stream_steer``: resolves the active reply's hook per request; it may end the loop before the stream commits.
@@ -348,6 +350,7 @@ class LoopHooks:
 
     on_run_start: RunStartHook | None = None
     before_request: tuple[BeforeRequestHook, ...] = ()
+    rewrite_request: RewriteRequestHook | None = None
     optional_input: OptionalInputHook | None = None
     live_vision: LiveVision | None = None
     stream_steer: Callable[[], StreamSteerHook | None] | None = None
@@ -476,6 +479,8 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
                     stop_reason = decision.reason
                     break
                 request = state.request()
+                if hooks.rewrite_request is not None:
+                    request = await hooks.rewrite_request(state, request)
                 # Only the lead request, never sizing, compaction, helpers or a resumed batch.
                 if (
                     hooks.live_vision is not None
@@ -1565,6 +1570,7 @@ __all__ = [
     "PlanToolBatchHook",
     "RequestDecision",
     "RetryEmptyOutput",
+    "RewriteRequestHook",
     "RewriteToolCalls",
     "RunStartHook",
     "SendRequest",

@@ -39,12 +39,11 @@ from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
-    from mindroom.agent_loop.tools import ToolBatch
+    from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
@@ -290,16 +289,22 @@ def _member_build(
 
     def new_hooks() -> LoopHooks:
         hooks = agent_loop_hooks(build, turn, queued_notices=False)
-        plan = hooks.plan_tool_batch
-        if plan is not None:
 
-            async def plan_as_member(state: LoopState, batch: ToolBatch) -> ToolBatch:
+        # Every plugin boundary adopts the member's identity, not the leader's transport account.
+        def as_member_hook[**P, T](hook: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
+            async def call(*args: P.args, **kwargs: P.kwargs) -> T:
                 with member_tool_scope(build.spec.id, model_name):
-                    return await plan(state, batch)
+                    return await hook(*args, **kwargs)
 
-            hooks = replace(hooks, plan_tool_batch=plan_as_member)
-        # Outermost, so job admission and the managed job a call becomes, which inherits its context, act as the member.
-        return replace(hooks, tool_middleware=(as_member, *hooks.tool_middleware))
+            return call
+
+        return replace(
+            hooks,
+            plan_tool_batch=as_member_hook(hooks.plan_tool_batch) if hooks.plan_tool_batch is not None else None,
+            rewrite_request=as_member_hook(hooks.rewrite_request) if hooks.rewrite_request is not None else None,
+            continue_after_text=tuple(as_member_hook(hook) for hook in hooks.continue_after_text),
+            tool_middleware=(as_member, *hooks.tool_middleware),
+        )
 
     return MemberBuild(
         spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_enabled=True)),

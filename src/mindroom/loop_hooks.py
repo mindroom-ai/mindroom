@@ -21,10 +21,11 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 from mindroom import ai_runtime
-from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
+from mindroom.agent_loop.model_loop import ContinueText, LoopHooks, PassText, SendRequest, StopText, StreamSteerHook
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
@@ -44,14 +45,30 @@ from mindroom.history.context_gauge import ChildMeterLimits
 from mindroom.history.message_content import has_in_turn_fallback, prune_in_turn_tool_images
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
+from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import configured_replay_plan
+from mindroom.history.request_messages import replayed_history, request_layout
+from mindroom.history.request_size import request_sizer
 from mindroom.history.run_checkpoint import checkpoint_hooks
+from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
 from mindroom.history.unread_tool_results import unread_tool_result_hooks
-from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
-from mindroom.hooks.execution import emit_tool_before_batch
-from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
+from mindroom.hooks.context import (
+    AfterAnswerContext,
+    BeforeRequestContext,
+    RequestMessage,
+    RequestToolCall,
+    ToolBatchCall,
+    ToolBeforeBatchContext,
+)
+from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.execution import emit_after_answer, emit_before_request, emit_tool_before_batch
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TURN_AFTER_ANSWER, EVENT_TURN_BEFORE_REQUEST
+from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.messages import Message, is_media_follow_up, is_queued_notice_message, stored_tool_call
 from mindroom.llm.provider import DeferredTools
+from mindroom.llm.runs import RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
@@ -60,7 +77,7 @@ from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
 from mindroom.tool_system.runtime_context import live_runtime_config
-from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks, tool_hook_name
+from mindroom.tool_system.tool_hooks import resolve_loop_hooks, tool_hook_name
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.peer_delivery import peer_mail_hooks
 
@@ -78,6 +95,8 @@ if TYPE_CHECKING:
         ModelCallBudget,
         OptionalInputHook,
         PlanToolBatchHook,
+        RewriteRequestHook,
+        TextContinuation,
         TurnLoopControl,
         TurnProgressHook,
     )
@@ -93,8 +112,7 @@ if TYPE_CHECKING:
         ResolvedReplayPlan,
     )
     from mindroom.hooks.registry import HookRegistry
-    from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason, TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
@@ -390,11 +408,20 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
         before_request.append(checkpoint.before_request)
     storage = turn.storage
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
+    check_queue = (
+        partial(ai_runtime.queued_notice_on_text_continuation, notice_text=notice_text, steering=steering)
+        if queued_notices
+        else None
+    )
+    hook_agent = batch_hook_agent_name or scope.scope_id
+    after_answer, skip_goal = _answer_plugins(turn, hook_agent, tool_hook_registry, check_queue)
     text_hooks = (*continue_after_text, *turn.continue_after_text)
-    if queued_notices:
-        text_hooks = tuple(
-            ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering) for hook in text_hooks
-        )
+    if check_queue is not None:
+        text_hooks = tuple(map(check_queue, text_hooks))
+    if turn.continue_after_text:
+        boundary = len(continue_after_text)
+        text_hooks = (*text_hooks[:boundary], skip_goal, *text_hooks[boundary:])
+    text_hooks = (after_answer, *text_hooks)
     if control is not None:
         text_hooks = (control.continue_after_text, *text_hooks)
     output_limit = OutputLimitPolicy()
@@ -431,6 +458,7 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     return LoopHooks(
         on_run_start=carry_live_compaction_request,
         before_request=tuple(before_request),
+        rewrite_request=_request_rewriter(turn, model, scope, history_settings, hook_agent, tool_hook_registry),
         stream_steer=_stream_steer if queued_notices and steering else None,
         continue_after_text=text_hooks,
         model_call_budget=turn.model_call_budget,
@@ -465,6 +493,215 @@ def _loop_hooks(  # noqa: C901 - composes independent optional hooks
     )
 
 
+def _request_view(message: Message) -> RequestMessage:
+    return RequestMessage(
+        role=message.role,
+        id=message.id,
+        text=message.authored_text(),
+        tool_calls=tuple(
+            RequestToolCall(id=call["id"], name=function["name"], arguments=function.get("arguments") or "{}")
+            for call in message.tool_calls or ()
+            if call.get("id") and (function := call.get("function")) and function.get("name")
+        ),
+        tool_call_id=message.tool_call_id,
+        tool_name=message.tool_name,
+        has_media=bool(message.images or message.audio or message.videos or message.files),
+        is_context=message.is_turn_context or is_queued_notice_message(message) or is_media_follow_up(message),
+    )
+
+
+def _render_request_message(view: RequestMessage, originals: Mapping[str, tuple[Message, RequestMessage]]) -> Message:
+    if (original := originals.get(view.id)) is not None:
+        message, earlier = original
+        if view == earlier:
+            return message
+        return replace(
+            message,
+            content=view.text,
+            compressed_content=None,
+            provider_data=None,
+            reasoning_content=None,
+            redacted_reasoning_content=None,
+            meta=EMPTY_META,
+        )
+    return Message(
+        id=view.id,
+        role=view.role,
+        content=view.text,
+        tool_call_id=view.tool_call_id,
+        tool_name=view.tool_name,
+        tool_calls=[stored_tool_call(call.id, call.name, call.arguments) for call in view.tool_calls] or None,
+    )
+
+
+def _whole_request_history(
+    turn: HookTurn,
+    scope: HistoryScope,
+    settings: ResolvedHistorySettings,
+    messages: Sequence[Message],
+) -> Sequence[Message]:
+    plan, storage = turn.replay_plan, turn.storage
+    if plan is None or plan.mode not in ("limited", "disabled") or not plan.add_history_to_context or storage is None:
+        return messages
+    history, summary = replayed_history(
+        storage.session,
+        scope,
+        settings,
+        configured_replay_plan(history_settings=settings, estimated_tokens=0),
+    )
+    current = {message.id: message for message in messages if message.from_history}
+    existing_summary = next((message for message in messages if is_scope_summary(message)), None)
+    layout = request_layout(
+        summary=summary,
+        history=[
+            *(message for message in messages if message.role == "system"),
+            *(current.get(message.id, message) for message in history),
+            *(m for m in messages if m.role != "system" and not m.from_history and not is_scope_summary(m)),
+        ],
+    )
+    return [existing_summary if existing_summary is not None and is_scope_summary(m) else m for m in layout]
+
+
+def _plugin_context(
+    turn: HookTurn,
+    state: LoopState,
+    agent: str | None,
+    registry: HookRegistry | None,
+    event: str,
+    *,
+    entity: str | None = None,
+) -> tuple[HookRegistry, dict[str, Any]] | None:
+    resolved = resolve_loop_hooks(
+        event,
+        turn.config,
+        turn.runtime_paths,
+        identity=turn.execution_identity,
+        detached_registry=registry,
+    )
+    if resolved is None:
+        return None
+    kwargs = resolved.turn_hook_context_kwargs(event)
+    if event != EVENT_TOOL_BEFORE_BATCH:
+        kwargs.pop("shown")
+    kwargs.update(
+        agent_name=agent or resolved.agent_name or entity,
+        requester_id=resolved.requester_id or state.run.user_id,
+        session_id=resolved.session_id or state.run.session_id,
+    )
+    return resolved.hooks.registry, kwargs
+
+
+def _request_rewriter(
+    turn: HookTurn,
+    model: ModelProvider,
+    scope: HistoryScope,
+    settings: ResolvedHistorySettings,
+    agent: str,
+    registry: HookRegistry | None,
+) -> RewriteRequestHook:
+    async def rewrite(state: LoopState, request: ModelRequest) -> ModelRequest:
+        resolved = _plugin_context(turn, state, agent, registry, EVENT_TURN_BEFORE_REQUEST)
+        if resolved is None:
+            return request
+        hooks, kwargs = resolved
+        messages = _whole_request_history(turn, scope, settings, request.messages)
+        views = tuple(map(_request_view, messages))
+        originals = {message.id: (message, view) for message, view in zip(messages, views, strict=True)}
+        inputs = turn.history_inputs or resolve_history_preparation_inputs(
+            config=turn.config,
+            history_settings=settings,
+            active_model_name=turn.model_name,
+        )
+
+        def replaced(views: Sequence[RequestMessage]) -> ModelRequest:
+            return replace(
+                request,
+                messages=tuple(_render_request_message(view, originals) for view in views),
+                native_compaction=None,
+                compact_on_demand=False,
+                portable_replay=True,
+                prompt_hold=None,
+                prompt_hold_pin=None,
+            )
+
+        async def count_tokens(views: Sequence[RequestMessage]) -> int:
+            sizer = request_sizer(model, turn.config, turn.model_name)
+            return (await asyncio.to_thread(sizer.size, replaced(views))).tokens
+
+        result = await emit_before_request(
+            hooks,
+            BeforeRequestContext(
+                **kwargs,
+                messages=views,
+                model_name=turn.model_name,
+                token_limit=inputs.execution_plan.fit_limit_tokens,
+                _count_tokens=count_tokens,
+            ),
+        )
+        return request if result is None else replaced(result)
+
+    return rewrite
+
+
+_PLUGIN_CONTINUATIONS = "mindroom.turn.plugin_continuations"
+
+
+def _answer_plugins(
+    turn: HookTurn,
+    agent: str,
+    registry: HookRegistry | None,
+    check_queue: Callable[[ContinueAfterTextHook], ContinueAfterTextHook] | None,
+) -> tuple[ContinueAfterTextHook, ContinueAfterTextHook]:
+    stopped_at: TurnCompleted | None = None
+
+    async def decide(state: LoopState, answer: TurnCompleted) -> TextContinuation:
+        if (
+            answer.stop_reason not in (None, "end")
+            or not state.can_request
+            or (isinstance(state.record, RunRecord) and state.record.child_budget_stop)
+            or not (text := answer.message.authored_text()).strip()
+        ):
+            return PassText()
+        resolved = _plugin_context(turn, state, agent, registry, EVENT_TURN_AFTER_ANSWER)
+        if resolved is None:
+            return PassText()
+        hooks, kwargs = resolved
+        count = (state.record.metadata or {}).get(_PLUGIN_CONTINUATIONS, 0)
+        continuations = count if isinstance(count, int) else 0
+        choice = await emit_after_answer(
+            hooks,
+            AfterAnswerContext(
+                **kwargs,
+                messages=tuple(map(_request_view, state.messages)),
+                answer=text,
+                continuations=continuations,
+            ),
+        )
+        if choice is None:
+            return PassText()
+        if choice is False:
+            stopped = StopText()
+        else:
+            notice = continuation_notice_message(choice)
+
+            async def propose(_state: LoopState, _answer: TurnCompleted) -> TextContinuation:
+                return ContinueText(notice)
+
+            stopped = ContinueText(notice) if check_queue is None else await check_queue(propose)(state, answer)
+            if isinstance(stopped, ContinueText) and stopped.notice is notice:
+                state.record.metadata = {**(state.record.metadata or {}), _PLUGIN_CONTINUATIONS: continuations + 1}
+        if isinstance(stopped, StopText):
+            nonlocal stopped_at
+            stopped_at = answer
+            return PassText()
+        return stopped
+
+    async def skip_goal(_state: LoopState, answer: TurnCompleted) -> TextContinuation:
+        return StopText() if stopped_at is answer else PassText()
+
+    return decide, skip_goal
+
+
 def _tool_batch_planner(
     turn: HookTurn,
     entity: str,
@@ -473,14 +710,10 @@ def _tool_batch_planner(
     agent_name: str | None,
 ) -> PlanToolBatchHook:
     async def plan(state: LoopState, batch: ToolBatch) -> ToolBatch:
-        resolved = resolve_tool_batch_hooks(
-            turn.config,
-            turn.runtime_paths,
-            identity=turn.execution_identity,
-            detached_registry=registry,
-        )
+        resolved = _plugin_context(turn, state, agent_name, registry, EVENT_TOOL_BEFORE_BATCH, entity=entity)
         if resolved is None:
             return batch
+        hooks, kwargs = resolved
         calls = tuple(
             ToolBatchCall(
                 tool_call_id=call.execution.tool_call_id,
@@ -491,13 +724,7 @@ def _tool_batch_planner(
             )
             for call in batch.planned
         )
-        kwargs = resolved.turn_hook_context_kwargs(EVENT_TOOL_BEFORE_BATCH)
-        kwargs.update(
-            agent_name=agent_name or resolved.agent_name or entity,
-            requester_id=resolved.requester_id or state.run.user_id,
-            session_id=resolved.session_id or state.run.session_id,
-        )
-        await emit_tool_before_batch(resolved.hooks.registry, ToolBeforeBatchContext(**kwargs, calls=calls))
+        await emit_tool_before_batch(hooks, ToolBeforeBatchContext(**kwargs, calls=calls))
         decisions = iter(calls)
         updated: list[PlannedCall | RefusedCall] = []
         for call in batch.calls:
