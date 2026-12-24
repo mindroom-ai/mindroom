@@ -33,7 +33,7 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.approval_card_helpers import wait_for_pending_card
 from tests.budget_helpers import priced_model
-from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths
+from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, subagent_id_from_result
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob
@@ -148,12 +149,35 @@ class _OtherNotes(_Notes):
     toolkit_name = "other_notes"
 
 
+def _add_unpresented_note(child: DelegationChild, config: Config, paths: RuntimePaths) -> None:
+    """Model an extra harmless stored requirement never presented to the requester."""
+    store = create_session_storage(child.child_agent_name, config, paths, child_execution_identity(child))
+    session = store.load_session(child.session_id)
+    record = store.get_run(child.run_id)
+    assert session is not None
+    assert record is not None
+    assert record.status is RunStatus.paused
+    record.tools = [
+        *(record.tools or ()),
+        ToolExecution(
+            tool_call_id="unpresented",
+            tool_name="write_note",
+            tool_args={"text": "unpresented note"},
+            requires_confirmation=True,
+            confirmed=True,
+        ),
+    ]
+    assert store.save_run(session, record, record_usage=False) == "written"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["code", "leader"], ids=["other-agent", "self"])
 @pytest.mark.parametrize("decision", ["approve", "deny_removed", "approve_removed", "wrong_owner", "approve_planted"])
 async def test_child_job_only_restores_the_exact_approved_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     decision: str,
+    target: str,
 ) -> None:
     """A card permits its call only, and cannot revive an unavailable tool or authorize another toolkit."""
     paths = _runtime_paths(tmp_path)
@@ -161,6 +185,13 @@ async def test_child_job_only_restores_the_exact_approved_call(
         child_tools=["notes"],
         rules=[ApprovalRuleConfig(match="write_note", action="require_approval")],
     )
+    if target == "leader":
+        config.agents["leader"].tools = ["notes"]
+        config.agents["leader"].delegate_to = ["leader"]
+        config.agents["leader"].allowed_subagent_models = ["report-model"]
+        config.models["report-model"] = ModelConfig(provider="openai", id="report-model")
+        with_responder_access(config, "leader", users=[_identity().requester_id or ""])
+    model_args = {"model": "report-model"} if target == "leader" else {}
     # A note the child wrote before a pause belongs to the job, too.
     before = [calls(tool_call("notify_parent", "progress", message="Draft ready."))] if decision == "approve" else []
     child_model = ScriptedModel(
@@ -170,7 +201,7 @@ async def test_child_job_only_restores_the_exact_approved_call(
             answer("Child done."),
         ],
     )
-    agents = ScriptedAgents({"code": child_model})
+    agents = ScriptedAgents({"code": child_model, "report-model": child_model})
     agents.install(monkeypatch)
     _Notes.effects.clear()
     with registered_toolkit("notes", _Notes), registered_toolkit("other_notes", _OtherNotes):
@@ -178,13 +209,13 @@ async def test_child_job_only_restores_the_exact_approved_call(
             leader = DelegatingLeader(config, paths, jobs.owner, agents)
             parent = tasks.create_task(
                 leader.reply(
-                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write a note")),
+                    calls(tool_call("run_subagent", "delegate", agent_name=target, task="Write a note", **model_args)),
                     answer("Done."),
                 ),
             )
             job, card = await jobs.next_card()
             child = delegation_child(job)
-            assert card.invoking_agent == "code"
+            assert card.invoking_agent == target
             assert _Notes.effects == []
             if before:
                 channel = parent_channel(job)
@@ -194,28 +225,11 @@ async def test_child_job_only_restores_the_exact_approved_call(
                 assert saved is not None
                 assert "Draft ready." in saved.job_json
             if decision.endswith("removed"):
-                config.agents["code"].tools = []
+                config.agents[target].tools = []
             elif decision == "wrong_owner":
-                config.agents["code"].tools = ["other_notes"]
+                config.agents[target].tools = ["other_notes"]
             elif decision == "approve_planted":
-                # Model a stored pause with an extra harmless requirement never presented to the requester.
-                store = create_session_storage("code", config, paths, child_execution_identity(child))
-                session = store.load_session(child.session_id)
-                record = store.get_run(child.run_id)
-                assert session is not None
-                assert record is not None
-                assert record.status is RunStatus.paused
-                record.tools = [
-                    *(record.tools or ()),
-                    ToolExecution(
-                        tool_call_id="unpresented",
-                        tool_name="write_note",
-                        tool_args={"text": "unpresented note"},
-                        requires_confirmation=True,
-                        confirmed=True,
-                    ),
-                ]
-                assert store.save_run(session, record, record_usage=False) == "written"
+                _add_unpresented_note(child, config, paths)
             await jobs.decide(card, approve=decision != "deny_removed")
             finished = await asyncio.wait_for(parent, 10)
             result = answer_of(finished, "delegate")
@@ -316,14 +330,18 @@ async def test_approved_child_shell_reaches_its_named_worker(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["fresh", "follow-up", "nested"])
 @pytest.mark.parametrize(("cap", "requests"), [(1.0, 2), (1.2, 3)])
 async def test_child_job_approval_counts_earlier_own_and_descendant_spend_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cap: float,
     requests: int,
+    kind: str,
 ) -> None:
     """Approval resumes at $1.10 spent, so only the higher cap allows another model request."""
+    follow_up = kind == "follow-up"
+    nested = kind == "nested"
     paths = _runtime_paths(tmp_path)
     config = delegating_config(
         child_tools=["notes"],
@@ -336,36 +354,64 @@ async def test_child_job_approval_counts_earlier_own_and_descendant_spend_once(
     model = ModelIdentity(provider="OpenAI", id="priced")
     child = ScriptedModel(
         [
+            *([answer("Initial answer", usage(750_000, 0))] if follow_up else []),
             calls(tool_call("run_subagent", "nested", agent_name="reader", task="Read"), metrics=usage(0, 0)),
             calls(tool_call("write_note", "note", text="approved note"), metrics=usage(600_000, 0)),
             answer("Child done.", usage(50_000, 0)),
         ],
         identity=model,
     )
-    agents = ScriptedAgents(
-        {
-            "code": child,
-            "reader": ScriptedModel([answer("Nested result", usage(500_000, 0))], identity=model),
-        },
-    )
+    models = {"code": child, "reader": ScriptedModel([answer("Nested result", usage(500_000, 0))], identity=model)}
+    if nested:
+        config.agents["code"].delegate_to = ["editor"]
+        config.agents["code"].tools = []
+        config.agents["editor"] = AgentConfig(display_name="Editor", tools=["notes"], delegate_to=["reader"])
+        with_responder_access(config, "editor", users=[_identity().requester_id or ""])
+        models["editor"] = child
+        models["code"] = ScriptedModel(
+            [
+                calls(tool_call("run_subagent", "edit", agent_name="editor", task="Write", max_cost_usd=cap)),
+                answer("Finished editing."),
+            ],
+            identity=model,
+        )
+    agents = ScriptedAgents(models)
     agents.install(monkeypatch)
     _Notes.effects.clear()
     with registered_toolkit("notes", _Notes):
         async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
             leader = DelegatingLeader(config, paths, jobs.owner, agents)
-            parent = tasks.create_task(
-                leader.reply(
-                    calls(tool_call("run_subagent", "delegate", agent_name="code", task="Write", max_cost_usd=cap)),
-                    answer("Done."),
-                ),
-            )
+            if follow_up:
+                first = await leader.reply(
+                    calls(tool_call("run_subagent", "initial", agent_name="code", task="Start")),
+                    answer("Started."),
+                    run_id="initial-parent",
+                )
+                child_id = subagent_id_from_result(answer_of(first, "initial").content)
+                delegation = tool_call(
+                    "continue_subagent",
+                    "delegate",
+                    subagent_id=child_id,
+                    message="Write",
+                    max_cost_usd=cap,
+                )
+            else:
+                delegation = tool_call(
+                    "run_subagent",
+                    "delegate",
+                    agent_name="code",
+                    task="Write",
+                    max_cost_usd=None if nested else cap,
+                )
+            parent = tasks.create_task(leader.reply(calls(delegation), answer("Done.")))
             job, card = await jobs.next_card()
             await jobs.decide(card)
             await asyncio.wait_for(parent, 10)
             settled = jobs.runtime.retained_job(job.job_id)
             assert settled is not None
             final = delegation_child(settled)
+            assert final.depth == (2 if nested else 1)
             assert final.subagents_cost_usd == pytest.approx(0.50)
             assert final.cost_usd == pytest.approx(1.10 if requests == 2 else 1.15)
-            assert len(child.requests) == requests
+            assert len(child.requests) == requests + int(follow_up)
             assert _Notes.effects == [("notes", "approved note")]

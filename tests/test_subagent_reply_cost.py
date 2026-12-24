@@ -801,6 +801,40 @@ async def test_a_reply_resumed_after_an_approval_reports_its_subagent_s_cost(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conversation", ["job"], indirect=True)
+async def test_reply_receives_both_siblings_when_one_needs_approval(
+    conversation: _Conversation,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A job's approval and later result do not drop or duplicate its sibling's earlier receipt."""
+    with registered_report_tool():
+        await conversation.open(
+            mid_tools=("report",),
+            mid=[calls(tool_call("write_report", "held"), metrics=_CHILD_REQUEST), answer("Mid done", _CHILD_REQUEST)],
+            leaf=[answer("Leaf done", _CHILD_REQUEST)],
+        )
+        conversation.config.agents["leader"].delegate_to.append("leaf")
+        runtime = conversation.runtime
+        assert runtime is not None
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        batch = calls(
+            tool_call("run_subagent", "held-job", agent_name="mid", task="Write"),
+            tool_call("run_subagent", "early-job", agent_name="leaf", task="Read"),
+            metrics=_LEADER_REQUEST,
+        )
+        async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+            replying = tasks.create_task(conversation.reply(batch, answer("Done", _LEADER_REQUEST)))
+            await cards.posted.wait()
+            [sibling] = [job for job in runtime.retained_jobs() if job.tool_name == "leaf"]
+            await wait_for_status(runtime, sibling.job_id, "completed")
+            cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+
+    assert conversation.saved_costs() == pytest.approx({"mid": 2 * _CHILD_USD, "leaf": _CHILD_USD})
+    assert replying.result()["cost"] == {"usd": _LEADER_USD, "subagents_usd": f"{3 * _CHILD_USD:g}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation", ["job"], indirect=True)
 async def test_cancelled_child_job_keeps_its_own_cost(
     conversation: _Conversation,
     monkeypatch: pytest.MonkeyPatch,
@@ -883,12 +917,15 @@ async def test_a_team_reply_resumed_after_its_members_approval_keeps_the_subagen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("job_approval", [False, True], ids=["inline", "child-job-approval"])
 async def test_a_team_reply_reports_what_its_members_subagents_cost(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    job_approval: bool,
 ) -> None:
     """A team reply whose member ran a subagent reports that subagent's cost beside the team's own."""
-    config = _config(jobs=False, mid_tools=[])
+    config = _config(jobs=job_approval, mid_tools=["report"] if job_approval else [])
     config.teams = {"squad": TeamConfig(display_name="Squad", role="Delegates.", agents=["leader"], mode="coordinate")}
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
@@ -900,7 +937,10 @@ async def test_a_team_reply_reports_what_its_members_subagents_cost(
                 identity=priced,
             ),
             "mid": ScriptedModel(
-                [answer("Mid answer", _CHILD_REQUEST)],
+                [
+                    *([calls(tool_call("write_report", "held"), metrics=_CHILD_REQUEST)] if job_approval else []),
+                    answer("Mid answer", _CHILD_REQUEST),
+                ],
                 identity=model_identity(config.models["cheap"]),
             ),
         },
@@ -934,13 +974,32 @@ async def test_a_team_reply_reports_what_its_members_subagents_cost(
     )
     collected: dict[str, Any] = {}
     context = _delegate_runtime_context(config, paths, execution_identity=identity, agent_name="squad")
-    with tool_runtime_context(context):
-        await asyncio.wait_for(
-            collect_team_reply(spec, ctx, sinks=TurnSinks(run_metadata_collector=collected)),
-            JOB_TEST_TIMEOUT,
-        )
 
-    assert collected[AI_RUN_METADATA_KEY]["cost"] == {"usd": _LEADER_USD, "subagents_usd": f"{_CHILD_USD:g}"}
+    async def reply() -> None:
+        with tool_runtime_context(context):
+            await collect_team_reply(spec, ctx, sinks=TurnSinks(run_metadata_collector=collected))
+
+    if job_approval:
+        with registered_report_tool():
+            pin_background_tool_jobs(config, paths)
+            runtime = await tool_job_runtime(paths.storage_root)
+            register_background_runtime(paths, runtime)
+            cards = JobApprovalCards(asyncio.get_running_loop().create_future(), runtime.journal)
+            monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+            try:
+                async with asyncio.timeout(JOB_TEST_TIMEOUT), asyncio.TaskGroup() as tasks:
+                    tasks.create_task(reply())
+                    await cards.posted.wait()
+                    cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+            finally:
+                await runtime.shutdown()
+    else:
+        await asyncio.wait_for(reply(), JOB_TEST_TIMEOUT)
+
+    assert collected[AI_RUN_METADATA_KEY]["cost"] == {
+        "usd": _LEADER_USD,
+        "subagents_usd": f"{_CHILD_USD * (2 if job_approval else 1):g}",
+    }
 
 
 @pytest.mark.asyncio
