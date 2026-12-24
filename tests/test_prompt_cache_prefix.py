@@ -17,7 +17,7 @@ from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
 from mindroom.personal_status.store import new_status, save_status
 from mindroom.response_sources import Owned
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
 from tests.fakes.scripted_model import ScriptedModel, answer
