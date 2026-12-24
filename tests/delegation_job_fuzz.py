@@ -242,7 +242,6 @@ class DelegationFuzzRunner:
         # of each step and a crash lands between two awaits.
         monkeypatch.setattr(asyncio, "to_thread", _inline)
         monkeypatch.setattr(pre_model_preparation, "_AGENT_BUILD_EXECUTOR", _InlineExecutor())
-        monkeypatch.setattr(pre_model_preparation, "_SUBAGENT_BUILD_EXECUTOR", _InlineExecutor())
         monkeypatch.setattr(lanes, "_lane", lambda _store: _InlineExecutor())
         run_journal_statements_inline(monkeypatch)
 

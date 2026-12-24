@@ -20,44 +20,6 @@ _RUNTIME_MODEL = TurnModel(model_name="default", requested_model_name="default",
 
 
 @pytest.mark.asyncio
-async def test_subagent_builds_do_not_block_a_chat_reply_build() -> None:
-    """A chat reply can build while all four subagent build threads are busy."""
-    started: asyncio.Queue[None] = asyncio.Queue()
-    release = threading.Event()
-    loop = asyncio.get_running_loop()
-
-    def blocked_build() -> tuple[TurnModel, MagicMock]:
-        loop.call_soon_threadsafe(started.put_nowait, None)
-        assert release.wait(10)
-        return _RUNTIME_MODEL, MagicMock()
-
-    async def memory() -> MemoryPromptParts:
-        return MemoryPromptParts()
-
-    children = [
-        asyncio.create_task(
-            prepare_prompt_branches(
-                prepare_memory=memory,
-                build_agent=blocked_build,
-                agent_name="child",
-                pipeline_timing=None,
-                subagent=True,
-            ),
-        )
-        for _ in range(4)
-    ]
-    try:
-        async with asyncio.timeout(5):
-            for _ in children:
-                await started.get()
-            model, _ = await build_agent_off_loop(lambda: (_RUNTIME_MODEL, MagicMock()), agent_name="chat")
-            assert model is _RUNTIME_MODEL
-    finally:
-        release.set()
-        await asyncio.gather(*children)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("failing_branch", ["memory", "agent", "both", "memory_cancelled"])
 async def test_prepare_prompt_branches_propagates_failure_directly(
     monkeypatch: pytest.MonkeyPatch,
