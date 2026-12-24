@@ -18400,7 +18400,7 @@ The panel needs [live updates](https://docs.mindroom.chat/streaming/#live-update
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
 When a subagent job needs approval for a tool, the card appears in the source room and thread and the job continues after the decision.
 Subagents started in the same step can run concurrently.
-At most four background subagents are set up at the same time; the others wait their turn.
+At most four background subagents, not counting agents of workflow runs, begin their setup at the same time; the others wait their turn.
 When background jobs are off, `delegate` is excluded, or an agent of a workflow run starts them, subagents run inside the call and are not offered tools that need approval.
 An approval rule for `run_subagent` or `continue_subagent` can still ask for approval of the call itself.
 A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.

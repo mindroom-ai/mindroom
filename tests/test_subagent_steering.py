@@ -53,8 +53,10 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
+    from mindroom.llm.provider import ModelProvider
     from mindroom.memory.functions import MemoryPromptParts
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.turn_model import TurnModel
 
 
 async def _start(conversation: _Conversation, agent_name: str = "code") -> tuple[str, str]:
@@ -151,20 +153,20 @@ async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-async def test_failed_agent_build_returns_start_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Failed builds return their slots even though none of those jobs reached the model."""
-    build = ai.build_turn_agent
+async def test_failed_setup_returns_start_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Subagents whose setup fails while they hold the start slots leave them to the next one."""
+    resolve = ai._turn_model_and_provider
     failures = 0
 
-    def fail_build(ctx: ResponseTurnContext, *args: Any, **kwargs: Any) -> AgentBuild:  # noqa: ANN401 - Forward the real build arguments.
+    async def fail_setup(ctx: ResponseTurnContext, *args: Any) -> tuple[TurnModel, ModelProvider, AgentBuild | None]:  # noqa: ANN401 - Forward the real setup arguments.
         nonlocal failures
         if ctx.entity_label == "code" and failures < 4:
             failures += 1
-            msg = "Cannot build child"
+            msg = "Cannot set up child"
             raise RuntimeError(msg)
-        return build(ctx, *args, **kwargs)
+        return await resolve(ctx, *args)
 
-    monkeypatch.setattr(ai, "build_turn_agent", fail_build)
+    monkeypatch.setattr(ai, "_turn_model_and_provider", fail_setup)
     conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
     await conversation.open(answer("Done"))
     try:
