@@ -20,7 +20,7 @@ from mindroom.delegation.lifecycle import (
     settle_child_response,
     start_child_turn,
 )
-from mindroom.delegation.recovery import interrupt_child, read_child_checkpoint, read_child_run
+from mindroom.delegation.recovery import interrupt_child, read_child_checkpoint, read_child_run, settled_subagent
 from mindroom.delegation.state import (
     RESTART_INTERRUPTION_REASON,
     child_scope,
@@ -280,6 +280,35 @@ async def test_read_child_ignores_unusable_workspace_namespace(tmp_path: Path, t
     if target_is_file:
         assert target.read_bytes() == b"Not a directory"
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.asyncio
+async def test_recovery_settles_a_running_handle_from_its_paused_run(tmp_path: Path) -> None:
+    """A crash between the run and handle writes leaves the approval available to resume."""
+    config, paths, child = _config(), test_runtime_paths(tmp_path), _child()
+    owner = _identity("leader", "parent-session")
+    await _start(child, config, paths)
+    await reserve_child_turn(child, owner=owner, runtime_paths=paths)
+    store = create_session_storage("child", config, paths, _identity("child", child.session_id))
+    session = new_scope_session(session_id=child.session_id, scope=child_scope(child))
+    record = RunRecord(
+        run_id=child.run_id,
+        agent_id="child",
+        session_id=child.session_id,
+        status=RunStatus.paused,
+        user_id=owner.requester_id,
+        tools=[ToolExecution(tool_call_id="held", tool_name="write_report", requires_confirmation=True)],
+    )
+    assert store.save_run(session, record, record_usage=False) == "written"
+    assert child.status == "running"
+
+    recovered = await settled_subagent(child.subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
+
+    assert (recovered.status, recovered.run_id) == ("paused", child.run_id)
+    retained = await read_child_run(recovered, config, paths)
+    assert retained is not None
+    assert retained.status is RunStatus.paused
+    assert [requirement.tool_execution.tool_call_id for requirement in retained.requirements] == ["held"]
 
 
 @pytest.mark.asyncio
