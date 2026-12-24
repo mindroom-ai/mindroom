@@ -355,7 +355,7 @@ def test_list_models_keeps_auth_runtime_bound_across_runtime_swap(test_config: C
         return openai_compat._AuthenticatedCaller(session_namespace="old-key-namespace", requester_id=None)
 
     with (
-        patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
+        patch("mindroom.api.openai_compat.authenticate_request", side_effect=_authenticate_and_swap),
         _openai_client(test_config, runtime_a) as client,
     ):
         response = client.get("/v1/models", headers={"authorization": "Bearer old-key"})
@@ -617,7 +617,7 @@ def test_chat_completions_keeps_auth_runtime_bound_across_runtime_swap(test_conf
 
     completion = AsyncMock(return_value=OpenAIJSONResponse({"ok": True}))
     with (
-        patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
+        patch("mindroom.api.openai_compat.authenticate_request", side_effect=_authenticate_and_swap),
         patch("mindroom.api.openai_compat._non_stream_completion", new=completion),
         _openai_client(test_config, runtime_a) as client,
     ):

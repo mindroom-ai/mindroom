@@ -107,12 +107,9 @@ class ApiRunStore:
 
     async def events(self, run_id: str, after: int) -> tuple[ApiRunEvent, ...]:
         """Read durable frames in order after a cursor."""
-        rows = await self.backend.read(
-            lambda tx: tx.fetchall(
-                "SELECT number, kind, data FROM api_run_events WHERE run_id=? AND number>? ORDER BY number",
-                (run_id, after),
-            ),
-        )
+        rows = await self.backend.read(lambda tx: tx.fetchall(
+            "SELECT number, kind, data FROM api_run_events WHERE run_id=? AND number>? ORDER BY number", (run_id, after),
+        ))  # fmt: skip
         return tuple(ApiRunEvent(row["number"], row["kind"], json.loads(row["data"])) for row in rows)
 
     async def append(self, run_id: str, owner: str, kind: str, data: dict) -> bool:
@@ -174,13 +171,7 @@ class ApiRunStore:
             )
             if row is None:
                 return False
-            _insert_event(
-                tx,
-                run_id,
-                row["last_event"],
-                "ended",
-                {key: row[key] for key in ("state", "output", "error")},
-            )
+            _insert_event(tx, run_id, row["last_event"], "ended", {key: row[key] for key in ("state", "output", "error")})  # fmt: skip
             return True
 
         return await self.backend.write(write)

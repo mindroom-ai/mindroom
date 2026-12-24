@@ -1,0 +1,72 @@
+"""The run API uses the same bearer boundary as completions and durable resumable SSE."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+
+from mindroom.api.app_state import app_state
+from mindroom.api.run_service import RunService
+from mindroom.api.runs import router
+from mindroom.constants import resolve_runtime_paths
+from mindroom.event_journal.store import EventJournalStore
+from tests.api.conftest import publish_api_config
+from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.runtime_fakes import openai_compat_app
+from tests.support.turn_mocks import install_model_providers
+from tests.test_api_run_service import run_config
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+@pytest.mark.asyncio
+async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise readiness, idempotency, isolation, validation, event resume and repeated cancellation."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"OPENAI_COMPAT_API_KEYS": "first,second"},
+    )
+    app = openai_compat_app(paths)
+    app.include_router(router)
+    publish_api_config(app, run_config())
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Done")])})
+    service = RunService(app, paths)
+    app_state(app).run_service = service
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            request = {"agent": "general", "input": "Do it"}
+            headers = {"Authorization": "Bearer first", "Idempotency-Key": "key"}
+            assert (await client.post("/v1/runs", json=request)).status_code == 401
+            assert (await client.post("/v1/runs", json=request, headers=headers)).status_code == 503
+            await service.start(store.api_runs)
+            assert (await client.post("/v1/runs", json={**request, "extra": True}, headers=headers)).status_code == 400
+            assert (
+                await client.post("/v1/runs", json={**request, "agent": "auto"}, headers=headers)
+            ).status_code == 404
+            accepted = await client.post("/v1/runs", json=request, headers=headers)
+            assert accepted.status_code == 202
+            run_id = accepted.json()["id"]
+            path = f"/v1/runs/{run_id}"
+            assert (await client.get(path, headers={"Authorization": "Bearer second"})).status_code == 404
+            repeated = await client.post("/v1/runs", json=request, headers=headers)
+            assert repeated.status_code == 200
+            assert repeated.json()["id"] == run_id
+            conflict = await client.post("/v1/runs", json={**request, "input": "Another prompt"}, headers=headers)
+            assert conflict.status_code == 409
+            events = await client.get(f"{path}/events", headers=headers)
+            assert events.headers["content-type"].startswith("text/event-stream")
+            assert 'id: 1\nevent: message\ndata: {"text": "Done"}' in events.text
+            assert "id: 2\nevent: ended\n" in events.text
+            resumed = await client.get(f"{path}/events", headers={**headers, "Last-Event-ID": "1"})
+            assert resumed.text.startswith("id: 2\nevent: ended\n")
+            run = (await client.get(path, headers=headers)).json()
+            assert run["state"] == "completed"
+            assert run == (await client.post(f"{path}/cancel", headers=headers)).json()
+    finally:
+        await service.close()
+        await store.close()

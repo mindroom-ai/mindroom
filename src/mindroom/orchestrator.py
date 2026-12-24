@@ -2201,7 +2201,7 @@ async def _watch_skills_task(orchestrator: _MultiAgentOrchestrator) -> None:
             logger.info("Skills changed; cache cleared")
 
 
-async def _run_api_server(  # noqa: PLR0915
+async def _run_api_server(  # noqa: C901, PLR0915
     host: str,
     port: int,
     log_level: str,
@@ -2215,6 +2215,7 @@ async def _run_api_server(  # noqa: PLR0915
     from mindroom.api.config_lifecycle import read_app_committed_runtime_config  # noqa: PLC0415
     from mindroom.api.listener import LISTENER_SHUTDOWN_GRACE_SECONDS  # noqa: PLC0415
     from mindroom.api.plugin_origins import serve_plugin_origins  # noqa: PLC0415
+    from mindroom.api.run_service import RunService  # noqa: PLC0415
     from mindroom.api.script_gateway import serve_script_gateway_listener  # noqa: PLC0415
     from mindroom.api.tailnet_ssh_gateway import serve_tailnet_ssh_gateway_listener  # noqa: PLC0415
     from mindroom.egress_broker.service import serve_egress_broker  # noqa: PLC0415
@@ -2236,6 +2237,7 @@ async def _run_api_server(  # noqa: PLR0915
     )
 
     state = ensure_app_state(api_main.app)
+    runs = state.run_service = RunService(api_main.app, runtime_paths)
     codex_usage = state.codex_usage
     assert codex_usage is not None
     target = MatrixHttpTarget(api_main.client_api_app, state.boot_epoch)
@@ -2253,7 +2255,16 @@ async def _run_api_server(  # noqa: PLR0915
                 name="api_socket_holder_watch",
             )
 
+    async def start_runs() -> None:
+        await orchestrator.wait_until_runtime_ready()
+        await runs.start(orchestrator.event_journal_store().api_runs)
+
+    starting_runs = asyncio.create_task(start_runs(), name="start_api_runs")
+
     async def drain_matrix_http(stop_grace: asyncio.Event | None = None) -> None:
+        starting_runs.cancel()
+        await asyncio.gather(starting_runs, return_exceptions=True)
+        await runs.close()
         orchestrator.matrix_http_target = None
         await target.drain(timeout_seconds=_MATRIX_HTTP_DRAIN_SECONDS, stop_grace=stop_grace)
 
@@ -2329,6 +2340,7 @@ async def _run_api_server(  # noqa: PLR0915
             finally:
                 # The grace deadline can cancel the drain's waiter. Still withdraw all borrowed bindings.
                 await script_runtime.unbind_api()
+                state.run_service = None
                 unbind_room_members(api_main.app)
                 api_main.unbind_embedded_runtime(api_main.app)
                 clear_api_server_address()

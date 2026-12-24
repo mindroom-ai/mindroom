@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
+    "authenticate_request",
     "chat_completions",
     "current_config",
     "list_models",
@@ -296,7 +297,7 @@ class _AuthenticatedCaller:
     requester_id: str | None
 
 
-def _authenticate_request(  # noqa: PLR0911
+def authenticate_request(  # noqa: PLR0911
     request: Request,
     authorization: str | None,
     runtime_paths: RuntimePaths,
@@ -477,7 +478,7 @@ async def list_models(
 ) -> JSONResponse:
     """List available models (agents) in OpenAI format."""
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-    caller = _authenticate_request(request, authorization, runtime_paths)
+    caller = authenticate_request(request, authorization, runtime_paths)
     if isinstance(caller, JSONResponse):
         return caller
 
@@ -546,7 +547,7 @@ async def chat_completions(
 ) -> JSONResponse | StreamingResponse:
     """Create a chat completion (non-streaming or streaming)."""
     runtime_paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
-    caller = _authenticate_request(request, authorization, runtime_paths)
+    caller = authenticate_request(request, authorization, runtime_paths)
     if isinstance(caller, JSONResponse):
         return caller
 

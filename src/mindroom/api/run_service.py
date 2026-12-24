@@ -63,21 +63,14 @@ logger = get_logger(__name__)
 
 def agent_is_offered(agent: str, config: Config) -> bool:
     """Runs target only agents that can appear in the OpenAI-compatible model list."""
-    return (
-        agent not in RESERVED_MODEL_NAMES
-        and not agent.startswith(TEAM_MODEL_PREFIX)
-        and (agent in openai_compatible_agent_names(config))
-    )
+    return not (agent in RESERVED_MODEL_NAMES or agent.startswith(TEAM_MODEL_PREFIX)) and agent in openai_compatible_agent_names(config)  # fmt: skip
 
 
 def unknown_calls(events: Sequence[ApiRunEvent]) -> list[dict[str, str]]:
     """A durable start without a durable result may have had an effect."""
     finished = {event.data["call_id"] for event in events if event.kind == "tool_finished"}
-    return [
-        {"call_id": e.data["call_id"], "tool": e.data["tool"]}
-        for e in events
-        if e.kind == "tool_started" and e.data["call_id"] not in finished
-    ]
+    return [{"call_id": e.data["call_id"], "tool": e.data["tool"]} for e in events
+            if e.kind == "tool_started" and e.data["call_id"] not in finished]  # fmt: skip
 
 
 def _call_account(events: Sequence[ApiRunEvent]) -> str:
@@ -88,15 +81,11 @@ def _call_account(events: Sequence[ApiRunEvent]) -> str:
             continue
         info = event.data
         result = results.get(info["call_id"])
-        (interrupted if result is None else completed).append(
-            ToolTraceEntry(
-                event.kind,
-                info["tool"],
-                args_preview=info["arguments"],
-                result_preview=result["result"] if result else None,
-                is_error=bool(result and result["failed"]),
-            ),
-        )
+        entry = ToolTraceEntry(
+            "tool_call_started" if result is None else "tool_call_completed", info["tool"], args_preview=info["arguments"],
+            result_preview=result["result"] if result else None, is_error=bool(result and result["failed"]),
+        )  # fmt: skip
+        (interrupted if result is None else completed).append(entry)
     return render_stopped_attempt(partial_text="", completed_tools=completed, interrupted_tools=interrupted)
 
 
@@ -151,10 +140,7 @@ class _Calls:
         _, trace = format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=self.limits)
         _, preview = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
         try:
-            await self.live.emit(
-                "tool_finished",
-                {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview},
-            )
+            await self.live.emit("tool_finished", {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview})  # fmt: skip
         except Exception:
             logger.warning("Couldn't record a finished API run tool", call_id=call_id, exc_info=True)
 
@@ -179,21 +165,10 @@ def _recover(
     records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
     calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
     cost, _, _ = price_run_usage(
-        sum(attempt.usage.values(), RunMetrics()),
-        calls.values(),
-        model_provider=None,
-        model_id=None,
-        prices=model_prices(config),
-        unpriced_as_zero=True,
-    )
-    answer = next(
-        (
-            record.content
-            for record in reversed(records)
-            if record.status is RunStatus.completed and not is_recovered_run(record) and record.content is not None
-        ),
-        None,
-    )
+        sum(attempt.usage.values(), RunMetrics()), calls.values(), model_provider=None, model_id=None,
+        prices=model_prices(config), unpriced_as_zero=True,
+    )  # fmt: skip
+    answer = next((r.content for r in reversed(records) if r.status is RunStatus.completed and not is_recovered_run(r) and r.content is not None), None)  # fmt: skip
     return attempt, cost, answer
 
 
@@ -226,14 +201,7 @@ class RunService:
                 request_task_cancel(task, process_shutdown=True)
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def submit(
-        self,
-        caller: str,
-        requester: str | None,
-        key: str | None,
-        agent: str,
-        prompt: str,
-    ) -> tuple[ApiRun, bool]:
+    async def submit(self, caller: str, requester: str | None, key: str | None, agent: str, prompt: str) -> tuple[ApiRun, bool]:  # fmt: skip
         """Start a task only for a freshly admitted row."""
         async with self._admission:
             if not self.ready or self.store is None:
@@ -255,6 +223,10 @@ class RunService:
                 request_task_cancel(live.task, cancel_source="user_stop")
             await asyncio.shield(live.task)
         return await self.store.get(row.id, row.caller) or row
+
+    def live(self, run_id: str) -> _LiveRun | None:
+        """The unfinished text and wakeup for the task, if owned by this server."""
+        return self._active.get(run_id)
 
     def _spawn(self, row: ApiRun, store: ApiRunStore) -> None:
         live = _LiveRun(row, store)
@@ -324,11 +296,8 @@ class RunService:
                 return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=prior_cost)
             account = "\n\n".join(filter(None, (_call_account(events), await settle_detached_subagents(identity, config, self.paths))))  # fmt: skip
             if account:
-                prompt = continuation_prompt(
-                    "Continue from the compacted history." if attempt.prompt_folded else prompt,
-                    account,
-                    config,
-                )
+                task = "Continue from the compacted history." if attempt.prompt_folded else prompt
+                prompt = continuation_prompt(task, account, config)
             metadata = (
                 with_prior_usage({**metadata, CONTINUED_RUNS_METADATA_KEY: attempt.attempts}, attempt.usage) or metadata
             )
