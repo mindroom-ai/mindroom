@@ -159,6 +159,9 @@ def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) 
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+# Four concurrent starts leave enough processor time for other replies during a swarm.
+_SUBAGENT_START_SLOTS = 4
+
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
@@ -1016,6 +1019,7 @@ class ToolJobRuntime:
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
         self._cold_legacy_ids: set[str] = set()
+        self.child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False

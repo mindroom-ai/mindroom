@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -266,6 +266,7 @@ class ChildRunObservation:
     started_monotonic: float = field(default_factory=monotonic)
     job_control: JobControl | None = field(default_factory=current_job_control)
     work_paused_baseline: float = field(init=False, default=0.0)
+    start_slot: ExitStack = field(default_factory=ExitStack)
 
     def __post_init__(self) -> None:
         """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
@@ -949,7 +950,10 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
 
     async def inject(state: LoopState) -> SendRequest:
         observation = _CHILD_RUN.get()
-        if observation is None or not observation.owns(state.record) or observation.steering is None:
+        if observation is None or not observation.owns(state.record):
+            return SendRequest()
+        observation.start_slot.close()
+        if observation.steering is None:
             return SendRequest()
         observation.steering.released.clear()
         if notes := observation.steering.drain():
@@ -1116,6 +1120,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     runtime_paths: RuntimePaths,
     carried_cost: SubagentCost | None = None,
     resume: bool = False,
+    runtime: ToolJobRuntime | None = None,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
@@ -1125,44 +1130,49 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     as interrupted when a shutdown stopped it. ``carried_cost`` is what a job's continuation after a restart starts from
     having received; an attempt that resumes a stored run adds what that run's row holds (``_execute_child``).
     """
-    started = monotonic()
-    audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
-    parent = _CHILD_RUN.get()
-    # The caller's context is current until the child's run rebinds it. A nested child's caller is a child, whose context
-    # always hides its calls, so the nested child takes its parent's previews instead.
-    context = get_tool_runtime_context()
-    previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
-    # Keep the pre-restart receipts unchanged for subsequent approval resumes of this turn.
-    received = (
-        SubagentCost(unknown=child.subagents_cost_unknown)
-        if carried_cost is None
-        else replace(
-            carried_cost,
-            receipts=carried_cost.receipts.copy(),
-            received=carried_cost.received.copy(),
-            direct=carried_cost.direct.copy(),
+    with ExitStack() as startup:
+        if runtime is not None and not resume:
+            await runtime.child_start_slots.acquire()
+            startup.callback(runtime.child_start_slots.release)
+        started = monotonic()
+        audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
+        parent = _CHILD_RUN.get()
+        # The caller's context is current until the child's run rebinds it. A nested child's caller is a child, whose context
+        # always hides its calls, so the nested child takes its parent's previews instead.
+        context = get_tool_runtime_context()
+        previews = parent.previews if parent is not None else context is not None and context.tool_calls_shown
+        # Keep the pre-restart receipts unchanged for subsequent approval resumes of this turn.
+        received = (
+            SubagentCost(unknown=child.subagents_cost_unknown)
+            if carried_cost is None
+            else replace(
+                carried_cost,
+                receipts=carried_cost.receipts.copy(),
+                received=carried_cost.received.copy(),
+                direct=carried_cost.direct.copy(),
+            )
         )
-    )
-    if job_turn is not None:
-        if job_turn.cost is None:
-            job_turn.cost = received
-        received = job_turn.cost
-    retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
-    observation = ChildRunObservation(
-        child,
-        audit,
-        parent=parent,
-        steering=steering,
-        job_turn=job_turn,
-        previews=previews,
-        subagent_cost=received,
-        parent_channel=retained.parent_channel,
-        retained_attachment_ids=retained.attachment_ids,
-        started_monotonic=started,
-    )
-    _open_feed(observation, context)
-    budget = _register_child_budget(observation)
-    token = _CHILD_RUN.set(observation)
+        if job_turn is not None:
+            if job_turn.cost is None:
+                job_turn.cost = received
+            received = job_turn.cost
+        retained = await load_paused_child_tools(child, runtime_paths) if resume else PausedChildTools()
+        observation = ChildRunObservation(
+            child,
+            audit,
+            parent=parent,
+            steering=steering,
+            job_turn=job_turn,
+            previews=previews,
+            subagent_cost=received,
+            parent_channel=retained.parent_channel,
+            retained_attachment_ids=retained.attachment_ids,
+            started_monotonic=started,
+        )
+        _open_feed(observation, context)
+        budget = _register_child_budget(observation)
+        token = _CHILD_RUN.set(observation)
+        observation.start_slot = startup.pop_all()
     # What an attempt that settles no outcome is published with; the text its caller is handed for the same exit.
     cancelled, reason = False, "Delegated run ended without a retained terminal outcome."
     try:
@@ -1186,6 +1196,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         reason = "Delegation cancelled." if cancelled else redact_sensitive_text(failure_text(error))
         raise
     finally:
+        observation.start_slot.close()
         try:
             try:
                 _finish_budget_attempt(budget, observation, config)

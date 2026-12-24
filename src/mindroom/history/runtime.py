@@ -517,6 +517,7 @@ async def _maybe_run_on_demand_native_compaction(
     configure_native: Callable[..., NativeHistory | None],
     size_replay: Callable[..., Awaitable[_SizedScopeReplay]],
     compaction_lifecycle: CompactionLifecycle | None,
+    before_compaction: Callable[[], None] | None,
 ) -> tuple[list[AnyRunRecord], _SizedScopeReplay, CompactionReplyOutcome]:
     """Attempt on-demand native compaction before reply when due, returning refreshed runs, sizing, and reply outcome."""
     if not client_compaction_due(sizer.model, sized.request, sized.size.tokens, sized.decision.trigger_tokens):
@@ -549,6 +550,8 @@ async def _maybe_run_on_demand_native_compaction(
     ) -> CompactionOutcome:
         return await compact_native(progress, complete)
 
+    if before_compaction is not None:
+        before_compaction()
     native_result = await run_scope_compaction_with_lifecycle(
         mode="auto",
         session_id=scope_context.session_id,
@@ -578,7 +581,7 @@ async def _maybe_run_on_demand_native_compaction(
 
 
 @timed("system_prompt_assembly.history_prepare.scope_history")
-async def prepare_scope_history(
+async def prepare_scope_history(  # noqa: C901 - Keep the replay and compaction decisions together.
     *,
     sizer: RequestSizer,
     frame: RequestFrame,
@@ -592,6 +595,7 @@ async def prepare_scope_history(
     allow_tool_output_pruning: bool = True,
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION,
     max_persisted_messages: int | None = None,
+    before_compaction: Callable[[], None] | None = None,
 ) -> PreparedScopeHistory:
     """Prepare durable scope history before final replay planning; ``sizer`` sizes the run's requests.
 
@@ -671,6 +675,7 @@ async def prepare_scope_history(
         configure_native=configure_native,
         size_replay=size_replay,
         compaction_lifecycle=compaction_lifecycle,
+        before_compaction=before_compaction,
     )
     native_history, request_size, compaction_decision = sized.native_history, sized.size, sized.decision
     _remember_scope_frame(scope_context, frame, native_history)
@@ -701,6 +706,8 @@ async def prepare_scope_history(
         )
 
     if compaction_decision.mode == "required":
+        if before_compaction is not None:
+            before_compaction()
         # The portable text owner always receives canonical history and counts.
         if native_history is not None and native_history.native_compaction is not None:
             native_history = native_history.without_native_compaction()

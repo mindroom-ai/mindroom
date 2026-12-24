@@ -123,6 +123,7 @@ async def _run_child(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
+    runtime: ToolJobRuntime,
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
@@ -139,6 +140,7 @@ async def _run_child(
         runtime_paths=runtime_paths,
         carried_cost=carried_cost,
         resume=approval_calls is not None,
+        runtime=runtime,
         steering=steering,
         job_turn=job_turn,
     ) as observation:
@@ -500,6 +502,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         carried_cost=carried_cost,
+        runtime=runtime,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:

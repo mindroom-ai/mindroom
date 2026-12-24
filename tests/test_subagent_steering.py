@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -14,6 +15,7 @@ from mindroom import ai
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation import execution, lifecycle
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import observe_child_event
 from mindroom.delegation.sessions import reserve_subagent_turn
@@ -43,17 +45,23 @@ from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, JobApprovalCards, answer_of, delegating_config, wait_for_status
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
     from typing import Any
 
+    from mindroom.agent_loop.build import AgentBuild
+    from mindroom.delegation.audit import ChildAudit
+    from mindroom.delegation.lifecycle import ChildRunObservation
+    from mindroom.delegation.state import DelegationChild
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
+    from mindroom.response_turn import ResponseTurnContext
 
 
 async def _start(conversation: _Conversation, agent_name: str = "code") -> tuple[str, str]:
     call = tool_call("run_subagent", "start", title="Report", task="Report", agent_name=agent_name, background_after=0)
     run = await conversation.reply(calls(call), answer("Parent free"))
-    handle = json.loads(str(answer_of(run, "start").content))
+    handle, _ = json.JSONDecoder().raw_decode(str(answer_of(run, "start").content))
     return handle["job_id"], handle["subagent_id"]
 
 
@@ -74,6 +82,102 @@ def _child_model(conversation: _Conversation) -> ScriptedModel:
 def _audit_events(root: Path) -> list[dict[str, Any]]:
     (path,) = root.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl")
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Queued jobs can be steered or stopped, and streaming children leave room for more starts."""
+    waiting: asyncio.Queue[str] = asyncio.Queue()
+    starting: asyncio.Queue[str] = asyncio.Queue()
+    requesting: asyncio.Queue[None] = asyncio.Queue()
+    release_starts, release_models = asyncio.Event(), asyncio.Event()
+    run_context, open_audit = execution.child_run_context, lifecycle.open_child_audit
+
+    @asynccontextmanager
+    async def enter_context(child: DelegationChild, **kwargs: Any) -> AsyncIterator[ChildRunObservation]:  # noqa: ANN401 - Forward the real context arguments.
+        waiting.put_nowait(child.subagent_id)
+        async with run_context(child, **kwargs) as observation:
+            yield observation
+
+    async def hold_start(child: DelegationChild, **kwargs: Any) -> ChildAudit:  # noqa: ANN401 - Forward the real audit arguments.
+        starting.put_nowait(child.subagent_id)
+        await release_starts.wait()
+        return await open_audit(child, **kwargs)
+
+    async def hold_model() -> None:
+        requesting.put_nowait(None)
+        await release_models.wait()
+
+    monkeypatch.setattr(execution, "child_run_context", enter_context)
+    monkeypatch.setattr(lifecycle, "open_child_audit", hold_start)
+    conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
+    await conversation.open(*([Await(hold_model), *answer("Done")] for _ in range(7)))
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            jobs = dict([await _start(conversation) for _ in range(7)])
+            arrived = [await waiting.get() for _ in jobs]
+            assert {await starting.get() for _ in range(4)} == set(arrived[:4])
+            assert starting.empty()
+            by_child = {child: job for job, child in jobs.items()}
+            stopped, steered, last = arrived[4:]
+            assert (await conversation.job(by_child[steered])).status == "running"
+            note = "Include the queued note"
+            assert json.loads(await _steer(conversation, steered, note))["status"] == "queued"
+            await conversation.runtime.cancel(by_child[stopped], owner=_IDENTITY, depth=0, drain=True)
+            assert (await conversation.job(by_child[stopped])).status == "cancelled"
+            assert starting.empty()
+
+            release_starts.set()
+            assert [await starting.get(), await starting.get()] == [steered, last]
+            for _ in range(6):
+                await requesting.get()
+            extra_job, extra_child = await _start(conversation)
+            assert await starting.get() == extra_child
+            await requesting.get()
+            notes = [
+                message.content
+                for request in _child_model(conversation).requests
+                for message in request.messages
+                if is_parent_steering_message(message)
+            ]
+            assert notes == [f"[PARENT STEERING UPDATE from leader]\n{note}"]
+            release_models.set()
+            for job_id in (*jobs, extra_job):
+                if job_id != by_child[stopped]:
+                    await wait_for_status(conversation.runtime, job_id, "completed")
+    finally:
+        release_starts.set()
+        release_models.set()
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_agent_build_returns_start_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failed builds return their slots even though none of those jobs reached the model."""
+    build = ai.build_turn_agent
+    failures = 0
+
+    def fail_build(ctx: ResponseTurnContext, *args: Any, **kwargs: Any) -> AgentBuild:  # noqa: ANN401 - Forward the real build arguments.
+        nonlocal failures
+        if ctx.entity_label == "code" and failures < 4:
+            failures += 1
+            msg = "Cannot build child"
+            raise RuntimeError(msg)
+        return build(ctx, *args, **kwargs)
+
+    monkeypatch.setattr(ai, "build_turn_agent", fail_build)
+    conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
+    await conversation.open(answer("Done"))
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            for _ in range(4):
+                job, _ = await _start(conversation)
+                await wait_for_status(conversation.runtime, job, "failed")
+            job, _ = await _start(conversation)
+            await wait_for_status(conversation.runtime, job, "completed")
+            assert len(_child_model(conversation).requests) == 1
+    finally:
+        await conversation.close()
 
 
 @pytest.mark.asyncio
