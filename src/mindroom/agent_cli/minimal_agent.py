@@ -375,5 +375,6 @@ async def minimal_attempt(
     bash = minimal_bash_toolkit(owner.execute_bash, sandboxed=sandbox_only)
     return (
         replace(spec, toolkits=_minimal_wire_toolkits(build, bash, hooks.tool_middleware)),
-        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture),
+        # The Bash owner already saves its batch, including approval and sibling outcomes.
+        replace(hooks, tool_middleware=(), before_dispatch=owner.checkpoint.capture, after_partial_dispatch=None),
     )

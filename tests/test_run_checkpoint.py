@@ -61,7 +61,6 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.events import ToolCompleted
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_continuation_notice, is_media_follow_up
@@ -485,23 +484,16 @@ async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
         [calls(tool_call("read_file", "read", path="a"), tool_call("save_file", "save", file_name="b"))],
     )
     install_model_providers(monkeypatch, {"default": model})
-    finished = asyncio.Event()
-
-    async def on_update(chunk: AIStreamChunk) -> None:
-        if isinstance(chunk, ToolCompleted) and chunk.call.tool_call_id == "read":
-            finished.set()
-
-    turn = asyncio.create_task(_respond(config, on_update=on_update))
+    turn = asyncio.create_task(_respond(config))
     try:
-        await asyncio.wait_for(ProbeTools.running.wait(), 10)
-        await asyncio.wait_for(finished.wait(), 10)
-        assert not turn.done()
         store = _store(config)
-        session = store.load_session(_SESSION)
-        assert session is not None
+        async with asyncio.timeout(10):
+            await ProbeTools.running.wait()
+            while not (session := store.load_session(_SESSION)) or session.runs[0].messages[-1].role != "tool":  # noqa: ASYNC110 - the database commit is the signal
+                await asyncio.sleep(0.01)
+        assert not turn.done()
         [checkpoint] = session.runs
         assert checkpoint.status is RunStatus.cancelled
-        assert checkpoint.messages[-1].role == "assistant"
         assert recover_interrupted_run(store, session, checkpoint)
         assert [(msg.tool_call_id, msg.content) for msg in _only_run(config).messages if msg.role == "tool"] == [
             ("read", "contents of a"),
@@ -527,8 +519,9 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
     writing, both_saved = asyncio.Event(), asyncio.Event()
     second_finished = threading.Event()
     results: list[list[str | None]] = []
+    media: list[Image] = []
 
-    async def read(name: str) -> str:
+    async def read(name: str) -> str | ToolValue:
         """Return the name when this call is ready."""
         if name == "second":
             await writing.wait()
@@ -537,6 +530,8 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
             task.add_done_callback(lambda _: second_finished.set())
         if name == "last":
             await both_saved.wait()
+        if name == "first":
+            return ToolValue(content=name, images=(Image(content=b"picture", mime_type="image/png"),))
         return name
 
     save_run = ConversationStore.save_run
@@ -557,6 +552,8 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
         assert stored is not None
         assert stored.tools is not None
         results.append([execution.result for execution in stored.tools])
+        if len(results) == 2:
+            media.extend(image for message in stored.messages for image in message.images or ())
         if len(results) == 3:
             loop.call_soon_threadsafe(both_saved.set)
         return outcome
@@ -575,6 +572,7 @@ async def test_parallel_results_keep_separate_checkpoints_during_a_write(
             ),
         )
     assert results == [[None, None, None], ["first", None, None], ["first", "second", None]]
+    assert [image.content for image in media] == [b"picture"]
 
 
 @pytest.mark.asyncio

@@ -67,7 +67,7 @@ class CheckpointHooks(NamedTuple):
 
     before_request: BeforeRequestHook
     before_dispatch: BeforeDispatchHook
-    after_partial_dispatch: Callable[[LoopState], Awaitable[None]]
+    after_partial_dispatch: Callable[[LoopState, Sequence[Message]], Awaitable[None]]
 
 
 async def save_run_checkpoint(store: ConversationStore, session: ConversationSession, run: AnyRunRecord) -> SaveOutcome:
@@ -101,12 +101,12 @@ def checkpoint_hooks(
         return None
     store, session = storage.store, storage.session
 
-    async def checkpoint(state: LoopState) -> None:
+    async def checkpoint(state: LoopState, results: Sequence[Message] = ()) -> None:
         record = state.record
         # Siblings can update their executions and append paused team members while the checkpoint is written.
         run = replace(
             record,
-            messages=list(state.history_messages),
+            messages=[*state.history_messages, *results],
             tools=[replace(tool) for tool in record.tools] if record.tools is not None else None,
         )
         if isinstance(run, TeamRunRecord):
