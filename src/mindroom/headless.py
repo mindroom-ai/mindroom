@@ -8,19 +8,21 @@ import json
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
+from hashlib import sha256
 from sys import float_info
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Self, TypedDict, Unpack, cast, overload
 from uuid import uuid4
 
-from pydantic import BaseModel, PydanticUserError, ValidationError
+from pydantic import BaseModel, PydanticUserError, TypeAdapter, ValidationError
 
+from mindroom import detached_run
 from mindroom._headless_approvals import (
     ApprovalHandler,
     HeadlessApprovalDecision,
@@ -73,6 +75,7 @@ from mindroom.budgets.run_budget import (
 )
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.constants import tracking_dir
+from mindroom.delegation.continuation import checkpoint_tool_trace
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
@@ -106,10 +109,15 @@ from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_turn import TurnSinks, detached_turn_context
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    HEADLESS_PROMPT_DIGEST_METADATA_KEY,
+    HEADLESS_RESULT_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+)
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
-from mindroom.session_storage.lanes import run_session_storage_operation
+from mindroom.session_storage.codec import source_event_ids
 from mindroom.storage_format import StorageFormatError
 from mindroom.tool_jobs.detached import DetachedJobTurn, DetachedSessionJobs
 from mindroom.tool_jobs.instances import background_runtime_scope
@@ -377,6 +385,9 @@ class HeadlessResult[ParsedT = Any]:
     parsed: ParsedT | None = None
 
 
+_SAVED_RESULT = TypeAdapter(HeadlessResult)
+
+
 @dataclass(frozen=True, slots=True)
 class _StructuredOutput:
     schema: dict[str, Any]
@@ -501,7 +512,7 @@ async def _headless_mcp_scope(
     if not servers:
         yield None
         return
-    from mindroom.mcp.manager import MCPServerManager  # noqa: PLC0415 - keep the SDK transports out of ordinary runs.
+    from mindroom.mcp.manager import MCPServerManager  # noqa: PLC0415 - optional MCP startup
 
     subset = config.model_copy(update={"mcp_servers": servers})
     manager = MCPServerManager(runtime_paths)
@@ -669,6 +680,15 @@ class _TurnControl:
             )
         return self.budget_stopped
 
+    def restore_spend(self, recovered: detached_run.Recovered) -> None:
+        if (budget := self.cost_budget) is None:
+            return
+        receipts = recovered.receipts
+        for key in receipts.receipts.keys() | receipts.received:
+            budget.record_spend(key, receipts.receipts.get(key), is_child=True, unknown=key in receipts.received)
+        for record in recovered.records:
+            self.record_spend(record)
+
     @staticmethod
     def _stage(state: LoopState, message: Message) -> tuple[LoopState, str]:
         state.staged_message_ids.add(message.id)
@@ -731,7 +751,7 @@ class _TurnControl:
             self.staged_notice = None
 
     @asynccontextmanager
-    async def job_lifetime(self, paths: RuntimePaths, session_id: str) -> AsyncIterator[None]:
+    async def job_lifetime(self, paths: RuntimePaths) -> AsyncIterator[None]:
         """Drain before making a result or leaving this send's budget and execution scopes."""
         unwinding = False
         try:
@@ -744,34 +764,26 @@ class _TurnControl:
                 self.settle()
                 jobs.freeze()
                 try:
-                    await run_coroutine_until_complete(self._drain_jobs(jobs, paths, session_id))
+                    await run_coroutine_until_complete(self._drain_jobs(jobs, paths))
                 except Exception:
                     if not unwinding and not self.task.cancelling():
                         raise
                     logger.exception("Headless background job teardown failed while unwinding")
 
-    async def _drain_jobs(self, jobs: DetachedJobTurn, paths: RuntimePaths, session_id: str) -> None:
+    async def _drain_jobs(self, jobs: DetachedJobTurn, paths: RuntimePaths) -> None:
         await jobs.close_turn()
         # The turn driver names the final replay row even on failure; a budget's last sampled record need not be it.
         run_id = self.turn_recorder.run_id
         if jobs.session.runtime is None or run_id is None or not (changes := self.subagent_cost.to_metadata()):
             return
         identity = jobs.session.lead
-
-        def patch(store: ConversationStore) -> None:
-            with closing(store):
-                store.patch_run_metadata(session_id, run_id, changes)
-
-        await run_session_storage_operation(
-            partial(
-                create_scope_session_storage,
-                scope=HistoryScope(kind="agent", scope_id=identity.agent_name),
-                config=self.config,
-                runtime_paths=paths,
-                execution_identity=identity,
-            ),
-            patch,
-            session_id=session_id,
+        session_id = identity.session_id
+        assert session_id is not None
+        await detached_run.with_agent_store(
+            identity,
+            self.config,
+            paths,
+            lambda store: store.patch_run_metadata(session_id, run_id, changes),
         )
 
     async def continue_after_text(self, state: LoopState, turn: TurnCompleted) -> TextContinuation:
@@ -810,6 +822,29 @@ def _reserve_conversation(database: Path | str, session_id: str) -> Iterator[Non
     finally:
         with _OPEN_CONVERSATIONS_LOCK:
             _OPEN_CONVERSATIONS.remove(key)
+
+
+async def _recover_send(
+    key: str,
+    digest: str,
+    opened: _OpenSession,
+) -> tuple[detached_run.Recovered, dict | None]:
+    identity, authority = opened.identity, opened.authority
+    session_id = identity.session_id
+    assert session_id is not None
+
+    def read(store: ConversationStore) -> tuple[detached_run.Recovered, dict | None]:
+        saved = None
+        for record in store.list_runs(session_id):
+            metadata = record.metadata or {}
+            if record.parent_run_id is None and key in source_event_ids(metadata):
+                if metadata.get(HEADLESS_PROMPT_DIGEST_METADATA_KEY) != digest:
+                    msg = f"Send key {key!r} already has a different prompt"
+                    raise ValueError(msg)
+                saved = metadata.get(HEADLESS_RESULT_METADATA_KEY, saved)
+        return detached_run.recover(store, key, identity), saved
+
+    return await detached_run.with_agent_store(identity, authority.config, authority.runtime_paths, read)
 
 
 async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
@@ -857,10 +892,19 @@ async def _open_session(
     *,
     session_id: str,
     minimal: bool = False,
+    keyed: bool = False,
 ) -> _OpenSession:
     async with AsyncExitStack() as stack:
         root = stack.enter_context(headless_storage(storage))
         config, paths, workdir, identity, local = validate(storage=root, temporary_storage=storage is None)
+        if keyed:
+            lock = try_exclusive_file_lock(
+                tracking_dir(paths) / "headless" / identity.agent_name / f"{session_id[9:]}.lock",
+            )
+            if lock is None:
+                msg = f"HeadlessSession is already open for session_id {session_id!r} in this storage"
+                raise RuntimeError(msg)
+            stack.callback(release_file_lock, lock)
         if storage is not None:
             await _prepare_persistent_storage(paths)
         elif "postgres" in (config.session_storage.backend, config.workflow_runs.backend):
@@ -965,6 +1009,7 @@ class _RuntimeOptions(TypedDict, total=False):
 
 
 class _AgentOptions(_RuntimeOptions, total=False):
+    key: str | None
     minimal: bool
     max_cost_usd: float | None
     child_budget_fraction: float
@@ -973,6 +1018,7 @@ class _AgentOptions(_RuntimeOptions, total=False):
 
 
 class _SendOptions(TypedDict, total=False):
+    key: str | None
     max_cost_usd: float | None
     child_budget_fraction: float | None
     goal: bool | None
@@ -1043,12 +1089,19 @@ class HeadlessSession:
         cost_budget: RunCostBudget | None = None,
         wall_budget: WallTimeBudget | None = None,
         session_id: str | None = None,
+        key: str | None = None,
         on_approval: ApprovalHandler | None = None,
         approval_timeout: float | None = None,
     ) -> None:
         _validate_goal(goal)
         _validate_model_call_limit(max_model_calls)
         _validate_approval(on_approval, approval_timeout, minimal=minimal)
+        self._keyed = key is not None
+        if key is not None:
+            if storage is None or session_id is not None:
+                msg = "A conversation key requires explicit storage and excludes session_id"
+                raise ValueError(msg)
+            session_id = f"headless:{sha256(key.encode()).hexdigest()[:32]}"
         self._session_id = _session_id(session_id)
         self._storage = storage
         self._on_approval = on_approval
@@ -1100,6 +1153,7 @@ class HeadlessSession:
         hooks: Sequence[HookCallback] = (),
         workdir: str | Path | None = None,
         session_id: str | None = None,
+        key: str | None = None,
         requester_id: str | None = None,
         request_headers: RequestHeadersSpec | None = None,
         minimal: bool = False,
@@ -1122,6 +1176,7 @@ class HeadlessSession:
             hooks=hooks,
             workdir=workdir,
             session_id=session_id,
+            key=key,
             requester_id=requester_id,
             request_headers=request_headers,
             minimal=minimal,
@@ -1153,6 +1208,7 @@ class HeadlessSession:
                 self._storage,
                 session_id=self.session_id,
                 minimal=self._minimal,
+                keyed=self._keyed,
             )
         finally:
             self._entering = False
@@ -1244,6 +1300,7 @@ class HeadlessSession:
         prompt: str,
         *,
         goal: bool | None = None,
+        key: str | None = None,
         max_model_calls: int | None = None,
         max_cost_usd: float | None = None,
         child_budget_fraction: float | None = None,
@@ -1278,6 +1335,7 @@ class HeadlessSession:
             opened,
             prompt,
             goal=goal,
+            key=key,
             max_model_calls=max_model_calls,
             cost_budget=cost_budget,
             request_headers=request_headers,
@@ -1286,12 +1344,13 @@ class HeadlessSession:
             structured=structured,
         )
 
-    async def _send(  # noqa: PLR0915 - One send owns the model loop, turn scopes, and result finalization.
+    async def _send(  # noqa: C901, PLR0912, PLR0915 - Keep recovery and settlement inside the active send scope.
         self,
         opened: _OpenSession,
         prompt: str,
         *,
         goal: bool | None = None,
+        key: str | None = None,
         max_model_calls: int | None = None,
         request_headers: RequestHeadersSpec | None = None,
         on_event: EventHandler | None,
@@ -1299,6 +1358,9 @@ class HeadlessSession:
         structured: _StructuredOutput | None,
         cost_budget: RunCostBudget | None = None,
     ) -> HeadlessResult:
+        if key is not None and (not self._keyed or not key):
+            msg = "A send key must be non-empty and requires a keyed HeadlessSession"
+            raise ValueError(msg)
         on_result = take_turn_result_callback()
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
@@ -1315,6 +1377,33 @@ class HeadlessSession:
         token = _ACTIVE_SENDS.set((*_ACTIVE_SENDS.get(), control))
         undelivered: tuple[str, ...] | None = None
         try:
+            turn_metadata = None
+            recovered_calls = 0
+            if key is not None:
+                digest = sha256(prompt.encode()).hexdigest()
+                recovered, saved = await _recover_send(key, digest, opened)
+                control.restore_spend(recovered)
+                if saved is not None:
+                    reply = _SAVED_RESULT.validate_python(saved["reply"])
+                    return (
+                        reply
+                        if structured is None
+                        else structured.validate(reply, final_text_at_cost_limit=saved.get("final_text_at_cost_limit"))
+                    )
+                turn_metadata = {
+                    MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [key],
+                    HEADLESS_PROMPT_DIGEST_METADATA_KEY: digest,
+                }
+                recovered_calls = recovered.attempt.model_calls
+                calls = [call for run in recovered.records for call in checkpoint_tool_trace(run, config)]
+                if calls or recovered.attempt.prompt_folded:
+                    prompt, carry = await detached_run.continuation(recovered, prompt, calls, identity, config, paths)
+                    if structured is not None:
+                        structured = replace(structured, model_prompt=schema_prompt(prompt, structured.schema))
+                else:
+                    carry = recovered.attempt.continuation_metadata(recovered.receipts)
+                if recovered.records:
+                    turn_metadata.update(carry)
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
             if cost_budget is not None:
                 _warn_if_unpriced(config, model.model_name, cost_budget)
@@ -1357,7 +1446,7 @@ class HeadlessSession:
 
             with run_cost_budget_scope(cost_budget), wall_time_budget_scope(self._wall_budget):
                 async with _turn_scope(opened, authority, effective_headers, minimal=self._minimal):
-                    async with control.job_lifetime(paths, self.session_id):
+                    async with control.job_lifetime(paths):
                         result = await ai_response(
                             replace(
                                 turn,
@@ -1367,10 +1456,13 @@ class HeadlessSession:
                                 model_prompt=None if structured is None else structured.model_prompt,
                                 preserve_raw_prompt=structured is not None,
                                 owner_run=owner_run,
+                                matrix_run_metadata=turn_metadata,
+                                recovered_model_calls=recovered_calls,
                             ),
                             paths,
                             config,
                             sinks=TurnSinks(
+                                persist_interrupted=key is None,
                                 turn_recorder=control.turn_recorder,
                                 subagent_cost=control.subagent_cost,
                                 model_call_budget=budget,
@@ -1406,6 +1498,19 @@ class HeadlessSession:
                     )
                     if structured is not None:
                         reply = structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
+                    if key is not None and reply.completed and (run_id := control.turn_recorder.run_id) is not None:
+                        changes = {
+                            HEADLESS_RESULT_METADATA_KEY: {
+                                "reply": _SAVED_RESULT.dump_python(reply, mode="json", exclude={"parsed"}),
+                                "final_text_at_cost_limit": control.final_text_at_cost_limit,
+                            },
+                        }
+                        await detached_run.with_agent_store(
+                            identity,
+                            config,
+                            paths,
+                            lambda store: store.patch_run_metadata(self.session_id, run_id, changes),
+                        )
                     if on_result is not None:
                         on_result(reply)
         finally:
@@ -1491,6 +1596,7 @@ async def run_turn(
     agent: str,
     prompt: str,
     storage: str | Path | None = None,
+    key: str | None = None,
     config_dir: str | Path | None = None,
     toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
     hooks: Sequence[HookCallback] = (),
@@ -1510,7 +1616,7 @@ async def run_turn(
     on_approval: ApprovalHandler | None = None,
     approval_timeout: float | None = None,
 ) -> HeadlessResult:
-    """Answer ``prompt`` in a new conversation, using temporary storage unless a path is supplied.
+    """Answer ``prompt`` in a new conversation unless a key reopens one with explicit storage.
 
     With ``minimal=True``, the lead agent reaches its tools through Bash and cannot use inline approvals.
     ``max_model_calls`` limits lead requests. ``max_cost_usd`` limits known spend at request boundaries and
@@ -1522,6 +1628,7 @@ async def run_turn(
         config,
         agent=agent,
         storage=storage,
+        key=key,
         config_dir=config_dir,
         toolkits=toolkits,
         hooks=hooks,
@@ -1541,6 +1648,7 @@ async def run_turn(
         return await session._send(
             session._require_open(),
             prompt,
+            key=key,
             on_event=on_event,
             include_reasoning=include_reasoning,
             structured=structured,
@@ -1586,6 +1694,7 @@ async def run_agent(
     tools: Sequence[str] = (),
     toolkits: Sequence[Toolkit] = (),
     storage: str | Path | None = None,
+    key: str | None = None,
     config_dir: str | Path | None = None,
     hooks: Sequence[HookCallback] = (),
     workdir: str | Path | None = None,
@@ -1614,6 +1723,7 @@ async def run_agent(
         tools=tools,
         toolkits=toolkits,
         storage=storage,
+        key=key,
         config_dir=config_dir,
         hooks=hooks,
         workdir=workdir,
@@ -1633,6 +1743,7 @@ async def run_agent(
         return await session._send(
             session._require_open(),
             prompt,
+            key=key,
             on_event=on_event,
             include_reasoning=include_reasoning,
             structured=structured,

@@ -58,9 +58,10 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
+    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-__all__ = ["continuation_prompt", "continued_subagent_job"]
+__all__ = ["checkpoint_tool_trace", "continuation_prompt", "continued_subagent_job"]
 
 # How many of a job's continuations its saved adapter counts, so the count survives further restarts.
 _CONTINUATIONS_KEY = "restart_continuations"
@@ -449,7 +450,9 @@ async def _continuation_prompt(
         return sent if child.workflow_run_id is None else None
     if not is_recovered_run(run):
         return None if run.tools else sent
-    guidance, account = _calls_account(run, config) if run.tools else ("", "")
+    guidance, account = (
+        stopped_attempt_account(checkpoint_tool_trace(run, config), partial_text="") if run.tools else ("", "")
+    )
     # The prompt of a workflow run's call is sent whole: what it asks for may stand at its end.
     return continuation_prompt(sent, guidance, account, config, clip=child.workflow_run_id is None)
 
@@ -462,12 +465,12 @@ def continuation_prompt(sent: str, guidance: str, account: str, config: Config, 
     return "\n\n".join(part for part in (head, f"<interrupted_task>\n{task}\n</interrupted_task>", account) if part)
 
 
-def _calls_account(run: RunRecord, config: Config) -> tuple[str, str]:
-    """Use the cut-short run's bounded tool previews even when the child's history limits leave its calls out."""
+def checkpoint_tool_trace(run: RunRecord, config: Config) -> list[ToolTraceEntry]:
+    """Read bounded tool previews even when history limits leave a cut-short run's calls out."""
     preview_limits = config.defaults.tool_trace_preview.to_limits()
     entries = []
     for tool in run.tools or ():
         entry = format_tool_completed_event(tool.call, preview_limits=preview_limits)
         kind = "tool_call_started" if tool.result == INTERRUPTED_CALL_RESULT else entry.type
         entries.append(replace(entry, call=None, type=kind))
-    return stopped_attempt_account(entries, partial_text="")
+    return entries

@@ -66,7 +66,11 @@ def recover(
     if paused and (session := store.load_session(session_id)) is not None:
         store.save_interrupted_record(session, replace(paused, status=RunStatus.cancelled))
     attempt = recover_interrupted_turn(
-        store, session_id, HistoryScope("agent", identity.agent_name), {run_id}, natively=True,
+        store,
+        session_id,
+        HistoryScope("agent", identity.agent_name),
+        {run_id},
+        natively=True,
     )
     records = [
         run for run in store.list_runs(session_id) if isinstance(run, RunRecord) and run.run_id in attempt.attempts

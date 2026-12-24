@@ -1842,6 +1842,7 @@ visibility = ["mindroom.ai", "mindroom.teams"]
 [[modules]]
 path = "mindroom.loop_hooks"
 depends_on = [
+    "mindroom.run_metadata_keys",
     "mindroom.approval.placement",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.ai_policy",
@@ -3460,7 +3461,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.session_storage.lanes",
 ]
-visibility = ["mindroom.api.run_service"]
+visibility = ["mindroom.api.run_service", "mindroom.headless"]
 
 [[modules]]
 path = "mindroom.api.openai_streaming_protocol"
@@ -16717,7 +16718,7 @@ depends_on = [
     "mindroom.session_storage.checkpoint",
     "mindroom.usage.turn",
 ]
-visibility = ["mindroom.detached_run", "mindroom.orchestration.tool_job_runtime"]
+visibility = ["mindroom.detached_run", "mindroom.headless", "mindroom.orchestration.tool_job_runtime"]
 
 [[modules]]
 path = "mindroom.storage_format"
@@ -22428,6 +22429,7 @@ depends_on = [
     "mindroom.config.database",
     "mindroom.constants",
     "mindroom.run_metadata_keys",
+    "mindroom.delegation.continuation",
     "mindroom.delegation.cost",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.steering",
@@ -22454,7 +22456,8 @@ depends_on = [
     "mindroom.response_turn",
     "mindroom.script_runs.manager",
     "mindroom.session_storage.agent_storage",
-    "mindroom.session_storage.lanes",
+    "mindroom.session_storage.codec",
+    "mindroom.detached_run",
     "mindroom.storage_format",
     "mindroom.tool_jobs.instances",
     "mindroom.tool_system.agent_tools",

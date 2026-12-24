@@ -231,7 +231,10 @@ def _ending(result: TurnResult, attempt: _Resumed) -> _Ending:
 async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
     identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
     run = await detached_run.with_agent_store(
-        identity, config, paths, partial(detached_run.recover, run_id=row.id, identity=identity, paused=paused),
+        identity,
+        config,
+        paths,
+        partial(detached_run.recover, run_id=row.id, identity=identity, paused=paused),
     )
     calls = {call.provider_attempt_id: call for record in run.records for call in record.provider_calls}
     metrics, prices = sum(run.attempt.usage.values(), RunMetrics()), model_prices(config)
