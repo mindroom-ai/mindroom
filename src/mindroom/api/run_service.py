@@ -415,9 +415,7 @@ class RunService:
         if restart:
             await live.emit("restarted", {"unknown_calls": unknown})
         if config is None or not agent_is_offered(row.agent, config):
-            return (
-                _Ending("cancelled") if row.cancel_requested else _Ending("failed", "Agent is no longer offered on /v1")
-            )
+            return _Ending("failed", "Agent is no longer offered on /v1")
         prompt, metadata = row.input, {keys.MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [row.id]}
         if not (row.restarts or row.cancel_requested):
             return _Resumed(prompt, metadata)

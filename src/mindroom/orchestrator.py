@@ -2251,7 +2251,7 @@ async def _watch_skills_task(orchestrator: _MultiAgentOrchestrator) -> None:
             logger.info("Skills changed; cache cleared")
 
 
-async def _run_api_server(  # noqa: PLR0915
+async def _run_api_server(  # noqa: C901, PLR0915
     host: str,
     port: int,
     log_level: str,
@@ -2368,7 +2368,10 @@ async def _run_api_server(  # noqa: PLR0915
                     failure_message="API run recovery failed",
                 )
                 try:
-                    await server.serve(sockets=borrowed.sockets if borrowed is not None else None)
+                    if borrowed is not None:
+                        await server.serve(sockets=borrowed.sockets)
+                    else:
+                        await server.serve()
                 finally:
                     # An aborted serve may not reach Uvicorn's shutdown hook. A finished drain is a no-op here.
                     await drain_api()
@@ -2833,8 +2836,7 @@ async def _run_runtime(  # noqa: C901, PLR0915
         runtime_lifetime.enter_context(
             bind_worker_launch_config_source(lambda: config_reload.fully_applied_config or startup_config),
         )
-        # The API may serve sandboxed calls while startup is still waiting for Matrix. Those calls need live tool
-        # grants even when the job worker does not run.
+        # The API may serve sandboxed calls while startup is still waiting for Matrix.
         orchestrator._tool_job_runtime.publish_authorizer()
         runtime_lifetime.callback(orchestrator._tool_job_runtime.release_instance)
         set_runtime_starting()

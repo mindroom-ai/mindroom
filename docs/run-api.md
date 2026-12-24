@@ -1,3 +1,7 @@
+---
+icon: lucide/play
+---
+
 # Run API
 
 Use the Run API to start one agent without a Matrix room and follow its work from a separate connection.
