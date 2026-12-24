@@ -2,7 +2,7 @@
 
 A recovered turn must never gain a capability because a process restarted, a record was incomplete, or a new turn did the work.
 A resumed approval, a background job, and a rerun do not mean the same thing by “the turn”, so each keeps its own record of what it may do.
-They share only the representation of restrictions (`TurnRestrictions`) and the code that binds a saved identity (`ToolRuntimeSupport.context_for_identity`).
+They share only the representation of restrictions, `TurnRestrictions`.
 This is a turn-authority contract, not a substitute for [worker isolation](security-posture.md).
 
 ## Three lifecycles
@@ -39,9 +39,12 @@ A common persisted envelope would either retain authority past its lifetime or f
 | Reply presentation | Derived denials for reruns of a completed reply, which no longer owns pending sources. |
 | Delegation records | Child routing, persona, and child-local continuation state, but no owner option from the parent; the child's execution context carries the parent's denials. |
 | Script-check rule and checkpoint | The rule's owner and saved source identity, checked against the live room and thread before use. |
-| Contact requests, todo lists, and keyed message sends | Derived denials of the turns that wrote them, because they can publish to Matrix after those turns end. |
+| Contact requests made here, todo lists, and keyed message sends | Derived denials of the turns that wrote them, because they can publish to Matrix after those turns end. |
+| Contact requests from another deployment | A wildcard denial, because no local turn wrote them. |
+| Queued trigger firings | The event's denials, but never a PR exception, because an observed message must not carry one; dispatch grants it from the live rule and source. |
 
-Binding a saved identity proves nothing about ownership or current access.
+Matrix jobs, script and workflow runs, and script-check polls bind their saved identity through `ToolRuntimeSupport.context_for_identity`.
+That binding proves nothing about ownership or current access.
 Each store still checks its own owner columns, grants, or rule identity and thread, and rechecks current access where required.
 A missing requester must fail the binding; inferring it from the transport bot would give the work the bot's own authority.
 
@@ -50,10 +53,14 @@ A missing requester must fail the binding; inferring it from the transport bot w
 A policy denies capabilities by name, so a plugin can add a capability without a core change.
 Two blanket denials exist, and neither replaces the other:
 
-- `ALL_CAPABILITIES = "*"` in `denied` denies every capability, including future plugin names, but a tool that declares no capability still runs.
+- `ALL_CAPABILITIES = "*"` in `denied` denies every capability, including future plugin names, and no capability verifier can waive it.
+  On its own it does not block a call that requires no capability.
 - `no_tools` refuses every tool call, whether or not the tool declares a capability.
 
-Compare coverage semantically: a wildcard covers any list of denials, a finite list never covers a wildcard, and only `no_tools` covers `no_tools`.
+Compare stored policies by meaning, and compare the two parts separately:
+
+- A wildcard covers any `denied` list, but a finite list never covers a wildcard.
+- Only `no_tools` covers `no_tools`, and `no_tools` alone does not cover named denials.
 
 The payload always has a `denied` list, which may be empty only with `no_tools`.
 It has a `github_pr_scope` only in a same-turn snapshot or from a trusted PR source.
