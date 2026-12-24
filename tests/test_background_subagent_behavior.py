@@ -44,6 +44,7 @@ from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.hooks.context import HookBindings
+from mindroom.hooks.decorators import hook
 from mindroom.live_frames.subagents import _run_meta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
@@ -78,6 +79,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.support.approvals import FakeApprovalTransport, approval_manager_for_test
+from tests.support.plugins import publish_hook_plugin
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_BOT_PRINCIPAL,
@@ -106,6 +108,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationHookState
     from mindroom.delegation.targets import DelegationTarget
+    from mindroom.hooks.context import AfterAnswerContext
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from tests.tool_job_helpers import ProcessRuntime
@@ -2358,11 +2361,13 @@ def _child_job(conversation: _Conversation, name: str) -> BackgroundJob:
     return job
 
 
-def _wait_for_child(conversation: _Conversation, name: str) -> list:
-    call = tool_call("job", "wait")
+def _job_action(conversation: _Conversation, name: str, action: str = "wait", **options: object) -> list:
+    call = tool_call("job", action)
 
     async def resolve() -> None:
-        call["function"]["arguments"] = json.dumps({"action": "wait", "job_id": _child_job(conversation, name).job_id})
+        call["function"]["arguments"] = json.dumps(
+            {"action": action, "job_id": _child_job(conversation, name).job_id, **options},
+        )
 
     return [Await(resolve), *calls(call)]
 
@@ -2396,7 +2401,7 @@ async def test_a_nested_wait_wakes_only_its_lead(
 
     await conversation.open(
         calls(_spawn("research", background_after=0), _spawn("review", background_after=0)),
-        _wait_for_child(conversation, "research"),
+        _job_action(conversation, "research"),
         [Await(observe), *calls(tool_call("job", "owned", action="list"))],
         answer("Provisional"),
         answer("Final"),
@@ -2430,6 +2435,8 @@ async def test_a_nested_wait_wakes_only_its_lead(
             "steer": "Change plan",
         }[reason]
         assert expected in text
+        if reason == "steer":
+            assert '"wake_reason": "released"' in text
         key = ConversationKey("leader", _IDENTITY.room_id, None, DELEGATING_REQUESTER, False)
         assert not await conversation.runtime.active_blocker_jobs(key)
         assert not await conversation.runtime.ended_jobs(key)
@@ -2841,7 +2848,7 @@ async def test_a_paused_lead_keeps_counting_running_children_against_its_cap(
             assert lead.cost_usd == pytest.approx(1.05)
             assert _child_job(conversation, "research").status == "cancelled"
             assert len(conversation.agents.models["code"].requests) == 3
-            assert "unread results" not in _request_text(conversation, "code")
+            assert "Unread results:" not in _request_text(conversation, "code")
             assert reports.written == ["written"]
         finally:
             if not cards.decision.done():
@@ -2850,14 +2857,52 @@ async def test_a_paused_lead_keeps_counting_running_children_against_its_cap(
 
 
 @pytest.mark.asyncio
-async def test_an_authored_lead_can_wait_for_a_child_it_backgrounded(
+@pytest.mark.parametrize("ending", ["wait", "cancel", "plugin"])
+async def test_an_authored_lead_can_manage_a_child_it_backgrounded(  # noqa: C901, PLR0915 - Three ways to end the same lead turn.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    ending: str,
 ) -> None:
-    """The persona's delegate tool comes with the controls needed to read its child jobs."""
+    """An authored lead can read a child or answer without a reminder after cancellation or a plugin stop."""
     config = _swarm_config()
     config.agents["code"].delegate_to.append("code")
     conversation = _Conversation(tmp_path, monkeypatch, config)
+    started, release, unwinding = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def work() -> None:
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            unwinding.set()
+            if ending == "cancel":
+                await release.wait()
+
+    async def finish_work() -> None:
+        release.set()
+
+    async def still_cancelling() -> None:
+        await unwinding.wait()
+        assert _child_job(conversation, "review").status == "cancel_requested"
+
+    @hook("turn:after_answer", agents=["code"])
+    async def stop(ctx: AfterAnswerContext) -> None:
+        if ctx.answer == "Copy finished":
+            assert _child_job(conversation, "review").status == "running"
+            ctx.stop()
+
+    steps = {
+        "wait": [
+            [Await(started.wait), *_job_action(conversation, "review", wait_timeout=0)],
+            [Await(finish_work), *_job_action(conversation, "review")],
+            answer("Copy finished"),
+        ],
+        "cancel": [
+            [Await(started.wait), *_job_action(conversation, "review", "cancel")],
+            [Await(still_cancelling), *answer("Copy finished")],
+        ],
+        "plugin": [[Await(started.wait), *answer("Copy finished")]],
+    }[ending]
     await conversation.open(
         calls(
             tool_call(
@@ -2870,18 +2915,39 @@ async def test_an_authored_lead_can_wait_for_a_child_it_backgrounded(
             ),
         ),
         calls(_spawn("review", background_after=0)),
-        _wait_for_child(conversation, "review"),
-        answer("Copy finished"),
+        *steps,
         answer("Code finished"),
     )
-    _script(conversation, review=ScriptedModel([answer("Review delivered")]))
+    _script(conversation, review=ScriptedModel([[Await(work), *answer("Review delivered")]]))
+    drain = conversation.runtime.cancel_and_drain_owned
+
+    async def release_and_drain(*, owner: ToolExecutionIdentity, depth: int = 0) -> tuple[BackgroundJob, ...]:
+        release.set()
+        return await drain(owner=owner, depth=depth)
+
+    if ending == "cancel":
+        monkeypatch.setattr(conversation.runtime, "cancel_and_drain_owned", release_and_drain)
+    if ending == "plugin":
+        publish_hook_plugin(config, conversation.paths, "stop", [stop])
     try:
-        await conversation.reply(_delegate("lead"), answer("Done"))
-        copy = conversation.agents.models["code"].requests[1]
-        assert {tool.name for tool in copy.tools} >= {"job", "run_subagent", "steer_subagent"}
-        assert "Review delivered" in _request_text(conversation, "code", 3)
-        assert _child_job(conversation, "review").status == "completed"
+        record = await conversation.reply(_delegate("lead"), answer("Done"))
+        assert json.loads(str(answer_of(record, "lead").content))["result"] == "Code finished"
+        requests = conversation.agents.models["code"].requests
+        assert {tool.name for tool in requests[1].tools} >= {"job", "run_subagent", "steer_subagent"}
+        assert len(requests) == len(steps) + 3
+        assert all("Unread results:" not in _request_text(conversation, "code", i) for i in range(len(requests)))
+        assert _child_job(conversation, "review").status == ("completed" if ending == "wait" else "cancelled")
+        assert "Copy finished" in _request_text(conversation, "code")
+        if ending == "wait":
+            for request in requests[2:4]:
+                receipt = next(message for message in reversed(request.messages) if message.role == "tool")
+                handle = json.loads(str(receipt.content))
+                assert "wake_reason" not in handle
+                assert f'call job(action="wait", job_id="{handle["job_id"]}")' in handle["note"]
+                assert "If you finish your answer now, this job will be stopped." in handle["note"]
+            assert "Review delivered" in _request_text(conversation, "code", 4)
     finally:
+        release.set()
         await conversation.close()
 
 
@@ -2950,7 +3016,7 @@ async def test_a_steered_lead_can_steer_its_own_running_subagent(
     await conversation.open(
         calls(_spawn("research")),
         [Await(redirect), *calls(steer)],
-        [Await(after_steer), *_wait_for_child(conversation, "research")],
+        [Await(after_steer), *_job_action(conversation, "research")],
         answer("Lead done"),
     )
     _script(

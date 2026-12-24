@@ -2247,7 +2247,7 @@ class ToolJobRuntime:
                     if early or (remaining is not None and remaining <= 0):
                         reason = (
                             ("released" if early else "timeout")
-                            if after_revision is not None or release is not None
+                            if after_revision is not None or (release is not None and (early or not depth))
                             else None
                         )
                         return _JobWait(
@@ -2609,7 +2609,7 @@ class ToolJobRuntime:
         """Count the jobs this lead turn still has running or unread."""
         running = sum(
             entry.job.adapter.get(PARENT_DELEGATION_ID_KEY) == delegation_id
-            and not entry.job.is_terminal
+            and entry.job.status in _RUNNING_STATUSES
             and self._visible(entry, owner, depth)
             for entry in self._by_conversation.get(_conversation_key(owner), {}).values()
         )
