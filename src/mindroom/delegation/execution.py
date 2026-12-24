@@ -123,6 +123,7 @@ async def _run_child(
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
+    runtime: ToolJobRuntime,
     prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
@@ -133,15 +134,20 @@ async def _run_child(
     ``approval_calls`` names the paused child's calls by its own IDs. When it is None, a fresh run receives
     ``prompt`` or the child's task. ``carried_cost`` is the spend inherited from before this job started.
     """
-    async with child_run_context(
-        child,
-        config=config,
-        runtime_paths=runtime_paths,
-        carried_cost=carried_cost,
-        resume=approval_calls is not None,
-        steering=steering,
-        job_turn=job_turn,
-    ) as observation:
+    needs_slot = approval_calls is None and child.workflow_run_id is None
+    async with (
+        runtime.child_start_slot() if needs_slot else nullcontext() as release_start_slot,
+        child_run_context(
+            child,
+            config=config,
+            runtime_paths=runtime_paths,
+            carried_cost=carried_cost,
+            resume=approval_calls is not None,
+            steering=steering,
+            job_turn=job_turn,
+            release_start_slot=release_start_slot,
+        ) as observation,
+    ):
         guard: AbstractContextManager[None] = nullcontext()
         # Both new work and approved resumes cross this boundary; receipt-only recovery does not.
         if child.workflow_fork_policy is not None:
@@ -500,6 +506,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
         runtime_paths=runtime_paths,
         refresh_scheduler=refresh_scheduler,
         carried_cost=carried_cost,
+        runtime=runtime,
     )
     # Settlement stays inside this claim, so recovery cannot take a child that failed before its terminal state.
     async with subagent_liveness(child, runtime_paths), AsyncExitStack() as stack:
