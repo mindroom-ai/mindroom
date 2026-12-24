@@ -14,7 +14,7 @@ from contextlib import (
     suppress,
 )
 from contextvars import Context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
@@ -1832,7 +1832,7 @@ class _MultiAgentOrchestrator:
         await self._plugin_lifespans.apply_published()
 
     async def _apply_api_only_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
-        return await apply_api_only_config(
+        changed = await apply_api_only_config(
             current_config,
             plan.new_config,
             self.runtime_paths,
@@ -1840,6 +1840,15 @@ class _MultiAgentOrchestrator:
             sync_mcp=self._sync_mcp_manager,
             services=self._services,
         )
+        try:
+            warn_about_config_risks(plan.new_config, self.runtime_paths)
+        except Exception:
+            logger.warning("config_risk_warning_failed", exc_info=True)
+        before, after = current_config.agents | current_config.teams, plan.new_config.agents | plan.new_config.teams
+        added, removed = frozenset(after.keys() - before.keys()), frozenset(before.keys() - after.keys())
+        edited = {name for name in before.keys() & after.keys() if before[name] != after[name]}
+        await self._emit_config_reloaded(replace(plan, start=added, remove=removed), edited | added)
+        return changed
 
     async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
@@ -2305,8 +2314,6 @@ async def _run_api_server(  # noqa: C901, PLR0915
         await orchestrator.wait_until_runtime_ready()
         await runs.start()
 
-    starting_runs = create_logged_task(start_runs(), name="start_api_runs", failure_message="API run recovery failed")
-
     async def stop_runs() -> None:
         await cancel_logged_task(starting_runs)
         await runs.close()
@@ -2365,6 +2372,11 @@ async def _run_api_server(  # noqa: C901, PLR0915
                     stop_event=shutdown_requested,
                 ),
             ):
+                starting_runs = create_logged_task(
+                    start_runs(),
+                    name="start_api_runs",
+                    failure_message="API run recovery failed",
+                )
                 try:
                     if borrowed is not None:
                         await server.serve(sockets=borrowed.sockets)

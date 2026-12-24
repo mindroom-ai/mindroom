@@ -23,7 +23,6 @@ from mindroom.api.openai_compat import (
 from mindroom.api.openai_streaming_protocol import error_response
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.event_journal.api_runs import MAX_EVENT_NUMBER
 from mindroom.requester_identity import resolve_human_requester_alias
 
 if TYPE_CHECKING:
@@ -78,7 +77,7 @@ async def _submit(request: Request) -> JSONResponse:  # noqa: C901, PLR0911 - or
     except ValidationError:
         return error_response(400, "Invalid request body")
     key = request.headers.get("Idempotency-Key")
-    if not body.input.strip() or "\x00" in body.input or (key is not None and "\x00" in key):
+    if not body.input.strip() or "\x00" in body.input or (key is not None and (len(key) > 255 or "\x00" in key)):
         return error_response(400, "Invalid run input or idempotency key")
     if key is not None and (existing := await service.store.replay(caller[0], key)) is not None:
         if (existing.agent, existing.input) != (body.agent, body.input):
@@ -147,7 +146,7 @@ async def _events(request: Request, run_id: str) -> JSONResponse | StreamingResp
         cursors = (int(request.query_params.get("after", "0")), int(request.headers.get("Last-Event-ID", "0")))
     except ValueError:
         cursors = (-1,)
-    if any(not 0 <= cursor <= MAX_EVENT_NUMBER for cursor in cursors):
+    if any(not 0 <= cursor <= found[1].last_event for cursor in cursors):
         return error_response(400, "Invalid event cursor")
     return StreamingResponse(_follow(*found, max(cursors)), media_type="text/event-stream")
 

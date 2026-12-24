@@ -131,7 +131,7 @@ async def settle_detached_subagents(owner: ToolExecutionIdentity, config: Config
             child = await settled_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
         except SubagentSessionError:
             continue
-        if child.status == "running" or interrupted_by_restart(child):
+        if child.status in {"running", "cancelled"} or interrupted_by_restart(child):
             ids.append(subagent_id)
     if not ids:
         return ""

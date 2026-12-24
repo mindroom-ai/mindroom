@@ -57,6 +57,15 @@ manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'lifecycle_m
     "@asynccontextmanager\nasync def lifespan(lifecycle):\n"
     "    Path('plugin-started').touch()\n    yield\n    Path('plugin-stopped').touch()\n"
 )
+with (plugin / 'hooks.py').open('a') as hooks:
+    hooks.write(
+        "\nfrom pathlib import Path\n"
+        "from mindroom.hooks.decorators import hook\n"
+        "from mindroom.hooks.types import EVENT_CONFIG_RELOADED\n"
+        "@hook(EVENT_CONFIG_RELOADED)\n"
+        "async def reloaded(ctx):\n"
+        "    Path('config-reloaded').write_text(','.join((*ctx.added_entities, *ctx.removed_entities)))\n"
+    )
 
 async def check_sandbox_grant():
     authority = get_detached_requester_context()
@@ -209,6 +218,7 @@ def test_no_matrix_serves_tools_reloads_and_stops(tmp_path: Path) -> None:  # no
                         and receipt["fingerprint"] != initial_receipt["fingerprint"]
                     ),
                 )
+                assert (tmp_path / "config-reloaded").read_text() == "new,old"
                 assert complete("old").status_code == 404
                 reloaded = complete("new")
                 assert reloaded.status_code == 200, reloaded.text

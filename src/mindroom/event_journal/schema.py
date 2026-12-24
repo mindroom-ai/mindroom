@@ -320,7 +320,7 @@ _TABLES = (
         error TEXT,
         cost_usd DOUBLE PRECISION,
         created_at TEXT NOT NULL,
-        ended_at TEXT,
+        ended_at {ordered_text},
         UNIQUE (caller, idempotency_key)
     )
     """,

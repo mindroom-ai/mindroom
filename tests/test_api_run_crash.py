@@ -39,6 +39,9 @@ async def _hold() -> None:
     await asyncio.Event().wait()
 
 
+_CHILD_MODES = {"child", "child_term", "child_cancel"}
+
+
 class _AppendTool(Toolkit):
     """A real tool whose effects are visible outside the killed process."""
 
@@ -55,7 +58,7 @@ class _AppendTool(Toolkit):
             stream.write(text + "\n")
         if text == "second" and self.hold_second:
             self.inside_second.set()
-            if self.mode in {"during", "child"}:
+            if self.mode == "during" or self.mode in _CHILD_MODES - {"child_cancel"}:
                 await _hold()
             else:
                 await asyncio.Event().wait()
@@ -67,14 +70,14 @@ def _model(mode: str, restart: bool) -> ScriptedModel:
     first = calls(tool_call("append_line", "one", text="first"), content=prose, metrics=usage(100, 20))
     second = calls(tool_call("append_line", "two", text="second"), metrics=usage(200, 30))
     final = answer("Both lines written.", usage(300, 40))
-    if mode in {"child", "cost"}:
+    if mode in _CHILD_MODES | {"cost"}:
         delegate = calls(
             tool_call("run_subagent", "child", agent_name="child", task="Append a line"),
             metrics=usage(100, 20),
         )
         if restart:
             return ScriptedModel([final], identity=IDENTITY)
-        child = [second] if mode == "child" else [answer("Child completed.", usage(200, 30)), [Await(_hold)]]
+        child = [second] if mode in _CHILD_MODES else [answer("Child completed.", usage(200, 30)), [Await(_hold)]]
         return ScriptedModel([delegate, *child], identity=IDENTITY)
     if restart:
         scripts = {"between": [second, final], "during": [final], "answer": [], "cancel": []}
@@ -95,11 +98,11 @@ def _pause_after_session_answer(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(run_storage, "persist_to", persist)
 
 
-async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: PLR0915 - explicit crash barriers
+async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: C901, PLR0912, PLR0915 - explicit crash barriers
     paths = resolve_runtime_paths(config_path=root / "config.yaml", storage_path=root / "data")
     config = run_config()
     config.agents["general"].tools = ["run_probe"]
-    requester = "@caller:example.org" if mode in {"child", "cost"} else None
+    requester = "@caller:example.org" if mode in _CHILD_MODES | {"cost"} else None
     if requester:
         access = ResponderAccessConfig(users=[requester])
         config.agents["general"].access = access
@@ -110,10 +113,13 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: PLR0
     store = EventJournalStore.open_sqlite(root / "journal.sqlite3")
     service = RunService(app, paths, store.api_runs)
     _AppendTool.path = root / "lines"
-    _AppendTool.hold_second = not restart and mode in {"during", "cancel", "child"}
+    _AppendTool.hold_second = not restart and mode in _CHILD_MODES | {"during", "cancel"}
     _AppendTool.inside_second = asyncio.Event()
     _AppendTool.mode = mode
     model = _model(mode, restart)
+    stop = asyncio.Event()
+    if mode == "child_term" and not restart:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     try:
         with pytest.MonkeyPatch.context() as patch, registered_toolkit("run_probe", _AppendTool):
             install_model_providers(patch, {"default": model})
@@ -136,12 +142,13 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: PLR0
                 assert row is not None
                 await wait_ended(store.api_runs, row)
                 assert not model.turns
-                if mode == "child":
+                if mode in _CHILD_MODES:
                     (handle,) = subagent_sessions_dir(paths).glob("*.json")
                     prompt = "\n".join(m.get_content_string() for m in model.requests[0].messages)
                     assert handle.stem in prompt
                     assert "Continue one with continue_subagent" in prompt
-                    assert '"status":"failed"' in handle.read_text().replace(" ", "")
+                    status = "cancelled" if mode == "child_term" else "failed"
+                    assert f'"status":"{status}"' in handle.read_text().replace(" ", "")
                 if mode in {"between", "during"}:
                     messages = model.requests[0].messages
                     assert any(m.role == "tool" and "Wrote first" in m.get_content_string() for m in messages)
@@ -156,7 +163,12 @@ async def _child(root: Path, mode: str, *, restart: bool) -> None:  # noqa: PLR0
                 if mode == "cancel":
                     await _AppendTool.inside_second.wait()
                     await service.cancel(row)
-                await asyncio.Event().wait()
+                if mode == "child_cancel":
+                    await _AppendTool.inside_second.wait()
+                    ended = await service.cancel(row)
+                    assert (ended.state, ended.cost_usd) == ("cancelled", None)
+                else:
+                    await stop.wait()
     finally:
         await service.close()
         await store.close()
@@ -186,8 +198,11 @@ async def _crash_and_restart(tmp_path: Path, mode: str) -> None:
                 logs.append(line)
         finally:
             if first.returncode is None:
-                first.kill()
-            assert await first.wait() == -signal.SIGKILL
+                if mode == "child_term":
+                    first.terminate()
+                else:
+                    first.kill()
+            assert await first.wait() == (0 if mode == "child_term" else -signal.SIGKILL)
         if mode == "answer":
             # The next owner is over the idle restart limit, but the answer was already saved.
             journal = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
@@ -244,7 +259,7 @@ async def test_a_fresh_process_recovers_the_run_after_sigkill(tmp_path: Path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["child", "cost"])
+@pytest.mark.parametrize("mode", ["child", "child_term", "cost"])
 async def test_lead_recovery_preserves_subagent_handles_and_received_cost(tmp_path: Path, mode: str) -> None:
     """A lost child handle is named to the lead; a received child's cost carries exactly once."""
     await _crash_and_restart(tmp_path, mode)
@@ -258,8 +273,15 @@ async def test_lead_recovery_preserves_subagent_handles_and_received_cost(tmp_pa
         else:
             assert (tmp_path / "lines").read_text().splitlines() == ["second"]
             assert await journal.api_runs.unknown_calls(row)
+            assert row.cost_usd is None
     finally:
         await journal.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_a_subagent_works_reports_unknown_cost(tmp_path: Path) -> None:
+    """A child expense not received by the lead is not part of an exact total."""
+    await _child(tmp_path, "child_cancel", restart=False)
 
 
 if __name__ == "__main__":

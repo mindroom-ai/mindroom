@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.asyncio
-async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: PLR0915
     """Exercise readiness, idempotency, isolation, validation, event resume and repeated cancellation."""
     paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
@@ -60,6 +60,8 @@ async def test_run_http_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             assert (
                 await client.post("/v1/runs", json={**request, "agent": "auto"}, headers=headers)
             ).status_code == 404
+            oversized = {**headers, "Idempotency-Key": "x" * 256}
+            assert (await client.post("/v1/runs", json=request, headers=oversized)).status_code == 400
             accepted = await client.post("/v1/runs", json=request, headers=headers)
             assert accepted.status_code == 202
             run_id = accepted.json()["id"]
@@ -243,6 +245,37 @@ async def test_cancelling_a_visible_run_leaves_no_activity_or_text_after_end(
         frames = [frame async for frame in _follow(service, row, 0)]
         assert frames[-1].startswith("id: 1\nevent: ended\n")
         assert (active, inactive) == (1, 0)
+    finally:
+        await service.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_http_rejects_a_future_event_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject a future cursor while the run is still waiting for the model."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path / "data",
+        process_env={"OPENAI_COMPAT_API_KEYS": "test-key"},
+    )
+    app = openai_compat_app(paths)
+    app.include_router(router)
+    publish_api_config(app, run_config())
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(asyncio.Event().wait)]])})
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    service = app_state(app).run_service = RunService(app, paths, store.api_runs)
+    try:
+        await service.start()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"Authorization": "Bearer test-key"},
+        ) as client:
+            started = await client.post("/v1/runs", json={"agent": "general", "input": "Wait"})
+            assert started.status_code == 202
+            async with asyncio.timeout(2):
+                events = await client.get(f"/v1/runs/{started.json()['id']}/events?after=1")
+            assert events.status_code == 400
     finally:
         await service.close()
         await store.close()

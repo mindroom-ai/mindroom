@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.api.run_service import RunService
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -15,7 +16,8 @@ from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import resolve_runtime_paths
 from mindroom.event_journal.api_runs import ApiRunStore
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.runs import joined_texts
 from tests.api.conftest import publish_api_config
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -182,24 +184,43 @@ async def test_cancel_saved_before_a_tool_start_cannot_strand_the_run(
     service = RunService(app, paths, store.api_runs)
     cancel = ApiRunStore.cancel
 
+    get = ApiRunStore.get
+    settling, release_settlement, cancel_returning = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    replies = 0
+
+    async def hold_settlement(self: ApiRunStore, run_id: str, caller: str) -> ApiRun | None:
+        if (live := service.live(run_id)) is not None and asyncio.current_task() is live.task:
+            settling.set()
+            await release_settlement.wait()
+        return await get(self, run_id, caller)
+
     async def commit_then_let_tool_try(self: ApiRunStore, run_id: str, owner: str, caller: str) -> ApiRun | None:
-        live = service.live(run_id)
-        assert live is not None
+        nonlocal replies
         saved = await cancel(self, run_id, owner, caller)
         release.set()
-        await live.task
+        await settling.wait()
+        replies += 1
+        if replies == 2:
+            cancel_returning.set()
         return saved
 
+    monkeypatch.setattr(ApiRunStore, "get", hold_settlement)
     monkeypatch.setattr(ApiRunStore, "cancel", commit_then_let_tool_try)
     try:
         with registered_probe_tools():
             await service.start()
             row, _ = await service.submit("caller", None, None, "general", "Read the note")
             await asyncio.wait_for(waiting.wait(), 8)
-            ended = await asyncio.wait_for(service.cancel(row), 8)
-            assert ended.state == "cancelled"
+            first = asyncio.create_task(service.cancel(row))
+            await asyncio.wait_for(settling.wait(), 8)
+            second = asyncio.create_task(service.cancel(row))
+            await asyncio.wait_for(cancel_returning.wait(), 8)
+            release_settlement.set()
+            ended = await asyncio.wait_for(asyncio.gather(first, second), 8)
+            assert [run.state for run in ended] == ["cancelled", "cancelled"]
             assert [e.kind for e in await store.api_runs.events(row.id, 0)] == ["ended"]
     finally:
+        release_settlement.set()
         await service.close()
         await store.close()
 
@@ -242,4 +263,89 @@ async def test_a_refused_final_write_settles_the_run_as_failed(tmp_path: Path, m
         assert ended.error == "Could not save the run result"
     finally:
         await service.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["restart", "cancel", "stale"])
+async def test_agent_removed_or_owner_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    """Do not open an unavailable agent's history, or accept a cancel for a different owner."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    held = asyncio.Event()
+
+    async def wait() -> None:
+        held.set()
+        await asyncio.Event().wait()
+
+    app = openai_compat_app(paths)
+    publish_api_config(app, run_config())
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(wait)]], identity=IDENTITY)})
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    first, second = RunService(app, paths, store.api_runs), RunService(app, paths, store.api_runs)
+    try:
+        await first.start()
+        row, _ = await first.submit("caller", None, None, "general", "Work")
+        await asyncio.wait_for(held.wait(), 8)
+        if action == "stale":
+            await store.api_runs.take_over("other-owner")
+            with pytest.raises(RuntimeError):
+                await first.cancel(row)
+            return
+        config = run_config()
+        del config.agents["general"]
+        publish_api_config(app, config)
+        if action == "cancel":
+            ended = await first.cancel(row)
+            assert (ended.state, ended.error, ended.cost_usd) == ("cancelled", None, None)
+        else:
+            await first.close()
+            await second.start()
+            ended = await wait_ended(store.api_runs, row)
+            assert (ended.state, ended.error, ended.cost_usd) == ("failed", "Agent is no longer offered on /v1", None)
+            assert [e.kind for e in await store.api_runs.events(row.id, 0)] == ["restarted", "ended"]
+    finally:
+        await first.close()
+        await second.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["final_only", "empty", "restart_empty"])
+async def test_service_uses_the_terminal_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """A reply can finish without streaming a single delta."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "data")
+    app = openai_compat_app(paths)
+    publish_api_config(app, run_config())
+    held = asyncio.Event()
+
+    async def wait() -> None:
+        held.set()
+        await asyncio.Event().wait()
+
+    if mode == "final_only":
+        turns = [[TurnCompleted(message=Message(role="assistant", content="Done."), stop_reason="end")]]
+    else:
+        turns = [answer(""), [Await(wait)] if mode == "restart_empty" else answer("")]
+    install_model_providers(monkeypatch, {"default": ScriptedModel(turns, identity=IDENTITY)})
+    store = EventJournalStore.open_sqlite(tmp_path / "journal.sqlite3")
+    first, second = RunService(app, paths, store.api_runs), RunService(app, paths, store.api_runs)
+    try:
+        await first.start()
+        row, _ = await first.submit("caller", None, None, "general", "Work")
+        if mode == "restart_empty":
+            await asyncio.wait_for(held.wait(), 8)
+            await first.close()
+            install_model_providers(
+                monkeypatch,
+                {"default": ScriptedModel([answer(""), answer("")], identity=IDENTITY)},
+            )
+            await second.start()
+        ended = await wait_ended(store.api_runs, row)
+        if mode == "final_only":
+            assert (ended.state, ended.output) == ("completed", "Done.")
+        else:
+            assert (ended.state, ended.error, ended.output) == ("failed", EMPTY_RESPONSE_NOTICE, None)
+    finally:
+        await first.close()
+        await second.close()
         await store.close()
