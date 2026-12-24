@@ -27,6 +27,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
 from mindroom.constants import resolve_runtime_paths
 from mindroom.error_handling import describe_reply_error
+from mindroom.history.message_content import project_history_media_for_replay
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
 from mindroom.llm.errors import (
@@ -39,7 +40,7 @@ from mindroom.llm.errors import (
     RateLimited,
     WarmCacheUnavailableError,
 )
-from mindroom.llm.media import Audio, File, Image
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import PromptCacheStatus, assess_request_prompt_cache
@@ -72,6 +73,7 @@ from mindroom.providers.anthropic.wire import (
     supports_thinking_binding,
 )
 from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline import remote_media
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -99,6 +101,7 @@ from tests.providers.golden_support import (
     pipeline_provider,
     sse_response,
 )
+from tests.providers.openai_family_support import openai_family_adapter
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -3814,3 +3817,244 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
         _without_cache_control(body_11["messages"][:sent]),
     )
     assert PRUNED_MEDIA_FOLLOW_UP_TEXT not in json.dumps(body_11["messages"])
+
+
+def _message_breakpoints(body: dict[str, Any]) -> tuple[list[tuple[str, Any]], list[int]]:
+    """Flatten the conversation, separating breakpoint positions from the content they cache."""
+    blocks, markers = [], []
+    for turn in body["messages"]:
+        content = turn.get("content") or []
+        for block in content if isinstance(content, list) else [{"text": content}]:
+            blocks.append((turn["role"], {key: value for key, value in block.items() if key != "cache_control"}))
+            if "cache_control" in block:
+                markers.append(len(blocks))
+    return blocks, markers
+
+
+def _cached_message_prefixes(wire: Wire) -> list[int]:
+    """Read the longest stored prefix among the 20 positions each marker checks, then write at the new markers."""
+    entries: set[str] = set()
+    reads: list[int] = []
+    for index in range(len(wire.requests)):
+        blocks, markers = _message_breakpoints(wire.body(index))
+        prefixes = [json.dumps(blocks[:end], sort_keys=True) for end in range(len(blocks) + 1)]
+        reads.append(
+            max(
+                (end for mark in markers for end in range(max(0, mark - 19), mark + 1) if prefixes[end] in entries),
+                default=0,
+            ),
+        )
+        entries.update(prefixes[mark] for mark in markers)
+    return reads
+
+
+def _picture_reply(route: str, index: int | None = None) -> httpx.Response:
+    if route != "openrouter":
+        if index is None:
+            return sse_reply([{"type": "text", "text": "Done."}])
+        return sse_reply(
+            [{"type": "tool_use", "id": f"toolu_{index}", "name": "snap", "input": {}}],
+            stop_reason="tool_use",
+        )
+    delta: dict[str, Any] = {"role": "assistant", "content": "Done." if index is None else ""}
+    if index is not None:
+        delta["tool_calls"] = [
+            {"index": 0, "id": f"call_{index}", "type": "function", "function": {"name": "snap", "arguments": "{}"}},
+        ]
+    base = {"id": "gen-1", "object": "chat.completion.chunk", "created": 1, "model": "anthropic/claude-opus-5.6"}
+    return sse_response(
+        [
+            {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+            {
+                **base,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if index is None else "tool_calls"}],
+            },
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "pictures"), [("anthropic", 13), ("anthropic", 8), ("openrouter", 13)])
+async def test_picture_pruning_keeps_the_cache_before_the_first_view(
+    tmp_path: Path,
+    route: str,
+    pictures: int,
+) -> None:
+    """Growing requests and a picture drop, in this turn or the next, read the longest unchanged cache entry."""
+    wire = Wire(_picture_reply(route), *(_picture_reply(route, i) for i in range(pictures)), _picture_reply(route))
+    if route == "openrouter":
+        adapter = openai_family_adapter(
+            {"provider": route, "api": "chat_completions", "id": "anthropic/claude-opus-5.6", "api_key": "test-key"},
+            tmp_path,
+            wire.respond,
+        )
+    else:
+        adapter = route_provider(route, tmp_path, wire)
+    provider = pipeline_provider(adapter)
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    )
+
+    def snap() -> ToolValue:
+        """View a picture."""
+        return ToolValue(
+            content="viewed",
+            images=[Image(id=VIEWED_IMAGE_ID_PREFIX + "pixel", content=png, mime_type="image/png")],
+        )
+
+    agent = spec(provider, toolkit(snap))
+    messages = _user("Establish a shared starting point.")
+    await run_loop(agent, messages)
+    instructions = [{"type": "text", "text": f"View instruction {i}."} for i in range(24)]
+    messages.append(Message(role="user", content=instructions))
+    await run_loop(agent, messages, hooks=LoopHooks(before_request=(_prune_in_turn_tool_images_hook(provider),)))
+    growth_blocks, growth_marks = _message_breakpoints(wire.body(1))
+    growth_answer = next(index for index, (role, _) in enumerate(growth_blocks, 1) if role == "assistant")
+    assert growth_marks[-2:] == [growth_answer, len(growth_blocks)]
+    first_view_boundary = growth_marks[-1]
+    assert is_v2_stamp(messages[4].meta.request_identity)
+    if pictures < 13:
+        messages = project_history_media_for_replay(messages)
+        messages.append(Message(role="user", content="What did you see?"))
+        await run_loop(agent, messages)
+    end = wire.body()
+    assert "viewed image omitted" in json.dumps(end)
+    assert _message_breakpoints(end)[1][-2] == first_view_boundary
+    if route == "anthropic":
+        reads = _cached_message_prefixes(wire)
+        previous_boundary = _message_breakpoints(wire.body(0))[1][-1]
+        assert reads[1] == previous_boundary
+        assert reads[-1] == first_view_boundary
+
+
+@pytest.mark.asyncio
+async def test_a_native_checkpoint_ends_the_search_for_a_cached_request(tmp_path: Path) -> None:
+    """An answer whose request the checkpoint consumed cannot move a marker in the new replay."""
+    checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
+    wire = Wire(
+        _picture_reply("anthropic"),
+        sse_reply([checkpoint, {"type": "text", "text": "Compacted answer."}], usage=_COMPACTION_USAGE),
+        _picture_reply("anthropic"),
+    )
+    adapter = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
+    replay = native_settings(adapter, history_generation="cache-checkpoint")
+    assert replay is not None
+    agent = spec(pipeline_provider(adapter))
+    template = replace(EMPTY_REQUEST, native_compaction=replay)
+    messages = _user()
+    for next_prompt in ("Compact this.", "Continue.", None):
+        await run_loop(agent, messages, request_template=template)
+        assert is_v2_stamp(messages[-1].meta.request_identity)
+        if next_prompt is not None:
+            messages.append(Message(role="user", content=next_prompt))
+    blocks, marks = _message_breakpoints(wire.body())
+    assert blocks[0] == ("assistant", checkpoint)
+    assert [blocks[mark - 1][1]["text"] for mark in marks] == ["Compacted answer.", "Continue."]
+
+
+@pytest.mark.asyncio
+async def test_a_claude_fallback_leaves_the_primary_routes_cache_boundary_behind(tmp_path: Path) -> None:
+    """The primary's matching answer moves its own marker; the fallback keeps its usual rungs and no stamp."""
+    denied = httpx.Response(401, json={"type": "error", "error": {"type": "authentication_error", "message": "Denied"}})
+    primary_wire = Wire(_picture_reply("anthropic"), _picture_reply("anthropic"), denied)
+    fallback_wire = Wire(_picture_reply("anthropic"))
+    primary = pipeline_provider(route_provider("anthropic", tmp_path, primary_wire))
+    fallback = pipeline_provider(route_provider("bedrock_claude", tmp_path, fallback_wire))
+    provider = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name="cache-primary",
+            cooldown_key="cache-primary",
+            chain=(ChainModel("cache-fallback", None, lambda: fallback, "cache-fallback"),),
+        ),
+    )
+    messages = _user("First request.")
+    agent = spec(provider)
+    expected = request_prefixes(provider, replace(EMPTY_REQUEST, messages=tuple(messages)))[-1]
+    await run_loop(agent, messages)
+    assert is_v2_stamp(expected)
+    assert messages[-1].meta.request_identity == expected
+    messages.append(Message(role="user", content="Middle request."))
+    await run_loop(agent, messages)
+    assert is_v2_stamp(messages[-1].meta.request_identity)
+
+    messages[-2] = replace(messages[-2], content="Edited middle request.")
+    messages.append(Message(role="user", content="Follow-up."))
+    await run_loop(agent, messages)
+    assert _message_breakpoints(primary_wire.body())[1] == [2, 5]
+    assert _message_breakpoints(fallback_wire.body())[1] == [4, 5]
+    assert messages[-1].meta.attempt_rewritten
+    assert messages[-1].meta.request_identity is None
+
+
+@pytest.mark.asyncio
+async def test_a_url_picture_keeps_the_previous_cache_rung_across_parallel_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An answer without a request identity must not displace the rung its URL picture cached."""
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    )
+    download = AsyncMock(return_value=(png, "image/png"))
+    monkeypatch.setattr(remote_media, "_download", download)
+    wire = Wire(
+        _picture_reply("anthropic"),
+        sse_reply(
+            [{"type": "tool_use", "id": f"toolu_{i}", "name": "inspect_tile", "input": {"tile": i}} for i in range(11)],
+            stop_reason="tool_use",
+        ),
+        _picture_reply("anthropic"),
+    )
+
+    def inspect_tile(tile: int) -> str:
+        """Inspect one tile of the picture."""
+        return f"Tile {tile} inspected."
+
+    agent = spec(pipeline_provider(route_provider("anthropic", tmp_path, wire)), toolkit(inspect_tile))
+    messages = _user()
+    await run_loop(agent, messages)
+    assert is_v2_stamp(messages[-1].meta.request_identity)
+    picture = Image(url="https://media.example.test/p.png")
+    messages.append(Message(role="user", content="Inspect this.", images=[picture]))
+    await run_loop(agent, messages)
+
+    assert download.await_count == 2
+    tool_answer = next(message for message in messages if message.tool_calls)
+    assert tool_answer.meta.request_identity is None
+    previous_blocks, previous_marks = _message_breakpoints(wire.body(1))
+    previous_rung = previous_marks[-1]
+    assert previous_blocks[previous_rung - 1][1]["type"] == "image"
+    assert _message_breakpoints(wire.body(2))[1][-1] - previous_rung > 20
+    assert _cached_message_prefixes(wire)[-1] == previous_rung
+
+
+@pytest.mark.asyncio
+async def test_a_nonreplayed_user_picture_leaves_the_answer_before_it_cached(tmp_path: Path) -> None:
+    """Cache the newest answer before an attached picture changes the replay on the next turn."""
+    wire = Wire(_picture_reply("anthropic"))
+    agent = spec(pipeline_provider(route_provider("anthropic", tmp_path, wire)))
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+    )
+    messages = _user("First request.")
+    await run_loop(agent, messages)
+    picture = Image(content=png, mime_type="image/png")
+    messages.append(Message(role="user", content="Look at this picture.", images=[picture]))
+    await run_loop(agent, messages)
+    assert is_v2_stamp(messages[-1].meta.request_identity)
+
+    replayed = project_history_media_for_replay(messages)
+    instructions = [{"type": "text", "text": f"Follow-up instruction {i}."} for i in range(18)]
+    await run_loop(agent, [*replayed, Message(role="user", content=instructions)])
+
+    pictured, marks = _message_breakpoints(wire.body(1))
+    following, _ = _message_breakpoints(wire.body(2))
+    assert pictured[-1][1]["type"] == "image"
+    assert not any(block["type"] == "image" for _, block in following)
+    answer_rung = 2
+    assert pictured[answer_rung - 1] == ("assistant", {"type": "text", "text": "Done."})
+    assert len(following) - answer_rung == 20
+    assert _cached_message_prefixes(wire)[-1] == answer_rung
+    assert marks == [answer_rung, len(pictured)]

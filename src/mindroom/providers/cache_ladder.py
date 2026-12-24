@@ -100,13 +100,24 @@ def _is_markable_block(block: object) -> bool:
     return True
 
 
-def mark_message_cache_rungs(messages: list[Any], cache_control: dict[str, str], rung_budget: int) -> list[Any]:
+def mark_message_cache_rungs(
+    messages: list[Any],
+    cache_control: dict[str, str],
+    rung_budget: int,
+    *,
+    anchor_turn: int | None = None,
+) -> list[Any]:
     """Return a copy of the messages with the newest cacheable block of up to ``rung_budget`` trailing messages marked.
 
-    At most one block per message is marked, scanning from the end of the request, so consecutive requests in a tool
-    loop always share the previous request's newest boundary. A block that already carries a marker occupies a rung.
-    The input structure is never mutated.
+    Normally mark at most one block per message, scanning from the end. With two rungs, put the older one at
+    the anchor turn or before it if both sides can be marked. An existing marker occupies a rung. The input is never
+    mutated.
     """
+    if anchor_turn is not None and rung_budget == MESSAGE_RUNG_COUNT:
+        before, after = messages[: anchor_turn + 1], messages[anchor_turn + 1 :]
+        newest = mark_message_cache_rungs(after, cache_control, 1)
+        if newest != after and (earlier := mark_message_cache_rungs(before, cache_control, 1)) != before:
+            return [*earlier, *newest]
     marked_messages = list(messages)
     rungs_occupied = 0
     for message_index in range(len(marked_messages) - 1, -1, -1):

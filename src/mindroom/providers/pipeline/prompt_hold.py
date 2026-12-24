@@ -47,7 +47,8 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_identity import message_digest, request_prefixes
+from mindroom.llm.request_identity import matching_answer_indices, message_digest, request_prefixes
+from mindroom.native_compaction import native_replay
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.yaml_io import write_text_atomic
@@ -331,24 +332,57 @@ def _touch_completed_hold(path: Path, version: os.stat_result) -> None:
             os.utime(path, (now, now))
 
 
+def _with_cache_anchor(
+    inner: ModelProvider,
+    request: ModelRequest,
+    sent: ModelRequest,
+) -> tuple[ModelRequest, list[str | None]]:
+    """Identify the sent prefixes, leaving the default rungs when the newest answer still matches.
+
+    Use an older match only when at least one newer answer exists and they all record their requests.
+    """
+    prefixes = _identities(inner, request, sent)
+    replay = request.native_compaction
+    boundary = native_replay(
+        request.messages,
+        replay.route if replay else None,
+        reset_scope=inner.capabilities.replay_reset_scope,
+        stripped=request.strip_encrypted_replay,
+    ).boundary
+    index = next(matching_answer_indices(inner, request, prefixes, boundary), None)
+    if index is None:
+        return sent, prefixes
+    newer = [message for message in request.messages[index + 1 :] if message.role == "assistant"]
+    if newer and all(message.meta.request_identity is not None for message in newer):
+        sent = replace(sent, cache_anchor_id=request.messages[index].id)
+    return sent, prefixes
+
+
 async def prompt_hold_stream(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
     """Stream ``request`` with its conversation's held system prompt, which only a request that may write it records."""
     sent = request
     path = request.prompt_hold
-    version = None
+    version = prefixes = None
     if path is not None:
         if request.prompt_hold_pin is None:
             sent, version = await run_blocking_until_complete(_commit, inner, request)
         else:
             sent = await asyncio.to_thread(held_request, inner, request, pins=True)
+    policy = inner.capabilities.prompt_cache
+    if request.overrides.prompt_cache and policy is not None and policy.fixed_ttl:
+        sent, prefixes = await asyncio.to_thread(_with_cache_anchor, inner, request, sent)
     events = inner.stream(sent)
     async with closing_async_stream(events):
         async for event in events:
-            if sent is not request and isinstance(event, TurnCompleted) and not event.message.meta.attempt_rewritten:
+            if (
+                (path is not None or prefixes is not None)
+                and isinstance(event, TurnCompleted)
+                and not event.message.meta.attempt_rewritten
+            ):
                 if path is not None and version is not None:
                     await run_blocking_until_complete(_touch_completed_hold, path, version)
                 # The identity of the request as it was sent, which reading the hold again would not surely give.
-                identity = (await asyncio.to_thread(_identities, inner, request, sent))[-1]
+                identity = (prefixes or await asyncio.to_thread(_identities, inner, request, sent))[-1]
                 if identity is not None:
                     event.message.meta = replace(event.message.meta, request_identity=identity)
             yield event
