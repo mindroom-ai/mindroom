@@ -26,6 +26,7 @@ from mindroom.browser.browser_snapshot_models import (
 from mindroom.browser.cdp_session import (
     WarmCDPSession,
     detach_cdp_session,
+    frame_viewport_offset,
     is_session_detach_error,
     release_remote_object,
 )
@@ -47,14 +48,6 @@ _DOM_SNAPSHOT_PARAMS: dict[str, Any] = {
 _NON_CONTENT_DOM_TAGS = frozenset(
     {"", "#document", "#text", "#comment", "html", "head", "body", "script", "style", "meta", "link", "title"},
 )
-_IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
-  const rect = el.getBoundingClientRect();
-  const cs = window.getComputedStyle(el);
-  return [
-    rect.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
-    rect.top + el.clientTop + (parseFloat(cs.paddingTop) || 0),
-  ];
-}"""
 
 
 class _AXFailureReason(StrEnum):
@@ -418,44 +411,6 @@ async def _collect_session_frames(
     return added, session_dom
 
 
-def _oopif_frame_chain(frame: Frame) -> list[Frame]:
-    """Return ``[frame, parent, ...]`` from ``frame`` up to (excluding) the main frame."""
-    chain: list[Frame] = []
-    seen: set[int] = set()
-    curr: Frame | None = frame
-    while curr is not None and id(curr) not in seen:
-        seen.add(id(curr))
-        parent: Frame | None = getattr(curr, "parent_frame", None)
-        if parent is None and chain:
-            break
-        chain.append(curr)
-        curr = parent
-    return chain
-
-
-async def _frame_viewport_offset(frame: Frame, *, timeout_s: float) -> tuple[float, float]:
-    """Return ``frame``'s main-viewport content-box origin (accounting for borders, padding, and nesting)."""
-    total_x = total_y = 0.0
-    for ancestor in _oopif_frame_chain(frame):
-        with suppress(Exception):
-            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
-            try:
-                origin: Any = None
-                with suppress(Exception):
-                    origin = await asyncio.wait_for(fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS), timeout=timeout_s)
-                if isinstance(origin, list | tuple) and len(origin) >= 2:
-                    total_x += float(origin[0])
-                    total_y += float(origin[1])
-                    continue
-                box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
-                if isinstance(box, dict):
-                    return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
-            finally:
-                with suppress(Exception):
-                    await fe.dispose()
-    return total_x, total_y
-
-
 def _pw_children_by_parent(page: Page) -> dict[int, list[Frame]]:
     main_frame = getattr(page, "main_frame", None)
     children: dict[int, list[Frame]] = {}
@@ -495,7 +450,7 @@ async def _collect_one_oopif(
         state.rejected_frames.add(root_fid)
         return
 
-    offset = await _frame_viewport_offset(child_pw, timeout_s=state.cfg.budget())
+    offset = await frame_viewport_offset(child_pw, timeout_s=state.cfg.budget())
     added_fids, sub_dom = await _collect_session_frames(
         child_cdp,
         state,
