@@ -1110,14 +1110,18 @@ async def test_replacement_start_failure_is_visible_and_preserves_response_owner
         start_calls += 1
         if start_calls == 1:
             return StalledIteration()
-        bot.running = False
         msg = "replacement sync start failed"
         raise RuntimeError(msg)
+
+    def stop_at_second_retry_delay(attempt: int, **_kwargs: float) -> float:
+        if attempt == 2:
+            bot.running = False
+        return 0.0
 
     logger = MagicMock()
     monkeypatch.setattr(_SyncIteration, "start", start_iteration)
     monkeypatch.setattr(runtime_helpers, "logger", logger)
-    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", lambda *_args, **_kwargs: 0.0)
+    monkeypatch.setattr(runtime_helpers, "retry_delay_seconds", stop_at_second_retry_delay)
     monkeypatch.setattr(runtime_helpers, "_stalled_restart_jitter_seconds", lambda: 0.0)
 
     await sync_forever_with_restart(bot)
@@ -1132,6 +1136,16 @@ async def test_replacement_start_failure_is_visible_and_preserves_response_owner
         "sync_loop_failed",
         agent="test_agent",
         retry_count=2,
+    )
+    assert logger.warning.call_count == 2
+    logger.warning.assert_called_with(
+        "matrix_sync_transport_restart",
+        agent="test_agent",
+        active_response_count=1,
+        restart_reason_category="sync_failure",
+        resulting_action="restart_receive_loop",
+        retry_count=2,
+        will_retry=True,
     )
 
     bot.response_finish.set()
@@ -1380,19 +1394,16 @@ def test_log_cancelled_response_preserves_caller_messages_and_traceback(
         interrupted_message="Response interrupted — traceback for diagnosis",
     )
 
-    log_method = getattr(logger, expected_method)
-    log_method.assert_called_once()
-    log_call = log_method.call_args
-    assert log_call.args == (expected_message,)
-    assert log_call.kwargs["message_id"] == "$event"
     if expected_method == "warning":
-        assert log_call.kwargs["exc_info"] == (
-            type(cancel_error),
-            cancel_error,
-            cancel_error.__traceback__,
+        logger.warning.assert_called_once_with(
+            expected_message,
+            message_id="$event",
+            exc_info=(type(cancel_error), cancel_error, cancel_error.__traceback__),
         )
+        logger.info.assert_not_called()
     else:
-        assert "exc_info" not in log_call.kwargs
+        logger.info.assert_called_once_with(expected_message, message_id="$event")
+        logger.warning.assert_not_called()
 
 
 @pytest.mark.asyncio
