@@ -1366,7 +1366,7 @@ class _MultiAgentOrchestrator:
         return room_steward(self.agent_bots, room_id)
 
     def http_room_steward(self, room_id: str) -> AgentBot | None:
-        """Return the room's Matrix HTTP discovery peer, independently of the room's other duties."""
+        """Return the room's primary Matrix HTTP discovery peer, independently of the room's other duties."""
         return http_room_steward(self.agent_bots, room_id, self.runtime_paths)
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:

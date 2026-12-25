@@ -14,7 +14,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.room_steward import _pick_steward, room_poster, room_steward
+from mindroom.room_steward import _pick_steward, can_answer_room_hello, room_poster, room_steward
 from tests.support.config_reload import install_bots, orchestrator_runtime_paths
 
 if TYPE_CHECKING:
@@ -211,6 +211,23 @@ def test_every_bot_gets_the_same_answer(tmp_path: Path) -> None:
     for asking in bots.values():
         assert asking.orchestrator.room_steward(ROOM) is bots["code"]
         assert asking.orchestrator.room_poster(ROOM) is bots["code"]
+
+
+def test_room_hello_requires_trusted_joined_bot(tmp_path: Path) -> None:
+    """Only a local agent name and the active cross-signed device qualify."""
+    paths = orchestrator_runtime_paths(tmp_path)
+    local = "@mindroom_code:localhost"
+    assert not can_answer_room_hello(_bot("@custom:localhost"), ROOM, paths)
+    assert not can_answer_room_hello(_bot(HELPER), ROOM, paths)
+    assert not can_answer_room_hello(_bot(local, running=False), ROOM, paths)
+    assert not can_answer_room_hello(_bot(local), OTHER_ROOM, paths)
+    bot = _bot(local, signed=False)
+    assert not can_answer_room_hello(bot, ROOM, paths)
+    assert isinstance(bot.client, MindRoomAsyncClient)
+    bot.client.cross_signed_device_id = bot.client.device_id
+    assert can_answer_room_hello(bot, ROOM, paths)
+    bot.client.device_id = "REPLACEMENT"
+    assert not can_answer_room_hello(bot, ROOM, paths)
 
 
 def test_http_steward_is_highest_power_discoverable_bot(tmp_path: Path) -> None:

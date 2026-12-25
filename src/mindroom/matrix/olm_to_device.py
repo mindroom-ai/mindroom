@@ -241,6 +241,12 @@ class ToDeviceAdmission[Request: Hashable]:
             self._expired.popitem(last=False)
         return "duplicate_expired" if self._expired and (key[2], target) in self._expired else None
 
+    def suppress_duplicates(self, request: Request, target: PinnedMatrixDevice, *, limit: int) -> None:
+        """Ignore copies from this device for one window, evicting the oldest entry at capacity."""
+        self._expired[request, target] = time.monotonic() + self.window_seconds
+        if len(self._expired) > limit:
+            self._expired.popitem(last=False)
+
     def _report_timeout(
         self,
         request: Request,
@@ -251,9 +257,7 @@ class ToDeviceAdmission[Request: Hashable]:
     ) -> None:
         if self.suppress_expired_duplicates:
             # Keep at most one wave of expired reservations, without extending it on retries.
-            self._expired[request, target] = time.monotonic() + self.window_seconds
-            if len(self._expired) > self.max_in_flight:
-                self._expired.popitem(last=False)
+            self.suppress_duplicates(request, target, limit=self.max_in_flight)
         if on_timeout is None:
             on_drop("timeout", received)
         else:
