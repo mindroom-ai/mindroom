@@ -1005,7 +1005,7 @@ class TurnPolicy:
     async def _adaptive_response_action(
         self,
         dispatch: PreparedDispatch,
-        responders: list[MatrixID],
+        available_responders: list[MatrixID],
         *,
         explicit_team: bool,
     ) -> ResponseAction | None:
@@ -1038,7 +1038,7 @@ class TurnPolicy:
             owner = self._select_response_owner(
                 [
                     responder
-                    for responder in responders
+                    for responder in available_responders
                     if responder in participants
                     and agent_participation(config, registry.entity_name_or_username(responder)) is not None
                 ],
@@ -1048,13 +1048,13 @@ class TurnPolicy:
                 return ResponseAction(kind="individual" if owner == self.deps.matrix_id else "skip")
         if participation is None:
             return None
-        eligible = self.deps.matrix_id in responders
+        eligible = self.deps.matrix_id in available_responders
         if not eligible or self.deps.matrix_id not in participants:
             can_follow_stop = (
                 eligible
                 and self._unaddressed_stop(dispatch)
-                and not any(agent in participants for agent in responders)
-                and not await self._stop_answers_prompt(dispatch, responders)
+                and not any(agent in participants for agent in available_responders)
+                and not await self._stop_answers_prompt(dispatch, available_responders)
             )
             return ResponseAction(kind="individual" if can_follow_stop else "skip")
         # The agent stopped its running response for this message, so it answers it and carries on.
@@ -1074,15 +1074,15 @@ class TurnPolicy:
         planning_thread_history = context.planning_thread_history
         availability = self._responder_availability()
         candidates = self._only_the_contact_answerer(dispatch, self._classify_candidates(room, requester_user_id))
-        responders = self._filter_materializable_responders(candidates.allowed, availability)
+        available_responders_in_room = self._filter_materializable_responders(candidates.allowed, availability)
         pending_responders_in_room = self._filter_materializable_responders(candidates.pending, availability)
         registry = entity_identity_registry(self.deps.runtime.config, self.deps.runtime_paths)
         agent_matrix_id = registry.current_id(self.deps.agent_name)
-        agent_is_responder_candidate = agent_matrix_id in responders
+        agent_is_responder_candidate = agent_matrix_id in available_responders_in_room
         if not self._has_resolved_planning_candidates(
             context,
             candidates,
-            responders,
+            available_responders_in_room,
             pending_responders_in_room,
         ):
             return ResponseAction(kind="skip")
@@ -1105,9 +1105,12 @@ class TurnPolicy:
                 )
                 or self._unaddressed_stop(dispatch)
             )
-            single_visible_self = len(responders) == 1 and responders[0] == agent_matrix_id
+            single_visible_self = (
+                len(available_responders_in_room) == 1 and available_responders_in_room[0] == agent_matrix_id
+            )
             if single_visible_self or (
-                should_continue_active_thread and not await self._stop_answers_prompt(dispatch, responders)
+                should_continue_active_thread
+                and not await self._stop_answers_prompt(dispatch, available_responders_in_room)
             ):
                 return ResponseAction(kind="individual")
             self.deps.logger.info(
@@ -1119,7 +1122,7 @@ class TurnPolicy:
         if (
             participation_action := await self._adaptive_response_action(
                 dispatch,
-                responders,
+                available_responders_in_room,
                 explicit_team=explicit_members is not None,
             )
         ) is not None:
@@ -1143,12 +1146,12 @@ class TurnPolicy:
             team_action = self._explain_managed_room_team_rejection(
                 self._team_response_action(
                     form_team,
-                    [*responders, *pending_responders_in_room],
+                    [*available_responders_in_room, *pending_responders_in_room],
                     candidates.pending,
                 ),
                 room,
                 requester_user_id,
-                responders,
+                available_responders_in_room,
             )
         if team_action is not None:
             return team_action
@@ -1165,7 +1168,7 @@ class TurnPolicy:
             mentioned_agents=context.mentioned_agents,
             has_non_agent_mentions=context.has_non_agent_mentions,
             sender_id=requester_user_id,
-            available_responders_in_room=responders,
+            available_responders_in_room=available_responders_in_room,
             agents_in_thread=agents_in_thread,
             require_resolved_membership=True,
             command_event_ids=context.command_event_ids,
@@ -1192,14 +1195,17 @@ class TurnPolicy:
                     )
                 )
             )
-            if (active_follow_up or unrouted_stop) and not await self._stop_answers_prompt(dispatch, responders):
+            if (active_follow_up or unrouted_stop) and not await self._stop_answers_prompt(
+                dispatch,
+                available_responders_in_room,
+            ):
                 return ResponseAction(kind="individual")
             self._log_multi_agent_thread_skip(context, agent_response_decision)
         if rejection := self._unlisted_room_mention_rejection(
             context,
             room,
             agent_response_decision,
-            responders,
+            available_responders_in_room,
         ):
             return rejection
         return ResponseAction(kind="individual" if agent_response_decision.should_respond else "skip")
