@@ -25369,11 +25369,12 @@ In a conversation several people use, those later turns include replies to someo
 Use `persist=False` for live data such as location or weather.
 Use stable keys and deterministic text for persisted items.
 
-## System prompt enrichment (`system:enrich`)
+## Instruction enrichment (`system:enrich`)
 
-`system:enrich` runs after `message:enrich` and adds instructions to the agent's system prompt for the current turn.
+`system:enrich` runs after `message:enrich` and adds instructions for the current turn.
 For teams, the same instructions go to the team and to each member agent.
-A reply resumed after a tool approval runs the hook again, and its instructions reach the agent's or team's new runs, while a run that paused keeps the system prompt it paused with.
+A reply resumed after a tool approval runs the hook again: new runs get the current stable instructions, but the paused run keeps its original system prompt and turn context.
+An agent's new run for the same message keeps the volatile instructions as they were sent, while new team member tasks get current volatile instructions after the task.
 Add items with `ctx.add_instruction()`, or return `EnrichmentItem` objects as with `message:enrich`:
 
 ```python
@@ -25391,9 +25392,10 @@ async def inject_room_tags(ctx: SystemEnrichContext) -> None:
         )
 ```
 
-Items are rendered in a `<mindroom_system_context>` block, with `"stable"` items first and `"volatile"` items last, each group sorted by key.
-`persist` has no effect here because system enrichment always applies to the current turn only.
-Changing the system prompt invalidates more of the provider's prompt cache, so use `system:enrich` only for room- or turn-scoped instructions that need system-level priority, and `message:enrich` with `persist=False` for live data.
+Use `cache_policy="volatile"` (the default) for instructions that may change between turns: they go in transient context after the message, cost their tokens on each turn that includes them, and leave the earlier prompt cache intact.
+Later turns, including replies to other people, still see volatile instructions where they were sent, so name the person or message each instruction applies to.
+Use `cache_policy="stable"` for instructions that rarely change: they go in the system prompt, and changing them makes the provider read the conversation again.
+`persist` does not control placement for `system:enrich`.
 The keys `matrix_message_target` and `room_instructions` are reserved; MindRoom replaces or drops hook items that use them.
 
 ## Enrichment in minimal mode

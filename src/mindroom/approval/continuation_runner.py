@@ -132,7 +132,6 @@ from mindroom.reply_scope import (
     pause_decision,
     pause_write,
 )
-from mindroom.reply_turn.enrichment import with_silent_schedule_delivery
 from mindroom.reply_turn.request import (
     ResponseRequest,
     correlation_id_for_request,
@@ -1590,7 +1589,7 @@ class ApprovalContinuationRunner:
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
-        # New runs get the hook's system instructions; the paused run keeps its stored prompt and turn context.
+        # New runs get the current stable instructions; the paused run keeps its stored prompt and turn context.
         request = await self.deps.request_preparer.with_system_enrichment(
             request,
             target_member_names=continuation.team_member_names or None,
@@ -1634,7 +1633,7 @@ class ApprovalContinuationRunner:
                             turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=request.system_enrichment_items,
-                            transient_enrichment_items=with_silent_schedule_delivery((), request.response_envelope),
+                            member_enrichment_items=request.member_enrichment_items,
                             quiet=request.allows_no_report,
                             allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(
@@ -1649,6 +1648,7 @@ class ApprovalContinuationRunner:
                         turn_recorder=recorder,
                         progress=progress,
                         system_enrichment_items=request.system_enrichment_items,
+                        transient_enrichment_items=request.transient_enrichment_items,
                         quiet=request.allows_no_report,
                         cli_approval_scope=self._cli_approval_handler_scope(
                             request=request,
