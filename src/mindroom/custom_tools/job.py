@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import inspect
 import json
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import StrictInt  # noqa: TC002 - Runtime tool argument validation.
@@ -184,7 +183,7 @@ async def _wait(
 ) -> object:
     observation = running_child_run() if depth else None
     steering = None if observation is None else observation.steering
-    with waiting_on_jobs(), steering.waiting() if steering is not None else nullcontext():
+    with waiting_on_jobs():
         waited = await runtime.wait(
             job_id,
             owner=owner,

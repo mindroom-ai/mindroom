@@ -68,6 +68,7 @@ from mindroom.history.session_context import ScopeSessionContext, load_scope_ses
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
@@ -1034,7 +1035,7 @@ class _PreparedAgentPrompt:
 
 
 @timed("system_prompt_assembly")
-async def _prepare_agent_and_prompt(  # noqa: PLR0915 - Build and size one request.
+async def _prepare_agent_and_prompt(
     ctx: ResponseTurnContext,
     *,
     runtime_paths: RuntimePaths,
@@ -1154,17 +1155,6 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - Build and size one reque
             ),
             {},
         )
-    peer_context = (
-        (
-            Message(
-                role="user",
-                content=f"Subagent ID: {child.child.subagent_id}; started by: {child.steering.started_by}.",
-                is_turn_context=True,
-            ),
-        )
-        if child is not None and child.steering is not None and "list_peers" in build.spec.functions
-        else ()
-    )
     # Outside Matrix the agent answers from no account.
     account = (
         None if ctx.outside_matrix else entity_identity_registry(config, runtime_paths).current_ids.get(agent_name)
@@ -1182,7 +1172,6 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - Build and size one reque
         transient_context_messages=(
             *owner_effects.context_messages(),
             *transient_turn_messages(ctx, transient_turn_context),
-            *peer_context,
         ),
         response_sender_id=account.full_id if account is not None else None,
         config=config,
@@ -1190,9 +1179,6 @@ async def _prepare_agent_and_prompt(  # noqa: PLR0915 - Build and size one reque
         timezone=entity_timezone(config, agent_name),
         pruned_tool_output_version=offered_tool_output_version(build.spec) if owns_scoped_replay else 1,
     )
-    # The replay already tells this child its identity.
-    if peer_context and any(m.is_turn_context and m.content == peer_context[0].content for m in execution.history):
-        execution = replace(execution, turn=replace(execution.turn, transient=execution.turn.transient[:-1]))
     system_messages = await _system_messages_after_compaction(
         system_messages,
         build,
@@ -1558,6 +1544,11 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     if child_context is not None:
         correlation_id, tool_function_filter = child_context.correlation_id, child_context.tool_function_filter
     observation = running_child_run()
+    enrichment = () if knowledge is None else append_knowledge_availability_enrichment((), knowledge.unavailable)
+    if observation is not None and (channel := observation.steering) is not None and child.worker_sandbox is None:
+        text = f"Subagent ID: {channel.subagent_id}; started by: {channel.started_by}."
+        item = EnrichmentItem("subagent_identity", text, cache_policy="stable", persist=False, minimal_required=True)
+        enrichment = (*enrichment, item)
     turn = ResponseTurnContext(
         agent_mode=child.agent_mode,
         persona=child.persona,
@@ -1572,9 +1563,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         requester_id=identity.requester_id,
         matrix_run_metadata=paused.record.metadata if paused is not None else None,
         active_model_name=child.model_name,
-        transient_enrichment_items=(
-            () if knowledge is None else tuple(append_knowledge_availability_enrichment((), knowledge.unavailable))
-        ),
+        transient_enrichment_items=enrichment,
         prompt=prompt,
         show_tool_calls=False,
         execution_identity=identity,

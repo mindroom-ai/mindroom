@@ -144,7 +144,6 @@ async def _run_child(
             carried_cost=carried_cost,
             resume=approval_calls is not None,
             steering=steering,
-            peer_runtime=runtime if steering is not None and child.worker_sandbox is None else None,
             job_turn=job_turn,
             release_start_slot=release_start_slot,
         ) as observation,
@@ -557,6 +556,8 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         owner=owner,
                         caller_depth=child.depth - 1,
                         storage_bindings=child.storage_bindings,
+                        title=child.title,
+                        peers=lambda prefix: runtime.peer_channels(job_id, runtime_paths.storage_root, prefix),
                         model_provider=lambda: child.requested_model_name,
                         status_provider=lambda: (
                             "awaiting_approval"

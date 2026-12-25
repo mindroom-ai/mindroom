@@ -237,7 +237,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A steer that alone puts the next request over-budget must survive the fold it triggers."""
-    budget = 4_100
+    budget = 4_200
     config = delegating_config(child_tools=["report"])
     config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=budget)
     config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)

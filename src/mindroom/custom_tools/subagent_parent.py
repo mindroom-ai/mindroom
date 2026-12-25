@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import asdict
 from datetime import UTC, datetime
+from itertools import islice
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.delegation.lifecycle import running_child_run
@@ -14,12 +15,11 @@ from mindroom.delegation.parent_updates import (
     record_parent_update,
     scoped_parent_attachment,
 )
-from mindroom.delegation.state import child_execution_identity, subagent_starter
+from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.steering import (
     MAX_PENDING_STEERS,
     MAX_STEERING_CHARS,
     MAX_TOTAL_STEERS_PER_TURN,
-    STEERING_UNAVAILABLE,
     SteeringReceipt,
     valid_steering_id,
 )
@@ -34,10 +34,13 @@ from mindroom.tool_system.runtime_context import attachment_id_available_in_tool
 if TYPE_CHECKING:
     from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.steering import SteeringChannel
-    from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["SubagentParentTools"]
+
+_PEER_UNAVAILABLE = (
+    "No running subagent in this conversation has that ID. If it has ended, the one that started it can continue it."
+)
 
 
 class SubagentParentTools(Toolkit):
@@ -46,9 +49,7 @@ class SubagentParentTools(Toolkit):
     def __init__(self, observation: ChildRunObservation) -> None:
         self._observation = observation
         self._owner = child_execution_identity(observation.child)
-        self._channel = observation.steering
-        self._peer_runtime = observation.peer_runtime
-        peers = (self.list_peers, self.send_peer_message, self.wait_for_peer_message) if self._peer_runtime else ()
+        peers = (self.list_peers, self.send_peer_message, self.wait_for_peer_message) if observation.steering else ()
         super().__init__(name="subagent", tools=(self.notify_parent, *peers))
 
     @classmethod
@@ -61,76 +62,55 @@ class SubagentParentTools(Toolkit):
         """Authorize only the tool's live, bound child execution."""
         return running_child_run() is self._observation and self._owner == owner
 
-    def _peer_jobs(self, prefix: str = "") -> list[tuple[BackgroundJob, SteeringChannel | None]]:
-        channel, job_id = self._channel, current_job_id()
-        if channel is None or self._peer_runtime is None or not job_id or not self.matches_caller(self._owner):
-            return []
-        return self._peer_runtime.peer_jobs(job_id, channel.storage_root, prefix=prefix)
+    def _peer_channel(self) -> SteeringChannel | None:
+        return self._observation.steering if self.matches_caller(self._owner) else None
 
     async def list_peers(self, limit: int = 20, offset: int = 0) -> str:
         """List other running subagents in this conversation, newest first."""
         validate_job_list_bounds(limit, offset)
-        return json.dumps(
+        sender = self._peer_channel()
+        peers = () if sender is None else islice(sender.peers(""), offset, offset + limit)
+        rows = [
             {
-                "peers": [
-                    {
-                        "id": channel.subagent_id,
-                        "agent": channel.child_agent_name,
-                        "title": job.adapter["child"].get("title", ""),
-                        "started_by": channel.started_by,
-                        "state": "awaiting_approval"
-                        if job.status == "awaiting_approval"
-                        else "waiting"
-                        if channel.waits
-                        else "working",
-                    }
-                    for job, channel in self._peer_jobs()[offset : offset + limit]
-                    if channel is not None
-                ],
-            },
-        )
+                "id": peer.subagent_id,
+                "agent": peer.child_agent_name,
+                "title": peer.title,
+                "started_by": peer.started_by,
+                "state": peer.child_status,
+            }
+            for peer in peers
+        ]
+        return json.dumps({"peers": rows})
 
-    async def send_peer_message(self, to: str, text: str) -> str:  # noqa: PLR0911 - Return each refusal directly.
+    async def send_peer_message(self, to: str, text: str) -> str:
         """Queue text for a peer's next request. Use its ID or a unique prefix of at least 8 hex characters."""
         if not 0 < len(text.strip()) <= MAX_STEERING_CHARS:
             return f"Provide 1 to {MAX_STEERING_CHARS} characters of text."
-        peers = self._peer_jobs(to) if valid_steering_id(to) else []
-        peers = [pair for pair in peers if pair[1] is not None] or peers
+        sender = self._peer_channel()
+        peers = list(islice(sender.peers(to), 2)) if sender is not None and valid_steering_id(to) else []
         if not peers:
-            return STEERING_UNAVAILABLE
+            return _PEER_UNAVAILABLE
         if len(peers) > 1:
             return f'Subagent ID prefix "{to}" matches several peers. Pass the full ID.'
-        job, channel = peers[0]
-        child = self._observation.child
-        if channel is not None:
-            outcome = channel.enqueue(
-                text,
-                sender_id=child.subagent_id,
-                sender_agent=child.child_agent_name,
-                sender_title=child.title,
-            )
-            if isinstance(outcome, SteeringReceipt):
-                return json.dumps({"status": "queued", **asdict(outcome)})
-            if outcome == "full":
-                return f"You already have {MAX_PENDING_STEERS} pending messages for this peer."
-            if outcome == "limit":
-                return f"You reached the limit of {MAX_TOTAL_STEERS_PER_TURN} messages for this peer's turn."
-        starter = subagent_starter(job.owner.session_id, job.depth)
-        return (
-            f"Subagent {job.adapter['child']['subagent_id']} no longer runs. Its starter ({starter}) can continue it."
-        )
+        outcome = peers[0].enqueue(text, sender=sender)
+        if isinstance(outcome, SteeringReceipt):
+            return json.dumps({"status": "queued", **asdict(outcome)})
+        return {
+            "closed": _PEER_UNAVAILABLE,
+            "full": f"You already have {MAX_PENDING_STEERS} pending messages for this peer.",
+            "limit": f"You reached the limit of {MAX_TOTAL_STEERS_PER_TURN} messages for this peer's turn.",
+        }[outcome]
 
     async def wait_for_peer_message(self, wait_seconds: float) -> str:
         """Wait for a message or a positive, finite timeout. If you have running children, use job(action="wait")."""
         seconds = validate_wait_seconds(wait_seconds, argument="wait_seconds")
         if not seconds:
             return "Pass a positive, finite wait_seconds."
-        if (channel := self._channel) is None or self._peer_runtime is None or not self.matches_caller(self._owner):
-            return STEERING_UNAVAILABLE
+        if (channel := self._peer_channel()) is None:
+            return "Peer tools are only available to their bound subagent."
         try:
-            with channel.waiting():
-                async with asyncio.timeout(seconds):
-                    await channel.released.wait()
+            async with asyncio.timeout(seconds):
+                await channel.released.wait()
         except TimeoutError:
             return "No message arrived before the timeout."
         return "A message is queued for your next request."

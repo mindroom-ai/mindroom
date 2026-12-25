@@ -466,12 +466,11 @@ def _declined(logs: list) -> list[tuple[str, str]]:
     return [(log["job_id"], log["reason"]) for log in logs if log["event"] == event]
 
 
-def _sent(request: ModelRequest, *, include_peer_identity: bool = False) -> list[tuple[str, object, str | None]]:
+def _sent(request: ModelRequest) -> list[tuple[str, object, str | None]]:
     return [
         (m.role, m.content, m.tool_call_id)
         for m in request.messages
-        if m.role != "system"
-        and (include_peer_identity or not (m.is_turn_context and str(m.content).startswith("Subagent ID: ")))
+        if m.role != "system" and not (m.is_turn_context and '<item key="subagent_identity"' in str(m.content))
     ]
 
 
@@ -498,10 +497,8 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
             assert job.adapter["child"]["subagent_id"] == handle["subagent_id"]
             assert job.adapter["restart_continuations"] == 1
             _first, cut_short, continued = conversation.agents.models["code"].requests
-            # The continuation extends the last request unchanged, including the peer identity line.
-            sent = _sent(cut_short, include_peer_identity=True)
-            replayed = _sent(continued, include_peer_identity=True)
-            assert sum(str(text).startswith("Subagent ID: ") for _, text, _ in replayed) == 1
+            # The continuation extends the last request unchanged, apart from turn enrichment.
+            sent, replayed = _sent(cut_short), _sent(continued)
             assert replayed[: len(sent)] == sent
             assert [(role, call_id) for role, _content, call_id in replayed[len(sent) :]] == [
                 ("assistant", None),
@@ -3104,7 +3101,7 @@ async def test_workers_of_different_leads_exchange_messages(tmp_path: Path, monk
             "agent": other,
             "title": "",
             "started_by": delegation_child(_child_job(conversation, parent)).subagent_id,
-            "state": "working",
+            "state": "running",
         }
         assert {tool.name for tool in request.tools} >= {"list_peers", "send_peer_message", "wait_for_peer_message"}
         own = delegation_child(_child_job(conversation, agent)).subagent_id
@@ -3179,9 +3176,7 @@ async def test_peer_wait_ends_without_polling(tmp_path: Path, monkeypatch: pytes
     await conversation.open([Await(announce), *calls(wait)], answer("Done"))
     send = tool_call("send_peer_message", "send")
 
-    async def check_waiting() -> None:
-        text = _request_text(conversation, "review")
-        assert '"state": "waiting"' in text, text
+    async def address_waiting_peer() -> None:
         assert len(conversation.agents.models["code"].requests) == 1
         child = delegation_child(_child_job(conversation, "code"))
         send["function"]["arguments"] = json.dumps({"to": child.subagent_id, "text": "Peer wakes coder"})
@@ -3190,8 +3185,7 @@ async def test_peer_wait_ends_without_polling(tmp_path: Path, monkeypatch: pytes
         conversation,
         review=ScriptedModel(
             [
-                calls(tool_call("list_peers", "list")),
-                [Await(check_waiting), *calls(send)],
+                [Await(address_waiting_peer), *calls(send)],
                 answer("Sent"),
             ],
         ),
@@ -3295,12 +3289,10 @@ async def test_peer_lookup_respects_conversation_and_live_grants(
         await conversation.reply(calls(_spawn("review")), answer("Chat done"))
         text = _request_text(conversation, "review")
         assert '{"peers": []}' in text
-        expected = (
-            "no longer runs. Its starter (chat) can continue it."
-            if scope in {"ended", "finishing"}
-            else "not available in this conversation."
+        assert (
+            "No running subagent in this conversation has that ID. If it has ended, the one that started it can continue it."
+            in text
         )
-        assert expected in text
         assert '"status": "queued"' not in text
     finally:
         await conversation.close()

@@ -12,12 +12,11 @@ from datetime import UTC, datetime
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.delegation.state import subagent_starter
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from pathlib import Path
 
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -32,6 +31,7 @@ __all__ = [
     "SteeringNote",
     "SteeringReceipt",
     "find_owned_steering_channel",
+    "find_steering_channel",
     "format_steering_message",
     "steering_channel",
     "valid_steering_id",
@@ -95,7 +95,6 @@ class SteeringMailbox[Note]:
         self,
         message: str,
         make_note: Callable[[int, str], Note],
-        *,
         sender: str = "",
     ) -> tuple[int, int] | _Rejection:
         """Queue a redacted note and return its sequence and pending count, or the refusal."""
@@ -161,54 +160,34 @@ class SteeringMailbox[Note]:
 class SteeringChannel(SteeringMailbox[SteeringNote]):
     """A steering mailbox registered to a managed subagent and its owner."""
 
-    storage_root: Path
     subagent_id: str
     child_agent_name: str
     caller_agent_name: str
     owner: dict[str, object]
     depth: int
     storage_bindings: dict[str, dict[str, object]]
+    title: str
+    started_by: str
+    peers: Callable[[str], Iterable[SteeringChannel]]
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
-    started_by: str = "chat"
-    waits: int = field(default=0, init=False)
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
-    def enqueue(
-        self,
-        message: str,
-        *,
-        sender_id: str = "",
-        sender_agent: str = "",
-        sender_title: str = "",
-    ) -> SteeringReceipt | _Rejection:
+    def enqueue(self, message: str, *, sender: SteeringChannel | None = None) -> SteeringReceipt | _Rejection:
         """Queue a note and return its receipt to the sender."""
+        agent, sender_id, title = (
+            (sender.child_agent_name, sender.subagent_id, sender.title) if sender else (self.caller_agent_name, "", "")
+        )
         admitted = self.enqueue_note(
             message,
-            lambda seq, text: SteeringNote(
-                seq,
-                text,
-                sender_agent or self.caller_agent_name,
-                datetime.now(UTC).isoformat(),
-                sender_id,
-                sender_title,
-            ),
-            sender=sender_id or self.started_by,
+            lambda seq, text: SteeringNote(seq, text, agent, datetime.now(UTC).isoformat(), sender_id, title),
+            sender_id,
         )
         if isinstance(admitted, str):
             return admitted
         self.released.set()
         seq, pending = admitted
         return SteeringReceipt(self.subagent_id, seq, pending, self.child_status)
-
-    @contextmanager
-    def waiting(self) -> Iterator[None]:
-        """Mark the channel waiting while a tool waits for a peer or job."""
-        self.waits += 1
-        try:
-            yield
-        finally:
-            self.waits -= 1
 
     @property
     def child_status(self) -> _ChildStatus:
@@ -235,22 +214,25 @@ def steering_channel(
     owner: ToolExecutionIdentity,
     caller_depth: int,
     storage_bindings: dict[str, dict[str, object]],
+    title: str = "",
+    peers: Callable[[str], Iterable[SteeringChannel]] = lambda _prefix: (),
     status_provider: Callable[[], _ChildStatus] | None = None,
     model_provider: Callable[[], str | None] | None = None,
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
     channel = SteeringChannel(
-        key[0],
         subagent_id,
         child_agent_name,
         caller_agent_name,
         _canonical_steering_owner(owner),
         caller_depth,
         storage_bindings,
+        title,
+        owner.session_id.rsplit(":", 1)[-1] if caller_depth and owner.session_id else "chat",
+        peers,
         status_provider,
         model_provider,
-        subagent_starter(owner.session_id, caller_depth),
     )
     with _registry_lock:
         _channels[key] = channel
@@ -261,6 +243,12 @@ def steering_channel(
         with _registry_lock:
             if _channels.get(key) is channel:
                 del _channels[key]
+
+
+def find_steering_channel(root: Path, subagent_id: str) -> SteeringChannel | None:
+    """Find the channel for a known ID in a resolved storage root."""
+    with _registry_lock:
+        return _channels.get((root, subagent_id))
 
 
 def find_owned_steering_channel(
