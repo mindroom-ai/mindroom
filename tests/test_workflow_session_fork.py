@@ -90,7 +90,7 @@ async def test_forks_replay_tool_messages_and_continue_independently(
     await stack.result("@7", "turn", ask("@2", 2, "alpha-followup-prompt"))
 
     for request in model.requests[3:5]:
-        if "branch-alpha-prompt" in str(request.messages[-1].content):
+        if "branch-alpha-prompt" in _users(request)[-1]:
             own, sibling = "branch-alpha-prompt", "branch-beta-prompt"
         else:
             own, sibling = "branch-beta-prompt", "branch-alpha-prompt"
@@ -103,6 +103,19 @@ async def test_forks_replay_tool_messages_and_continue_independently(
         "branch-beta-prompt",
         "parent-private",
     )
+    if minimal:
+        original_prompt = _users(model.requests[0])[-1]
+        [original_date] = [
+            message for message in model.requests[0].messages if "<mindroom_session_context>" in str(message.content)
+        ]
+        for request in model.requests[3:]:
+            prompt_index = next(
+                index for index, message in enumerate(request.messages) if message.content == original_prompt
+            )
+            replayed_date = request.messages[prompt_index + 1]
+            assert replayed_date.from_history
+            assert replayed_date.is_turn_context
+            assert replayed_date.content == original_date.content
     followup_answers = [
         message.content
         for message in model.requests[-1].messages
