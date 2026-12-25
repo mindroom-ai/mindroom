@@ -2,9 +2,10 @@
 
 A request's identity before message ``i`` digests the route's context key (``ModelProvider.context_key``: the cache
 route and what it renders besides the messages) and each message before ``i``: its fields a route can send, and the
-content of its media rather than their references, except audio (only its omission note can anchor a later request). A queued-message notice adds nothing, since a reply only removes
-one, or moves it last, after the request that held it. An unknown context has no identities; a URL media item or a
-local file that is gone makes identities unknown from that message on.
+content of its media rather than their references, except audio (only its omission note can anchor a later request).
+A queued-message notice adds nothing, since a reply only removes one, or moves it last, after the request that held it.
+An unknown context has no identities. A non-audio media item at a URL or a missing local file makes identities
+unknown from that message on.
 """
 
 from __future__ import annotations

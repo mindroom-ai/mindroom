@@ -2,11 +2,11 @@
 
 Media a route never accepts (``Capabilities.omitted_media``) and media a route rejected earlier in this
 process are replaced up front by a note telling the model the attachment was not inspected. On routes that
-accept audio, replayed or answered inline audio is replaced up front by a byte-stable note rather than resent. Routes that earlier
-accepted transcoded WebP after an image format/MIME rejection also transcode local WebP images to PNG/JPEG up
-front. When the provider then rejects the request before the attempt committed (no visible output and no hosted
-tool that acts), an image format/MIME rejection first retries once after transcoding local WebP images to
-PNG/JPEG; if that does not apply or still fails, the request is sent again without the rejected media.
+accept audio, replayed or answered inline audio is replaced up front by a byte-stable note rather than resent.
+Routes that earlier accepted transcoded WebP after an image format/MIME rejection also transcode local WebP
+images to PNG/JPEG up front. When the provider then rejects the request before the attempt committed (no visible
+output and no hosted tool that acts), an image format/MIME rejection first retries once after transcoding local
+WebP images to PNG/JPEG; if that does not apply or still fails, the request is sent again without the rejected media.
 Exact inline file rejections and item hints (``ProviderError.rejected_media``) narrow the retry when possible; otherwise
 an error naming media kinds removes only those kinds present. Untyped rejections and failed narrowed retries
 use the all-media-free backstop. Explicitly named unsupported kinds are remembered for the route only after a
