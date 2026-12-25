@@ -51,8 +51,18 @@ async def _admit(
     request: ResponseRequest,
     reply_id: str,
     entity: str = "general",
+    *,
+    replaying: bool = False,
 ) -> tuple[ResponseRequest, FixedReply | None]:
-    return await admit_goal(store.goals, request, reply_id=reply_id, entity=entity, kind="agent", max_wakes=1)
+    return await admit_goal(
+        store.goals,
+        request,
+        reply_id=reply_id,
+        entity=entity,
+        kind="agent",
+        max_wakes=1,
+        replaying=replaying,
+    )
 
 
 async def _wait(store: EventJournalStore, request: ResponseRequest) -> None:
@@ -178,6 +188,56 @@ async def test_rejected_wakes_never_touch_the_slot(journal_store: EventJournalSt
     room = _request(TurnIntent.JOB_FOLLOW_UP, None)
     await _wait(journal_store, room)
     assert (await _admit(journal_store, room, "room"))[0].owner_run is None
+
+
+async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: EventJournalStore) -> None:
+    """An event cannot spend a wake, and only a fresh ordinary reply can implicitly bind the parked goal."""
+    request = _request(TurnIntent.USER_MESSAGE)
+    envelope = request.response_envelope
+    author = replace(envelope.origin, trust=TurnTrust.EXTERNAL, silent=False, _human_authored=True)
+    request = replace(request, response_envelope=replace(envelope, origin=author))
+    store = journal_store.goals
+    await _wait(journal_store, request)
+    goal = await store.get(request.room_id, request.thread_id)
+    assert goal
+    woken = await store.change(goal, "wake", reply_id="asked", max_wakes=1)
+    assert woken
+    waiting = await store.change(woken, "wait_requester", "Need a region")
+    assert waiting
+    assert (waiting.status, waiting.reason) == ("waiting", None)
+    assert await store.change(waiting, "wake", reply_id="check", max_wakes=1) is None
+
+    wrong_author = replace(author, transport_sender_id="@other:test", requester_id="@other:test")
+    restricted = replace(author, restrictions=replace(DENY_ALL, no_tools=True))
+    for candidate, reply_id, entity in (
+        (replace(request, response_envelope=replace(envelope, origin=wrong_author)), "other", "general"),
+        (replace(request, response_envelope=replace(envelope, origin=restricted)), "restricted", "general"),
+        (request, "other-owner", "writer"),
+        (_request(TurnIntent.SCHEDULED_FIRE), "check", "general"),
+        (request, "asked", "general"),
+        (replace(request, rerun_of_event_id="$old-answer"), "rerun", "general"),
+        (replace(request, edit_regeneration=True), "edit", "general"),
+        (replace(request, disposition=SourceDisposition.GOAL_USAGE), "usage", "general"),
+    ):
+        denied, notice = await _admit(journal_store, candidate, reply_id, entity)
+        assert denied.owner_run is None
+        assert denied.goal_open
+        assert notice is None
+        assert waiting == await store.get(request.room_id, request.thread_id)
+
+    replay, notice = await _admit(journal_store, request, "old-reply", replaying=True)
+    assert replay.owner_run is None
+    assert notice is None
+    assert waiting == await store.get(request.room_id, request.thread_id)
+
+    continued, notice = await _admit(journal_store, request, "answer")
+    assert notice is None
+    assert continued.owner_run
+    assert continued.owner_run.goal_id == waiting.goal_id
+    saved = await store.get(request.room_id, request.thread_id)
+    assert saved
+    assert (saved.status, saved.bound_reply_id) == ("active", "answer")
+    assert (saved.auto_wake_count, saved.last_wake_at) == (1, waiting.last_wake_at)
 
 
 async def test_rerun_without_captured_mentions(journal_store: EventJournalStore) -> None:

@@ -290,8 +290,10 @@ _GOAL_TOOL_OFFER = OwnerToolOffer(
 
 
 _PERSISTENT_INSTRUCTIONS = GOAL_INSTRUCTIONS + (
-    " Alternatively call `wait_goal` alone after confirming a wake source, or `pause_goal` on cancellation, "
-    "task switch or a human blocker. After any transition, report briefly and stop. "
+    " If you need information or a decision from the requester, call `wait_goal` alone with `requester_only=true`, "
+    "then ask a concrete question in your reply. Their answer continues the task but does not grant tool approval. "
+    "For an event wait, call `wait_goal` alone after confirming a wake source. Use `pause_goal` only for a hard "
+    "stop such as cancellation, a task switch or a safety blocker. After any transition, report briefly and stop. "
     "On an automated check-in with nothing new, call `wait_goal` again; ending silently pauses the goal."
 )
 

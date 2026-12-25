@@ -22,10 +22,14 @@ from tests.authorization_helpers import make_test_command_handler_context
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.response_runner_helpers import _target
-from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _blocks, _send_goal, _turn
+from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _blocks, _send_goal, _stop, _turn
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.event_journal.goals import Goal
+    from tests.fakes.scripted_model import ScriptStep
+    from tests.test_reply_endings_characterization import _Turn
 
 
 _HUMAN = IngressFacts(_REQUESTER, MESSAGE_SOURCE_KIND, _REQUESTER, physical_sender_is_human=True)
@@ -272,6 +276,82 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
         for message in after_refusal.messages
     )
     assert system_text(first.messages) == system_text(wake.messages) == system_text(unrelated.messages)
+
+
+async def _start_requester_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *intervening: list[ScriptStep],
+) -> tuple[_Turn, Goal]:
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={
+            "default": [
+                calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True)),
+                answer("Which region should I check?"),
+                *intervening,
+                calls(tool_call("complete_goal", "done", status="achieved")),
+                answer("Checked Europe."),
+            ],
+        },
+    )
+    await _send_goal(turn, 0, "/goal check deployment")
+    waiting = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
+    assert waiting
+    assert (waiting.status, waiting.reason) == ("waiting", None)
+    return turn, waiting
+
+
+@pytest.mark.asyncio
+async def test_goal_waits_for_requesters_next_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A native wait delivers the question, then ordinary Matrix ingress continues the same goal."""
+    turn, waiting = await _start_requester_wait(tmp_path, monkeypatch)
+    goals = turn.bot.journal_principal().goals
+    assert "Which region should I check?" in turn.homeserver.bodies[-1]
+    await _send_goal(turn, 1, "/goal")
+    assert "waiting for requester reply" in turn.homeserver.bodies[-1]
+    assert await goals.get(_ROOM, _SOURCE) == waiting
+    await _send_goal(turn, 2, "Europe")
+    completed = await goals.get(_ROOM, _SOURCE)
+    assert completed
+    assert completed.goal_id == waiting.goal_id
+    assert (completed.status, completed.outcome, completed.auto_wake_count) == ("completed", "achieved", 0)
+    first, _, continued, _ = turn.models["default"].requests
+    assert "check deployment" in goal_context(continued.messages)
+    assert "Europe" in " ".join(message.get_content_string() for message in continued.messages)
+    assert system_text(first.messages) == system_text(continued.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["/goal pause", "Stop"])
+async def test_halt_overrides_wait_for_requester(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    control: str,
+) -> None:
+    """Manual pause and the reply's Stop both leave a hard pause, even after the answer arrives."""
+    turn, waiting = await _start_requester_wait(tmp_path, monkeypatch, answer("Noted."))
+    goals = turn.bot.journal_principal().goals
+    if control == "Stop":
+        assert await _stop(turn)
+    else:
+        await _send_goal(turn, 1, control)
+    paused = await goals.get(_ROOM, _SOURCE)
+    assert paused
+    assert (paused.status, paused.reason) == (
+        "paused",
+        "stopped_by_user" if control == "Stop" else "user_paused",
+    )
+    await _send_goal(turn, 2, "Europe")
+    assert await goals.get(_ROOM, _SOURCE) == paused
+    assert "check deployment" not in goal_context(turn.models["default"].requests[-1].messages)
+    await _send_goal(turn, 3, "/goal resume")
+    completed = await goals.get(_ROOM, _SOURCE)
+    assert completed
+    assert (completed.goal_id, completed.status) == (waiting.goal_id, "completed")
 
 
 @pytest.mark.asyncio

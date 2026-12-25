@@ -56,6 +56,11 @@ class Goal:
     last_wake_at: str | None = None
     completed_at: str | None = None
 
+    @property
+    def waiting_for_requester(self) -> bool:
+        """A waiting goal without a reason awaits the requester; event waits require a nonblank reason."""
+        return self.status == "waiting" and self.reason is None
+
     def transition(  # noqa: PLR0911 - one arm per legal edge
         self,
         action: _Change,
@@ -76,14 +81,15 @@ class Goal:
                 return replace(new, status="active", reason=None, auto_wake_count=0, consecutive_empty_replies=0)
             case "pause" if self.status != "paused" and text:
                 return replace(new, status="paused", reason=text)
-            case "bind" | "wake" if self.status != "paused":
+            case "bind" | "wake" if self.status != "paused" and not (action == "wake" and self.waiting_for_requester):
                 if action == "wake":
                     if self.auto_wake_count >= max_wakes:
                         return replace(new, status="paused", reason="wake_limit")
                     new = replace(new, auto_wake_count=self.auto_wake_count + 1, last_wake_at=now)
                 return replace(new, status="active", reason=None)
-            case "wait" if self.status == "active" and text:
-                return replace(new, status="waiting", reason=text, consecutive_empty_replies=0)
+            case "wait" | "wait_requester" if self.status == "active" and text:
+                reason = text if action == "wait" else None
+                return replace(new, status="waiting", reason=reason, consecutive_empty_replies=0)
             case "complete" if self.status == "active" and outcome in OUTCOMES:
                 return replace(new, status="completed", outcome=outcome, completed_at=now, reason=text or None)
             case "empty" | "progress" if self.status == "active":

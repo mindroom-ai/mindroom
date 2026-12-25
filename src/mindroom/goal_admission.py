@@ -61,6 +61,19 @@ def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int
     )
 
 
+def _ordinary_requester_reply(request: ResponseRequest) -> bool:
+    origin = request.response_envelope.origin
+    # Ingress sets authored proof only for a direct USER_MESSAGE; selection answers also carry that proof.
+    return (
+        origin._human_authored
+        and origin.automation_origin is None
+        and request.disposition is None
+        and not request.edit_regeneration
+        and request.rerun_of_event_id is None
+        and request.interactive_span_id is None
+    )
+
+
 async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume and implicit wake share one ownership check
     store: GoalStore,
     request: ResponseRequest,
@@ -69,6 +82,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     kind: Literal["agent", "team"],
     reply_id: str,
     max_wakes: int,
+    replaying: bool = False,
 ) -> tuple[ResponseRequest, FixedReply | None]:
     """Return an authorized projection or a zero-model refusal; never trust a checkpoint by itself."""
     origin = request.response_envelope.origin
@@ -122,6 +136,10 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         if not goal:
             return request, FixedReply("No paused or waiting goal to resume.")
     if goal.status not in {"active", "waiting"}:
+        return request, None
+    if goal.waiting_for_requester and (
+        replaying or goal.bound_reply_id == reply_id or not _ordinary_requester_reply(request)
+    ):
         return request, None
     if goal.bound_reply_id != reply_id:
         action = "bind" if origin.may_answer_interactive_prompt else "wake"

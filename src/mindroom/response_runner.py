@@ -2171,6 +2171,7 @@ class ResponseRunner:
                         kind="team" if response_kind == "team" else "agent",
                         reply_id=handle.reply_id,
                         max_wakes=self.deps.runtime.config.defaults.max_automatic_wakes,
+                        replaying=replay,
                     )
                     if notice is not None:
                         await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)

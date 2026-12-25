@@ -160,14 +160,16 @@ class GoalTools:
             return f"Goal closed as {status}"
         return _rejected()
 
-    async def wait_goal(self, reason: str) -> str | ToolOutcome:
-        """Park until a check-in or requester reply. Confirm the wake source first. Call alone."""
-        if await self.change("wait", reason, None):
+    async def wait_goal(self, reason: str, requester_only: bool = False) -> str | ToolOutcome:
+        """Call alone with a reason. Set requester_only to ask for input; otherwise confirm an event wake source."""
+        if await self.change("wait_requester" if requester_only else "wait", reason, None):
+            if requester_only:
+                return "Goal waiting for the requester. Ask the concrete question in your reply."
             return "Goal waiting. Send a checkpoint or NO_REPLY for a silent check-in."
         return _rejected()
 
     async def pause_goal(self, reason: str) -> str | ToolOutcome:
-        """Pause on cancellation, task switch, or a blocker requiring human intervention."""
+        """Require explicit resume after a hard stop, such as cancellation, a task switch, or a safety blocker."""
         if await self.change("pause", reason, None):
             return "Goal paused until /goal resume."
         return _rejected()
