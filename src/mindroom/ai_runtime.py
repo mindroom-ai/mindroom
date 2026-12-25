@@ -52,9 +52,9 @@ class _SupportsQueuedMessageState(Protocol):
 
     def queued_snapshot(self) -> tuple[QueuedMessage, ...]: ...
 
-    def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]: ...
+    def accept_requester_steer(self) -> bool: ...
 
-    def bind_unmentioned_steer(self, allowed: bool | Callable[[], bool]) -> None: ...
+    def bind_unmentioned_steer(self, allowed: Callable[[], bool]) -> None: ...
 
     async def wait_for_requester_steer(self) -> None: ...
 
@@ -101,7 +101,7 @@ def bind_mid_turn_gate(state: _SupportsQueuedMessageState, gate: MidTurnGate | N
 def bind_mid_turn_conversation_context(
     context_factory: Callable[[], tuple[JudgmentMessage, ...] | None],
     *,
-    unmentioned_steer: bool | Callable[[], bool],
+    unmentioned_steer: Callable[[], bool],
 ) -> None:
     """Bind addressing and build refreshed public context for an active judge."""
     notice = _queued_message_notice_context.get()
@@ -198,8 +198,8 @@ def _ends_with_completed_tool_batch(
     return False
 
 
-def _requester_steers(context: _QueuedMessageNoticeContext) -> bool:
-    return context.state is not None and bool(context.state.requester_steer_snapshot())
+def _accept_requester_steer(context: _QueuedMessageNoticeContext) -> bool:
+    return context.state is not None and context.state.accept_requester_steer()
 
 
 def requester_steer_waiter() -> Callable[[], Awaitable[None]] | None:
@@ -211,7 +211,7 @@ def requester_steer_waiter() -> Callable[[], Awaitable[None]] | None:
 def accept_pre_output_steer() -> bool:
     """End the owning reply for a Steer that still waits at the model stream's arbitration point."""
     context = _queued_message_notice_context.get()
-    if context is None or not _requester_steers(context):
+    if context is None or not _accept_requester_steer(context):
         return False
     if context.mid_turn_gate is not None:
         context.mid_turn_gate.report_stop()
@@ -250,7 +250,7 @@ async def _waiting_decision(context: _QueuedMessageNoticeContext, *, steering: b
     state, gate = context.state, context.mid_turn_gate
     if state is not None and gate is not None:
         return await _judge_waiting(context, state, gate, steering=steering)
-    if steering and _requester_steers(context):
+    if steering and _accept_requester_steer(context):
         return _end_for_follow_up(context)
     return "pause" if state is not None and state.has_interrupting_messages() else "continue"
 
@@ -277,11 +277,11 @@ async def _judge_waiting(
     if steering:
         # The requester's Steer needs no verdict, and a verdict that still stands, such as one a delegated child was
         # told to pause for, is not asked again. An owner is judged even after a notice, which told only that child.
-        ends = _requester_steers(context) or gate.cannot_wait_stands(pending)
+        ends = _accept_requester_steer(context) or gate.cannot_wait_stands(pending)
         if not ends:
             outcome = await gate.decide(pending, current=lambda: pending == state.interrupting_snapshot())
             # A Steer or an edit can arrive during the judgment, so both are read again after it.
-            steers = _requester_steers(context)
+            steers = _accept_requester_steer(context)
             if outcome is MidTurnOutcome.WAIT and not steers:
                 return "continue"
             ends = steers or gate.cannot_wait_stands(state.interrupting_snapshot())

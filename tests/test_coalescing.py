@@ -34,7 +34,7 @@ from mindroom.coalescing.policy import (
 )
 from mindroom.commands.parsing import CommandType
 from mindroom.config.main import Config
-from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
+from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active, turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
@@ -2860,7 +2860,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     if active_requester_id is None:
         # Alice resumes the approval after both people queued messages; her requester was unbound on admission.
         conversation.bind_active_requester(alice)
-    conversation.bind_unmentioned_steer(True)
+    conversation.bind_unmentioned_steer(lambda: True)
     judge = None
     if mode is MidTurnMode.AUTO and addressing is None and active_requester_id == bob:
         judge = MidTurnGate(
@@ -4029,20 +4029,34 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("original_mode", [None, "queue"])
+@pytest.mark.parametrize(
+    ("original_mode", "raw_audio", "expected_mode"),
+    [(None, False, MidTurnMode.STEER), ("queue", False, MidTurnMode.QUEUE), ("steer", True, MidTurnMode.AUTO)],
+)
 @pytest.mark.parametrize("edited_mode", [None, "steer"])
 async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     original_mode: str | None,
+    raw_audio: bool,
+    expected_mode: MidTurnMode,
     edited_mode: str | None,
 ) -> None:
     """A queued message answers with the mode it was sent with; an edit's mode key, or its lack, changes nothing."""
-    gate = CoalescingGate(dispatch_turn=AsyncMock(), debounce_seconds=lambda: 60.0, is_shutting_down=lambda: False)
+    dispatch = AsyncMock()
+    gate = CoalescingGate(dispatch_turn=dispatch, debounce_seconds=lambda: 60.0, is_shutting_down=lambda: False)
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
     key = requester_coalescing_key(room.room_id, None, "@user:localhost")
     original = _text_event("$queued:localhost", "what is 2+2?", 1_774_019_700_000)
+    source_kind = VOICE_SOURCE_KIND if raw_audio else MESSAGE_SOURCE_KIND
+    if raw_audio:
+        original.source["content"][VOICE_RAW_AUDIO_FALLBACK_KEY] = True
     if original_mode is not None:
         original.source["content"][MID_TURN_MODE_KEY] = original_mode
-    await _admit_ready(gate, key, make_pending_event(original, room, source_kind=MESSAGE_SOURCE_KIND))
+    facts = replace(make_ingress_facts(original.sender, source_kind=source_kind), physical_sender_is_human=True)
+    await _admit_ready(
+        gate,
+        key,
+        make_pending_event(original, room, source_kind=source_kind, facts=facts, payload_trusted=raw_audio),
+    )
     edited: dict[str, object] = {"msgtype": "m.text", "body": "what is 3+3?"}
     if edited_mode is not None:
         edited[MID_TURN_MODE_KEY] = edited_mode
@@ -4061,6 +4075,8 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     assert content.get(MID_TURN_MODE_KEY) == original_mode
     assert edited.get(MID_TURN_MODE_KEY) == edited_mode
     await gate.drain_all()
+    assert dispatch.await_args is not None
+    assert dispatch.await_args.args[0].mid_turn_mode is expected_mode
 
 
 def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_chain() -> None:

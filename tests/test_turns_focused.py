@@ -10798,7 +10798,7 @@ async def test_voice_ingress_preserves_mid_turn_mode(
     queue = lifecycle._conversation_for(active_target)
     queue.begin_response_turn()
     queue.bind_active_requester(_SENDER)
-    queue.bind_unmentioned_steer(True)
+    queue.bind_unmentioned_steer(lambda: True)
 
     event = _thread_upload_event("m.audio", event_id=f"$voice-{mode_value}:localhost", origin_server_ts=1_000_000)
     event.source["content"][constants.MID_TURN_MODE_KEY] = mode_value

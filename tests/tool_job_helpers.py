@@ -147,9 +147,9 @@ class NewerMessageWaits:
         """Hold no Queue message."""
         return ()
 
-    def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
-        """Hold no Steer of the reply's requester."""
-        return ()
+    def accept_requester_steer(self) -> bool:
+        """Never accept a Steer."""
+        return False
 
     async def wait_for_requester_steer(self) -> None:
         """Never signal a requester Steer."""

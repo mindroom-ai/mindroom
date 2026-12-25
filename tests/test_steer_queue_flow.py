@@ -40,7 +40,6 @@ from mindroom.event_journal.models import (
 from mindroom.hooks.decorators import hook
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
-from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -64,7 +63,6 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_record import RevisionSnapshotChangedError, SourceDisposition, TurnRecord
 from mindroom.turn_store import TurnStore
-from mindroom.turns.ingress import TurnIngress
 from mindroom.usage.storage import run_usage_snapshot
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
@@ -833,7 +831,6 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         target: MessageTarget,
         source_event_ids: tuple[str, ...],
         thread_history: Sequence[ResolvedVisibleMessage] = (),
-        selected_revision_ids: tuple[str, ...] = (),
     ) -> SourcePreparation:
         first_check = source_event_ids == (_STEER,) and not errors
         if first_check:
@@ -850,7 +847,6 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
                 target=target,
                 source_event_ids=source_event_ids,
                 thread_history=thread_history,
-                selected_revision_ids=selected_revision_ids,
             )
         except RevisionSnapshotChangedError as exc:
             errors.append(str(exc))
@@ -946,121 +942,6 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         assert not await helper.bot.journal_principal().is_pending("$route")
     assert helper.homeserver.statuses.count("completed") == 1
     assert helper.homeserver.bodies[-1] == delivered
-
-
-@pytest.mark.parametrize("redact_edit", [False, True], ids=["edit-kept", "edit-redacted"])
-async def test_edit_redacted_after_dispatch_uses_original_prompt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    redact_edit: bool,
-) -> None:
-    """A queued edit selected by dispatch must not reach the model after it is redacted."""
-    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Done.")]}, seed_source=False)
-    room = _room()
-    turn.bot.client.rooms[_ROOM] = room
-    turn.bot.config.agents["general"].thread_mode = "thread"
-    thread, edit_id = "$thread", "$edit"
-    original_text, edited_text = "Original question", "Withdrawn question"
-    original = {"msgtype": "m.text", "body": original_text, "m.mentions": {"user_ids": [_AGENT_ID]}}
-    threaded = original | {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}}
-    edited = original | {"body": edited_text}
-    raw_original = nio.Event.parse_event(
-        {
-            "type": "m.room.message",
-            "room_id": _ROOM,
-            "sender": _REQUESTER,
-            "event_id": _SOURCE,
-            "origin_server_ts": 2,
-            "content": threaded,
-        },
-    )
-    turn.bot.client._send = AsyncMock(return_value=RawRoomEventResponse(raw_original))
-    dispatch = turn.bot._journal_dispatcher
-
-    async def read_projection(
-        resolver: ConversationResolver,
-        room_id: str,
-        thread_id: str,
-        **_kwargs: object,
-    ) -> ThreadHistoryResult:
-        store = resolver.deps.conversation_reader.store
-        page = await store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
-        if page.refresh_pending:
-            # The homeserver's point refetch finds the original after the edit was withdrawn.
-            [refresh] = page.refresh_pending
-            assert refresh.logical_event_id == _SOURCE
-            assert await store.install_refetched_revision(
-                refresh,
-                revision_event_id=_SOURCE,
-                revision_ts=2,
-                revision_sender=_REQUESTER,
-                content=threaded,
-            )
-            page = await store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
-        return thread_history_result(projected_visible_messages(page), is_full_history=True)
-
-    prepare = TurnStore.prepare_pending_response_source
-    selected: list[str] = []
-
-    async def redact_after_snapshot(
-        store: TurnStore,
-        *,
-        target: MessageTarget,
-        source_event_ids: tuple[str, ...],
-        thread_history: Sequence[ResolvedVisibleMessage] = (),
-        selected_revision_ids: tuple[str, ...] = (),
-    ) -> SourcePreparation:
-        if not selected:
-            selected.extend(message.latest_event_id for message in thread_history if message.event_id == _SOURCE)
-            assert selected == [edit_id]
-            if redact_edit:
-                await admit_dispatch_event(
-                    dispatch,
-                    room,
-                    _redaction(edit_id),
-                    EventKind.REDACTION,
-                    EventClass.ACTIONABLE,
-                )
-        return await prepare(
-            store,
-            target=target,
-            source_event_ids=source_event_ids,
-            thread_history=thread_history,
-            selected_revision_ids=selected_revision_ids,
-        )
-
-    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
-    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
-    monkeypatch.setattr(TurnStore, "prepare_pending_response_source", redact_after_snapshot)
-    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await _dispatch_room_message(
-            turn,
-            thread,
-            1,
-            original | {"body": "Earlier context"},
-            event_class=EventClass.CONTEXT_ONLY,
-        )
-        await _dispatch_room_message(turn, _SOURCE, 2, threaded)
-        assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
-        await _dispatch_room_message(
-            turn,
-            edit_id,
-            3,
-            edited | {"m.new_content": edited, "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE}},
-        )
-        await drain_coalescing(turn.bot)
-        await dispatch.drain_once()
-        if retry := dispatch._worker._room_retries.get(_ROOM):
-            await retry.task
-            await dispatch.drain_once()
-        await drain_coalescing(turn.bot)
-
-    assert selected == [edit_id]
-    [request] = turn.models["default"].requests
-    contents = _contents(request)
-    assert any((original_text if redact_edit else edited_text) in text for text in contents), contents
-    assert all((edited_text if redact_edit else original_text) not in text for text in contents), contents
-    await _assert_settled(turn, _SOURCE)
 
 
 @pytest.mark.usefixtures("tools")
@@ -1198,16 +1079,19 @@ async def test_room_follow_up_does_not_steer_when_responder_becomes_eligible(
         pytest.param("notice", False, id="notice-placeholder"),
         pytest.param("file", False, id="file"),
         pytest.param("summary", False, id="summary-notice"),
+        pytest.param("join", False, id="prior-participant-joins"),
+        pytest.param("leave", False, id="prior-participant-leaves-after-admission"),
+        pytest.param("explicit", False, id="explicit-after-other-agent-posts"),
     ],
 )
-async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(  # noqa: PLR0915 - both responders run
+async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(  # noqa: C901, PLR0915 - both responders run
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     writer_event: str,
     judge_stops: bool,
 ) -> None:
-    """Writer participating leaves the follow-up to the steward, but Writer's summary notice does not."""
-    summary_only = writer_event == "summary"
+    """Live eligibility and thread replies change who may take an unmentioned follow-up."""
+    follows_general = writer_event in {"summary", "leave", "explicit"}
     general = await _flow(
         tmp_path / "general",
         monkeypatch,
@@ -1230,7 +1114,8 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
         observer.bot.config.agents["general"].thread_mode = "thread"
         observer.bot.config.agents["writer"].rooms = [_ROOM]
         room = _room()
-        room.add_member(writer_id, "Writer", None)
+        if observer is writer or writer_event != "join":
+            room.add_member(writer_id, "Writer", None)
         room.members_synced = True
         observer.bot.client.rooms[_ROOM] = room
 
@@ -1238,6 +1123,12 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
         make_visible_message(sender=_AGENT_ID, body="First fact", thread_id=thread_id),
         *_first_request(thread_id=thread_id).thread_history,
     ]
+
+    if writer_event in {"join", "leave"}:
+        history.append(make_visible_message(sender=writer_id, body="Earlier fact", thread_id=thread_id))
+    follow_up_content = threaded | {"body": _STEER_TEXT}
+    if writer_event == "explicit":
+        follow_up_content["m.mentions"] = {"user_ids": [_AGENT_ID]}
 
     async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
         return thread_history_result(history, is_full_history=True)
@@ -1248,7 +1139,16 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
     monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", pick)
 
     async def arrive() -> None:
-        if summary_only:
+        room = general.bot.client.rooms[_ROOM]
+        if writer_event in {"join", "leave"}:
+            if writer_event == "join":
+                room.add_member(writer_id, "Writer", None)
+            await _dispatch_room_message(general, _STEER, 4, follow_up_content)
+            if writer_event == "leave":
+                # The live predicate flips only after the notice was admitted without direct Steer eligibility.
+                room.remove_member(writer_id)
+            return
+        if writer_event == "summary":
             content = threaded | {
                 "msgtype": "m.notice",
                 "body": "Thread summary",
@@ -1282,7 +1182,7 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
             provenance,
         )
         history.append(make_visible_message(sender=writer_id, content=content, thread_id=thread_id))
-        await _dispatch_room_message(general, _STEER, 4, threaded | {"body": _STEER_TEXT})
+        await _dispatch_room_message(general, _STEER, 4, follow_up_content)
 
     model = general.models["default"]
     model.turns.extend(
@@ -1294,14 +1194,15 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
 
     first = await _reply(general, _SOURCE)
     final = _last_edit(general, first.event_id)
-    stopped = judge_stops or summary_only
+    stopped = judge_stops or follows_general
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if stopped else None)
     assert ("Finished." in visible_content_from_content(final)["body"]) is not stopped
-    assert len(general.models["judge"].requests) == (0 if summary_only else 1)
-    # Writer is also the steward and can deliver its own pick directly.
-    await _dispatch_room_message(writer, _STEER, 4, threaded | {"body": _STEER_TEXT})
-    await drain_coalescing(writer.bot)
-    if summary_only:
+    assert len(general.models["judge"].requests) == (0 if follows_general else 1)
+    # Writer is also the steward and can deliver its own pick directly, if still joined.
+    if writer_event != "leave":
+        await _dispatch_room_message(writer, _STEER, 4, follow_up_content)
+        await drain_coalescing(writer.bot)
+    if follows_general:
         pick.assert_not_awaited()
         assert await writer.bot.journal_principal().replies.for_sources((_STEER,)) is None
         assert (await _reply(general, _STEER)).state is rl.ReplyState.COMPLETED
@@ -1310,7 +1211,7 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
     pick.assert_awaited_once()
     assert (await _reply(writer, _STEER)).state is rl.ReplyState.COMPLETED
     assert await general.bot.journal_principal().replies.for_sources((_STEER,)) is None
-    assert len(writer.models["writer-model"].requests) == (1 if writer_event == "file" else 2)
+    assert len(writer.models["writer-model"].requests) == (1 if writer_event in {"file", "join"} else 2)
     follow_up = writer.models["writer-model"].requests[-1]
     assert any(_STEER_TEXT in text for text in _contents(follow_up))
     assert all(_STEER_CONTINUATION_LINE not in text for text in _contents(follow_up))

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -23,6 +23,7 @@ from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.dispatch_handoff import PreparedIngress
     from mindroom.tool_system.plugins import ConfigPlugins
 
 __all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
@@ -161,10 +162,14 @@ class IngressFacts:
             and (self.original_sender is not None)
         )
 
-    def mid_turn_mode(self, content: object) -> MidTurnMode:
-        """Default to Steer only for direct human messages outside contact rooms, where turns run as the owner."""
+    def mid_turn_mode(self, event: PreparedIngress) -> MidTurnMode:
+        """Resolve the sent mode, treating Steer as Auto where audio addressing is unknown."""
         default = MidTurnMode.STEER if not self.in_contact_room and self.origin._human_authored else MidTurnMode.AUTO
-        return mid_turn_mode(content, default)
+        content = event.source.get("content")
+        mode = mid_turn_mode(content, default)
+        if event.payload_trusted and isinstance(content, dict) and content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True:
+            return MidTurnMode.AUTO if mode is MidTurnMode.STEER else mode
+        return mode
 
     @property
     def origin(self) -> TurnOrigin:

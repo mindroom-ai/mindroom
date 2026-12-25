@@ -780,28 +780,26 @@ class TurnPolicy:
 
         A bot answers by its own rules first; a turn they leave unanswered is routed by the room's steward alone.
         """
-        disposition = dispatch.source_disposition
-        if disposition is SourceDisposition.GOAL_RESUME:
+        if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
             return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
-        context = dispatch.context
-        explicit_members = self._context_team_mentions(
-            context,
-            dispatch.requester_user_id,
-            room_id=room.room_id,
-        )
-        if self._owns_unmentioned_stopped_follow_up(room, dispatch, explicit_members=explicit_members):
+        if self._owns_unmentioned_stopped_follow_up(room, dispatch):
             return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
         if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
         ):
-            if context.planning_thread_history_unavailable:
+            if dispatch.context.planning_thread_history_unavailable:
                 # As the routing skip does, say when an unread thread, not the message, decided it.
                 self.deps.logger.info("Skipping response: reply mode needs a mention; thread history unavailable")
             else:
                 self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
             return DispatchPlan(kind="ignore")
+        explicit_members = self._context_team_mentions(
+            dispatch.context,
+            dispatch.requester_user_id,
+            room_id=room.room_id,
+        )
         # A steward that may not answer this requester only routes their message.
         if not is_router and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id):
             action = await self._resolve_response_action(
@@ -814,29 +812,18 @@ class TurnPolicy:
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
 
-    def _owns_unmentioned_stopped_follow_up(
-        self,
-        room: nio.MatrixRoom,
-        dispatch: PreparedDispatch,
-        *,
-        explicit_members: list[MatrixID] | None,
-    ) -> bool:
+    def _owns_unmentioned_stopped_follow_up(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> bool:
         """Bypass ordinary planning only if this agent stopped and still owns the unmentioned follow-up."""
         context = dispatch.context
-        disposition = dispatch.source_disposition
-        if (
-            not dispatch.stopped_reply
-            or not self._is_unmentioned(context)
-            or explicit_members is not None
-            or (disposition is not None and disposition.fixed_reply is not None)
-            or self.deps.agent_name == ROUTER_AGENT_NAME
-            or not self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
-        ):
+        if not dispatch.stopped_reply or not self._is_unmentioned(context) or self.deps.agent_name == ROUTER_AGENT_NAME:
             return False
-        candidates = self._only_the_contact_answerer(
-            dispatch,
-            self._classify_candidates(room, dispatch.requester_user_id),
-        )
+        if dispatch.source_disposition is not None and dispatch.source_disposition.fixed_reply is not None:
+            return False
+        requester = dispatch.requester_user_id
+        explicit_team = self._context_team_mentions(context, requester, room_id=room.room_id) is not None
+        if explicit_team or not self.can_reply_to_sender_in_room(requester, room.room_id):
+            return False
+        candidates = self._only_the_contact_answerer(dispatch, self._classify_candidates(room, requester))
         available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
         return is_uncontested_responder(
             available,

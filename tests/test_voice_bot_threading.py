@@ -15,7 +15,7 @@ import pytest
 
 from mindroom import inbound_turn_normalizer
 from mindroom.attachments.storage import _attachment_id_for_event, load_attachment
-from mindroom.coalescing.batch import CoalescingKey, PendingEvent, RequesterCoalescingOwner
+from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.main import Config
 from mindroom.constants import (
@@ -955,11 +955,9 @@ async def test_voice_and_text_followups_during_streaming_coalesce_in_receive_ord
         ):
             ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, "@user:example.com")
             await bot._turn_ingress._enqueue_for_dispatch(
-                PendingEvent(
-                    event=streaming_event,
-                    room=room,
-                    facts=bot._ingress_validator.classify(streaming_event, room_id=room.room_id),
-                ),
+                streaming_event,
+                room,
+                facts=bot._ingress_validator.classify(streaming_event, room_id=room.room_id),
                 ticket=ticket,
                 coalescing_key=CoalescingKey(
                     room.room_id,

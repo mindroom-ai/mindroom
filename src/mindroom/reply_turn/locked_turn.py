@@ -505,16 +505,16 @@ class LockedTurns:
         """Bind who can steer the running reply and what public history the mid-turn judge may read."""
         bind_mid_turn_conversation_context(
             lambda: self.judgment_context(request),
-            # Room competition follows live membership; thread participation follows the locked history and receipts.
-            unmentioned_steer=partial(self._answers_unmentioned, request)
-            if request.thread_id is None
-            else self._answers_unmentioned(request),
+            unmentioned_steer=partial(self._answers_unmentioned, request),
         )
 
     def _answers_unmentioned(self, request: ResponseRequest) -> bool:
         """Use cached reply access and the locked history; never guess an ambiguous responder."""
-        runtime, paths, client = self.deps.runtime, self.deps.runtime_paths, self.deps.runtime.client
-        if client is None or (room := client.rooms.get(request.room_id)) is None:
+        runtime, paths = self.deps.runtime, self.deps.runtime_paths
+        if runtime.client is None or (room := runtime.client.rooms.get(request.room_id)) is None:
+            return False
+        history = request.thread_history if request.thread_id is not None else None
+        if history is not None and (request.requires_model_history_refresh or is_thread_history_degraded(history)):
             return False
         candidates = classify_responder_candidates_from_cached_room(
             room,
@@ -523,18 +523,13 @@ class LockedTurns:
             paths,
             runtime.agent_reply_memberships,
         )
-        if candidates.pending or (
-            request.thread_id is not None
-            and (request.requires_model_history_refresh or is_thread_history_degraded(request.thread_history))
-        ):
-            return False
-        return is_uncontested_responder(
+        return not candidates.pending and is_uncontested_responder(
             candidates.allowed,
             self.deps.matrix_full_id,
             runtime.config,
             paths,
             room_id=request.room_id,
-            thread_history=request.thread_history if request.thread_id is not None else None,
+            thread_history=history,
         )
 
     def judgment_context(self, request: ResponseRequest) -> tuple[JudgmentMessage, ...] | None:

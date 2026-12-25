@@ -5,10 +5,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
@@ -53,7 +52,6 @@ __all__ = [
     "RequesterCoalescingOwner",
     "TimestampFormatter",
     "active_follow_up_coalescing_key",
-    "apply_queued_edit_content",
     "build_prepared_turn",
     "coalesced_prompt",
     "coalescing_owner_log_label",
@@ -115,16 +113,6 @@ def coalescing_owner_log_label(owner: CoalescingOwner) -> str:
     return "active_follow_up"
 
 
-def apply_queued_edit_content(original: Mapping[str, Any], edit: Mapping[str, Any]) -> dict[str, Any]:
-    """Replace the content without moving the original or changing its composer's send choices."""
-    content = dict(edit)
-    for key in ("m.relates_to", MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, THREAD_MODEL_CONTENT_KEY):
-        content.pop(key, None)
-        if key in original:
-            content[key] = original[key]
-    return content
-
-
 @dataclass
 class PendingEvent:
     """One queued prepared ingress, its admission-time provenance, and what the queue owns for it until it dispatches.
@@ -142,20 +130,6 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
-    mid_turn_mode: MidTurnMode = field(init=False)
-
-    def __post_init__(self) -> None:
-        """Resolve the source mode once, before either its notice or its batch uses it."""
-        content = self.event.source.get("content", {})
-        mode = self.facts.mid_turn_mode(content)
-        if (
-            mode is MidTurnMode.STEER
-            and self.event.payload_trusted
-            and isinstance(content, dict)
-            and content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True
-        ):
-            mode = MidTurnMode.AUTO
-        self.mid_turn_mode = mode
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
@@ -614,5 +588,7 @@ def build_prepared_turn(
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
-        mid_turn_mode=coalesced_mid_turn_mode(event.mid_turn_mode for event in ordered_pending_events),
+        mid_turn_mode=coalesced_mid_turn_mode(
+            pending.facts.mid_turn_mode(pending.event) for pending in ordered_pending_events
+        ),
     )

@@ -1530,7 +1530,6 @@ class TurnDispatcher:
             turn_id = uuid4().hex
             team = action.form_team if action.kind == "team" else None
             route_ids = tuple(event.source.get(ROUTE_EVENT_TYPE, ()))
-            selected_revision_ids = tuple(revision[1] for revision in (source_event_revisions or {}).values())
             prompt = event.body
             routed_revision = event.source.get("content", {}).get(ROUTE_REVISION_KEY)
             commit_routed_edit = None
@@ -1600,7 +1599,6 @@ class TurnDispatcher:
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,
                     thread_history=history,
-                    selected_revision_ids=() if route_ids else selected_revision_ids,
                 ),
             )
             fate = await run_response_action(self.deps.response_runner, response_request, action)

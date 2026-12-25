@@ -12,7 +12,6 @@ from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
-    apply_queued_edit_content,
     build_prepared_turn,
     requester_coalescing_key,
 )
@@ -45,12 +44,10 @@ from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
     TextNormalizationRequest,
 )
-from mindroom.matrix.client_visible_messages import extract_visible_edit_body, latest_visible_sources
+from mindroom.matrix.client_visible_messages import extract_visible_edit_body
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source
 from mindroom.matrix.guarded_rooms import send_refused
-from mindroom.matrix.journal_ingress import TEXTUAL_MESSAGE_EVENT_TYPE, parse_journal_event
 from mindroom.matrix.media import (
-    MATRIX_MEDIA_EVENT_TYPES,
     FileMessageEvent,
     MatrixMediaEvent,
     is_audio_message_event,
@@ -62,7 +59,7 @@ from mindroom.matrix.message_content import is_v2_sidecar_text_preview
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
-from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
@@ -75,7 +72,7 @@ from mindroom.timing import (
     event_timing_scope,
     get_dispatch_pipeline_timing,
 )
-from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -277,7 +274,6 @@ class TurnIngress:
             )
             if root.resolved_thread_id == event.event_id:
                 conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
-        pending = PendingEvent(event=event, room=room, facts=facts)
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
         may_be_for_me = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
@@ -286,11 +282,13 @@ class TurnIngress:
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=pending.mid_turn_mode,
+                mode=facts.mid_turn_mode(event),
                 visible_event_ids=facts.routed_event_ids or None,
             )
         await self._enqueue_for_dispatch(
-            pending,
+            event,
+            room,
+            facts=facts,
             ticket=ticket,
             coalescing_key=requester_coalescing_key(room.room_id, coalescing_thread_id, facts.lane_requester_id),
         )
@@ -510,7 +508,8 @@ class TurnIngress:
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=mentions_nobody,
-                mode=pending_event.mid_turn_mode,
+                # The gate kept the mode the message was sent with on its edited content.
+                mode=pending_event.facts.mid_turn_mode(event),
                 visible_event_ids=pending_event.facts.routed_event_ids or None,
             )
         else:
@@ -693,28 +692,34 @@ class TurnIngress:
 
     async def _enqueue_for_dispatch(
         self,
-        pending_event: PendingEvent,
+        event: PreparedIngress,
+        room: nio.MatrixRoom,
         *,
+        facts: IngressFacts,
         ticket: IngressTicket,
         coalescing_key: CoalescingKey,
     ) -> None:
         """Route one prepared inbound event through the live coalescing gate."""
-        event, room, facts = pending_event.event, pending_event.room, pending_event.facts
         dispatch_timing = get_dispatch_pipeline_timing(event.source)
         if dispatch_timing is not None:
             dispatch_timing.mark("gate_enter")
         enqueue_start = time.monotonic()
-        pending_event.text_debounce_seconds = await self._adaptive_text_debounce_seconds(
+        text_debounce_seconds = await self._adaptive_text_debounce_seconds(
             event,
             room,
             facts=facts,
             key=coalescing_key,
         )
         # Coalescing keys and lanes stay on the sender; the batch runs, and splits, by the effective requester.
-        pending_event.event = replace(
-            event,
-            turn_dispatch_recovery=turn_dispatch_recovery_active(),
-            for_another_participant=self._mentions_another_participant(room, event.source, facts),
+        pending_event = PendingEvent(
+            text_debounce_seconds=text_debounce_seconds,
+            event=replace(
+                event,
+                turn_dispatch_recovery=turn_dispatch_recovery_active(),
+                for_another_participant=self._mentions_another_participant(room, event.source, facts),
+            ),
+            room=room,
+            facts=facts,
         )
         ticket.admit(coalescing_key, pending_event)
         emit_elapsed_timing(
@@ -724,53 +729,6 @@ class TurnIngress:
             timing_scope=event_timing_scope(event.event_id),
         )
 
-    async def _replay_withdrawn_queued_edit(
-        self,
-        room: nio.MatrixRoom,
-        event: nio.RoomMessageFormatted | MatrixMediaEvent,
-    ) -> TurnDispatchOutcome | None:
-        """Replan an edited journal source from its surviving Matrix revision before using its body or mentions."""
-        content = event.source.get("content", {})
-        revision = content.get(ROUTE_REVISION_KEY)
-        # Routed revisions are selected by the route's own payload preparation.
-        if (
-            ROUTE_EVENT_TYPE in event.source
-            or not isinstance(revision, list)
-            or len(revision) != 2
-            or not isinstance(revision[1], str)
-        ):
-            return None
-        deleted = await self.deps.turn_store.redacted_event_ids(room.room_id, (event.event_id, revision[1]))
-        if event.event_id in deleted:
-            return TurnDispatchOutcome.INTENTIONALLY_IGNORED
-        if revision[1] not in deleted:
-            return None
-        sources = await latest_visible_sources(self._client(), room.room_id, (event.event_id,), ())
-        current = sources.get(event.event_id)
-        if (
-            current is None
-            or current.sender != event.sender
-            or await self.deps.turn_store.redacted_event_ids(
-                room.room_id,
-                (current.latest_event_id,),
-            )
-        ):
-            msg = "Cannot replay a withdrawn queued edit without a surviving source revision"
-            raise RevisionSnapshotChangedError(msg)
-        updated = apply_queued_edit_content(content, current.content)
-        updated.pop(ROUTE_REVISION_KEY, None)
-        if current.edited_timestamp is not None:
-            updated[ROUTE_REVISION_KEY] = [current.edited_timestamp, current.latest_event_id]
-        journal = self.deps.interactive_questions
-        await journal.revise_pending(event.event_id, updated)
-        if (stored := await journal.load_event(event.event_id)) is not None and stored.source:
-            corrected = parse_journal_event(stored)
-            if isinstance(corrected, TEXTUAL_MESSAGE_EVENT_TYPE):
-                return await self.handle_text_event(room, corrected)
-            if isinstance(corrected, MATRIX_MEDIA_EVENT_TYPES):
-                return await self.handle_media_event(room, corrected)
-        return TurnDispatchOutcome.INTENTIONALLY_IGNORED
-
     async def handle_text_event(self, room: nio.MatrixRoom, event: nio.RoomMessageFormatted) -> TurnDispatchOutcome:
         """Handle one inbound text event from its journal callback.
 
@@ -778,8 +736,6 @@ class TurnIngress:
         approval card, then the event as a turn. Its provenance is classified
         once, for all three.
         """
-        if (replay := await self._replay_withdrawn_queued_edit(room, event)) is not None:
-            return replay
         receipt_time = time.monotonic()
         event_info = EventInfo.from_event(event.source)
         # Another entity's finished reply arrives as an edit of its placeholder; its mentions dispatch like a message.
@@ -948,8 +904,6 @@ class TurnIngress:
 
     async def handle_media_event(self, room: nio.MatrixRoom, event: MatrixMediaEvent) -> TurnDispatchOutcome:
         """Handle one inbound media event from its journal callback."""
-        if (replay := await self._replay_withdrawn_queued_edit(room, event)) is not None:
-            return replay
         receipt_time = time.monotonic()
         self._log_callback_started(room, event, callback_name="media")
         async with self.deps.resolver.turn_lookup_scope():

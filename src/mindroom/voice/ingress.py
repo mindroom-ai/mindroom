@@ -172,15 +172,6 @@ class VoiceIngress:
                 # A running response hears of a voice message only once it is transcribed, so its judge reads the
                 # transcript. Without one, what the message says and whom it mentions stay unknown.
                 transcribed = normalized_event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
-                pending_event = PendingEvent(
-                    event=replace(
-                        normalized_event,
-                        turn_dispatch_recovery=turn_dispatch_recovery_active(),
-                        for_another_participant=for_another_participant,
-                    ),
-                    room=room,
-                    facts=facts,
-                )
                 if may_be_for_me:
                     conversations = self.deps.response_runner.lifecycle_coordinator
                     queued_notice_reservation = conversations.reserve_waiting_human_message(
@@ -188,10 +179,20 @@ class VoiceIngress:
                         response_envelope=envelope,
                         mentions_nobody=transcribed and for_another_participant is None,
                         transcript=normalized_event.body if transcribed else None,
-                        mode=pending_event.mid_turn_mode,
+                        mode=facts.mid_turn_mode(normalized_event),
                     )
-                pending_event.notice = queued_notice_reservation
-                ready = ReadyPendingEvent(pending_event=pending_event)
+                ready = ReadyPendingEvent(
+                    pending_event=PendingEvent(
+                        event=replace(
+                            normalized_event,
+                            turn_dispatch_recovery=turn_dispatch_recovery_active(),
+                            for_another_participant=for_another_participant,
+                        ),
+                        room=room,
+                        facts=facts,
+                        notice=queued_notice_reservation,
+                    ),
+                )
                 if lease is not None and may_be_for_me:
                     lease.release_delay_seconds = _VOICE_HANDOFF_GRACE_SECONDS
         except AIPolicyError:

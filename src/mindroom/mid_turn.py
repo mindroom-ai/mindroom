@@ -92,13 +92,10 @@ def _verdict_outcome(verdict: bool | None) -> MidTurnOutcome:
 
 def mid_turn_mode(content: object, default: MidTurnMode) -> MidTurnMode:
     """Read this message's explicit mode or use its own default."""
-    value = content.get(MID_TURN_MODE_KEY) if isinstance(content, Mapping) else None
-    if isinstance(value, str):
-        try:
-            return MidTurnMode(value)
-        except ValueError:
-            pass
-    return default
+    try:
+        return MidTurnMode(content.get(MID_TURN_MODE_KEY)) if isinstance(content, Mapping) else default
+    except ValueError:
+        return default
 
 
 def coalesced_mid_turn_mode(modes: Iterable[MidTurnMode]) -> MidTurnMode:

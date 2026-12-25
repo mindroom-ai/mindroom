@@ -576,14 +576,13 @@ class TurnStore:
         target: MessageTarget,
         source_event_ids: tuple[str, ...],
         thread_history: Sequence[ResolvedVisibleMessage] = (),
-        selected_revision_ids: tuple[str, ...] = (),
     ) -> SourcePreparation:
         """Return which of a pending response's physical sources became terminal while it waited for its lock.
 
         The edits of other messages the history consumes are recorded on the
         turn of the first source. A redacted message or revision still in the
-        history or a withdrawn edit explicitly selected by dispatch means the
-        request retries its preparation.
+        history means the snapshot predates the redaction, and the request
+        retries its preparation.
         """
         context_revisions = _context_revisions(thread_history)
         # Only an edit to register needs the writer; the check reads, so it never queues behind other writes.
@@ -593,7 +592,7 @@ class TurnStore:
             _pending_source_preparation,
             room_id=target.room_id,
             source_event_ids=source_event_ids,
-            history_event_ids=(*selected_revision_ids, *(message.latest_event_id for message in thread_history)),
+            history_event_ids=tuple(message.latest_event_id for message in thread_history),
         )
         if not preparation.invalid and context_redacted:
             msg = "Conversation revision changed before locked response preparation"

@@ -353,7 +353,9 @@ async def _enqueue_for_dispatch(
         # Ingress claims a source before it reaches the gate.
         assert await ticket.claim_turn(TurnRecord.create([event.event_id], completed=False)) is None
         await bot._turn_ingress._enqueue_for_dispatch(
-            PendingEvent(event=event, room=room, facts=facts),
+            event,
+            room,
+            facts=facts,
             ticket=ticket,
             coalescing_key=coalescing_key
             or requester_coalescing_key(

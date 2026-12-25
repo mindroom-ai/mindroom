@@ -264,6 +264,10 @@ class _WaitingEntry:
         return self.stopped_reply or self.previously_stopped_reply
 
 
+def _never_allows_unmentioned_steer() -> bool:
+    return False
+
+
 @dataclass
 class _Conversation:
     """One conversation: the lock its replies take in turn, the turns begun on it, and the human messages that wait.
@@ -282,7 +286,7 @@ class _Conversation:
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
     active_source_ids: frozenset[str] = frozenset()
-    unmentioned_steers: bool | Callable[[], bool] = False
+    unmentioned_steers: Callable[[], bool] = _never_allows_unmentioned_steer
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
@@ -301,11 +305,10 @@ class _Conversation:
         return self.active_source_ids.issuperset(entry.source_ids)
 
     def _signaling_messages(self) -> Iterator[QueuedMessage]:
-        return (
-            entry.message
-            for entry in self._waiting_entries.values()
-            if entry.signaling and not self._already_answering(entry)
-        )
+        return (entry.message for entry in self._waiting_entries.values() if self._signals(entry))
+
+    def _signals(self, entry: _WaitingEntry) -> bool:
+        return entry.signaling and not self._already_answering(entry)
 
     def pending_message_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot queued text in admission order without consuming any event."""
@@ -346,6 +349,13 @@ class _Conversation:
         """Snapshot the waiting Steer messages of the person the running reply answers now."""
         return tuple(message for message in self._signaling_messages() if self._steers_directly(message))
 
+    def accept_requester_steer(self) -> bool:
+        """Keep the stop for dispatch even if it only became eligible after admission."""
+        messages = self.requester_steer_snapshot()
+        for message in messages:
+            self._waiting_entries[message.event_id].previously_stopped_reply = True
+        return bool(messages)
+
     def has_interrupting_messages(self) -> bool:
         return any(message.mode is not MidTurnMode.QUEUE for message in self._signaling_messages())
 
@@ -354,14 +364,10 @@ class _Conversation:
             message.mode is MidTurnMode.STEER
             and self.active_requester_id is not None
             and message.requester_id == self.active_requester_id
-            and (not message.mentions_nobody or (message.text is not None and self._allows_unmentioned_steer()))
+            and (not message.mentions_nobody or (message.text is not None and self.unmentioned_steers()))
         )
 
-    def _allows_unmentioned_steer(self) -> bool:
-        allowed = self.unmentioned_steers
-        return allowed() if callable(allowed) else allowed
-
-    def bind_unmentioned_steer(self, allowed: bool | Callable[[], bool]) -> None:
+    def bind_unmentioned_steer(self, allowed: Callable[[], bool]) -> None:
         self.unmentioned_steers = allowed
         self.bind_active_requester(self.active_requester_id)
 
@@ -372,16 +378,11 @@ class _Conversation:
             for entry in self._waiting_entries.values():
                 self._remember_requester_message(entry)
         else:
-            self.unmentioned_steers = False
+            self.unmentioned_steers = _never_allows_unmentioned_steer
 
     def _remember_requester_message(self, entry: _WaitingEntry) -> None:
         requester = self.active_requester_id
-        if (
-            entry.signaling
-            and requester is not None
-            and entry.message.requester_id == requester
-            and not self._already_answering(entry)
-        ):
+        if requester is not None and entry.message.requester_id == requester and self._signals(entry):
             entry.admitted_for_active_requester = True
             entry.previously_stopped_reply |= self._steers_directly(entry.message)
 
@@ -723,7 +724,7 @@ class ResponseLifecycleCoordinator:
     def clear_unmentioned_steer(self, room_id: str, thread_id: str) -> None:
         """Leave a newly shared thread to Auto unless addressed."""
         if (conversation := self._conversations.get(ResponseLifecycleKey(room_id, thread_id))) is not None:
-            conversation.unmentioned_steers = False
+            conversation.unmentioned_steers = _never_allows_unmentioned_steer
 
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
