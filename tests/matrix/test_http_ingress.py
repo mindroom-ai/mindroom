@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import sqlite3
 from contextlib import nullcontext
 from threading import Event
@@ -62,12 +63,14 @@ def _assert_no_cleartext(directory: Path, *secrets: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["deliver", "commit-error", "durable-close", "client-close", "rollback"])
-async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  # noqa: PLR0915
+async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sqlite(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Real Olm envelopes stay volatile and are delivered FIFO only after SQLite commits."""
+    caplog.set_level(logging.DEBUG, logger="nio")
     client = MindRoomAsyncClient("https://example.org", BOT_ID, device_id="BOT")
     client.user_id = BOT_ID
     client.access_token = "test"  # noqa: S105
@@ -82,11 +85,15 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
     typed_events: list[nio.AuthenticatedToDeviceEvent] = []
     client.on_matrix_http_event = typed_events.append
     inline = base64.b64encode(b"synthetic microphone bytes unique to this test").decode()
+    card_canary = "synthetic secret answer for durable ingress"
+    secret_body = base64.b64encode(json.dumps({"secret": card_canary}).encode()).decode()
     requests = [
         {**POST_REQUEST, "path": "/api/dictation/v1/transcribe", "body_b64": inline},
         mxc_request(path="/api/call-transcripts/v1/calls/call-1/speech"),
+        {**POST_REQUEST, "path": "/api/rooms/%21room1%3Aexample.org/secret-requests/card", "body_b64": secret_body},
         {**POST_REQUEST, "path": "/api/follow-up"},
     ]
+    canaries = (inline, MXC_BODY["key"]["k"], card_canary, secret_body)
     release = Event()
     capturing = closing = None
     unhandled = Mock()
@@ -123,11 +130,11 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
         if outcome == "rollback":
             monkeypatch.setattr(durable, "_complete_input", Mock(side_effect=RuntimeError("abort capture")))
             with pytest.raises(RuntimeError, match="abort capture"):
-                await capture("s1", events[:2])
+                await capture("s1", events[:-1])
             await asyncio.sleep(0)  # let the delivery task observe the rollback
         else:
             started = _hold_sqlite_commit(monkeypatch, durable, release, fail=outcome == "commit-error")
-            capturing = asyncio.create_task(capture("s1", events[:2]))
+            capturing = asyncio.create_task(capture("s1", events[:-1]))
             await asyncio.wait_for(started.wait(), timeout=5)
             delivery = client._matrix_http_delivery
             assert delivery is not None
@@ -155,10 +162,10 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
             if closing is not None:
                 await closing
         if outcome == "deliver":
-            assert [event.source["content"] for event in typed_events] == requests[:2]
+            assert [event.source["content"] for event in typed_events] == requests[:-1]
             await ack_completion()
             # Captures are serialized; the follow-up starts after the first commit.
-            await capture("s2", events[2:])
+            await capture("s2", events[-1:])
             if (delivery := client._matrix_http_delivery) is not None:
                 await delivery
             await ack_completion()
@@ -166,7 +173,7 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
         assert durable.poisoned is (outcome in {"commit-error", "rollback"})
         assert client._matrix_http_pending is None
         assert client._matrix_http_delivery is None
-        _assert_no_cleartext(tmp_path, inline, MXC_BODY["key"]["k"])  # includes any live SQLite WAL
+        _assert_no_cleartext(tmp_path, *canaries)  # includes any live SQLite WAL
     finally:
         release.set()
         await asyncio.gather(*(task for task in (capturing, closing) if task is not None), return_exceptions=True)
@@ -176,4 +183,12 @@ async def test_durable_ingress_keeps_inline_audio_and_mxc_keys_out_of_sqlite(  #
         sender.store.database.close()
 
     unhandled.assert_not_called()
-    _assert_no_cleartext(tmp_path, inline, MXC_BODY["key"]["k"])
+    _assert_no_cleartext(tmp_path, *canaries)
+    assert all(value not in caplog.text for value in canaries)
+
+
+def test_nio_olm_validation_logs_hold_only_generic_failure(caplog: pytest.LogCaptureFixture) -> None:
+    """NIO's diagnostics can include payload fragments even before a request reaches the receiver."""
+    logger = logging.getLogger("nio.crypto.log")
+    logger.error("Error validating decrypted Olm event from @test:example.org: %s", "synthetic canary")
+    assert [record.getMessage() for record in caplog.records] == ["Invalid decrypted Olm payload"]

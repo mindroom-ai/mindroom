@@ -1,4 +1,4 @@
-"""Exercise invite discovery through the real client auth and responder access policies."""
+"""Exercise invite and pin discovery through the real client auth and responder access policies."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from nio.crypto import Olm, OlmAccount
 
 from mindroom.agent_reply_membership import (
     AgentReplyMembershipIndex,
@@ -19,6 +20,7 @@ from mindroom.agent_reply_membership import (
     _GrantRoomMembership,
 )
 from mindroom.api import client_agents, main
+from mindroom.api.app_state import app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.api.config_lifecycle import require_api_state
 from mindroom.config.access import ResponderAccessConfig
@@ -35,6 +37,8 @@ from mindroom.config.personal_agents import (
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.entity_resolution import current_entity_id, persist_offline_entity_accounts
+from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.personal_agents import _write_personal_agent_roster, update_generated_agent
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -52,6 +56,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
 _PATH = "/api/client/agents"
+_PINS = "/api/client-sessions/matrix-devices"
 _ORIGIN = "https://chat.example.org"
 _ALICE = "@alice:localhost"
 _ALIAS = "@bridge_alice:localhost"
@@ -76,14 +81,14 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return runtime_paths
 
 
-def _get(user_id: str | None, *, olm: bool = False) -> Response:
+def _get(user_id: str | None, *, olm: bool = False, path: str = _PATH) -> Response:
     if olm:
         identity = matrix_identity(user_id) if user_id is not None else None
-        return matrix_http_client(main.client_api_app, identity).get(_PATH)
+        return matrix_http_client(main.client_api_app, identity).get(path)
     headers = {"Origin": _ORIGIN}
     if user_id is not None:
         headers["Authorization"] = f"Bearer {client_session_store(main.app).create(user_id).token}"
-    return TestClient(main.app, base_url="https://mindroom.example.org").get(_PATH, headers=headers)
+    return TestClient(main.app, base_url="https://mindroom.example.org").get(path, headers=headers)
 
 
 def test_discovery_returns_sorted_prepared_identities_on_both_transports(paths: RuntimePaths) -> None:
@@ -139,6 +144,134 @@ def test_discovery_returns_sorted_prepared_identities_on_both_transports(paths: 
         assert _get(_BOB, olm=olm).json() == {"agents": []}
         if not olm:
             assert response.headers["access-control-allow-origin"] == _ORIGIN
+
+
+@pytest.mark.usefixtures("paths")
+def test_matrix_device_pins_require_a_direct_client_session() -> None:
+    """Neither anonymous HTTPS nor a verified Olm sender can discover device pins."""
+    assert _get(None, path=_PINS).status_code == 401
+    assert matrix_http_client(main.app, matrix_identity(_ALICE)).get(_PINS).status_code == 401
+    assert _get(_ALICE, olm=True, path=_PINS).status_code == 404
+
+
+def _pin_bot(user_id: str) -> Mock:
+    client = MindRoomAsyncClient("https://localhost", user_id, device_id="CURRENT")
+    client.user_id = user_id
+    client.olm = Mock(spec=Olm, account=OlmAccount())
+    client.cross_signed_device_id = client.device_id
+    client.on_matrix_http_event = lambda _event: None
+    target = MatrixHttpTarget(main.client_api_app, "epoch")
+    return Mock(
+        client=client,
+        running=True,
+        can_receive_matrix_http=True,
+        orchestrator=Mock(matrix_http_target=target),
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
+def test_matrix_device_pins_are_live_cross_signed_and_viewer_scoped(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+) -> None:
+    """Pins come from currently reachable clients themselves, not from other devices or the room roster."""
+    names = ("visible", "hidden", "unsigned", "stopped", "unbound", "disabled")
+    agents = {
+        name: AgentConfig(display_name=name, access=ResponderAccessConfig(users=[_BOB if name == "hidden" else _ALICE]))
+        for name in names
+    }
+    config = Config(agents=agents)
+    persist_offline_entity_accounts(config, paths)
+    publish_api_config(main.app, config)
+    bind_test_embedded_runtime(main.app, agent_is_disabled=lambda name: name == "disabled")
+    bots = {name: _pin_bot(current_entity_id(name, paths).full_id) for name in config.agents}
+    bots["unsigned"].client.cross_signed_device_id = "PREVIOUS"
+    bots["stopped"].running = False
+    bots["unbound"].client.on_matrix_http_event = None
+    monkeypatch.setattr(app_state(main.app), "room_bots", bots)
+    if not enabled:
+        state = require_api_state(main.app)
+        disabled_paths = replace(paths, process_env={**paths.process_env, "MINDROOM_MATRIX_HTTP_ENABLED": "false"})
+        monkeypatch.setattr(state, "snapshot", replace(state.snapshot, runtime_paths=disabled_paths))
+
+    response = _get(_ALICE, path=_PINS)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    client = bots["visible"].client
+    assert response.json() == {
+        "v": 1,
+        "devices": [{"user_id": client.user_id, "device_id": client.device_id, **client.olm.account.identity_keys}]
+        if enabled
+        else [],
+    }
+    if enabled:
+        # A closing target immediately stops supplying a pin even before the bot stops.
+        bots["visible"].orchestrator.matrix_http_target.closing = True
+        assert _get(_ALICE, path=_PINS).json() == {"v": 1, "devices": []}
+
+
+def test_matrix_device_pins_use_only_proven_current_room_grants(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins can use exact cojoins, but the invite picker and other responders gain nothing."""
+    current_room = {"access": {"current_room_members": True}, "accept_invites": False}
+    config = Config.model_validate(
+        {
+            "authorization": {"aliases": {_ALICE: [_ALIAS]}},
+            "agents": {
+                "helper": {**current_room, "display_name": "Helper", "matrix_username": "support"},
+                "member": {**current_room, "display_name": "Member"},
+                "unready": {**current_room, "display_name": "Unready"},
+                "disabled": {**current_room, "display_name": "Disabled"},
+                "no_grant": {**current_room, "display_name": "No grant", "access": {"current_room_members": False}},
+            },
+            "teams": {"team": {**current_room, "display_name": "Team", "role": "Test", "agents": ["member"]}},
+        },
+    )
+    persist_offline_entity_accounts(config, paths, usernames={"helper": "support"})
+    publish_api_config(main.app, config)
+    ids = {name: current_entity_id(name, paths).full_id for name in (*config.agents, *config.teams)}
+    monkeypatch.setattr(app_state(main.app), "room_bots", {name: _pin_bot(user_id) for name, user_id in ids.items()})
+    memberships = AgentReplyMembershipIndex()
+    ready = _AgentReplyMembershipSnapshot(
+        policy_signature=_agent_reply_membership_policy_signature(config),
+        rooms=(
+            _GrantRoomMembership(
+                None,
+                _ROOM,
+                ready=True,
+                raw_joined_user_ids=frozenset({_ALICE, ids["helper"], ids["team"], ids["disabled"], ids["no_grant"]}),
+            ),
+            _GrantRoomMembership(None, "!other:localhost", ready=True, raw_joined_user_ids=frozenset({ids["member"]})),
+            _GrantRoomMembership(
+                None,
+                "!unready:localhost",
+                ready=False,
+                raw_joined_user_ids=frozenset({_ALICE, ids["unready"]}),
+            ),
+        ),
+    )
+    memberships._publish(ready)
+    refresh = AsyncMock()
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=memberships,
+        refresh_agent_reply_memberships_when_needed=refresh,
+        agent_is_disabled=lambda name: name == "disabled",
+    )
+
+    response = _get(_ALICE, path=_PINS)
+    refresh.assert_awaited_once_with()
+    assert response.status_code == 200
+    assert [pin["user_id"] for pin in response.json()["devices"]] == sorted([ids["helper"], ids["team"]])
+    assert _get(_ALIAS, path=_PINS).json() == {"v": 1, "devices": []}
+    assert _get(_ALICE, path=f"{_PATH}?include_current_rooms=true").json() == {"agents": []}
+    assert _get(_ALICE, olm=True).json() == {"agents": []}
+
+    memberships._publish(replace(ready, policy_signature=None))
+    assert _get(_ALICE, path=_PINS).json() == {"v": 1, "devices": []}
 
 
 @pytest.mark.usefixtures("paths")
@@ -253,7 +386,10 @@ def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths, mo
     assert read_owners.call_count == 2
 
 
-def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: RuntimePaths) -> None:
+def test_generated_agent_discovery_honors_live_co_owner_revocation(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A new discovery request sees a roster change without waiting for the config reload."""
     entry = CreatedAgentEntry(
         agent_name="created",
@@ -272,12 +408,16 @@ def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: Runtim
     )
     persist_offline_entity_accounts(config, paths)
     publish_api_config(main.app, config)
-    expected = {"agents": [{"user_id": "@mindroom_created:localhost", "kind": "agent"}]}
+    created = "@mindroom_created:localhost"
+    monkeypatch.setattr(app_state(main.app), "room_bots", {"created": _pin_bot(created)})
+    expected = {"agents": [{"user_id": created, "kind": "agent"}]}
     assert _get(_CAROL).json() == expected
+    assert [pin["user_id"] for pin in _get(_CAROL, path=_PINS).json()["devices"]] == [created]
 
     update_generated_agent(config, paths, agent_name="created", requester_id=_BOB, changes={"co_owners": []})
 
     assert _get(_CAROL).json() == {"agents": []}
+    assert _get(_CAROL, path=_PINS).json() == {"v": 1, "devices": []}
     assert _get(_BOB).json() == expected
 
 

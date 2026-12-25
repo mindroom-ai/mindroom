@@ -86,6 +86,7 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
 )
 
 
+_PINNED_OPERATIONS = {("POST", f"{_ROOM}/secret-requests/{{request_id}}")}
 _RECALL_OPERATIONS = {("GET", "/api/recall/v1/status"), ("POST", "/api/recall/v1/embed")}
 
 
@@ -108,12 +109,13 @@ def test_exact_client_http_surface() -> None:
     client_app = main.client_api_app
     routes = list(iter_route_contexts(client_app.routes))
     http_routes = [route for route in routes if isinstance(route.original_route, APIRoute)]
-    assert len(http_routes) == len(EXPECTED_CLIENT_API_OPERATIONS)
+    expected = EXPECTED_CLIENT_API_OPERATIONS | _PINNED_OPERATIONS
+    assert len(http_routes) == len(expected)
     assert [route.path for route in routes if isinstance(route.original_route, Mount)] == ["/api/plugins"]
     assert not any(isinstance(route.original_route, APIWebSocketRoute) for route in routes)
     assert len(routes) == len(http_routes) + 1
     direct_operations = _operations(main.app)
-    assert _operations(client_app) == EXPECTED_CLIENT_API_OPERATIONS <= direct_operations
+    assert _operations(client_app) == expected <= direct_operations
     assert {
         operation for operation in direct_operations if operation[1].startswith("/api/recall/")
     } == _RECALL_OPERATIONS
@@ -163,10 +165,11 @@ def test_matrix_http_route_contract_cli(tmp_path: Path) -> None:
     assert serialized == json.dumps(contract, indent=2, sort_keys=True) + "\n"
     assert contract["version"] == 1
     assert contract["client_api_mounts"] == ["/api/plugins"]
-    client_operations = _operations(main.client_api_app)
+    generic_operations = _operations(main.client_api_app) - _PINNED_OPERATIONS
     for key, expected in (
-        ("client_api_routes", client_operations),
-        ("direct_only_routes", _operations(main.app) - client_operations),
+        ("client_api_routes", generic_operations),
+        ("pinned_device_routes", _PINNED_OPERATIONS),
+        ("direct_only_routes", _operations(main.app) - generic_operations),
     ):
         routes = contract[key]
         assert [route["path"] for route in routes] == sorted({path for _, path in expected})
@@ -190,7 +193,7 @@ def test_matrix_http_contract_subtracts_operations_not_paths() -> None:
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("POST", "/api/rooms/%21r%3Aex/secret-requests/id"),
+        ("GET", "/api/client-sessions/matrix-devices"),
         ("PUT", "/api/github/token"),
         ("DELETE", "/api/github/token"),
         ("GET", "/api/plugins/example/hello"),

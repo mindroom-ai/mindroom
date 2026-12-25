@@ -15,7 +15,11 @@ from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
 from mindroom.config.models import ModelConfig
 from mindroom.matrix import http_receiver
-from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
+from mindroom.matrix.authenticated_user import (
+    AUTHENTICATED_USER_SCOPE_KEY,
+    AuthenticatedMatrixUser,
+    MatrixDeviceAddress,
+)
 from mindroom.matrix.http_protocol import (
     MAX_ENVELOPE_JSON_BYTES,
     MAX_INLINE_BODY_BYTES,
@@ -28,7 +32,7 @@ from mindroom.providers import registry
 from tests.api.test_dictation import ALICE, _base_config, _wav
 from tests.api.test_plugin_room_agents import ROOM as API_ROOM
 from tests.api.test_plugin_room_agents import _paths, _Room
-from tests.matrix.http_receiver_support import EPOCH, NOW, USER_ID, make_bot, mxc_request
+from tests.matrix.http_receiver_support import BOT_ID, EPOCH, NOW, USER_ID, make_bot, mxc_request
 from tests.matrix.http_wire_fixtures import GET_REQUEST, GET_RESPONSE, MXC_BODY, NO_CONTENT, POST_REQUEST, REDIRECT
 from tests.minimal_agent_fixtures import ScriptedProvider
 
@@ -50,7 +54,12 @@ async def test_p4_asgi_scope_contains_only_authenticated_identity_and_http_data(
         assert scope["path"] == "/api/rooms/!room1:example.org/agents/@mindroom_code:example.org/profile"
         assert scope["raw_path"] == GET_REQUEST["path"].encode()
         assert scope["query_string"] == b"include=tools"
-        assert scope[AUTHENTICATED_USER_SCOPE_KEY] == AuthenticatedMatrixUser(USER_ID, "DEVICE", "DEVICE")
+        assert scope[AUTHENTICATED_USER_SCOPE_KEY] == AuthenticatedMatrixUser(
+            USER_ID,
+            "DEVICE",
+            "DEVICE",
+            recipient=MatrixDeviceAddress(BOT_ID, "BOT"),
+        )
         assert dict(scope["headers"]) == {b"accept": b"application/json", b"content-length": b"0"}
         assert (await receive())["body"] == b""
         await send(
@@ -73,6 +82,8 @@ async def test_p4_asgi_scope_contains_only_authenticated_identity_and_http_data(
             "idempotency-key",
             "content-length",
             "x-mindroom-user",
+            "x-mindroom-recipient",
+            "x-mindroom-recipient-device",
         ),
         "untrusted",
     )

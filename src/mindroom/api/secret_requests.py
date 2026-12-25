@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
 from mindroom.api.egress_status import agent_services, key_save_refusal, resolve_agent_keys_scope
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.egress_broker.secrets import egress_key_path, save_secret, validate_secret
 from mindroom.egress_broker.user_services import (
     UserServiceConflictError,
@@ -30,6 +31,8 @@ from mindroom.egress_broker.user_services import (
     user_service_hosts_error,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
+from mindroom.matrix.http_asgi import SECRET_ANSWER_PATH
 from mindroom.plugin_http import ClientUser, require_room_member
 from mindroom.secret_requests import (
     KeyTarget,
@@ -41,16 +44,18 @@ from mindroom.secret_requests import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from mindroom.api.egress_status import AgentKeysScope
     from mindroom.config.egress_broker import EgressService
-    from mindroom.secret_requests import PendingSecretRequest, SecretRequestOutcome, TemporaryTarget
+    from mindroom.secret_requests import PendingSecretRequest, SecretRequestOutcome
 
-__all__ = ["SecretRequestAnswer", "answer_secret_request", "router"]
+__all__ = ["SecretRequestAnswer", "answer_secret_request", "require_olm_secret_answer", "router"]
 
 logger = get_logger(__name__)
 _NOT_ACTIVE = "This request is no longer active."
 
-router = APIRouter(prefix="/api/rooms/{room_id}", tags=["secret-requests"])
+router = APIRouter(tags=["secret-requests"])
 
 _Member = Annotated[ClientUser, Depends(require_room_member)]
 
@@ -77,7 +82,14 @@ class SecretRequestAnswer(BaseModel):
         return self
 
 
-@router.post("/secret-requests/{request_id}", status_code=204)
+async def require_olm_secret_answer(request: Request) -> None:
+    """The isolated route needs an internal Olm identity with a receiving device, not a direct session."""
+    sender = AuthenticatedMatrixUser.from_scope(request.scope)
+    if sender is None or sender.recipient is None:
+        raise HTTPException(404, _NOT_ACTIVE)
+
+
+@router.post(SECRET_ANSWER_PATH, status_code=204)
 async def answer_secret_request(
     request: Request,
     room_id: str,
@@ -96,31 +108,50 @@ async def answer_secret_request(
     with the reason when the value is refused, or when a key's answer names a keep. A 403 or 422 leaves the request
     pending.
     """
+    sender = AuthenticatedMatrixUser.from_scope(request.scope)
+    recipient = None if sender is None else sender.recipient
+    if sender is not None and recipient is None:
+        raise HTTPException(404, _NOT_ACTIVE)
     registry = secret_request_registry()
-    pending = registry.claim(request_id, room_id=room_id, now=time.time())
+    pending = registry.claim(request_id, room_id=room_id, now=time.time(), recipient=recipient)
     if pending is None:
         raise HTTPException(404, _NOT_ACTIVE)
+    # Release any pre-write refusal before yielding, so another answer can still claim the card.
     try:
-        outcome = await _apply_answer(request, pending, user, answer)
+        write = _prepare_answer(request, pending, user, answer)
     except BaseException:
         registry.release(request_id)
         raise
-    registry.resolve(request_id, outcome)
-    _log_answer(pending, user, "stale" if outcome == "expired" else outcome)
-    if outcome == "expired":
-        raise HTTPException(404, _NOT_ACTIVE)
+
+    def finish(outcome: SecretRequestOutcome) -> None:
+        registry.resolve(request_id, outcome)
+        _log_answer(pending, user, "stale" if outcome == "expired" else outcome)
+        if outcome == "expired":
+            raise HTTPException(404, _NOT_ACTIVE)
+
+    if write is None:
+        finish("declined")
+        return
+
+    async def settle() -> None:
+        try:
+            outcome = await write
+        except BaseException:
+            registry.release(request_id)
+            raise
+        finish(outcome)
+
+    # A cancelled request cannot stop a store write in to_thread. The claim and its final outcome belong together.
+    await run_coroutine_until_complete(settle())
 
 
-async def _apply_answer(
+def _prepare_answer(
     request: Request,
     pending: PendingSecretRequest,
     user: ClientUser,
     answer: SecretRequestAnswer,
-) -> SecretRequestOutcome:
-    """Check the caller and store the key, or raise the refusal; a decline needs only the requester.
-
-    Returns `expired` when the request no longer matches the config served now (see `_save_where_asked`).
-    """
+) -> Awaitable[SecretRequestOutcome] | None:
+    """Refuse an invalid answer synchronously, return no write for a decline, or prepare a store write."""
     if user.user_id != pending.requester_id:
         _log_answer(pending, user, "forbidden")
         raise HTTPException(403, "Only the person the agent asked can answer.")
@@ -128,9 +159,44 @@ async def _apply_answer(
     if isinstance(target, KeyTarget) and answer.keep is not None:
         raise HTTPException(422, "A key is always stored as the agent's key, so it has no keep to choose.")
     if answer.secret is None:
-        return "declined"
-    if not isinstance(target, KeyTarget):
-        return await _give_to_conversation(request, pending, target, user, answer.secret, answer.keep or "memory")
+        return None
+    value = answer.secret.get_secret_value()
+    if isinstance(target, KeyTarget):
+        return _prepare_key_write(request, pending, user, target, value)
+
+    try:
+        validate_secret(value)
+    except ValueError as error:
+        raise _invalid_value(request, pending, user, error) from None
+    keep = answer.keep or "memory"
+    store = temporary_secrets()
+    now = time.time()
+    storage_root = config_lifecycle.bind_current_request_snapshot(request).runtime_paths.storage_root
+
+    async def give() -> SecretRequestOutcome:
+        await asyncio.to_thread(
+            store.give,
+            target.holder,
+            target.name,
+            value,
+            keep=keep,
+            now=now,
+            storage_root=storage_root,
+        )
+        pending.kept = keep
+        return "saved"
+
+    return give()
+
+
+def _prepare_key_write(
+    request: Request,
+    pending: PendingSecretRequest,
+    user: ClientUser,
+    target: KeyTarget,
+    value: str,
+) -> Awaitable[SecretRequestOutcome]:
+    """Capture the key's current scope before handing its store checks and write to a thread."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config = snapshot.runtime_config
     memberships = app_state(request.app).runtime.agent_reply_memberships
@@ -139,54 +205,36 @@ async def _apply_answer(
         if config is None
         else resolve_agent_keys_scope(config, snapshot.runtime_paths, memberships, user.user_id, pending.agent_name)
     )
-    try:
-        outcome = (
-            "forbidden"
-            if scope is None
-            else await asyncio.to_thread(_save_where_asked, scope, target, answer.secret.get_secret_value())
-        )
-    except ValueError as error:
-        # The key store's reasons never repeat the value.
-        _log_answer(pending, user, "invalid")
-        raise HTTPException(422, str(error)) from error
-    if outcome == "forbidden":
+
+    def forbidden() -> HTTPException:
         _log_answer(pending, user, "forbidden")
-        raise HTTPException(403, "You can no longer set keys for this agent.")
-    return outcome
+        return HTTPException(403, "You can no longer set keys for this agent.")
+
+    if scope is None:
+        raise forbidden()
+
+    async def save() -> SecretRequestOutcome:
+        try:
+            outcome = await asyncio.to_thread(_save_where_asked, scope, target, value)
+        except ValueError as error:
+            raise _invalid_value(request, pending, user, error) from None
+        if outcome == "forbidden":
+            raise forbidden()
+        return outcome
+
+    return save()
 
 
-async def _give_to_conversation(
+def _invalid_value(
     request: Request,
     pending: PendingSecretRequest,
-    target: TemporaryTarget,
     user: ClientUser,
-    secret: SecretStr,
-    keep: SecretKeep,
-) -> SecretRequestOutcome:
-    """Give the conversation that asked the requester's temporary secret, kept as they chose.
-
-    Nothing is stored for the agent, so no config is checked: the value reaches only the shell commands of the
-    conversation the card was posted in. The value must be one a key could be. The write of a kept file runs in a
-    thread.
-    """
-    value = secret.get_secret_value()
-    try:
-        validate_secret(value)
-    except ValueError as error:
-        # The reasons never repeat the value.
-        _log_answer(pending, user, "invalid")
-        raise HTTPException(422, str(error)) from error
-    await asyncio.to_thread(
-        temporary_secrets().give,
-        target.holder,
-        target.name,
-        value,
-        keep=keep,
-        now=time.time(),
-        storage_root=config_lifecycle.bind_current_request_snapshot(request).runtime_paths.storage_root,
-    )
-    pending.kept = keep
-    return "saved"
+    error: ValueError,
+) -> HTTPException:
+    _log_answer(pending, user, "invalid")
+    # The store reasons never repeat the value; Olm replies omit even those reasons.
+    detail = str(error) if AuthenticatedMatrixUser.from_scope(request.scope) is None else "The secret was refused."
+    return HTTPException(422, detail)
 
 
 def _save_where_asked(

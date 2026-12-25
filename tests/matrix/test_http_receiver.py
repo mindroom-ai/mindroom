@@ -420,17 +420,33 @@ async def test_admitted_byte_overload_replies_after_a_recent_notice(paths: Runti
 @pytest.mark.parametrize(
     ("change", "error"),
     [
-        ({"expires_at_ms": NOW + 85_001}, "invalid_request"),
-        ({"expires_at_ms": NOW - 5001}, "request_expired"),
-        ({"epoch": "ep_00000000000000000000000000000000"}, "epoch_mismatch"),
+        pytest.param({"expires_at_ms": NOW + 85_001}, "invalid_request", id="future-expiry"),
+        pytest.param({"expires_at_ms": NOW - 5001}, "request_expired", id="expired"),
+        pytest.param({"epoch": "ep_00000000000000000000000000000000"}, "epoch_mismatch", id="wrong-epoch"),
+        pytest.param(
+            {"path": "/api/rooms/%21room1%3Aexample.org/secret-requests/request"},
+            "invalid_request",
+            id="secret-answer",
+        ),
+        pytest.param(
+            {"path": "/api/rooms/%21room1%3Aexample.org/%73ecret-requests/request"},
+            "invalid_request",
+            id="encoded-secret-answer",
+        ),
+        pytest.param(
+            {"path": "/api/rooms/%21room1%3Aexample.org/secret-requests/request///"},
+            "invalid_request",
+            id="secret-answer-trailing-slashes",
+        ),
     ],
 )
-async def test_n7_n8_freshness_precedes_download(
+async def test_refused_mxc_requests_do_not_download(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
     change: dict,
     error: str,
 ) -> None:
+    """Enforce request freshness and the inline-only secret answer route before media I/O."""
     download = AsyncMock()
     monkeypatch.setattr(http_receiver, "download_encrypted_http_body", download)
     bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)

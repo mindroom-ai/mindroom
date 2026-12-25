@@ -27,6 +27,9 @@ The design is intentionally minimal, fail-closed, and structured into two phases
 
 ## 2. Explicit Security Exclusions & Phase 2 / YAGNI Boundaries
 
+This section records the Phase 0 and Phase 1 decisions.
+The secret-card exclusion below was later superseded by [inline Olm answers pinned to the asking device](../../architecture/security-posture.md), without changing the hello exchange or admitting GitHub token writes.
+
 The following are **explicitly excluded** from Phase 0 and Phase 1:
 
 1. **Secret Requests (`secret_requests_router`) and GitHub Requests (`github_requests_router`) STAY DIRECT-HTTPS-ONLY:**

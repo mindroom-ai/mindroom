@@ -26,6 +26,7 @@ from mindroom.api.auth import CONNECTIONS_USER_HEADER, dashboard_cors_origins, v
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
 from mindroom.api.budgets import router as budgets_router
+from mindroom.api.client_agents import matrix_devices_router
 from mindroom.api.client_api import create_client_api_app, install_client_api_routes
 from mindroom.api.client_sessions import router as client_sessions_router
 from mindroom.api.computers import router as computers_router
@@ -662,6 +663,7 @@ for integration_router in integration_routers():
 app.include_router(computers_router)
 app.include_router(desktop_ownership_router)  # Authenticates with a standard Matrix OpenID token.
 app.include_router(client_sessions_router)  # Authenticates with a Matrix OpenID token, not verify_user.
+app.include_router(matrix_devices_router)  # Trusted device pins are direct-session only.
 install_client_api_routes(app, include_websockets=True)
 app.include_router(secret_requests_router)  # Authenticates client sessions.
 app.include_router(github_requests_router)  # Authenticates client sessions.
