@@ -71,7 +71,7 @@ from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
-from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
+from mindroom.history.session_context import create_scope_session_storage, load_scope_session, resolve_bound_team_scope
 from mindroom.hooks.decorators import hook, iter_module_hooks
 from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
@@ -4996,6 +4996,80 @@ async def _send_goal(turn: _Turn, number: int, body: str) -> None:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
     await _dispatch_room_message(turn, f"$msg{number}" if number else _SOURCE, number + 2, content)
     await drain_coalescing(turn.bot)
+
+
+async def test_team_approval_resume_without_a_question_pauses_requester_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
+) -> None:
+    """An approved member tool and team labels are not an answer to a requester wait."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        seed_source=False,
+        team=True,
+        scripts={
+            "default": [
+                calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True)),
+                calls(tool_call("delegate_task_to_members", "delegate", task="Check deployment")),
+                answer("NO_REPLY"),
+            ],
+            "writer-model": [calls(tool_call("echo", "approve", text="sample")), answer("NO_REPLY")],
+            "checker-model": [answer("NO_REPLY")],
+        },
+    )
+    bot = turn.bot
+    bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    assert bot.client is not None
+    owner_id = bot.matrix_id.full_id
+    for user in (_REQUESTER, owner_id, "@mindroom_writer:localhost", "@mindroom_checker:localhost"):
+        bot.client.rooms[_ROOM].add_member(user, user, None)
+    principal = bot.journal_principal()
+    _require_echo_approval(turn)
+    try:
+        content = {"msgtype": "m.text", "body": "/goal check deployment", "m.mentions": {"user_ids": [owner_id]}}
+        await _dispatch_room_message(turn, _SOURCE, 2, content)
+        await drain_coalescing(bot)
+        pending = await principal.approvals.approval_continuation_for_source(_SOURCE)
+        assert pending is not None
+        assert (pending.state, pending.entity_kind) == ("waiting", "team")
+        assert (await turn.reply()).state is rl.ReplyState.PAUSED
+        waiting = await principal.goals.get(_ROOM, _SOURCE)
+        assert waiting is not None
+        assert waiting.waiting_for_requester
+        assert not echo_tool.calls
+        assert pending.history_scope is not None
+        saved = load_scope_session(pending.history_scope, pending.session_id, bot.runtime_paths, bot.config, None)
+        assert saved.session is not None
+        owner = restore_owner_run(next(run for run in saved.session.runs if run.run_id == pending.run_id))
+        assert owner is not None
+        assert owner.fulfilled
+        assert owner.goal_id == waiting.goal_id
+        await principal.approvals.resolve_approval_call(
+            CallKey(pending.approval_id, pending.generation, "approve"),
+            requested_status="approved",
+            reason=None,
+            metadata=ApprovalDecisionMetadata(resolved_by=_REQUESTER),
+        )
+        ready = await principal.approvals.approval_continuation(pending.approval_id)
+        assert ready is not None
+        await dispatch_approval(turn.runner.approvals, ready, target=_target(thread_id=_SOURCE))
+    finally:
+        await shutdown_approval_runtime()
+
+    resumed = await turn.reply()
+    assert echo_tool.calls == ["sample"]
+    assert resumed.state is rl.ReplyState.COMPLETED
+    assert [span.kind for span in await principal.replies.spans(resumed.reply_id)] == [
+        rl.SpanKind.TURN,
+        rl.SpanKind.APPROVAL_RESUME,
+    ]
+    goal = await principal.goals.get(_ROOM, _SOURCE)
+    assert goal is not None
+    assert (goal.status, goal.reason) == ("paused", "empty_replies")
 
 
 async def _edit_goal(turn: _Turn, edit: str) -> None:

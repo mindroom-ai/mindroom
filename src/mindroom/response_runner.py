@@ -1831,9 +1831,9 @@ class ResponseRunner:
         reply_entity_names: tuple[str, ...] = (),
         suppression: Suppression = Suppression.EMPTY_PROMPT,
     ) -> SourceFate:
-        """Finalize a turn that runs nothing through the canonical response lifecycle: its claimed reply shows nothing.
+        """Settle an empty prompt or a turn in a removed contact's room without running a model.
 
-        That is an empty prompt, or a turn in a removed contact's room.
+        An edit that discards a requester question can still deliver a fixed reply.
         """
         prepared = await self._begin_locked_turn(
             request,

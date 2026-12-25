@@ -26,7 +26,7 @@ from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
-from mindroom.owner_run_options import resume_owner_run
+from mindroom.owner_run_options import restore_owner_run, resume_owner_run
 from mindroom.response_turn import CompletedApprovalRun, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
@@ -491,7 +491,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
                 run_id=continued.run_id,
                 run_metadata=continued.metadata,
                 assistant_text=presentation.without_no_report_labels(recorded_text)
-                if owner_effects.owner_tool_offers
+                if restore_owner_run(persisted) is not None
                 else recorded_text,
                 completed_tools=presentation.tool_tracker.completed_tools,
                 model_call_limit_reached=budget.stop_reason == "max_model_calls",
