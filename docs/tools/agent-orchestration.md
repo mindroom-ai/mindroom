@@ -39,6 +39,15 @@ The call returns immediately; the child reads the update at its next model step,
 A queued receipt does not confirm delivery: if the turn ends before the next step, a completed result notes the undelivered update.
 If the child has finished, use `continue_subagent` instead; use `job(action="cancel")` only to abort the job.
 
+### Messages Between Subagents
+
+Running subagents in the same conversation can send private notes to each other, even when different leads started them.
+`list_peers()` gives you your ID and who started you, plus your peers' IDs, titles, and starters.
+`send_peer_message(to, text)` queues a note for the next model step, not a read receipt.
+For example, a coder can tell a tester the patch is ready, then call `wait_for_peer_message(wait_seconds=30)` to wait for the test result without polling.
+A lead already waiting with `job(action="wait")` wakes when a note arrives.
+If the receiver has ended, ask its starter to continue it.
+
 ### Agent Delegation
 
 Set `delegate_to` on the calling agent to the agent names it may run as subagents; the dashboard labels this list **Allowed subagents**.

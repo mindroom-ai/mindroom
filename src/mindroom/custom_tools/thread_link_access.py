@@ -1,4 +1,4 @@
-"""Requester and output-audience authorization for thread-link evidence."""
+"""Requester authorization for thread-link evidence."""
 
 from __future__ import annotations
 
@@ -21,9 +21,8 @@ from mindroom.matrix.client_visible_messages import (
 )
 from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.history_visibility import is_valid_history_timestamp
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event
-from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
+from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience
 from mindroom.matrix.thread_links import Endpoint, is_event_id, is_room_id
 from mindroom.matrix.thread_membership import (
     ThreadMembershipAccess,
@@ -58,7 +57,7 @@ class LinkAccess:
         return room_id in client.encrypted_rooms or (cached is not None and cached.encrypted)
 
     async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
-        """Require known room state, tool read scope, and current requester membership."""
+        """Require known room state, tool read scope, and membership for both agent and requester."""
         if room_id not in self._rooms:
             self._rooms[room_id] = await self._read_room(room_id)
         return self._rooms[room_id]
@@ -74,14 +73,14 @@ class LinkAccess:
                 or not await room_access_allowed(ctx, room_id)
             ):
                 return None
-            audience = await read_room_audience(ctx.client, room_id)
+            state = await read_room_audience(ctx.client, room_id)
         except LINK_READ_ERRORS:
             return None
-        if audience is None or ctx.client.user_id not in audience.history.joined_members:
+        if state is None or ctx.client.user_id not in state.history.joined_members:
             return None
-        if not (audience.history.joined_members.keys() & equivalent_requester_ids(ctx.requester_id, config, paths)):
+        if not (state.history.joined_members.keys() & equivalent_requester_ids(ctx.requester_id, config, paths)):
             return None
-        return audience, RoomReadHistoryWindow(ctx, room_id, audience.history, _for_requester=True)
+        return state, RoomReadHistoryWindow(ctx, room_id, state.history, _for_requester=True)
 
     def timeline_event(self, room_id: str, event: nio.Event | BadEventType | None) -> nio.Event | None:
         """Read a non-redacted timeline event, decrypting wire events with available keys."""
@@ -100,26 +99,10 @@ class LinkAccess:
                 return None
         return event
 
-    async def visible(self, room_id: str, timestamp: object, *, output_room_id: str | None = None) -> bool:
-        """Check requester and output audience history for link evidence."""
-        output_room_id = self.context.room_id if output_room_id is None else output_room_id
-        if room_id == output_room_id:
-            source = output = await self.room(room_id)
-        else:
-            source, output = await asyncio.gather(self.room(room_id), self.room(output_room_id))
-        if source is None or output is None:
-            return False
-        if not is_valid_history_timestamp(timestamp) or not await source[1].allows_timestamp(timestamp):
-            return False
-        ctx = self.context
-        return await room_audience_has_history(
-            ctx.client,
-            ctx.current_config,
-            ctx.runtime_paths,
-            source=(room_id, source[0]),
-            output=(output_room_id, output[0]),
-            timestamp=timestamp,
-        )
+    async def visible(self, room_id: str, timestamp: object) -> bool:
+        """Check the requester's history for link evidence."""
+        room = await self.room(room_id)
+        return room is not None and await room[1].allows_timestamp(timestamp)
 
     async def event(self, room_id: str, event_id: str) -> dict[str, Any] | None:
         """Read an original message, subject to requester history and current redaction."""
@@ -156,21 +139,15 @@ class LinkAccess:
             return event.source
         return None
 
-    async def root(self, endpoint: Endpoint, *, output_room_id: str | None = None) -> dict[str, Any] | None:
-        """Prove the original root and its visibility in the output room."""
+    async def root(self, endpoint: Endpoint) -> dict[str, Any] | None:
+        """Prove the original root is readable by the requester."""
         source = await self.event(endpoint.room_id, endpoint.thread_id)
-        if (
-            source is not None
-            and EventInfo.from_event(source).can_be_thread_root
-            and await self.visible(endpoint.room_id, source.get("origin_server_ts"), output_room_id=output_room_id)
-        ):
-            return source
-        return None
+        return source if source is not None and EventInfo.from_event(source).can_be_thread_root else None
 
     async def endpoint(self, room_id: str, event_id: str) -> Endpoint | None:
         """Resolve a readable root or reply to a readable thread root."""
         source = await self.event(room_id, event_id)
-        if source is None or not await self.visible(room_id, source.get("origin_server_ts")):
+        if source is None:
             return None
         info = EventInfo.from_event(source)
         if info.is_edit or (root := await self._thread_for(room_id, event_id, info)) is None:
@@ -191,8 +168,7 @@ class LinkAccess:
 
         async def fetch(ancestor_room: str, ancestor_id: str) -> EventInfo | None:
             source = await self.event(ancestor_room, ancestor_id)
-            timestamp = (source or {}).get("origin_server_ts")
-            return EventInfo.from_event(source) if await self.visible(ancestor_room, timestamp) else None
+            return EventInfo.from_event(source) if source is not None else None
 
         async def no_lookup(_room: str, _event: str) -> None:
             return None  # A journal shortcut may cross inaccessible ancestors.

@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from fastapi.responses import JSONResponse
 
+from mindroom import detached_run
 from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import reply_cost_usd
@@ -29,16 +30,10 @@ from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
-from mindroom.delegation.continuation import continuation_prompt
-from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
-from mindroom.delegation.recovery import settle_detached_subagents
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal.api_runs import recorded_calls, storable_run_text
 from mindroom.failure_text import failure_text
-from mindroom.history.interrupted_replay import stopped_attempt_account
-from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
-from mindroom.history.session_context import create_scope_session_storage
-from mindroom.history.types import HistoryScope
+from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.llm.events import ReportedCall, RunFinished, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, joined_texts
@@ -47,7 +42,6 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_turn import ResponsePausedForApproval, TurnResume, TurnSinks
-from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.tool_system.call_record import format_recorded_tool_call, recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
@@ -63,10 +57,9 @@ if TYPE_CHECKING:
     from mindroom.ai import AIStreamChunk, TurnResult
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, ApprovalAnswer, EndState
     from mindroom.event_journal.approval_calls import DecisionStatus
-    from mindroom.history.run_checkpoint import InterruptedTurn
-    from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
 
 __all__ = ["LiveRun", "RunService"]
@@ -203,8 +196,7 @@ class _Ending:
 
 
 class _Recovered(NamedTuple):
-    attempt: InterruptedTurn
-    receipts: SubagentCost
+    run: detached_run.Recovered
     model_cost: float | None
     cost: float | None
     unknown: bool
@@ -237,32 +229,21 @@ def _ending(result: TurnResult, attempt: _Resumed) -> _Ending:
 
 
 async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
-    scope = HistoryScope("agent", row.agent)
-
-    def read(store: ConversationStore) -> _Recovered:
-        if paused and (session := store.load_session(row.session_id)) is not None:
-            store.save_interrupted_record(session, replace(paused, status=RunStatus.cancelled))
-        attempt = recover_interrupted_turn(store, row.session_id, scope, {row.id}, natively=True)
-        records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
-        calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
-        metrics, prices = sum(attempt.usage.values(), RunMetrics()), model_prices(config)
-        cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
-        answer = None
-        for record in reversed(records):
-            if record.status is RunStatus.completed and record.content is not None:
-                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
-                break
-        receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
-        latest = records[-1] if records else None
-        pending = latest if isinstance(latest, RunRecord) and latest.status is RunStatus.paused else None
-        total = _total_cost(None if unknown else cost, receipts)
-        return _Recovered(attempt, receipts, cost, total, unknown, answer, pending)
-
-    def open_store() -> ConversationStore:
-        owner = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
-        return create_scope_session_storage(scope=scope, config=config, runtime_paths=paths, execution_identity=owner)
-
-    return await run_session_storage_operation(open_store, read, session_id=row.session_id)
+    identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
+    read = partial(detached_run.recover, run_id=row.id, identity=identity, paused=paused)
+    run = await detached_run.with_agent_store(identity, config, paths, read)
+    calls = {call.provider_attempt_id: call for record in run.records for call in record.provider_calls}
+    metrics, prices = sum(run.attempt.usage.values(), RunMetrics()), model_prices(config)
+    cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
+    answer = None
+    for record in reversed(run.records):
+        if record.status is RunStatus.completed and record.content is not None:
+            answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
+            break
+    latest = run.records[-1] if run.records else None
+    pending = latest if latest is not None and latest.status is RunStatus.paused else None
+    total = _total_cost(None if unknown else cost, run.receipts)
+    return _Recovered(run, cost, total, unknown, answer, pending)
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
@@ -514,12 +495,14 @@ class RunService:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         if paused:
             return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, paused=paused)
-        attempt = recovered.attempt
-        guidance, account = stopped_attempt_account(_recorded_trace(calls), partial_text="")
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
-        if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
-            account = f"{account}\n\n{handles}"
-        base = "Continue from the compacted history." if attempt.prompt_folded else prompt
-        prompt = continuation_prompt(base, guidance, account, config)
-        metadata.update(attempt.continuation_metadata(recovered.receipts))
-        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, attempt.model_calls)
+        prompt, carry = await detached_run.continuation(
+            recovered.run,
+            prompt,
+            _recorded_trace(calls),
+            identity,
+            config,
+            self.paths,
+        )
+        metadata.update(carry)
+        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, recovered.run.attempt.model_calls)

@@ -8,6 +8,8 @@ __all__ = [
     "CONTINUED_RUNS_METADATA_KEY",
     "DIRECT_CHILD_RUNS_KEY",
     "GOAL_START_INVOCATION_METADATA_KEY",
+    "HEADLESS_PROMPT_DIGEST_METADATA_KEY",
+    "HEADLESS_RESULT_METADATA_KEY",
     "HOOK_SOURCE_RUN_METADATA_KEY",
     "LEGACY_COST_ID",
     "MATRIX_EVENT_ID_METADATA_KEY",
@@ -31,6 +33,8 @@ __all__ = [
 
 AI_RUN_METADATA_VERSION = 1
 AI_RUN_METADATA_KEY = "io.mindroom.ai_run"
+HEADLESS_PROMPT_DIGEST_METADATA_KEY = "headless_prompt_digest"
+HEADLESS_RESULT_METADATA_KEY = "headless_result"
 
 # Run metadata key holding the trusted hook source of the message that started the run, such as an automation prompt.
 HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"

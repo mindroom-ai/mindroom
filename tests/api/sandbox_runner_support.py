@@ -49,7 +49,6 @@ def execute_call(
     *,
     prepared_worker: PreparedWorkerRequest | None = None,
     credential_overrides: dict[str, Any] | None = None,
-    runner_token: str | None = None,
     **fields: Any,  # noqa: ANN401
 ) -> sandbox_runner._ExecuteCall:
     """Return one execute call whose route is prepared like the endpoint's, or bound to ``prepared_worker``."""
@@ -65,14 +64,13 @@ def execute_call(
             request,
             runtime_paths=runtime_paths,
             config=config,
-            runner_token=runner_token,
         )
         assert not isinstance(route, WorkerFailure), route
     else:
         route = sandbox_runner._PreparedRoute(
             runtime_paths=runtime_paths,
             config=config,
-            worker_key=prepared_worker.handle.worker_key,
+            worker_key=request.worker_key,
             identity=(
                 parse_tool_execution_identity_payload(request.execution_identity)
                 if request.execution_identity is not None

@@ -396,7 +396,7 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
         thread_id=None,
         payload={"body": "old"},
     )
-    assert await principal.claim_matrix_delivery(**identity, sending_device_id="DEVICE")
+    assert await principal.claim_matrix_delivery(**identity)
     legacy = await principal.load_matrix_delivery(**identity)
     await store.close()
 
@@ -423,7 +423,6 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
             assert row.payload == legacy.payload
             assert row.response_intent is None
             assert row.attempted
-            assert row.sending_device_id == "DEVICE"
             assert (row.reply_id, row.span_id, row.reply_sequence) == ("reply-1", "span-1", 5)
             if not reopening:
                 await principal.enqueue_matrix_delivery(

@@ -92,7 +92,7 @@ async def _write_marker(
 
 @dataclass(frozen=True, slots=True)
 class _LinkRecord:
-    """One parsed local marker and its audience visibility."""
+    """One parsed local marker and its visibility to the requester."""
 
     event_id: str
     sender: str
@@ -271,10 +271,6 @@ async def mutate_pair(
     if focus == other or await access.root(focus) is None or await access.root(other) is None:
         msg = "No accessible current thread or distinct counterpart."
         raise ThreadLinkError(msg)
-    can_write_other = await access.root(other, output_room_id=other.room_id) is not None
-    if action == "link" and (not can_write_other or await access.root(focus, output_room_id=other.room_id) is None):
-        msg = "No accessible current thread or distinct counterpart."
-        raise ThreadLinkError(msg)
     (local, local_count), (counterpart, counterpart_count) = await asyncio.gather(
         _read_local_markers(access, focus),
         _read_local_markers(access, other),
@@ -298,18 +294,9 @@ async def mutate_pair(
         await _write_link_pair(access, focus, other, restrictions)
         return True
 
-    # Suppress at the focus. Mirror only when the other audience can read its prior marker and has space.
-    mirror = {
-        record.marker.id
-        for record in counterpart
-        if can_write_other
-        and counterpart_count + len(existing) < _RELATION_LIMIT
-        and record.marker.op == "link"
-        and record.marker.id in existing
-        and await access.visible(other.room_id, record.timestamp, output_room_id=other.room_id)
-    }
+    # Suppress at the focus and mirror whenever the counterpart has space.
+    writable = (focus, other) if counterpart_count + len(existing) < _RELATION_LIMIT else (focus,)
     for link_id in existing:
-        writable = (focus, other) if link_id in mirror else (focus,)
         if not any(
             await asyncio.gather(*(_write_marker(access, ep, action, link_id, restrictions) for ep in writable)),
         ):

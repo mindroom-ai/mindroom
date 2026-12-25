@@ -274,7 +274,6 @@ async def test_blocked_agent_build_exposes_fixed_response_shutdown_phase() -> No
     response_task = inbox.track_inbox_response(
         blocked_response(),
         name="test_blocked_agent_build_shutdown_phase",
-        recovery_proof_ready=lambda: True,
         room_id="!room:example.org",
     )
     try:

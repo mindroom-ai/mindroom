@@ -324,7 +324,7 @@ async def test_reaction_rerun_has_its_own_goal_completion(
     if restart:
         await asyncio.wait_for(writing_final.wait(), SETTLE_TIMEOUT_SECONDS)
         inbox.begin_process_shutdown()
-        assert await inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        await inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
         assert await principal.is_pending(rerun_id)
         _, interrupted = stored_runs(turn.bot.config, turn.bot.runtime_paths, session_id)
         assert_completed(interrupted, rerun_id, "Summarize the report")

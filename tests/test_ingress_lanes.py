@@ -1394,7 +1394,6 @@ async def test_response_cancellation_drains_follow_up_queue(tmp_path: Path) -> N
     response_task = runner.inbox.track_inbox_response(
         blocked_response(),
         name="test_blocked_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(response_running.wait(), timeout=1.0)
@@ -1773,7 +1772,6 @@ async def test_bounded_inbox_drain_cancels_stuck_response(tmp_path: Path) -> Non
     task = runner.inbox.track_inbox_response(
         stuck_response(),
         name="test_stuck_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1809,7 +1807,6 @@ async def test_bounded_inbox_drain_rejects_indefinitely_resistant_response(tmp_p
     task = runner.inbox.track_inbox_response(
         cancellation_resistant_response(),
         name="test_cancellation_resistant_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1849,7 +1846,6 @@ async def test_bounded_inbox_drain_preserves_cancel_message(tmp_path: Path) -> N
     task = runner.inbox.track_inbox_response(
         stuck_response(),
         name="test_sync_restart_cancelled_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
@@ -1884,7 +1880,6 @@ async def test_failed_inbox_response_is_contained_and_unregistered(tmp_path: Pat
     task = runner.inbox.track_inbox_response(
         failing_response(),
         name="test_failing_response",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     await asyncio.gather(task, return_exceptions=True)

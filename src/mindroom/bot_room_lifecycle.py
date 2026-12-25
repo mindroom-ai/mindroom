@@ -60,7 +60,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.conversation_reads import ConversationReader
-    from mindroom.matrix.sync_continuity import SyncContinuityRecord, SyncContinuityStore
     from mindroom.matrix.users import AgentMatrixUser
 
 __all__ = ["BotRoomLifecycle", "BotRoomLifecycleDeps"]
@@ -110,7 +109,6 @@ class BotRoomLifecycleDeps:
     agent_user: AgentMatrixUser
     runtime: SupportsClientConfigMemberships
     runtime_paths: RuntimePaths
-    continuity_store: SyncContinuityStore
     get_logger: Callable[[], structlog.stdlib.BoundLogger]
     get_configured_rooms: Callable[[], Sequence[str]]
     # Exact durable ownership authorizes rejoining; cleanup exclusions may be broader.
@@ -161,8 +159,6 @@ class BotRoomLifecycle:
         self._welcome_locks: dict[str, asyncio.Lock] = {}
         self._welcomed_room_ids: set[str] = set()
         self._sent_welcomes: dict[str, _SentWelcome] = {}
-        self._decrypt_notice_fenced_room_ids: set[str] = set()
-        self._applied_continuity_revision = -1
 
     def _lock_for_room(self, locks: dict[str, asyncio.Lock], room_id: str) -> asyncio.Lock:
         return locks.setdefault(room_id, asyncio.Lock())
@@ -196,74 +192,9 @@ class BotRoomLifecycle:
         """Return whether this entity persists invited room IDs across restarts."""
         return should_persist_invited_rooms(self._config(), self.deps.agent_name)
 
-    def decrypt_notice_is_fenced(self, room_id: str) -> bool:
-        """Return whether pre-join decrypt failures in this room stay silent."""
-        return room_id in self._decrypt_notice_fenced_room_ids
-
-    async def observe_trusted_sync_rooms(self, room_ids: Iterable[str]) -> None:
-        """Clear join fences for rooms included in one trusted sync response."""
-        record = await asyncio.to_thread(
-            self.deps.continuity_store.update_join_fences,
-            remove=tuple(room_ids),
-        )
-        self._apply_continuity_record(record)
-
-    def _apply_continuity_record(self, record: SyncContinuityRecord) -> None:
-        """Expose join fences from one already-persisted continuity update."""
-        if record.revision <= self._applied_continuity_revision:
-            return
-        self._applied_continuity_revision = record.revision
-        self._decrypt_notice_fenced_room_ids = set(record.pending_join_decrypt_fences)
-
-    async def restore_pending_join_decrypt_fences(self) -> None:
-        """Validate durable unfinished-join fences before sync can start."""
-        self._apply_continuity_record(await asyncio.to_thread(self.deps.continuity_store.load))
-        if not self._decrypt_notice_fenced_room_ids:
-            return
-        joined_rooms = await get_joined_rooms(self._client())
-        if joined_rooms is None:
-            self._logger().warning(
-                "matrix_join_fence_restore_joined_rooms_unavailable",
-                pending_join_decrypt_fence_count=len(self._decrypt_notice_fenced_room_ids),
-            )
-            return
-        record = await asyncio.to_thread(
-            self.deps.continuity_store.update_join_fences,
-            retain=joined_rooms,
-        )
-        self._apply_continuity_record(record)
-
-    async def _join_room_with_decrypt_notice_fence(
-        self,
-        room_id: str,
-        *,
-        on_http_error: Callable[[HttpError], None] | None = None,
-    ) -> bool:
-        """Fence decrypt callbacks before a live join can race its first sync."""
-        await self._add_join_decrypt_notice_fence(room_id)
-        return await self.deps.change_membership(room_id, "join", on_http_error=on_http_error)
-
-    async def _add_join_decrypt_notice_fence(self, room_id: str) -> None:
-        """Persist the decrypt-notice fence required before one Matrix join."""
-        self._apply_continuity_record(
-            await asyncio.to_thread(
-                self.deps.continuity_store.update_join_fences,
-                add=(room_id,),
-            ),
-        )
-
     def _client_has_joined_room(self, room_id: str) -> bool:
         """Return whether the owned client already projects this room as joined."""
         return room_id in self._client().rooms
-
-    async def _clear_join_decrypt_notice_fence(self, room_id: str) -> None:
-        """Clear a join fence after the current join work becomes terminal."""
-        self._apply_continuity_record(
-            await asyncio.to_thread(
-                self.deps.continuity_store.update_join_fences,
-                remove=(room_id,),
-            ),
-        )
 
     def _invited_rooms_file_path(self) -> Path:
         """Return the durable path for invited room IDs for this entity."""
@@ -472,7 +403,7 @@ class BotRoomLifecycle:
                     continue
             else:
                 http_errors: list[HttpError] = []
-                if not await self._join_room_with_decrypt_notice_fence(room_id, on_http_error=http_errors.append):
+                if not await self.deps.change_membership(room_id, "join", on_http_error=http_errors.append):
                     error = http_errors[0] if http_errors else None
                     if (
                         room_id in invited_only
@@ -504,7 +435,7 @@ class BotRoomLifecycle:
 
     async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
         """Remove a stale saved room, without dropping its pending invite or racing a new join."""
-        # Serialize persistence and fence cleanup with invite/listed joins, but never wait for one in progress.
+        # Serialize persistence with invite/listed joins, but never wait for one in progress.
         lock = self._lock_for_room(self._invite_join_locks, room_id)
         try:
             async with asyncio.timeout(0):
@@ -518,8 +449,6 @@ class BotRoomLifecycle:
                 or self._client_has_joined_room(room_id)
             ):
                 return False
-            # Leave the saved room in place if we cannot clear its fence.
-            await self._clear_join_decrypt_notice_fence(room_id)
             if self._should_persist_invited_rooms():
                 await asyncio.to_thread(forget_invited_room, self._invited_rooms_file_path(), room_id)
             self._welcomed_room_ids.discard(room_id)
@@ -874,7 +803,6 @@ class BotRoomLifecycle:
     async def _join_current_invitation(self, room_id: str, sender: str) -> bool:
         """Authorize a new join at the point Nio takes command ownership."""
         self._logger().info("Received invite", room_id=room_id, sender=sender)
-        await self._add_join_decrypt_notice_fence(room_id)
 
         def invite_is_current() -> bool:
             return self._allowed_current_inviter(room_id) == sender
@@ -882,7 +810,6 @@ class BotRoomLifecycle:
         if await self.deps.change_membership(room_id, "join", is_authorized=invite_is_current):
             return True
         if not invite_is_current():
-            await self._clear_join_decrypt_notice_fence(room_id)
             return False
         # False covers HTTP failures (logged by change_local_membership), stale positions,
         # and lost room readiness; none proves a terminal rejection of this invitation.
@@ -949,7 +876,7 @@ class BotRoomLifecycle:
                 return
             # Kept as an accepted invitation is, and before the join, so a cleanup pass meanwhile never leaves it.
             await self._remember_invited_room(room_id)
-            joined = await self._join_room_with_decrypt_notice_fence(room_id)
+            joined = await self.deps.change_membership(room_id, "join")
             if joined and await names_canonical_parent(self._client(), room_id, parent_id):
                 self._logger().info("Joined listed room", room_id=room_id, parent_id=parent_id)
                 await self._room_joined(room_id)

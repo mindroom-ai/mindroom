@@ -14,7 +14,7 @@ from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_inp
 from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.claude_code.turn import ResultsOutrun, read_step
 from mindroom.providers.extra_kwargs import settings_params
-from mindroom.providers.tool_policy import disables_tools
+from mindroom.providers.tool_policy import disables_tools, is_one_off
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
@@ -129,14 +129,9 @@ class ClaudeCodeProvider:
         messages = request.messages
         try:
             system, blocks = await asyncio.to_thread(rebuild_input, messages, self.identity.provider)
-            if not no_tools and request.overrides.prompt_cache is not False:
-                # A one-off decision or summary must not retire the conversation's processes.
+            if not is_one_off(request):
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
-                stale = SESSIONS.superseded(self._conversation, held)
-                if session is None and stale:
-                    session = stale.pop(0)
-                for other in stale:
-                    SESSIONS.retire(other)
+                session = SESSIONS.supersede(self._conversation, held, session)
             thinking = {"type": "adaptive", "display": "summarized"}
             session = await SESSIONS.start(
                 provider=self.identity.provider,
@@ -161,9 +156,7 @@ class ClaudeCodeProvider:
         timer = TurnTimer()
         # The live process already read any notice in its prefix; hashing the history belongs off the event loop.
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
-        keep_idle = (
-            bool(self.scope) and not disables_tools(request.tool_choice) and request.overrides.prompt_cache is not False
-        )
+        keep_idle = bool(self.scope) and not is_one_off(request)
         # A process rests under the identity of the request it answered, which precedes its answer in the next one.
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)
         tail = [] if answered is None else list(request.messages[answered:])

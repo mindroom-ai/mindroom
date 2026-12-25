@@ -102,7 +102,6 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_model import TurnModel
 from mindroom.workers.backends.docker import _DockerWorkerBackend
-from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import WorkerHandle, WorkerSandboxConfig, WorkerSpec
 from mindroom.workers.named import NamedWorkerError, named_worker_call, resolve_locked_worker_options
@@ -292,15 +291,9 @@ def test_mount_dir_implies_sandbox_and_dedicated_and_scratch_allows_runtime_clas
 
 
 def test_non_kubernetes_backends_fail_closed_for_sandboxed_specs(tmp_path: Path) -> None:
-    """Docker, local, and static_runner backends reject sandboxed specs directly in ensure_worker()."""
+    """Docker and static_runner backends reject sandboxed specs directly in ensure_worker()."""
     sandbox_spec = WorkerSpec(_NORMAL_KEY, sandbox=WorkerSandboxConfig())
 
-    with pytest.raises(WorkerBackendError, match="kubernetes"):
-        _LocalWorkerBackend(
-            worker_root=tmp_path / "local-workers",
-            api_root="http://127.0.0.1:8766/api/sandbox-runner",
-            idle_timeout_seconds=60.0,
-        ).ensure_worker(sandbox_spec)
     with pytest.raises(WorkerBackendError, match="kubernetes"):
         StaticSandboxRunnerBackend(
             api_root="http://127.0.0.1:8766/api/sandbox-runner",

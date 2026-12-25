@@ -50,7 +50,11 @@ async def read_joined_room(client: nio.AsyncClient, room_id: str) -> nio.MatrixR
     current = client.rooms.get(room_id)
     if current is None:
         return None
-    response = await read_joined_members(client, room_id)
+    try:
+        response = await read_joined_members(client, room_id)
+    except nio.RoomRecipientsChangedError:
+        # Retries can run out; scope checks must fail closed rather than trust an earlier member list.
+        return None
     if not isinstance(response, nio.JoinedMembersResponse) or response.room_id != room_id:
         return None
     room = nio.MatrixRoom(room_id, client.user_id)

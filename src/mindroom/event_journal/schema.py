@@ -120,10 +120,7 @@ OUTBOX_TABLE = f"""
         attempted INTEGER NOT NULL DEFAULT 0,
         retired INTEGER NOT NULL DEFAULT 0,
         permanent_failure_reason TEXT,
-        -- The device whose transaction ID the homeserver may already hold. A
-        -- transaction ID deduplicates within one device, so a row attempted by
-        -- a device this process is no longer logged in as carries an ID that
-        -- would be accepted as new -- and post the answer twice.
+        -- Unused; dropping it needs a migration.
         sending_device_id TEXT,
         acknowledged_event_id TEXT,
         created_at_ns BIGINT NOT NULL,

@@ -52,7 +52,7 @@ __all__ = [
     "matrix_message_target_item",
     "merge_fork_parent_display_names",
     "personal_status_items",
-    "prepare_memory_and_model_context",
+    "prepare_model_context",
     "thread_fork_item",
     "with_matrix_message_target",
     "with_silent_schedule_delivery",
@@ -329,7 +329,7 @@ def _timestamp_thread_history_user_turns(
     return timestamped_history
 
 
-def prepare_memory_and_model_context(
+def prepare_model_context(
     prompt: str,
     thread_history: Sequence[ResolvedVisibleMessage],
     *,
@@ -337,8 +337,8 @@ def prepare_memory_and_model_context(
     runtime_paths: RuntimePaths,
     timezone: str,
     model_prompt: str | None = None,
-) -> tuple[str, Sequence[ResolvedVisibleMessage], str, list[ResolvedVisibleMessage]]:
-    """Return raw memory inputs alongside timestamped model-facing context."""
+) -> tuple[str, list[ResolvedVisibleMessage]]:
+    """Return the model prompt, holding the person's message once, and the thread history with local timestamps."""
     model_prompt_content = model_prompt or prompt
     if model_prompt is not None and prompt:
         normalized_model_prompt = model_prompt.strip()
@@ -359,7 +359,7 @@ def prepare_memory_and_model_context(
         runtime_paths=runtime_paths,
         timezone=timezone,
     )
-    return prompt, thread_history, model_prompt_content, model_thread_history
+    return model_prompt_content, model_thread_history
 
 
 def interrupted_attempt_model_prompt(

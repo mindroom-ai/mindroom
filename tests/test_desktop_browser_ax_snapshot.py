@@ -36,7 +36,7 @@ from mindroom.browser.browser_snapshot_models import (
     redact_secrets,
 )
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
-from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
+from mindroom.browser.cdp_targeting import ResolvedRef, cdp_fill, cdp_select, dispatch_click, dispatch_drag
 from mindroom.browser.input_authority import (
     BROWSER_INPUT_GUARD,
     BrowserInputDeniedError,
@@ -779,11 +779,11 @@ async def test_cdp_checked_function_call_raises_on_exception_details_and_unmatch
         ),
     )
     with pytest.raises(RuntimeError, match="TypeError: not editable"):
-        await dispatch_fill(exc_page, target, "hello")
+        await cdp_fill(exc_page, target, "hello")
 
     # 2. JS exception during select raises RuntimeError
     with pytest.raises(RuntimeError, match="TypeError: not editable"):
-        await dispatch_select(exc_page, target, ["pro"])
+        await cdp_select(exc_page, target, ["pro"])
 
     # 3. Unmatched option during select raises ValueError
     unmatched_page: Any = SimpleNamespace(
@@ -792,7 +792,7 @@ async def test_cdp_checked_function_call_raises_on_exception_details_and_unmatch
         ),
     )
     with pytest.raises(ValueError, match="No matching <option>"):
-        await dispatch_select(unmatched_page, target, ["nonexistent"])
+        await cdp_select(unmatched_page, target, ["nonexistent"])
 
 
 def test_dom_snapshot_handles_negative_string_index_and_ancestor_opacity_zero() -> None:

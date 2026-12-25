@@ -365,7 +365,6 @@ async def _paused_case(  # noqa: PLR0915
         resolve_approval_delivery=AsyncMock(return_value=None),
         cards=journal_store.principal("router@shared"),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
     resolver = unwrap_extracted_collaborator(bot._conversation_resolver)
     model = AsyncMock(side_effect=ResponsePausedForApproval(pause))

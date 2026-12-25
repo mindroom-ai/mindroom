@@ -24,6 +24,7 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 
 The gate-to-dispatch seam is one-way: the gate hands dispatch each turn together with what dispatch may know about the queue it left, so dispatch never holds the gate and the gate is built after the dispatcher it calls.
 The queued notices of follow-ups still waiting behind a flushed batch are a snapshot taken at the flush, but whether the queue holds another run stays a live read, because dispatch asks after awaiting the turn's context and a message admitted meanwhile must still keep a newer message from absorbing the turn out of receipt order.
+Within the same gate queue, people's input goes before waiting automation, with receipt order preserved within each group and interrupted replies keeping their replay place.
 An interactive selection crosses the gate as a value its owner runs after the gate, not as a closure.
 
 The dispatch-to-execution seam is one-way too: dispatch hands the runner immutable values, and the runner assembles the final payload itself after it takes the lifecycle lock.
@@ -144,7 +145,7 @@ Every outbox delivery freezes the room membership epoch that authorized it, exce
 ### Invites
 
 Invites have no stable event ID for a journal row, so the pending room and inviter are persisted before background handling starts.
-That record only wakes unfinished work and never grants inviter authority: agents and teams re-read Nio's current inviter after the join fence is durable and immediately before requesting the join.
+That record only wakes unfinished work and never grants inviter authority: agents and teams re-read Nio's current inviter immediately before requesting the join.
 
 ### Best-effort inputs
 
@@ -205,7 +206,7 @@ Clients consume approval events under these rules, which this repository's code 
   The field names the reply, not the call: an edit regenerates a reply in place, so a job its earlier generation started can still hold a pending card naming the same event as the new generation's cards, and a client prefers the job that the call's job handle names when the call has one.
 - Clients render compact history from the original event plus its latest same-sender terminal edit, taking complete argument evidence from the original, inline or as its Matrix attachment, because terminal edits omit it.
 - Only the originating grant card carries mutable auto-approval controls, and revocation or expiry never changes the historical authorization of calls the grant covered.
-- After a device change, a missing terminal receipt may be republished because it offers no action, so clients deduplicate receipts by exact approval and tool-call identity, scoped to the event sender.
+- A retried terminal receipt can appear twice once the homeserver has forgotten its transaction ID, so clients deduplicate receipts by exact approval and tool-call identity, scoped to the event sender.
 
 ## Simplifications Still Planned
 

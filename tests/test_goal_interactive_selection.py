@@ -130,7 +130,7 @@ async def test_selection_answers_requester_wait(
             await turn.bot._coalescing_gate.drain_all()
             await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             turn.runner.inbox.begin_process_shutdown()
-            assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+            await turn.runner.inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
             assert await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE) == waiting
 
     bot = turn.bot

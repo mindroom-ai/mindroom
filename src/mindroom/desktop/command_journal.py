@@ -11,7 +11,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.desktop.legacy_command_journal import parse_legacy_records
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse
 
 if TYPE_CHECKING:
@@ -49,7 +48,6 @@ def retire_offline_controller(storage_root: Path, controller_key: str) -> None:
     path = desktop_journal_path(storage_root)
     if not _existing_private_journal(path):
         return
-    # Do not create a journal or import unbound legacy receipts under the removed pin.
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True)) as database:
             journal = DesktopCommandJournal(database)
@@ -92,10 +90,10 @@ class DesktopCommandJournalEntry:
 
 @dataclass
 class DesktopCommandJournal:
-    """Bounded SQLite inbox/outbox plus at most 1024 fixed bodyless legacy receipts.
+    """Bounded SQLite inbox/outbox.
 
-    Legacy receipts cannot execute or consume new admission slots. Their missing
-    command bodies are never reconstructed; exact replay can only record an outcome.
+    A stored receipt without a command body cannot execute or consume an
+    admission slot; exact replay can only record its outcome.
     """
 
     _database: sqlite3.Connection
@@ -108,10 +106,9 @@ class DesktopCommandJournal:
         path: Path | None,
         *,
         controller_key: str = "",
-        legacy_path: Path | None = None,
         max_entries: int = _MAX_ENTRIES,
     ) -> DesktopCommandJournal:
-        """Open a journal, migrating v1 databases to v2, and import existing replay receipts once."""
+        """Open a journal, migrating v1 databases to v2."""
         if max_entries < 1:
             msg = "Desktop journal capacity must be positive."
             raise ValueError(msg)
@@ -126,8 +123,6 @@ class DesktopCommandJournal:
         journal = cls(database, max_entries, controller_key)
         try:
             journal._initialize()
-            if legacy_path is not None:
-                journal._import_legacy(legacy_path)
         except BaseException:
             database.close()
             raise
@@ -555,39 +550,6 @@ class DesktopCommandJournal:
             msg = "Desktop command journal reached capacity; pending work must finish."
             raise DesktopCommandJournalFullError(msg)
 
-    def _import_legacy(self, path: Path) -> None:
-        if self._database.execute("SELECT 1 FROM metadata WHERE key='legacy_imported'").fetchone():
-            return
-        if not _existing_private_journal(path, allow_dangling_symlink=True):
-            return
-        try:
-            entries, sequences = parse_legacy_records(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, UnicodeError, ValueError, TypeError, KeyError) as exc:
-            msg = "Desktop legacy command journal is malformed."
-            raise DesktopCommandJournalError(msg) from exc
-        key = self._default_controller_key
-        with self._database:
-            for request_id, fingerprint, response in entries:
-                existing = self.get(request_id, key)
-                if existing is not None:
-                    if existing.command_fingerprint != fingerprint:
-                        msg = "Desktop legacy receipt has a different command identity."
-                        raise DesktopCommandJournalError(msg)
-                    continue
-                delivery_id = self._queue_response(response, key, delivered=True) if response is not None else None
-                self._database.execute(
-                    "INSERT INTO commands(controller_key,request_id,fingerprint,state,delivery_id) VALUES(?,?,?,?,?)",
-                    (key, request_id, fingerprint, "completed" if response is not None else "started", delivery_id),
-                )
-            for session_id, sequence in sequences:
-                self._database.execute(
-                    "INSERT INTO sequences(controller_key,session_id,sequence) VALUES(?,?,?) "
-                    "ON CONFLICT(controller_key,session_id) DO UPDATE SET sequence=MAX(sequence,excluded.sequence)",
-                    (key, session_id, sequence),
-                )
-            self._prune_sequences()
-            self._database.execute("INSERT INTO metadata VALUES('legacy_imported','1')")
-
 
 def _require_schema_tables(database: sqlite3.Connection) -> None:
     tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -627,11 +589,9 @@ def _delivery_id(controller_key: str, encoded_response: str) -> str:
     ).hexdigest()
 
 
-def _existing_private_journal(path: Path, *, allow_dangling_symlink: bool = False) -> bool:
+def _existing_private_journal(path: Path) -> bool:
     try:
         mode = path.lstat().st_mode
-        if allow_dangling_symlink and stat.S_ISLNK(mode):
-            path.stat()  # Skip a missing legacy target, but reject a live link below.
     except FileNotFoundError:
         return False
     except OSError as exc:

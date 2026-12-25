@@ -175,7 +175,7 @@ async def transfer_candidate(
     if key is not None and split_key(key)[0]:
         detail = "Candidate added a call inside an original group."
     elif (missing := candidate.prefix.omitted(require_delivery=True)) is not None:
-        detail = f"Candidate did not replay original call n{missing.seq}."
+        detail = f"Candidate did not replay original call {missing.public_id}."
     await _settle(engine, run, candidate, detail)
 
 

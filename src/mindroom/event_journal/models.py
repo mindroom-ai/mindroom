@@ -13,8 +13,7 @@ if TYPE_CHECKING:
     from typing import Any
     from uuid import UUID
 
-    from mindroom.reply_lifecycle import Reply, WriteStage
-    from mindroom.turn_record import TurnRecord
+    from mindroom.reply_lifecycle import WriteStage
 
     from .projection import ProjectedEvent
     from .replies import PostCommitEffect
@@ -51,7 +50,6 @@ __all__ = [
     "PermanentDeliveryFailure",
     "RefreshRequest",
     "ReplyRowFacts",
-    "ResponseRecoveryState",
     "RoomMembershipPosition",
     "RoomPage",
     "SemanticConsumer",
@@ -497,10 +495,7 @@ class MatrixDelivery:
     # are intentionally separate from ``payload``, which is Matrix wire data.
     result: Mapping[str, object] | None = None
     event_type: str = "m.room.message"
-    # Whether this row has already been offered to the homeserver. Together
-    # with the device below it answers the only question a resend needs: can
-    # the frozen transaction ID still collapse onto the event a previous
-    # attempt produced?
+    # Whether this row has already been offered to the homeserver, which may hold it.
     attempted: bool = False
     # An obsolete delivery stays as an identity tombstone so late work cannot
     # cross into a newer membership, but recovery never sends it again.
@@ -508,11 +503,6 @@ class MatrixDelivery:
     # A definitive refusal of this immutable payload. Unlike retirement, this
     # records a delivery failure rather than an obsolete membership identity.
     permanent_failure_reason: str | None = None
-    # The device that offered it, or None when none is recorded. A Matrix
-    # transaction ID deduplicates within one device, so a row attempted by a
-    # device this process is no longer logged in as carries an ID the
-    # homeserver would accept as new.
-    sending_device_id: str | None = None
     # Set on rows that write an agent or team reply: the rows of one reply
     # are sent in ``reply_sequence`` order, across all of its delivery ids.
     reply_id: str | None = None
@@ -549,19 +539,6 @@ class UnreadableMatrixDelivery:
     room_id: str
     created_at_ns: int
     error: str
-
-
-@dataclass(frozen=True, slots=True)
-class ResponseRecoveryState:
-    """One consistent snapshot of a response's durable ownership or termination."""
-
-    pending_sources: tuple[bool, ...]
-    final_delivery: MatrixDelivery | None
-    sources_settled_by_departure: bool
-    redacted_sources: tuple[bool, ...]
-    turn_records: tuple[TurnRecord | None, ...]
-    # The newest reply answering the sources, which owns an AI turn's outcome.
-    reply: Reply | None = None
 
 
 @dataclass(frozen=True, slots=True)

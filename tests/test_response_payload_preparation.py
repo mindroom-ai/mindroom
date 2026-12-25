@@ -24,7 +24,7 @@ from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix_content_keys import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
-from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import prepare_model_context
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_payload_preparation import (
@@ -507,7 +507,7 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
     assert "Enriched note." in result.model_prompt
     assert ("The attachment is a photo." in result.model_prompt) is (model_prompt is not None)
     assert result.model_prompt.count(_STEER_CONTINUATION_LINE) == (1 if stopped_reply else 0)
-    memory_prompt, _history, model_prompt_text, _model_history = prepare_memory_and_model_context(
+    model_prompt_text, _model_history = prepare_model_context(
         result.prompt,
         [],
         config=bot.config,
@@ -515,9 +515,8 @@ async def test_carry_on_line_follows_only_marked_model_prompt_after_enrichment(
         timezone="UTC",
         model_prompt=result.model_prompt,
     )
-    assert memory_prompt == "raw prompt"
     # The model reads the person's message once, then the line after its enrichment.
-    current = _compose_current_turn_prompt(raw_prompt=memory_prompt, model_prompt=model_prompt_text)
+    current = _compose_current_turn_prompt(raw_prompt=result.prompt, model_prompt=model_prompt_text)
     assert current.count("raw prompt") == 1
     assert current.startswith("raw prompt\n\n")
     assert current.endswith(_STEER_CONTINUATION_LINE) is stopped_reply

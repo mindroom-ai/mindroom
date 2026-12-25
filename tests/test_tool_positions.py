@@ -61,7 +61,6 @@ from mindroom.matrix.message_content import (
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
-    missing_outbox_delivery_copy_indices_via_room_messages,
 )
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix_content_keys import (
@@ -1251,7 +1250,7 @@ async def test_only_an_account_mindroom_chat_takes_for_an_agent_sends_its_reply_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit", [False, True])
-async def test_recovery_finds_in_the_room_the_reply_an_earlier_device_sent(edit: bool) -> None:
+async def test_recovery_finds_in_the_room_the_reply_an_earlier_membership_sent(edit: bool) -> None:
     """Recovery looks in the room for the exact content of an outbox row, which Matrix got without its markers."""
     sent = _sent(_case(_BETWEEN))
     frozen = build_edit_event_content(event_id="$reply", new_content=sent, new_text=sent["body"]) if edit else sent
@@ -1270,16 +1269,8 @@ async def test_recovery_finds_in_the_room_the_reply_an_earlier_device_sent(edit:
         delivery_content=frozen,
         delivery_event_type="m.room.message",
     )
-    missing = await missing_outbox_delivery_copy_indices_via_room_messages(
-        client,
-        _ROOM,
-        delivery_sender=_AGENT,
-        delivery_contents=[frozen, frozen],
-        delivery_event_type="m.room.message",
-    )
 
     assert found == "$sent"
-    assert missing == [1]
 
 
 @pytest.mark.parametrize("place", [True, 1.0, -1, 9, None, "1"])

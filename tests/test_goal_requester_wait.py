@@ -185,7 +185,7 @@ async def test_restart_pauses_wait_committed_before_the_native_receipt(
         await turn.bot._coalescing_gate.drain_all()
         await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         turn.runner.inbox.begin_process_shutdown()
-        assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        await turn.runner.inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
 
     before = await turn.reply()
     goals = turn.bot.journal_principal().goals
@@ -349,7 +349,7 @@ async def test_restart_uses_original_answer_receipt(
         await turn.bot._coalescing_gate.drain_all()
         await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         turn.runner.inbox.begin_process_shutdown()
-        assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        await turn.runner.inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
     assert await goals.get(_ROOM, _SOURCE) == waiting
     if stale:
         # The reply was interrupted before a later wait and still owes an ordinary answer on replay.
