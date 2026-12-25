@@ -191,6 +191,10 @@
                 "type": "string",
                 "description": "Switch this child from this turn on (name or name@level, as in run_subagent)."
               },
+              "max_cost_usd": {
+                "type": "number",
+                "description": "Optional USD limit for this turn and its descendants, checked between model requests."
+              },
               "mindroom_output_path": {
                 "anyOf": [
                   {
@@ -250,7 +254,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "New child; allowed: researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Matrix approvals pause the child.",
+          "description": "New child; allowed: researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Tools needing approval are unavailable to the child.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -425,6 +429,24 @@
             "required": [
               "name"
             ]
+          }
+        },
+        {
+          "name": "start_goal",
+          "description": "Propose goal mode for multi-step tasks that benefit from autonomous work until you call complete_goal.\n\nDo not use for simple questions or quick replies. Call start_goal alone, not in a batch. The user must approve it.\n",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "goal": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000
+              }
+            },
+            "required": [
+              "goal"
+            ],
+            "additionalProperties": false
           }
         },
         {

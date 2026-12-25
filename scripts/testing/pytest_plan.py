@@ -175,8 +175,9 @@ _PATH_RULES = {
         tests/test_history_replay_planning.py tests/test_knowledge_goldens.py tests/test_openai_compat_goldens.py
         tests/test_request_size.py tests/tool_system/test_*.py
     """,
-    # Pre-commit has its own workflow; the live workflow guide is human-facing only.
+    # Pre-commit has its own workflow; no test reads these guides.
     ".pre-commit-config.yaml": "",
+    "tests/README.md": "",
     "tests/workflow_live/README.md": "",
 }
 _NON_TEST_MODULES = frozenset({"tests/test_helpers.py"})

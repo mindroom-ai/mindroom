@@ -61,7 +61,6 @@ from mindroom.response_turn import (
     detached_turn_context,
     discard_empty_reply_messages,
     is_empty_reply,
-    pause_without_approval_error,
     paused_attempt_from_response,
     publish_error_run_metadata,
     replays_as_turn,
@@ -84,7 +83,7 @@ from mindroom.teams.presentation import (
     TeamStreamPresentation,
     format_team_header,
 )
-from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_team_no_report
+from mindroom.teams.resume import continued_team_pause, settle_team_no_report
 from mindroom.teams.runtime import leader_tool_specs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
@@ -633,6 +632,7 @@ class _TeamTurn:
                 configured_team_name=self.configured_team_name,
                 timezone=self.timezone,
                 system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
+                transient_enrichment_items=self.ctx.transient_enrichment_items,
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
@@ -739,20 +739,6 @@ class _TeamTurn:
                 prior_provider_calls=run.prior_provider_calls,
                 records=attempt.records,
             )
-        events = drive_team_delegations(
-            events,
-            TeamResume(
-                leader=leader,
-                records=attempt.records,
-                plan=prepared.prepared_history.replay_plan,
-                user_id=self.ctx.requester_id,
-            ),
-            team_name=self.entity_name,
-            config=config,
-            runtime_paths=self.runtime_paths,
-            execution_identity=execution_identity,
-            refresh_scheduler=self.spec.orchestrator.knowledge_refresh_scheduler,
-        )
         return attempt, stream_with_llm_request_log_context(events, request_context=request_context)
 
     async def run_attempt(
@@ -854,8 +840,6 @@ class _TeamTurn:
         The pause freezes that document; the approval card says what it waits for.
         """
         paused = paused_attempt_from_response(record, toolkit_owners=attempt.team.tool_owners())
-        if paused is None:
-            raise pause_without_approval_error(record, entity_label="team")
         return replace(
             continued_team_pause(attempt.pause_document(record), paused),
             runtime_model_name=attempt.runtime_model_name,

@@ -1206,7 +1206,7 @@ async def test_join_leave_invite_create_room(config: Config, paths: RuntimePaths
 
     assert results == [
         ok_result("join", room_id=ROOM),
-        ok_result("invite", room_id=ROOM),
+        ok_result("invite", room_id=ROOM, note="This invite does not share encrypted history."),
         ok_result("leave", room_id=OTHER_ROOM),
         ok_result("create_room", room_id="!trip:example.com"),
     ]

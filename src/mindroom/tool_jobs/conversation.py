@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from mindroom.delegation.lifecycle import running_child_job_turn
+from mindroom.delegation.state import child_execution_identity
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
@@ -134,6 +136,8 @@ async def unheld_jobs(
 
 async def current_ended_jobs() -> tuple[BackgroundJob, ...]:
     """Return ended jobs this turn can announce or batch-collect, including its own."""
+    if (lead := running_child_job_turn()) is not None:
+        return await lead.runtime.ended_for_owner(child_execution_identity(lead.child), lead.child.depth)
     if (authority := get_detached_requester_context()) is not None and (
         turn := current_detached_job_turn(authority.runtime_paths, current_execution_identity(), depth=0)
     ) is not None:

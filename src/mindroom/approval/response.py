@@ -15,7 +15,7 @@ from mindroom.approval.tool_approval import (
     resolve_tool_approval_approver,
     toolkit_approval_alias,
 )
-from mindroom.delegation.state import member_slot_id, pending_call_slot
+from mindroom.delegation.state import member_slot_id
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.message_target import MessageTarget
 from mindroom.tool_approval_grants import grant_operation, requires_exact_worker_approval
@@ -78,18 +78,11 @@ def identify_approval_tools(
         for requirement in paused.requirements
         if requirement.member_agent_id
     }
-    return tuple(
-        (tool, paused.approval_agent_name or owners.get(tool.tool_call_id) or default_agent_name)
-        for tool in paused.tools
-    )
+    return tuple((tool, owners.get(tool.tool_call_id) or default_agent_name) for tool in paused.tools)
 
 
 def require_ordered_pause_presentation(paused: PausedAttempt, *, show_tool_calls: bool) -> None:
-    """Reject a visible approval handoff whose pending tools have no ordered anchors.
-
-    The card of a team member's own delegation call, ``member_id:call_id``, is anchored by that call in the member's
-    slot.
-    """
+    """Reject a visible approval handoff whose pending tools have no ordered anchors."""
     if not show_tool_calls:
         return
     unordered = "Approval suspension requires an ordered presentation for every pending tool"
@@ -98,15 +91,12 @@ def require_ordered_pause_presentation(paused: PausedAttempt, *, show_tool_calls
     requirements_by_call_id = {
         requirement.tool_execution.tool_call_id: requirement for requirement in paused.requirements
     }
-    member_ids = _team_member_ids(paused.response_presentation_state)
     for tool in paused.tools:
         call_id = tool.tool_call_id
         requirement = requirements_by_call_id.get(call_id)
-        member_id, anchor_id = (None, call_id) if requirement is None else pending_call_slot(requirement, member_ids)
+        member_id = requirement.member_agent_id if requirement is not None else None
         matches = [
-            entry
-            for entry in paused.tool_trace
-            if entry.type == "tool_call_started" and entry.tool_call_id == anchor_id
+            entry for entry in paused.tool_trace if entry.type == "tool_call_started" and entry.tool_call_id == call_id
         ]
         if not matches:
             raise RuntimeError(unordered)

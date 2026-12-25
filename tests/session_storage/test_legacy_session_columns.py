@@ -149,7 +149,8 @@ def _canonical_usage_rows(snapshot: dict[str, Any]) -> dict[str, Any]:
 def _observed(name: str, root: Path) -> dict[str, Any]:
     with deterministic() as determinism:
         determinism.at(_STEPS[name])
-        return with_defaults(observe_database(_open(name, root), _OWNERS[name]))
+        # The recordings also show the external-wait null that tool rows no longer hold.
+        return with_defaults(observe_database(_open(name, root), _OWNERS[name]), used=set())
 
 
 # What every reader reads.

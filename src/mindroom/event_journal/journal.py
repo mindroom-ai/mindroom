@@ -161,8 +161,9 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     p = item.projected
     if effect is not IngestionRecordDisposition.SEMANTIC_EVENT:
         require(e is None and p is None)
-        if effect is IngestionRecordDisposition.HISTORY_LOSS:
+        if effect in {IngestionRecordDisposition.HISTORY_LOSS, IngestionRecordDisposition.ROOM_HISTORY}:
             require(storable_matrix_id(room_id) is not None)
+            require(effect is not IngestionRecordDisposition.ROOM_HISTORY or item.membership is None)
         elif effect is IngestionRecordDisposition.ROOM_LIFECYCLE:
             require(item.membership is not None)
         elif item.membership is None:
@@ -258,8 +259,10 @@ def _require_matching_semantic_event(
         raise IngestionBatchIntegrityError
     # An opaque history marker identifies an envelope, whose encrypted kind
     # and thread are unknown. It never owns a callback or becomes actionable.
+    # A redacted membership event still arrives, without any thread relation.
     if EventKind.OPAQUE_HISTORY not in (row["kind"], event.kind) and (
-        row["kind"] != event.kind.value or decode_thread_id(row["thread_id"]) != event.thread_id
+        row["kind"] != event.kind.value
+        or (event.kind is not EventKind.ROOM_LIFECYCLE and decode_thread_id(row["thread_id"]) != event.thread_id)
     ):
         raise IngestionBatchIntegrityError
     return row
@@ -376,6 +379,21 @@ def _apply_ingestion_disposition(
 
     if disposition is IngestionRecordDisposition.HISTORY_LOSS:
         _record_room_history_recovery(transaction, principal_id, cast("str", admission.room_id))
+        return False
+
+    if disposition is IngestionRecordDisposition.ROOM_HISTORY:
+        room_id = cast("str", admission.room_id)
+        # Claim the same row as a walk so it cannot republish a stale marker after this delete.
+        transaction.execute(
+            """
+            INSERT INTO room_membership (principal_id, room_id, membership_epoch, history_generation)
+            VALUES (?, ?, 0, 1)
+            ON CONFLICT (principal_id, room_id) DO UPDATE
+            SET history_generation = room_membership.history_generation + 1
+            """,
+            (principal_id, room_id),
+        )
+        reads.revoke_room_hydration(transaction, principal_id, room_id=room_id)
         return False
 
     return _apply_semantic_ingestion_disposition(

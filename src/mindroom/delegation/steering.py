@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import deque
 from contextlib import contextmanager
@@ -150,6 +151,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     storage_bindings: dict[str, dict[str, object]]
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
+    released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
     def enqueue(self, message: str) -> SteeringReceipt | _Rejection:
         """Queue a note and return its receipt to the subagent's owner."""
@@ -159,6 +161,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
         )
         if isinstance(admitted, str):
             return admitted
+        self.released.set()
         seq, pending = admitted
         return SteeringReceipt(self.subagent_id, seq, pending, self.child_status)
 

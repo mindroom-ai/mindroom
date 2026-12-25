@@ -24,7 +24,6 @@ from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolAppr
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.hooks.context import (
     CustomEventContext,
@@ -34,7 +33,7 @@ from mindroom.hooks.context import (
     ToolEnvironmentContext,
 )
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.execution import emit_gate
+from mindroom.hooks.execution import emit, emit_gate
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
 from mindroom.hooks.types import (
@@ -48,6 +47,7 @@ from mindroom.hooks.types import (
 )
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.request_context import bind_llm_request_log_context
+from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix_content_keys import TOOL_TRACE_CONTENT_KEY
@@ -91,6 +91,7 @@ from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.bot_helpers import _hook_plugin as _plugin
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.runtime_fakes import ready_runtime
@@ -178,22 +179,6 @@ def _config(
             debug=DebugConfig(log_llm_requests=log_llm_requests),
         ),
         runtime_paths,
-    )
-
-
-def _plugin(
-    name: str,
-    callbacks: list[object],
-    *,
-    plugin_order: int = 0,
-    settings: dict[str, object] | None = None,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        name=name,
-        discovered_hooks=tuple(callbacks),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path=f"./plugins/{name}", settings=settings or {}),
-        plugin_order=plugin_order,
     )
 
 
@@ -2104,6 +2089,62 @@ async def test_tool_hook_bridge_declines_and_skips_real_tool(tmp_path: Path) -> 
     assert next_func.await_count == 0
     assert result == ToolOutcome(content=declined, is_error=True, refused_by="plugin_hook")
     assert after_seen == [(True, declined, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("failure", ["raise", "timeout", "nesting"])
+async def test_before_call_failure_is_closed_only_when_required(tmp_path: Path, failure: str, required: bool) -> None:
+    """The tool body only runs if a failed gate was optional."""
+
+    @hook(EVENT_TOOL_BEFORE_CALL, required=required, timeout_ms=5)
+    async def gate(_ctx: ToolBeforeCallContext) -> None:
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "nesting":
+            pytest.fail("nested gate ran")
+        raise ValueError
+
+    async def tool_body() -> str:
+        return "ran"
+
+    @hook("sample:nested")
+    async def nested(ctx: CustomEventContext) -> None:
+        depth = int(ctx.payload["depth"])
+        if depth < 2:
+            await emit(registry, ctx.event_name, replace(ctx, payload={"depth": depth + 1}))
+        else:
+            results.append(await bridge("sample", tool_body, {}))
+
+    results: list[object] = []
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [gate, nested])])
+    bridge = tool_policy(registry)
+    runtime = _tool_runtime_context(tmp_path, hook_registry=registry)
+    with tool_runtime_context(runtime):
+        if failure == "nesting":
+            ctx = CustomEventContext(
+                event_name="sample:nested",
+                plugin_name="",
+                settings={},
+                config=runtime.config,
+                runtime_paths=runtime.runtime_paths,
+                logger=get_logger(__name__),
+                correlation_id="test",
+                source_plugin="sample",
+                payload={"depth": 0},
+                room_id=None,
+                thread_id=None,
+                sender_id=None,
+            )
+            await emit(registry, ctx.event_name, ctx)
+        else:
+            results.append(await bridge("sample", tool_body, {}))
+    [result] = results
+    if required:
+        assert isinstance(result, ToolOutcome)
+        assert result.refused_by == "plugin_hook"
+    else:
+        assert result == "ran"
 
 
 @pytest.mark.asyncio

@@ -531,7 +531,8 @@ Usage: `/encrypt [confirm]` - Enable end-to-end encryption for the current room
 
 How it works:
 - Enabling encryption is **irreversible**; a room can never go back to unencrypted
-- People joining later cannot read messages sent before they joined
+- People invited later can read earlier messages if the room's history setting is `shared` or `world_readable`;
+  people who join another way cannot
 - Managed rooms can also be encrypted from config via `room_defaults.encrypted: true`
   or `rooms.<key>.encrypted: true`""",
     ("thread_mode", "thread-mode", "threadmode"): """**Thread Mode Command**

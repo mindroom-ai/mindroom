@@ -13,7 +13,6 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 if TYPE_CHECKING:
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.run_storage import RunStorage
 
@@ -29,7 +28,6 @@ async def bind_standard_cli(
     storage: RunStorage,
     response_context: ResponseTurnContext,
     delegation_depth: int,
-    refresh_scheduler: KnowledgeRefreshScheduler | None,
 ) -> None:
     """Offer the build's safe functions to `mindroom-agent` for this attempt; the run's own tools stay as they are."""
     lifetime = current_cli_lifetime()
@@ -46,7 +44,6 @@ async def bind_standard_cli(
             context_documents={},
             output_file_policy=build.surface.output_file_policy,
             delegation_depth=delegation_depth,
-            refresh_scheduler=refresh_scheduler,
             reload_ends_run=False,
         )
     except Exception:

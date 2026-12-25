@@ -3191,17 +3191,11 @@ def test_reading_invited_rooms_after_the_store_wrote_them_parses_nothing(
 
 
 @pytest.mark.asyncio
-async def test_an_invite_can_carry_a_reason_the_invitee_reads() -> None:
-    """A reason travels in the invite itself, which nio's own invite call cannot send."""
+@pytest.mark.parametrize("reason", [None, "Find a slot"])
+async def test_an_invite_uses_nio(reason: str | None) -> None:
+    """Both kinds of invite run through nio so it can share history keys."""
     client = make_matrix_client_mock()
-    client.access_token = "token"  # noqa: S105 - a fake access token
-    client._send = AsyncMock(return_value=nio.RoomInviteResponse())
-    assert await invite_to_room(client, "!room:localhost", "@dana:other.org", reason="Find a slot")
-    _method, path, _data = nio.Api.room_invite("token", "!room:localhost", "@dana:other.org")
-    client._send.assert_awaited_once_with(
-        nio.RoomInviteResponse,
-        "POST",
-        path,
-        json.dumps({"user_id": "@dana:other.org", "reason": "Find a slot"}, separators=(",", ":")),
-    )
-    client.room_invite.assert_not_awaited()
+    client.room_invite.return_value = nio.RoomInviteResponse()
+    assert await invite_to_room(client, "!room:example.org", "@alice:example.org", reason=reason)
+    client.room_invite.assert_awaited_once_with("!room:example.org", "@alice:example.org", reason=reason)
+    client._send.assert_not_awaited()

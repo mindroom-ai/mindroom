@@ -21,6 +21,7 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
@@ -46,14 +47,14 @@ from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.runtime_context import get_call_progress_sink, note_call_refusal, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import ScriptedAgents
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import (
@@ -114,11 +115,11 @@ async def _respond(
         return (await ai.ai_response(turn, runtime.runtime_paths, runtime.config)).text
 
 
-def _tool_outputs(provider: ScriptedProvider, request: int = 1) -> list[str]:
+def _tool_outputs(provider: ScriptedProvider | ScriptedModel, request: int = 1) -> list[str]:
     return [message.get_content_string() for message in provider.requests[request].messages if message.role == "tool"]
 
 
-def _tool_output(provider: ScriptedProvider) -> str:
+def _tool_output(provider: ScriptedProvider | ScriptedModel) -> str:
     return _tool_outputs(provider)[0]
 
 
@@ -1050,6 +1051,72 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
 
 
 @pytest.mark.asyncio
+async def test_stopping_minimal_cli_delegation_keeps_the_childs_finished_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Stop cancels the inline child; a later CLI continuation sends its completed work as history."""
+    runtime = _helper_runtime(tmp_path, running_api, memory_backend="none")
+    runtime.config.agents["helper"].delegate_to = ["code"]
+    runtime.config.agents["code"] = AgentConfig(display_name="Code", tools=["calculator"])
+    with_responder_access(runtime.config, "code", users=[runtime.requester_id])
+    persist_entity_accounts(runtime.config, runtime.runtime_paths)
+    working = asyncio.Event()
+
+    async def wait_for_stop() -> None:
+        working.set()
+        await asyncio.Event().wait()
+
+    finished = tool_call("calculate", "finished", action="add", a=2, b=3)
+    child = ScriptedModel([calls(finished), [Await(wait_for_stop)], answer("Child continued")])
+    start = _call_and_wait(
+        str(uuid4()),
+        "delegate",
+        "run_subagent",
+        {
+            "agent_name": "code",
+            "task": "Calculate",
+            "title": "Read calculation",
+        },
+    )
+    parent = ScriptedProvider(steps=[[("bash", {"command": start})]])
+    ScriptedAgents({"helper": parent, "code": child}).install(monkeypatch)
+
+    running = asyncio.create_task(_respond(runtime, agent_mode="minimal"))
+    try:
+        await asyncio.wait_for(working.wait(), 10)
+    finally:
+        request_task_cancel(running, cancel_source="user_stop")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(running, 10)
+    [path] = runtime.runtime_paths.storage_root.glob("agents/code/workspace/.mindroom/delegations/*/*/run.json")
+    stopped = json.loads(path.read_text())
+    assert stopped["status"] == "cancelled"
+    assert not running_api._owners
+
+    follow_up = _call_and_wait(
+        str(uuid4()),
+        "delegate",
+        "continue_subagent",
+        {
+            "subagent_id": stopped["subagent_id"],
+            "message": "What did you finish?",
+        },
+    )
+    parent.steps.extend([[("bash", {"command": follow_up})], "Parent continued"])
+    assert (await asyncio.wait_for(_respond(runtime, agent_mode="minimal"), 15)).endswith("Parent continued")
+    [receipt] = _tool_outputs(parent, request=-1)
+    assert "Child continued" in receipt
+    assert len(child.requests) == 3
+    history = child.requests[-1].messages
+    assert [call for message in history for call in message.tool_calls or ()] == [finished]
+    assert [message.content for message in history if message.tool_call_id == "finished"] == [
+        '{"operation": "addition", "result": 5.0}',
+    ]
+
+
+@pytest.mark.asyncio
 async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_own_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1080,7 +1147,22 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         "calculate",
         {"action": "add", "a": 17, "b": 20},
     )
-    grandchild = ScriptedProvider(steps=[[("run_shell_command", {"args": calculate})], "grandchild done"])
+    sinks = []
+
+    async def child_worker_progress() -> None:
+        sink = get_call_progress_sink()
+        sinks.append(sink)
+        if sink is not None:
+            sink("Starting the child's worker")
+        note_call_refusal()
+        await asyncio.sleep(0)
+
+    grandchild = ScriptedModel(
+        [
+            [Await(child_worker_progress), *calls(tool_call("run_shell_command", "calculate", args=calculate))],
+            answer("grandchild done"),
+        ],
+    )
     ScriptedAgents({"helper": root, "middle": middle, "code": grandchild}).install(monkeypatch)
 
     async with asyncio.timeout(20):
@@ -1093,7 +1175,11 @@ async def test_minimal_subagent_can_delegate_to_a_standard_grandchild_with_its_o
         assert "complete_goal" not in offered_tools(provider.requests[0])
         assert GOAL_INSTRUCTIONS not in goal_context(provider.requests[0].messages)
     assert "middle done" in _tool_output(root)
-    assert "grandchild done" in _tool_output(middle)
+    delegation_output = _tool_output(middle)
+    assert "grandchild done" in delegation_output
+    [*_, receipt] = [json.loads(line) for line in delegation_output.splitlines() if line.startswith("{")]
+    assert sinks == [None]
+    assert (receipt["status"], receipt["progress"], receipt["error_kind"]) == ("completed", None, None)
     output = _tool_output(grandchild)
     receipts = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     assert receipts, output

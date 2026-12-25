@@ -197,7 +197,7 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
                 AsyncMock(return_value=SimpleNamespace(client=client, session=session)),
             ),
             patch.object(bot, "refresh_presence", AsyncMock()),
-            pytest.raises(RuntimeError, match="Required startup hook") as error,
+            pytest.raises(RuntimeError, match="Required startup hook room-owner:retain_rooms failed") as error,
         ):
             await bot.start()
 

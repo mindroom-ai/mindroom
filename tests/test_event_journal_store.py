@@ -5041,7 +5041,7 @@ class TestMembershipEpoch:
         )
 
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id=None)
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+        assert (await alice.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
     async def test_rejoining_drops_answers_the_previous_membership_never_sent(
         self,
@@ -6338,10 +6338,7 @@ class TestOutbox:
         assert claimed.payload["body"] == "final preview"
         assert claimed.result == {"body": "final full result"}
 
-    async def test_claiming_freezes_the_payload_and_rejects_a_late_preflight_failure(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
+    async def test_claiming_freezes_the_payload(self, alice: PrincipalStore) -> None:
         """Claiming freezes the payload and its live delivery state.
 
         The case this closes: Matrix accepted the old text, and the regenerated
@@ -6362,7 +6359,6 @@ class TestOutbox:
             room_id=ROOM,
             thread_id=None,
             payload=text("regenerated"),
-            permanent_failure_reason="regenerated payload cannot fit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
@@ -6480,11 +6476,11 @@ class TestOutbox:
         assert await alice.unacknowledged_matrix_deliveries() == ()
         assert await alice.claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL) is None
 
-    async def test_preflight_failure_atomically_hands_sources_to_terminal_state(
+    async def test_refusing_an_unattempted_final_answer_keeps_its_sources_settled(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """A locally impossible payload and its source ownership commit together."""
+        """A final answer refused before any attempt stays refused, and its turn is not replayed."""
         await admit(alice, "$turn")
 
         enqueued = await alice.enqueue_final_answer(
@@ -6493,12 +6489,18 @@ class TestOutbox:
             thread_id=None,
             payload=text("unrepresentable"),
             turn_key=None,
-            permanent_failure_reason="matrix event exceeds the hard size limit",
+        )
+        assert enqueued is not None
+        assert enqueued.settled_event_ids == ("$turn",)
+        assert not await alice.is_pending("$turn")
+
+        await alice.record_permanent_matrix_delivery_failure(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            reason="matrix event exceeds the hard size limit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
-        assert enqueued is not None
-        assert enqueued.settled_event_ids == ("$turn",)
         assert stored is not None
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
         assert not stored.attempted
@@ -6627,7 +6629,6 @@ class TestApprovalContinuations:
             entity_kind="team",
             show_tool_calls=False,
             origin=replace(base.origin, _human_authored=True, restrictions=TurnRestrictions(no_tools=True)),
-            delegation_storage_bindings={"helper": {"route": ["local"]}},
             runtime_model_name="large",
             budget_fallback_from="small",
             routing_metadata={"route": ["large"]},
@@ -6706,7 +6707,6 @@ class TestApprovalContinuations:
             "cli_call": {"arguments": {"items": ["notes"]}},
             "continuation_count": 2,
             "correlation_id": "correlation",
-            "delegation_storage_bindings": {"helper": {"route": ["local"]}},
             "dispatch_policy_source_kind": "message",
             "entity_kind": "team",
             "execution_identity": {
@@ -6892,6 +6892,17 @@ class TestApprovalContinuations:
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+
+    async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
+        """Old approval context keys must not change how ordinary continuations load."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        expected = await alice.approvals.approval_continuation("approval-1")
+        assert expected is not None
+        context = await self.stored_context(alice)
+        context["delegation_storage_bindings"] = {"helper": {"route": ["local"]}}
+        await self.store_context(alice, context)
+        assert await alice.approvals.approval_continuation("approval-1") == expected
 
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:

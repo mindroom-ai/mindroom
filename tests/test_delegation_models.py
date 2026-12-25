@@ -31,7 +31,7 @@ from tests.delegation_helpers import (
     _runtime_paths,
     default_delegation_executor,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
     subagent_id_from_result,
 )
@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 @pytest.fixture
 def restricted_config() -> Config:
     """A leader that delegates its work to a different model than it uses itself."""
-    return native_delegation_config(
+    return inline_delegation_config(
         {
             "leader": AgentConfig(
                 display_name="Leader",
@@ -343,12 +343,12 @@ async def test_a_child_of_a_resumed_team_reply_continues_on_the_model_it_switche
 
 
 @pytest.mark.asyncio
-async def test_native_delegation_prepares_inherited_model_with_live_config(
+async def test_inline_delegation_prepares_inherited_model_with_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
 ) -> None:
-    """A parked parent runs its native child on the model the live policy actually authorized."""
+    """An inline child selects its inherited model from the live config."""
     config, paths = restricted_config, _runtime_paths(tmp_path)
     config.agents["worker"].model = "default@high"
     child = ScriptedModel([answer("From fast")])
@@ -361,27 +361,29 @@ async def test_native_delegation_prepares_inherited_model_with_live_config(
     )
     leader = DelegatingLeader(config, paths, context.execution_identity, providers)
     with tool_runtime_context(context):
-        paused = await leader.turn(
-            calls(tool_call("run_subagent", "report", task="Report", agent_name="worker")),
+
+        async def reload() -> None:
+            nonlocal live
+            live = config.model_copy(deep=True)
+            live.agents["worker"].model = "fast"
+
+        run = await leader.reply(
+            [Await(reload), *calls(tool_call("run_subagent", "report", task="Report", agent_name="worker"))],
             answer("Done"),
         )
-        assert paused.status is RunStatus.paused
-        live = config.model_copy(deep=True)
-        live.agents["worker"].model = "fast"
-        run = await leader.drive(paused, run_delegated_child_response)
     assert "From fast" in str(answer_of(run, "report").content)
     assert providers.built_models[-1] == "fast"
     assert len(child.requests) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_follow_up_reauthorizes_the_saved_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
     *,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """Neither a follow-up nor a prepared child can run a saved model after the caller's policy changes."""
     config, paths, identity = restricted_config, _runtime_paths(tmp_path), _identity()
@@ -406,7 +408,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
     )
 
     async def follow(subagent_id: str, turn: str) -> str:
-        if not native:
+        if not through_loop:
             result = await tools.continue_subagent(subagent_id, "Next")
             return direct_failure_text(result) if isinstance(result, ToolOutcome) else str(result)
         call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message="Next")
@@ -425,7 +427,7 @@ async def test_follow_up_reauthorizes_the_saved_model(
         assert refusal in result
         assert "fast" not in result
         assert "@high" not in result
-        if not native:
+        if not through_loop:
             child = await load_subagent(subagent_id, owner=owner, config=config, runtime_paths=paths, depth=0)
             assert (
                 await run_delegated_child_response(
@@ -441,12 +443,12 @@ async def test_follow_up_reauthorizes_the_saved_model(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 async def test_follow_up_model_override_replaces_the_saved_choice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restricted_config: Config,
-    native: bool,
+    through_loop: bool,
 ) -> None:
     """The new choice needs its own permission and becomes the default for this child only."""
     config, paths, owner = restricted_config, _runtime_paths(tmp_path), _identity()
@@ -467,7 +469,7 @@ async def test_follow_up_model_override_replaces_the_saved_choice(
     tools = DelegateTools("leader", paths, config, tmp_path, owner, delegation_executor=default_delegation_executor())
 
     async def follow(turn: str, *, model: str | None = None) -> str:
-        if native:
+        if through_loop:
             call = tool_call("continue_subagent", turn, subagent_id=subagent_id, message=turn, model=model)
             run = await leader.reply(calls(call), answer("Done"), run_id=turn)
             return str(answer_of(run, turn).content)
@@ -561,13 +563,13 @@ def test_tool_schemas_only_add_the_self_copy_note_when_configured(tmp_path: Path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["direct", "native"])
+@pytest.mark.parametrize("through_loop", [False, True], ids=["direct-tool", "inline-turn"])
 @pytest.mark.parametrize("agent_name", [None, "worker"], ids=["self", "named"])
 @pytest.mark.parametrize("model", [None, "alternate", "alternate@high", "missing", "alternate@xhigh", "", "   "])
 async def test_subagent_model_selection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    native: bool,
+    through_loop: bool,
     agent_name: str | None,
     model: str | None,
 ) -> None:
@@ -620,7 +622,7 @@ async def test_subagent_model_selection(
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", build)
 
     with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=identity)):
-        if native:
+        if through_loop:
             text = await respond(
                 "leader",
                 "Delegate",

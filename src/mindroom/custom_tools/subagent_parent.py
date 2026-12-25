@@ -69,9 +69,7 @@ class SubagentParentTools(Toolkit):
                 return f"Attachment {aid!r} must be available to you and retained in this conversation; use attachment(register)."
         update = None
         if (
-            obs.parent is None
-            and obs.child.depth == 1
-            and context is not None
+            context is not None
             and (job_id := current_job_id())
             and (runtime := get_background_runtime(context.runtime_paths)) is not None
         ):

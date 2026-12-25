@@ -49,8 +49,8 @@ Success: after a clean shutdown or a crash, every background subagent turn the r
    The job's adapter counts its continuations (`restart_continuations`), saved with the job before each launch, so the count survives further restarts.
    A job continued after `_RESTART_CONTINUATION_LIMIT` (2) restarts is not continued again and ends as before, interrupted with "send a follow-up".
 7. **Nesting.**
-   A child's own subagents run inline inside the child's job, so the restart settles them as before.
-   A child that was waiting for a nested subagent holds a paused run, which recovery cannot turn into history, so its job is not continued and ends as before.
+   A child's own subagents do not resume independently; the restarting child can continue them with their subagent IDs.
+   A child that was waiting for an inline subagent holds a paused run, which recovery cannot turn into history, so its job is not continued and ends as before.
 8. **Durability.**
    The saved job decides: its status `running`, its adapter's child and count, and the child's handle, whose current turn the restart settled.
    The pass saves the adapter with the follow-up child and the new count before the job's task starts, and the follow-up reserves its turn on the handle only against the settled turn it was prepared from.

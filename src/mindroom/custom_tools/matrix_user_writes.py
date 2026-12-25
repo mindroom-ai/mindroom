@@ -286,7 +286,7 @@ async def _write(  # noqa: PLR0911 - one return per action
         return await _mark_read(client, room_id, event_id=write.event_id)
     # The only action left: invite.
     await matrix_json(client, "POST", f"/rooms/{room}/invite", {"user_id": write.user_id})
-    return {"room_id": room_id}
+    return {"room_id": room_id, "note": "This invite does not share encrypted history."}
 
 
 def _conversation_file(turn: ToolRuntimeContext, attachment_id: str) -> AttachmentRecord | None:

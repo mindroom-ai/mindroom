@@ -81,6 +81,8 @@ from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 
+    from nio.durable import DurableSync
+
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
     from mindroom.event_journal.models import RefreshRequest
     from mindroom.event_journal.views import HydrationView
@@ -118,6 +120,7 @@ _REQUIRED_RECURSION_DEPTH = 0
 # relations, its replies and its own edits among them, are depth 0.
 _REPLY_EDIT_DEPTH = 1
 
+_ROOM_HISTORY_WAIT_SECONDS = 30
 _MESSAGES_PAGE_LIMIT = 100
 # How much of a room hydration is for: enough recent logical messages to fill
 # the largest prompt the runtime will build, and no more. The projection is a
@@ -525,6 +528,7 @@ class ConversationHydrator:
     # bounds never once used them and every thread the bot had answered in was
     # unexportable until a rejoin moved the membership epoch.
     require_complete: bool = False
+    history_session: Callable[[], DurableSync | None] | None = None
     _in_flight: dict[tuple[str, str | None], asyncio.Task[None]] = field(
         default_factory=dict,
         init=False,
@@ -561,9 +565,18 @@ class ConversationHydrator:
         """
         recovery = await self.store.room_history_recovery(room_id)
         if recovery is not None and recovery.state is HistoryRecoveryState.REPAIRABLE:
-            await self.ensure_hydrated(room_id=room_id, thread_id=None)
+            await self._ensure_hydrated(room_id=room_id, thread_id=None)
 
     async def ensure_hydrated(self, *, room_id: str, thread_id: str | None) -> None:
+        """Give an ongoing history import a chance to finish before a conversation read."""
+        if self.history_session is not None and (session := self.history_session()) is not None:
+            # Imports wait for admission; maintenance used by ingestion must skip this wait.
+            with contextlib.suppress(TimeoutError, nio.LocalProtocolError):
+                async with asyncio.timeout(_ROOM_HISTORY_WAIT_SECONDS):
+                    await session.wait_for_room_history(room_id)
+        await self._ensure_hydrated(room_id=room_id, thread_id=thread_id)
+
+    async def _ensure_hydrated(self, *, room_id: str, thread_id: str | None) -> None:
         """Hydrate a conversation once, sharing one task among concurrent readers.
 
         Returning means a hydration marker exists for the *current* membership,
@@ -759,6 +772,8 @@ class ConversationHydrator:
         """Walk one conversation and install it, returning the walk, or None if the current membership refused it."""
         epoch = await self.store.membership_epoch(room_id)
         generation = await self.store.projection_generation(room_id)
+        # Only a thread walk started after the gap can prove which replies it contains.
+        recovery = await self.store.room_history_recovery(room_id) if thread_id is not None else None
         walk = (
             await self._fetch_thread(room_id, thread_id, edits_of=edits_of)
             if thread_id is not None
@@ -778,10 +793,10 @@ class ConversationHydrator:
             attempted_policy_rank=self.policy,
             expected_membership_epoch=epoch,
             expected_projection_generation=generation,
+            recovery_revision=recovery.revision if recovery is not None else None,
         )
         if not installed:
-            # Membership moved while the fetch was in flight, so this view is of
-            # a room the bot is no longer in the same relationship with.
+            # Membership or the room gap moved while the fetch was in flight.
             logger.info("conversation_hydration_superseded", room_id=room_id, thread_id=thread_id)
             return None
         return walk

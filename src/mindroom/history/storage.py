@@ -457,8 +457,8 @@ def append_fold(
     """Append a mid-turn fold's summary row to the scope owning ``session`` and store what it took.
 
     Nothing is written when its basis proof went stale (including in-place message rewrites) or a cut removed its run.
-    ``session``, the turn's own, then holds what a fresh load does, so a request rebuilt from it within the turn, as a
-    delegation continuation is, replays only what the summary does not cover.
+    The live session matches a freshly loaded one after the write, so a request rebuilt from it replays only what
+    the summary does not cover.
     """
     scope = owner_scope(session)
     row_id = summary_rows.append_summary(

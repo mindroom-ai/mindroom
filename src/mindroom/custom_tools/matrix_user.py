@@ -316,7 +316,7 @@ class MatrixUserTools(Toolkit):
         - react: emoji on event_id in room_id.
         - edit: Replace your owner's message event_id in room_id with message.
         - redact: Remove your owner's message or reaction event_id in room_id; message is the reason.
-        - join, leave: room_id. invite: user_id into room_id.
+        - join, leave: room_id. invite: user_id into room_id (no keys to share encrypted history).
         - create_room: A private room called name; invite people with invite.
         - mark_read: Mark room_id read for your owner, up to event_id or its newest message.
         """

@@ -134,7 +134,6 @@ from mindroom.room_tree.note import with_room_tree
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
-    CONTINUED_RUNS_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
@@ -173,7 +172,6 @@ from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
-from mindroom.usage.turn import with_prior_usage
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -1295,10 +1293,7 @@ class ResponseRunner:
             self.locked.bind_mid_turn_context(request)
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_ready")
-            system_enrichment_items = with_silent_schedule_delivery(
-                request.system_enrichment_items,
-                request.response_envelope,
-            )
+            system_enrichment_items = request.system_enrichment_items
             if request.contact is not None:
                 instructions = contact_turn_instructions(
                     self.deps.runtime.config,
@@ -1310,7 +1305,14 @@ class ResponseRunner:
                     *(item for item in system_enrichment_items if item.key != instructions.key),
                     instructions,
                 )
-            request = replace(request, system_enrichment_items=system_enrichment_items)
+            request = replace(
+                request,
+                system_enrichment_items=system_enrichment_items,
+                transient_enrichment_items=with_silent_schedule_delivery(
+                    request.transient_enrichment_items,
+                    request.response_envelope,
+                ),
+            )
             if request.selection_thread_id is not None:
                 request = await self.deps.request_preparer.prepare_selection(request)
                 # A selection's media eligibility is known only after locked preparation.
@@ -1581,9 +1583,7 @@ class ResponseRunner:
                 load_jobs = (
                     runtime.receipt_jobs if runtime is not None else lambda ids: saved_jobs(journal(), receipt_ids=ids)
                 )
-                # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
-                received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
-                carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
+                carried = turn.continuation_metadata(await carried_job_cost(turn.ran, load_jobs))
                 request = replace(
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},

@@ -1,8 +1,8 @@
-"""Shared scripted models, requester contexts, and approval drivers for delegation integration tests.
+"""Shared scripted models, requester contexts, and approval continuations for delegation integration tests.
 
 Tests script one ``ScriptedModel`` per agent through ``ScriptedAgents``, run agent replies through ``respond`` and
 team replies through ``respond_team``, and continue their pauses through ``resume`` and ``resume_team``.
-``pause_parent`` stops a parent at its stored pause, for tests that drive the delegation driver themselves.
+``pause_parent`` captures a stored pause for tests that resume the agent loop from it.
 """
 
 from __future__ import annotations
@@ -48,7 +48,6 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers import registry as provider_registry
 from mindroom.response_runner import _paused_with_committed_presentation
 from mindroom.response_turn import PausedAnswer, ResponsePausedForApproval, TurnSinks
-from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import persist_to
@@ -60,8 +59,6 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
-from mindroom.usage.turn import with_prior_usage
-from tests.agent_tool_helpers import UnansweredCallTools
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -81,14 +78,12 @@ if TYPE_CHECKING:
     from mindroom.config.agent import AgentConfig
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.constants import RuntimePaths
-    from mindroom.delegation.state import DelegationState
     from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.fakes.scripted_model import ScriptedModel
@@ -98,7 +93,6 @@ def default_delegation_executor() -> DelegationExecutor:
     """Supply the normal runtime callbacks for tests that build and run delegation tools directly."""
     return DelegationExecutor(
         run_child=ai.run_delegated_child_response,
-        run_direct_child=ai.run_delegated_child_response,
         build_job=delegation_call_job,
     )
 
@@ -135,14 +129,13 @@ def replay_run_metadata(turn: InterruptedTurn, jobs: Mapping[str, str | None]) -
     if not turn.attempts:
         return {}
     cost = SubagentCost.from_metadata(*turn.ran.values())
-    received = carried_subagent_cost(turn.ran, jobs, cost).to_metadata()
-    return with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
+    return turn.continuation_metadata(carried_subagent_cost(turn.ran, jobs, cost))
 
 
-def native_delegation_config(agents: Mapping[str, AgentConfig], **fields: object) -> Config:
+def inline_delegation_config(agents: Mapping[str, AgentConfig], **fields: object) -> Config:
     """Return a config of these agents, without default tools or memory, plus ``fields``.
 
-    Background tool jobs are off: a delegating parent then pauses for the native delegation driver.
+    Background tool jobs are off: subagents run inline.
     """
     return Config(
         agents=dict(agents),
@@ -170,6 +163,7 @@ def _delegate_runtime_context(
     requester_id = execution_identity.requester_id if execution_identity is not None else "@alice:example.org"
     context = make_test_tool_runtime_context(
         agent_name=agent_name,
+        transport_agent_name=agent_name if execution_identity is None else execution_identity.recipient,
         target=MessageTarget(
             room_id=room_id,
             source_thread_id=source_thread_id,
@@ -297,31 +291,6 @@ def _deferred_call(call_id: str, function_name: str, **arguments: object) -> dic
     return {"id": call_id, "type": "function", "function": {"name": "call_tool", "arguments": wrapped}}
 
 
-def _saved_approval_calls(state: DelegationState) -> tuple[ApprovalCall, ...]:
-    """Supply the saved journal calls when a test drives delegation without Matrix publication."""
-    calls = []
-    for tool in state.pending_tools:
-        call_id = str(tool["tool_call_id"])
-        if state.pending_child_id is None:
-            assert tool["tool_name"] in {"run_subagent", "continue_subagent"}
-            assert state.pending_agent_name is not None
-            invoking_agent, toolkit_name = state.pending_agent_name, "delegate"
-        else:
-            source = state.pending_tool_sources[call_id]
-            invoking_agent, toolkit_name = source.child.child_agent_name, source.toolkit_name
-        calls.append(
-            ApprovalCall(
-                tool_call_id=call_id,
-                tool_name=str(tool["tool_name"]),
-                invoking_agent=invoking_agent,
-                toolkit_name=toolkit_name,
-                expires_at_ns=2**62,
-                arguments_digest=approval_arguments_digest(tool["tool_args"]),
-            ),
-        )
-    return tuple(calls)
-
-
 def approval_calls_for(
     paused: PausedAttempt,
     *,
@@ -329,7 +298,7 @@ def approval_calls_for(
     toolkit_names: Mapping[str, str],
 ) -> tuple[ApprovalCall, ...]:
     """Return the approval cards' calls for one pause: each paused tool bound to its arguments and toolkit."""
-    agent = paused.approval_agent_name or default_agent
+    agent = default_agent
     return tuple(
         ApprovalCall(
             tool_call_id=tool.tool_call_id,
@@ -436,7 +405,6 @@ async def resume(
         request_body=request_body,
         runtime_model_name=paused.runtime_model_name,
         continuation_count=paused.continuation_count,
-        delegation_storage_bindings=paused.delegation_storage_bindings,
         correlation_id=correlation_id,
     )
     runtime = _delegate_runtime_context(
@@ -480,11 +448,10 @@ def stored_run(
 
 @dataclass(frozen=True)
 class PausedParent:
-    """A parent run the loop stored paused on its delegation calls, and the resume that continues it."""
+    """A run the loop stored paused on an approval, with its storage and continuation."""
 
     record: RunRecord
     store: ConversationStore
-    session: ConversationSession
     runner: SessionContinuation
 
 
@@ -497,7 +464,7 @@ async def pause_parent(
     identity: ToolExecutionIdentity,
     run_id: str = "parent-run",
 ) -> PausedParent:
-    """Run one turn of ``agent_name`` on the loop alone, without the delegation driver, until it pauses."""
+    """Run one turn of ``agent_name`` on the agent loop until it pauses for approval."""
     store = create_session_storage(agent_name, config, runtime_paths, identity)
     build = agents.create_agent(
         agent_name,
@@ -536,7 +503,7 @@ async def pause_parent(
         storage=RunStorage(store, session, HistoryScope(kind="agent", scope_id=agent_name)),
         user_id=identity.requester_id,
     )
-    return PausedParent(record, store, session, runner)
+    return PausedParent(record, store, runner)
 
 
 async def respond_team(
@@ -557,7 +524,7 @@ async def respond_team(
     runtime = _delegate_runtime_context(
         config,
         runtime_paths,
-        execution_identity=identity,
+        execution_identity=replace(identity, transport_agent_name=team_name),
         agent_name=team_name,
         correlation_id=correlation_id,
     )
@@ -615,7 +582,7 @@ async def resume_team(
     runtime = _delegate_runtime_context(
         config,
         runtime_paths,
-        execution_identity=identity,
+        execution_identity=replace(identity, transport_agent_name=team_name),
         agent_name=team_name,
         correlation_id=correlation_id,
     )
@@ -699,36 +666,6 @@ class MetadataProbeTools(Toolkit):
         assert call is not None
         type(self).seen.append(dict(call.context.metadata or {}))
         return "report written"
-
-
-class HandOffTools(UnansweredCallTools):
-    """The gated ``write_report`` of the ``report`` toolkit, and ``hand_off``, which pauses for an answer from outside.
-
-    Nothing in MindRoom answers ``hand_off``: a run that calls it pauses with no approval to ask for.
-    """
-
-    unanswered = frozenset({"hand_off"})
-    handed_off: ClassVar[list[str]] = []
-
-    def __init__(self) -> None:
-        super().__init__(name="report", tools=[self.write_report, self.hand_off])
-
-    async def write_report(self) -> str:
-        """Write the report."""
-        return "report written"
-
-    async def hand_off(self) -> str:
-        """Hand the work to an external executor."""
-        type(self).handed_off.append("handed off")
-        return "handed off"
-
-
-@contextmanager
-def registered_hand_off_tool() -> Iterator[type[HandOffTools]]:
-    """Register ``HandOffTools`` as the ``report`` toolkit for one test and restore the built-in tools afterwards."""
-    HandOffTools.handed_off.clear()
-    with registered_toolkit("report", HandOffTools):
-        yield HandOffTools
 
 
 @contextmanager

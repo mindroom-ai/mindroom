@@ -35,7 +35,6 @@ _MAX_ADDRESS_LENGTH = 254
 _MAX_NAME_LENGTH = 80
 _SMTP_TIMEOUT_SECONDS = 20
 _DEFAULT_PORTS = {"smtps": 465, "smtp": 587}
-_ENCRYPTED_LINE = "This room is encrypted: you will not see messages sent before you joined.\n"
 
 
 class EmailInviteMailError(Exception):
@@ -75,7 +74,6 @@ def build_invite_mail(
     room_name: str,
     link: str,
     expires_at: int,
-    encrypted: bool,
 ) -> EmailMessage:
     """Build the fixed plain-text invite mail for one recipient."""
     expiry = datetime.fromtimestamp(expires_at, UTC).strftime("%Y-%m-%d")
@@ -86,7 +84,6 @@ def build_invite_mail(
         f"{link}\n"
         "\n"
         f"The link works once and expires on {expiry} (UTC).\n"
-        f"{_ENCRYPTED_LINE if encrypted else ''}"
         "If you did not expect this invitation, ignore this mail.\n"
     )
     message = EmailMessage()

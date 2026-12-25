@@ -24,6 +24,7 @@ import re
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,6 +33,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import plugin_api
 from mindroom import reply_lifecycle as rl
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
@@ -40,7 +42,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, StreamingConfig
+from mindroom.config.models import CompactionOverrideConfig, ModelConfig, StreamingConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
@@ -70,7 +72,7 @@ from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
-from mindroom.hooks.decorators import hook
+from mindroom.hooks.decorators import hook, iter_module_hooks
 from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -121,6 +123,8 @@ from mindroom.run_metadata_keys import (
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
 )
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.teams.resume import continued_team_pause
 from mindroom.tool_system.authoring import Toolkit
@@ -154,7 +158,17 @@ from tests.scripted_agent_helpers import registered_toolkit, stored_runs
 from tests.streaming_metadata_helpers import ai_run, running_task
 from tests.support.approvals import initialize_approval_store_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.loop_hook_examples import (
+    FIRST_REQUEST,
+    NEXT_REQUEST,
+    assert_compacted_review,
+    capture_summary_provider,
+    loop_hook_examples,
+    review_steps,
+    summary_model,
+)
 from tests.support.plugins import publish_hook_plugin
+from tests.support.sessions import seed_session
 from tests.support.turn_deps import (
     install_runtime_journal_support,
     unwrap_extracted_collaborator,
@@ -164,7 +178,7 @@ from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.bot import AgentBot
@@ -173,7 +187,9 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import (
+        AfterAnswerContext,
         AfterResponseContext,
+        BeforeRequestContext,
         BeforeResponseContext,
         CancelledResponseContext,
         FinalResponseTransformContext,
@@ -181,6 +197,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks.registry import HookRegistry
     from mindroom.ingress_validation import _InboundEvent
+    from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_runner import ResponseRunner
@@ -202,7 +219,7 @@ _BARE_PROMPT = f'<msg event_id="{_SOURCE}" from="{_REQUESTER}"><![CDATA[hello]]>
 _TEAM_HEADER = "🤝 **Team Response** (Writer, Checker):\n\n"
 _EDIT_INTERVAL = 0.0
 _TEAM_MEMBERS = "**Writer**: Writer fact.\n\n**Checker**: Checker fact."
-_QUIET_DELIVERY = "Return exactly NO_REPLY when this check completes routinely without findings."
+_QUIET_DELIVERY = 'key="silent_schedule_delivery"'
 
 
 class _EchoTools(Toolkit):
@@ -532,6 +549,11 @@ class _Turn:
     async def pending(self) -> bool:
         """Return whether the turn's source is still pending in the journal."""
         return await self.bot.journal_principal().is_pending(_SOURCE)
+
+    def activate_plugin(self, name: str, callbacks: Sequence[object]) -> None:
+        """Publish an extra plugin and activate its hook registry for this turn."""
+        plugin = publish_hook_plugin(self.bot.config, self.bot.runtime_paths, name, callbacks)
+        self.bot.orchestrator.hook_registry_state.registry = plugin.hooks
 
     def agent_runs(self) -> list[AnyRunRecord]:
         """Return the runs stored in the agent's session for this conversation."""
@@ -3015,6 +3037,54 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
         await shutdown_approval_runtime()
 
 
+class _FindingFreeMember(ScriptedModel):
+    """Report nothing only when the member was told how to do so."""
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        """Play the optional tool call, then answer according to the context this member saw."""
+        if not self.turns:
+            quiet = any(
+                m.is_turn_context and _QUIET_DELIVERY in text and "return exactly NO_REPLY" in text
+                for m in request.messages
+                if (text := m.get_content_string())
+            )
+            self.turns.append(answer("NO_REPLY" if quiet else "All healthy."))
+        async for event in super().stream(request):
+            yield event
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("after_approval", [False, True], ids=["fresh", "approval-resume"])
+async def test_silent_team_members_report_nothing_when_their_checks_find_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    after_approval: bool,
+) -> None:
+    """A finding-free team stays quiet, including a new delegation after a member approval."""
+    scripts = _team_scripts(consensus=answer("NO_REPLY"))
+    if after_approval:
+        scripts["default"].insert(1, calls(tool_call("delegate_task_to_members", "check-again", task="Check again")))
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, show_tool_calls=False, scripts=scripts)
+    writer = _FindingFreeMember([calls(tool_call("echo", "inspect", text="hi"))] if after_approval else [])
+    checker = _FindingFreeMember([])
+    turn.models.update({"writer-model": writer, "checker-model": checker})
+    turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    request = _auditable_schedule(_plain_request(_target()))
+
+    if after_approval:
+        await _respond_auto_approved(turn, request, team=True)
+        assert len(writer.requests) == 3  # Initial call, its resume, and the new delegation.
+        assert len(checker.requests) == 2
+        assert turn.homeserver.bodies[-1] == "Done."
+    else:
+        assert await _team_reply(turn, request) == Owned()
+        assert len(writer.requests) == len(checker.requests) == 1
+        assert (await turn.reply()).state is rl.ReplyState.GONE, turn.homeserver.bodies
+        [audit] = turn.homeserver.audits.values()
+        assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+
+
 @pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
 async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_reply(
@@ -3067,7 +3137,11 @@ async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_rep
     assert not turn.homeserver.audits
     assert (await turn.reply()).event_id not in {call.args[1] for call in turn.bot.client.room_redact.await_args_list}
     turn.bot.client.room_typing.assert_not_awaited()
-    assert _QUIET_DELIVERY in system_text(turn.models["default"].requests[-1].messages)
+    requests = turn.models["default"].requests
+    for sent in requests:
+        assert sent.tools == requests[0].tools
+        assert _QUIET_DELIVERY not in system_text(sent.messages)
+        assert sum(m.get_content_string().count(_QUIET_DELIVERY) for m in sent.messages) == 1
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -3242,9 +3316,12 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
-    _first, *after_pause = turn.models["default"].requests
-    assert len(after_pause) == len(resumed)
-    assert all(_QUIET_DELIVERY in system_text(request.messages) for request in after_pause)
+    requests = turn.models["default"].requests
+    assert len(requests) == 1 + len(resumed)
+    for sent in requests:
+        assert sent.tools == requests[0].tools
+        assert _QUIET_DELIVERY not in system_text(sent.messages)
+        assert sum(m.get_content_string().count(_QUIET_DELIVERY) for m in sent.messages) == 1
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -5537,3 +5614,164 @@ async def test_a_pause_whose_progress_edit_fails_ends_the_reply_without_an_inter
     assert turn.homeserver.bodies[-1].endswith(presentation.trailing_note.text)
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
     assert not await turn.pending()
+
+
+async def test_stop_during_after_answer_hook_cannot_be_swallowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The room Stop ends delivery even when the hook returns a continuation after catching cancellation."""
+    entered, caught = asyncio.Event(), asyncio.Event()
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Partial")]})
+
+    @hook("turn:after_answer", agents=["general"])
+    async def wait(ctx: AfterAnswerContext) -> None:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            caught.set()
+        ctx.continue_with("Must not run")
+
+    turn.activate_plugin("stop-hook", [wait])
+    response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    await _wait_shown(turn, "Partial")
+    assert await _stop(turn)
+    assert await asyncio.wait_for(response, timeout=10) == Owned()
+    assert caught.is_set()
+    assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+    assert len(turn.models["default"].requests) == 1
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+async def test_stop_while_a_continuation_request_is_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dispatched: bool,
+) -> None:
+    """Keep the continuation note in stored history only if the interrupted request actually started."""
+    entered = asyncio.Event()
+    notice = "Check the second page."
+
+    async def wait() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [answer("Partial"), [Await(wait)]]},
+    )
+
+    @hook("turn:after_answer", agents=["general"])
+    async def continue_review(ctx: AfterAnswerContext) -> None:
+        ctx.continue_with(notice)
+
+    @hook("turn:before_request", agents=["general"])
+    async def before_request(ctx: BeforeRequestContext) -> None:
+        if not dispatched and notice in ctx.messages[-1].text:
+            await wait()
+
+    turn.activate_plugin("continue-hook", [continue_review, before_request])
+    response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    await _wait_shown(turn, "Partial")
+    assert await _stop(turn)
+    assert await asyncio.wait_for(response, timeout=10) == Owned()
+    assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+    assert len(turn.models["default"].requests) == (2 if dispatched else 1)
+    [run] = turn.agent_runs()
+    assert any(notice in m.authored_text() for m in run.messages) is dispatched
+
+
+@pytest.mark.parametrize("stored_history", [False, True], ids=["tool_results", "oversized_replay"])
+async def test_docs_loop_plugins_in_room_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stored_history: bool,
+    echo_tool: type[_EchoTools],
+) -> None:
+    """The same published plugins reduce the room request and leave its goal open after stopping."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        tools=[_ECHO_TOOL],
+        scripts={
+            "default": [answer("Review passed."), answer("Review passed. Notes checked.")]
+            if stored_history
+            else review_steps(),
+        },
+    )
+    cfg = turn.bot.config
+    cfg.models["default"].context_window = 4096
+    cfg.agents["general"].compaction = CompactionOverrideConfig(enabled=False, reserve_tokens=1024)
+    summaries = [f"Ledger summary through part {i + 1}." for i in range(10)]
+    helper = (
+        ScriptedModel([answer(summary) for summary in summaries])
+        if stored_history
+        else summary_model(split_second_fold=True)
+    )
+    identities: list[tuple[str, str | None] | None] = []
+    monkeypatch.setattr(plugin_api, "build_model_provider", capture_summary_provider(helper, identities))
+    module = ModuleType("loop_hook_examples")
+    exec(compile(loop_hook_examples(), "docs/hooks.md", "exec"), vars(module))  # noqa: S102 - execute repository examples
+    turn.activate_plugin("loop-examples", iter_module_hooks(module))
+
+    prior_prompt = "Original ledger opening" + " old notes" * 5000
+    durable_answer = "The latest ledger records 7 entries."
+    if stored_history:
+        store = create_session_storage("general", cfg, turn.bot.runtime_paths, execution_identity=None)
+        session_id = _target(thread_id=_SOURCE).session_id
+        prior = RunRecord(
+            run_id="prior-review",
+            agent_id="general",
+            session_id=session_id,
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content=prior_prompt),
+                Message(role="assistant", content=durable_answer),
+            ],
+        )
+        seed_session(store, ConversationSession(session_id=session_id, kind="agent", owner_id="general", runs=[prior]))
+
+    await _send_goal(turn, 0, f"/goal {FIRST_REQUEST}")
+    part_count = len(helper.requests)
+    await _send_goal(turn, 1, NEXT_REQUEST)
+    assert len(helper.requests) == part_count
+    assert identities == [("general", _REQUESTER)] * (1 if stored_history else 2)
+
+    if stored_history:
+        assert part_count > 1
+        parts: list[str] = []
+        for summary_request, earlier_summary in zip(helper.requests, ["", *summaries[: part_count - 1]], strict=True):
+            payload = summary_request.messages[-1].authored_text()
+            assert helper.request_tokens(summary_request) <= 3072
+            assert payload.startswith(f"<earlier_summary>\n{earlier_summary}\n</earlier_summary>\n<transcript>\n")
+            assert payload.endswith("\n</transcript>")
+            assert GOAL_INSTRUCTIONS not in payload
+            assert "Do not answer the transcript" in summary_request.messages[0].authored_text()
+            parts.append(payload.split("<transcript>\n", 1)[1].removesuffix("\n</transcript>"))
+        assert parts[0].startswith("user: Original ledger opening")
+        assert "".join(parts) == f"user: {prior_prompt}\n\nassistant: {durable_answer}"
+        first, next_turn = turn.models["default"].requests
+        for request in (first, next_turn):
+            assert any(
+                m.authored_text() == f"Summary of the conversation so far:\n{summaries[part_count - 1]}"
+                for m in request.messages
+            )
+        assert FIRST_REQUEST in first.messages[-1].authored_text()
+        assert NEXT_REQUEST in next_turn.messages[-1].authored_text()
+    else:
+        assert_compacted_review(turn.models["default"].requests, helper, room=True, split_second_fold=True)
+        assert echo_tool.calls[1:] == ["Small result", "Last result"]
+    reply = await turn.reply()
+    assert reply.state is rl.ReplyState.COMPLETED
+    presentation = await turn.presentation()
+    assert any("Review passed." in segment.text for segment in presentation.segments)
+    goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
+    assert goal is not None
+    assert goal.status == "active"
