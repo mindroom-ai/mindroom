@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 
-// Next.js and Supabase Auth UI emit inline bootstrap assets in this build.
+// Next.js emits inline bootstrap assets in this build.
 // Move script/style directives to nonces once per-request CSP middleware exists.
 const securityHeaders = [
   {
@@ -13,12 +13,13 @@ const securityHeaders = [
       "img-src 'self' data: blob: https:",
       "font-src 'self' data:",
       // Plausible analytics; its events post to the same host, which connect-src already allows.
-      "script-src 'self' 'unsafe-inline' https://plausible.nijho.lt",
+      // Keep Turnstile available after client-side navigation from non-auth pages.
+      "script-src 'self' 'unsafe-inline' https://plausible.nijho.lt https://challenges.cloudflare.com",
       "style-src 'self' 'unsafe-inline'",
       "connect-src 'self' https: wss:",
-      "frame-src 'self' https://js.stripe.com https://hooks.stripe.com",
+      "frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://challenges.cloudflare.com",
       "form-action 'self'",
-      // The landing page's product film is a GitHub attachment, which redirects to GitHub's asset bucket.
+      // The landing page's films are GitHub attachments, which redirect to GitHub's asset bucket.
       "media-src 'self' https://github.com https://github-production-user-asset-6210df.s3.amazonaws.com",
       "worker-src 'self' blob:",
       'upgrade-insecure-requests',

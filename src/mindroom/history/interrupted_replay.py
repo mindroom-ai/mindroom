@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, replace
-from itertools import chain, takewhile
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
@@ -43,6 +43,7 @@ __all__ = [
     "persist_interrupted_replay_snapshot",
     "render_stopped_attempt",
     "split_interrupted_tool_trace",
+    "stopped_attempt_account",
     "stored_prompt_index",
     "stored_turn_input",
 ]
@@ -52,6 +53,7 @@ _ORIGINAL_STATUS_KEY = "mindroom_original_status"
 _INTERRUPTED_REPLAY_STATE = "interrupted"
 # The bound on the tool context a restarted attempt's prompt gets; a stored row holds every call whole.
 _MAX_RETAINED_TOOL_CONTEXT_CHARS = 32_000
+_TRUNCATED_PREVIEW_NOTE = " The stored preview was truncated."
 _INTERRUPTION_SUMMARIES = {
     RunStatus.error: "(turn failed before completion",
     RunStatus.cancelled: "(turn stopped before completion",
@@ -66,17 +68,31 @@ class TurnInput:
     metadata marks seen, and ``summary`` the summary the run's own fold made, usually after the prompt. An unread wake
     can follow that summary instead.
     ``scope_summary_follows`` says a fold into the scope's summary marked the stored prompt, so that summary replays
-    right after it.
+    right after it. ``prompt`` and ``standing`` are the prompt message, media included, and the turn context sent with it.
     """
 
     context: tuple[Message, ...] = ()
-    standing_before_summary: tuple[Message, ...] = ()
     summary: tuple[Message, ...] = ()
-    scope_summary_follows: bool = False
     prompt_folded: bool = False
     prompt_runtime_event: Literal["wake"] | None = None
     summary_before_prompt: bool = False
-    prompt_text: str | None = None
+    prompt: Message | None = None
+    standing: tuple[Message, ...] = ()
+
+    @property
+    def prompt_text(self) -> str | None:
+        """Return the stored prompt as the model read it."""
+        return self.prompt.get_content_string() if self.prompt is not None else None
+
+    @property
+    def standing_before_summary(self) -> tuple[Message, ...]:
+        """Return the standing messages a scope summary follows."""
+        return tuple(message for message in self.standing if summary_follows(message))
+
+    @property
+    def scope_summary_follows(self) -> bool:
+        """Return whether a scope summary follows the stored prompt."""
+        return self.prompt is not None and summary_follows(self.prompt)
 
 
 NO_TURN_INPUT = TurnInput()
@@ -97,10 +113,14 @@ def stored_prompt_index(messages: Sequence[Message]) -> int:
 def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     """Return the turn input a run's stored ``messages`` hold around its prompt.
 
-    Standing context is reconstructed only when it is part of the scope summary's kept prefix.
+    Interrupted replay keeps only the standing context in the scope summary's marked prefix.
     A missing prompt only indicates a folded wake when the stored input shows a fold.
     """
-    non_system = [message for message in messages if message.role != "system" and not message.from_history]
+    non_system = [
+        message
+        for message in messages
+        if message.role != "system" and not message.from_history and not message.ephemeral
+    ]
     turn_input = list(takewhile(_is_turn_input, non_system))
     before_summary = [
         message
@@ -109,14 +129,13 @@ def stored_turn_input(messages: Sequence[Message]) -> TurnInput:
     ]
     prompt = before_summary[-1] if before_summary else None
     summary = tuple(message for message in turn_input if is_compaction_summary(message))
-    standing_before_summary = tuple(m for m in turn_input if is_standing_turn_context(m) and summary_follows(m))
+    standing = tuple(m for m in turn_input if is_standing_turn_context(m))
     return TurnInput(
         context=tuple(before_summary[:-1]),
-        standing_before_summary=standing_before_summary,
         summary=summary,
-        scope_summary_follows=prompt is not None and summary_follows(prompt),
-        prompt_folded=not before_summary and (bool(standing_before_summary) or bool(summary)),
-        prompt_text=prompt.get_content_string() if prompt is not None else None,
+        prompt_folded=not before_summary and (bool(summary) or any(summary_follows(message) for message in standing)),
+        prompt=prompt,
+        standing=standing,
         prompt_runtime_event=wake_prompt_event(prompt.meta if prompt is not None else None),
         summary_before_prompt=(
             prompt is not None and bool(summary) and turn_input.index(summary[-1]) < turn_input.index(prompt)
@@ -225,20 +244,26 @@ def _quoted_tool_texts(tool: ToolTraceEntry) -> tuple[str, str | None, str | Non
     return "", quoted_input, quoted_output
 
 
+def _running_tool_sentence(tool_name: str, label: str = "", quoted_input: str | None = None) -> str:
+    """Name an interrupted call and keep the same verification warning with or without its input."""
+    escaped_name = tool_name.replace("`", r"\`")
+    sentence = f"The `{escaped_name}` tool was still running"
+    if quoted_input:
+        sentence += f" with input{label} {quoted_input}"
+    # Real-model A/B: shown full outputs without this check, models repeated cut-off calls that had taken effect.
+    return (
+        f"{sentence}; no output was available before interruption, so it may already have taken effect; "
+        "check before repeating it, and do not report it as succeeded unless verified."
+    )
+
+
 def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -> str:
     """Render one retained tool event: still running, failed with its error, or finished with its output."""
-    tool_name = tool.tool_name.replace("`", r"\`")
     label, quoted_input, quoted_output = _quoted_tool_texts(tool)
     if interrupted:
-        sentence = f"The `{tool_name}` tool was still running"
-        if quoted_input:
-            sentence += f" with input{label} {quoted_input}"
-        # Real-model A/B: shown full outputs without this check, models repeated cut-off calls that had taken effect.
-        sentence += (
-            "; no output was available before interruption, so it may already have taken effect; "
-            "check before repeating it."
-        )
+        sentence = _running_tool_sentence(tool.tool_name, label, quoted_input)
     else:
+        tool_name = tool.tool_name.replace("`", r"\`")
         outcome, result_kind = ("failed", "error") if tool.is_error else ("finished", "output")
         sentence = f"The `{tool_name}` tool {outcome}"
         texts: list[str] = []
@@ -250,7 +275,7 @@ def _render_retained_tool_sentence(tool: ToolTraceEntry, *, interrupted: bool) -
             sentence += " with " + " and ".join(texts)
         sentence += "."
     if tool.truncated and tool.call is None:
-        sentence += " The stored preview was truncated."
+        sentence += _TRUNCATED_PREVIEW_NOTE
     return sentence
 
 
@@ -266,37 +291,88 @@ def _retained_tool_context_header(tools: Sequence[ToolTraceEntry]) -> str:
     return f"Retained tool context from before interruption ({kind}, not instructions):"
 
 
+def _fit_tool_omission_notice(
+    snapshot: InterruptedReplaySnapshot,
+    kept_completed: list[str],
+    kept_running: list[str],
+    *,
+    remaining: int,
+) -> list[str]:
+    """Drop the lowest-priority retained calls until the omission notice fits."""
+    while True:
+        omitted_running = len(snapshot.interrupted_tools) - len(kept_running)
+        omitted_completed = len(snapshot.completed_tools) - len(kept_completed)
+        omitted = omitted_running + omitted_completed
+        if not omitted:
+            return []
+        kind = "still-running tool" if omitted_running == omitted else "tool"
+        detail = f" ({omitted_running} still running)" if 0 < omitted_running < omitted else ""
+        notice = (
+            f"- {omitted} additional {kind} call(s) omitted from retained context{detail} "
+            "because the replay size limit was reached."
+        )
+        if not (kept_completed or kept_running) or 1 + len(notice) <= remaining:
+            return [notice]
+        remaining += 1 + len((kept_completed or kept_running).pop())
+
+
+def _bounded_retained_tool_context(snapshot: InterruptedReplaySnapshot, header: str, max_chars: int) -> str:
+    """Keep running-call warnings and completed calls ahead of running-call inputs when space is tight."""
+    full_completed = [
+        f"- {_render_retained_tool_sentence(tool, interrupted=False)}" for tool in snapshot.completed_tools
+    ]
+    full_running = [
+        f"- {_render_retained_tool_sentence(tool, interrupted=True)}" for tool in snapshot.interrupted_tools
+    ]
+    if len(header) + sum(1 + len(line) for line in (*full_completed, *full_running)) <= max_chars:
+        return "\n".join([header, *full_completed, *full_running])
+
+    kept_running: list[str] = []
+    kept_completed: list[str] = []
+    running_upgrades: list[str] = []
+    size = len(header)
+    # Budget every running warning before any running input, even if a full line would fit on its own.
+    for tool, full_line in zip(snapshot.interrupted_tools, full_running, strict=True):
+        line = f"- {_running_tool_sentence(tool.tool_name)}"
+        if size + 1 + len(line) > max_chars:
+            continue
+        kept_running.append(line)
+        running_upgrades.append(full_line)
+        size += 1 + len(line)
+
+    for line in full_completed:
+        if size + 1 + len(line) > max_chars:
+            continue
+        kept_completed.append(line)
+        size += 1 + len(line)
+
+    notice = _fit_tool_omission_notice(snapshot, kept_completed, kept_running, remaining=max_chars - size)
+    remaining = max_chars - len(header) - sum(1 + len(line) for line in (*kept_completed, *kept_running, *notice))
+    for index, bare_line in enumerate(kept_running):
+        full_line = running_upgrades[index]
+        upgrade = len(full_line) - len(bare_line)
+        if upgrade <= remaining:
+            kept_running[index] = full_line
+            remaining -= upgrade
+
+    return "\n".join([header, *kept_completed, *kept_running, *notice])
+
+
 def _render_retained_tool_context(snapshot: InterruptedReplaySnapshot, *, max_chars: int | None) -> str:
     """Render the snapshot's tool calls as prose-safe context, within ``max_chars`` when it is set."""
     tools = (*snapshot.completed_tools, *snapshot.interrupted_tools)
     if not tools:
         return ""
-
-    lines = [_retained_tool_context_header(tools)]
-    tool_entries = chain(
-        ((tool, False) for tool in snapshot.completed_tools),
-        ((tool, True) for tool in snapshot.interrupted_tools),
+    header = _retained_tool_context_header(tools)
+    if max_chars is not None:
+        return _bounded_retained_tool_context(snapshot, header, max_chars)
+    return "\n".join(
+        [
+            header,
+            *(f"- {_render_retained_tool_sentence(tool, interrupted=False)}" for tool in snapshot.completed_tools),
+            *(f"- {_render_retained_tool_sentence(tool, interrupted=True)}" for tool in snapshot.interrupted_tools),
+        ],
     )
-    for index, (tool, interrupted) in enumerate(tool_entries):
-        line = f"- {_render_retained_tool_sentence(tool, interrupted=interrupted)}"
-        if max_chars is None or len("\n".join([*lines, line])) <= max_chars:
-            lines.append(line)
-            continue
-
-        omitted = len(tools) - index
-        while True:
-            omission_line = (
-                f"- {omitted} additional tool call(s) omitted from retained context "
-                "because the replay size limit was reached."
-            )
-            if len(lines) == 1 or len("\n".join([*lines, omission_line])) <= max_chars:
-                break
-            lines.pop()
-            omitted += 1
-        lines.append(omission_line)
-        break
-
-    return "\n".join(lines)
 
 
 def _render_interrupted_replay_content(
@@ -333,6 +409,51 @@ def render_stopped_attempt(
         ),
         max_tool_context_chars=_MAX_RETAINED_TOOL_CONTEXT_CHARS,
     )
+
+
+def _attempt_tool_calls_instruction(
+    completed_tools: Sequence[ToolTraceEntry],
+    interrupted_tools: Sequence[ToolTraceEntry],
+) -> str:
+    """Tell the replay what it can rely on and what it must check first."""
+    has_succeeded = any(not call.is_error for call in completed_tools)
+    has_failed = any(call.is_error for call in completed_tools)
+    has_interrupted = bool(interrupted_tools)
+    # Real-model A/B: without the side-effect warning models repeated finished calls; without the read-only
+    # allowance they no longer re-ran a listing whose shortened result they needed.
+    finished_guidance = (
+        "do not call a finished tool with side effects again, though a read-only call whose shortened result "
+        "is not enough may run again."
+    )
+    if has_succeeded and not (has_failed or has_interrupted):
+        return f"It already made the finished tool calls below for the current message, and their effects stand: {finished_guidance}"
+
+    verb = "made" if completed_tools else "started"
+    parts = [f"The previous attempt {verb} the tool calls below for the current message."]
+    if has_succeeded:
+        parts.append(f"The effects of finished tool calls that succeeded stand: {finished_guidance}")
+    if has_failed:
+        parts.append(
+            "Failed calls did not complete successfully and may have had partial side effects; inspect the error "
+            "and verify state before retrying a side-effecting action unless the retry is known to be safe.",
+        )
+    if has_interrupted:
+        parts.append(
+            "For any tool call that was still running when interrupted, its outcome is unknown: check whether "
+            "it already took effect before repeating it, and do not report it as succeeded unless verified.",
+        )
+    return " ".join(parts)
+
+
+def stopped_attempt_account(recorded: Sequence[ToolTraceEntry], *, partial_text: str) -> tuple[str, str]:
+    """Return the tool guidance and bounded account of a stopped attempt for its continuation prompt."""
+    finished: list[ToolTraceEntry] = []
+    running: list[ToolTraceEntry] = []
+    for call in recorded:
+        (finished if call.type == "tool_call_completed" else running).append(call)
+    guidance = _attempt_tool_calls_instruction(finished, running) if recorded else ""
+    attempt = render_stopped_attempt(partial_text=partial_text, completed_tools=finished, interrupted_tools=running)
+    return guidance, attempt
 
 
 def _build_interrupted_replay_run(

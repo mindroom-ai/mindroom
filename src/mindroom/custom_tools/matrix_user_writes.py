@@ -53,6 +53,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.message_builder import build_reaction_content
+from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_membership import joined_mention_entity_names, room_membership_is_complete
 
@@ -82,7 +83,7 @@ _NOT_THE_OWNER = "user_id is whom to message or invite, never your owner."
 # A homeserver answers ok for a new room whose invitation failed, so create_room invites nobody and invite, whose
 # refusal the homeserver states, does it.
 _CREATE_INVITES_NOBODY = "create_room invites nobody: make the room first, then invite each person with invite."
-_ENCRYPTED = "The room is encrypted, and nothing is sent as your owner into an encrypted room."
+_ENCRYPTED = "The room is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 _ENCRYPTION_UNKNOWN = "Nothing was sent: whether the room is encrypted could not be read"
 _ROOM_UNCONFIRMED = (
     "The homeserver did not confirm the room. It may have been made: list your owner's rooms before making it again."
@@ -285,7 +286,7 @@ async def _write(  # noqa: PLR0911 - one return per action
         return await _mark_read(client, room_id, event_id=write.event_id)
     # The only action left: invite.
     await matrix_json(client, "POST", f"/rooms/{room}/invite", {"user_id": write.user_id})
-    return {"room_id": room_id}
+    return {"room_id": room_id, "note": "This invite does not share encrypted history."}
 
 
 def _conversation_file(turn: ToolRuntimeContext, attachment_id: str) -> AttachmentRecord | None:
@@ -335,8 +336,18 @@ async def _create_room(client: nio.AsyncClient, name: str) -> str:
     return room_id
 
 
-async def _require_unencrypted(client: nio.AsyncClient, room_id: str) -> None:
-    """Refuse a room that is encrypted, or whose encryption could not be read, before anything is sent into it."""
+async def _require_room_encryption(client: nio.AsyncClient, room_id: str) -> None:
+    """Refuse unknown encryption state, or encrypted rooms when there is no owner device."""
+    if isinstance(client, OwnerDeviceClient):
+        try:
+            await client.confirm_room_encryption(room_id)
+        except nio.LocalProtocolError as error:
+            msg = f"{_ENCRYPTION_UNKNOWN} ({str(error).rstrip('.')})."
+            raise MatrixRequestError(msg) from None
+        except REQUEST_FAILURES:
+            msg = f"{_ENCRYPTION_UNKNOWN}."
+            raise MatrixRequestError(msg) from None
+        return
     try:
         encrypted = await room_encrypted(client, room_id)
     except REQUEST_FAILURES as error:
@@ -420,7 +431,7 @@ async def _send_into(
     room_id: str,
 ) -> dict[str, object]:
     """Send one event into ``room_id``: the file, or the text formatted as the agent's own messages are."""
-    await _require_unencrypted(client, room_id)
+    await _require_room_encryption(client, room_id)
     latest = None if write.thread_id is None else await _newest_in_thread(client, room_id, write.thread_id)
     if write.event_id is not None:
         # The homeserver takes a reply to an event the room does not hold, and no client shows what it answers.
@@ -490,7 +501,7 @@ async def _event_write(
             written.event_id = redaction["event_id"]
         # The event named may be an edit's replacement, so the result says which event is gone.
         return {"room_id": room_id, "event_id": redaction.get("event_id"), "redacted": event_id}
-    await _require_unencrypted(client, room_id)
+    await _require_room_encryption(client, room_id)
     event_id = await _target(client, room_id, str(write.event_id), actor.person_user_id, write.action)
     if write.action == "react":
         outcome = await send_message_outcome(

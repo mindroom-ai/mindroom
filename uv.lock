@@ -183,6 +183,19 @@ wheels = [
 ]
 
 [[package]]
+name = "aioice"
+version = "0.15.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "dnspython" },
+    { name = "ifaddr" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/20/6f/84961dbeecaed4f298c762556748303da302b5823dc3cdcf2434ba88c6f5/aioice-0.15.1.tar.gz", hash = "sha256:c585e0cfa66646a617153d5f111814a4ec47dfbe1ccfa4d7c1f6158866dee78f", size = 72498, upload-time = "2026-11-25T09:30:21.579Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/af/37/66a9f0298c5e4012bc5f71ef05b541d3d33eed76999db4e78fc7507f5282/aioice-0.15.1-py3-none-any.whl", hash = "sha256:f1830fde71051f2cd91405c8a306a263be55967c65da248495380f53c56aca55", size = 31023, upload-time = "2026-11-25T09:30:20.337Z" },
+]
+
+[[package]]
 name = "aioresponses"
 version = "0.7.9"
 source = { registry = "https://pypi.org/simple" }
@@ -193,6 +206,24 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/28/fb/e3f08af812b3e66fca511ea1babb9dfddeca5965dea2a4d13b6926e0b1c2/aioresponses-0.7.9.tar.gz", hash = "sha256:1dcfa28938fc006f046a98383a7c07ac180be7a492c1ed557f5cd7b0805357d3", size = 34072, upload-time = "2026-06-23T21:23:23.828Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/71/55/4c77cda7e69c1ac81a32e6895a361e0da9350eb7835a2ddb161a37ef1ce9/aioresponses-0.7.9-py2.py3-none-any.whl", hash = "sha256:94f9617f841c5bd7ee088ed783284f2cf4e6acc85d3933d92fc2fc7bd572a1b0", size = 12832, upload-time = "2026-06-23T21:23:22.426Z" },
+]
+
+[[package]]
+name = "aiortc"
+version = "1.17.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aioice" },
+    { name = "av" },
+    { name = "cryptography" },
+    { name = "google-crc32c" },
+    { name = "pyee" },
+    { name = "pylibsrtp" },
+    { name = "pyopenssl" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/86/82/6512e0b6ebc407baa12b530e1862e50bd0929d4f6c5129d557e74d71720c/aiortc-1.17.2.tar.gz", hash = "sha256:f452e235c49acb3dceaf264d58a6076699221dbcf973764ec180d527f3843291", size = 1238291, upload-time = "2026-12-02T21:38:48.331Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/ce/81b222c2cac297c72baa448c51ed1e4a44c9523f4d1080e0e212c67e5eba/aiortc-1.17.2-py3-none-any.whl", hash = "sha256:905a300c98cd03b3f4c3996c8f00a1c0311df552a060a3caf08b87f935ecaa22", size = 111855, upload-time = "2026-12-02T21:38:46.631Z" },
 ]
 
 [[package]]
@@ -2829,6 +2860,15 @@ wheels = [
 ]
 
 [[package]]
+name = "ifaddr"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/ac/fb4c578f4a3256561548cd825646680edcadb9440f3f68add95ade1eb791/ifaddr-0.2.0.tar.gz", hash = "sha256:cc0cbfcaabf765d44595825fb96a99bb12c79716b73b44330ea38ee2b0c4aed4", size = 10485, upload-time = "2022-06-15T21:40:27.561Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9c/1f/19ebc343cc71a7ffa78f17018535adc5cbdd87afb31d7c34874680148b32/ifaddr-0.2.0-py3-none-any.whl", hash = "sha256:085e0305cfe6f16ab12d72e2024030f5d52674afad6911bb1eee207177b8a748", size = 12314, upload-time = "2022-06-15T21:40:25.756Z" },
+]
+
+[[package]]
 name = "ijson"
 version = "3.6.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4106,6 +4146,9 @@ lumalabs = [
 matrix-calls = [
     { name = "livekit-agents", extra = ["openai"] },
 ]
+matrix-live-video = [
+    { name = "aiortc" },
+]
 mem0 = [
     { name = "mem0ai" },
 ]
@@ -4294,6 +4337,7 @@ dev = [
 requires-dist = [
     { name = "agentql", marker = "extra == 'agentql'" },
     { name = "aiohttp", specifier = ">=3.13.3" },
+    { name = "aiortc", marker = "extra == 'matrix-live-video'", specifier = ">=1.17.2,<1.18" },
     { name = "anthropic", specifier = ">=2.11,<3" },
     { name = "anyio", specifier = ">=4.10" },
     { name = "apify-client", marker = "extra == 'apify'", specifier = ">=1.12.2" },
@@ -4395,7 +4439,7 @@ requires-dist = [
     { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "mem0ai", marker = "extra == 'mem0'", specifier = ">=2.2.1" },
     { name = "microsoft-copilot-sdk", marker = "extra == 'github-copilot'", specifier = "~=2.0.4" },
-    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.4.13" },
+    { name = "mindroom-nio", extras = ["e2e"], specifier = "==1.5.1" },
     { name = "moviepy", marker = "extra == 'moviepy-video-tools'" },
     { name = "neo4j", marker = "extra == 'neo4j'" },
     { name = "newspaper4k", marker = "extra == 'newspaper'" },
@@ -4488,7 +4532,7 @@ requires-dist = [
     { name = "youtube-transcript-api", marker = "extra == 'youtube'" },
     { name = "zep-cloud", marker = "extra == 'zep'", specifier = ">=3.3,<4" },
 ]
-provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-excel", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "polls", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "reminders", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-links", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
+provides-extras = ["agent-manager", "agentql", "airflow", "apify", "approved-egress", "arxiv", "atlassian", "attachments", "aws-bedrock", "aws-lambda", "aws-ses", "baidusearch", "bitbucket", "boxd", "brandfetch", "brightdata", "browser", "browser-mcp", "browserbase", "cal-com", "calculator", "callback-manager", "cartesia", "chat-ui", "chromadb", "claude-agent", "clickup", "code-mode", "coding", "compact-context", "composio", "config-manager", "contacts", "crawl4ai", "csv", "custom-api", "daytona", "delegate", "desktop", "discord", "docker", "duckdb", "duckduckgo", "dynamic-tools", "dynamic-workflow", "e2b", "egress-credentials", "eleven-labs", "email", "email-invite", "exa", "external-trigger-manager", "fal", "file", "file-generation", "filesystem", "financial-datasets-api", "firecrawl", "gemini", "giphy", "github", "github-copilot", "gmail", "google-bigquery", "google-calendar", "google-docs", "google-drive", "google-maps", "google-scholar", "google-sheets", "google-tasks", "googlesearch", "groq", "hackernews", "homeassistant", "invite-router", "jina", "knowledge-excel", "knowledge-graph", "kubernetes", "linear", "linkup", "lumalabs", "matrix-api", "matrix-calls", "matrix-e2ee", "matrix-live-video", "matrix-message", "matrix-room", "matrix-user", "matrix-voice-message", "mem0", "memory", "microsoft-files", "microsoft-meetings", "microsoft-onenote", "microsoft-people", "microsoft-sharepoint", "microsoft-teams", "microsoft-todo", "modelslabs", "moviepy-video-tools", "neo4j", "newspaper", "notion", "numpy", "oauth-connections", "openai", "openclaw-compat", "openweather", "outlook-calendar", "outlook-mail", "oxylabs", "pandas", "personal-status", "polls", "postgres", "pubmed", "python-sandbox", "react", "reasoning", "reddit", "redshift", "reminders", "replicate", "report-publishing", "resend", "scheduler", "scrapegraph", "script", "searxng", "self-config", "sentence-transformers", "serpapi", "serper", "shared-directories", "shell", "shopify", "skill-manage", "slack", "sleep", "spider", "spotify", "sql", "stop-reply", "supabase", "tavily", "telegram", "temporary-secrets", "terminal", "thread-links", "thread-model", "thread-move", "thread-resolution", "thread-snooze", "thread-summary", "thread-tags", "todo", "todoist", "trafilatura", "trello", "triggers", "twilio", "unsplash", "update-awareness", "usage-stats", "visualization", "webex", "website", "whatsapp", "wikipedia", "workflow", "x", "yfinance", "youtube", "zendesk", "zep", "zoom"]
 
 [package.metadata.requires-dev]
 desktop-helper = [
@@ -4536,7 +4580,7 @@ dev = [
 
 [[package]]
 name = "mindroom-nio"
-version = "1.4.13"
+version = "1.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -4548,9 +4592,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/98/e590694c3cfd0a5e3bb01512c8413694b10aaabb72208abc2e4be42df5da/mindroom_nio-1.4.13.tar.gz", hash = "sha256:1fa8dfcf9ae837b85cb1c10aac7afcda35e07b5db0a1161ac8739042175b2d9e", size = 235616, upload-time = "2026-12-16T03:00:24.506Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/30/49/fc08b381e156f710949a26e4f05e90b3f1ab51da973a5601605a2ba354e7/mindroom_nio-1.5.1.tar.gz", hash = "sha256:4236a6b042bfbb9d2656d30fb6fbc6646ed9e20f5abad358eab5f9475505058d", size = 246805, upload-time = "2026-12-25T03:04:24.315Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/ce/f85c6286e0965320a98f26634d0569da28795648c4cc4ec6561ac56fcd85/mindroom_nio-1.4.13-py3-none-any.whl", hash = "sha256:340a924e635f0bae028424ab36baa5388726cf5df7c9d2972f31b9b018cd4759", size = 272207, upload-time = "2026-12-16T03:00:22.927Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/02/45122d86091e765eb8e7e0b6fec79e31d42804245567e072c8e8f3cd57ec/mindroom_nio-1.5.1-py3-none-any.whl", hash = "sha256:156814bb83b48f98092e63e66e71ab50c7af63ab83ae4da023b053b58b4691d6", size = 284358, upload-time = "2026-12-25T03:04:22.988Z" },
 ]
 
 [package.optional-dependencies]
@@ -6454,6 +6498,28 @@ wheels = [
 [package.optional-dependencies]
 crypto = [
     { name = "cryptography" },
+]
+
+[[package]]
+name = "pylibsrtp"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/54/10/ab75675dc4ef02513c547eade0232472649791cdb02e54ecac14372553e6/pylibsrtp-1.1.0.tar.gz", hash = "sha256:e98d65f1bc3f1ac328bc78b19d2a38f6f01b922d2f0b8b68fc6371a6b79e07fe", size = 19864, upload-time = "2026-11-24T12:34:44.955Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e6/c5/e6a869a851ff4cb0e555d7ec7046045173e1d9a89cf10f042694b9193b84/pylibsrtp-1.1.0-cp311-abi3-macosx_10_9_x86_64.whl", hash = "sha256:a9bec43d7d899836fd8f8b4635bb1304f6f7fa87b6ccc39f83903a72d2ec8a86", size = 978593, upload-time = "2026-11-24T12:34:27.569Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/28/e0c1d7baa75cec2f6ccb0c16b29daa96ecaf819120ff55907e404091f210/pylibsrtp-1.1.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:dfbf595c84d200f84d27ced08550bddb8df41ebed839c36dd30c47e1353f1383", size = 808447, upload-time = "2026-11-24T12:34:29.119Z" },
+    { url = "https://files.pythonhosted.org/packages/06/56/cc4c93fa282e9d6ed21ef41990ec78d13581a82dfb37852fc0fc19ac3b5d/pylibsrtp-1.1.0-cp311-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5fc8b2ae5b5c3de52b2d96c295c27eac5e0c071be121da5622ee58c3434d925c", size = 1114032, upload-time = "2026-11-24T12:34:30.69Z" },
+    { url = "https://files.pythonhosted.org/packages/39/8f/a6ff02b7630bd221162b2e024aa0489cf1e4097953d1a6604feb784169e0/pylibsrtp-1.1.0-cp311-abi3-manylinux_2_26_i686.manylinux_2_28_i686.whl", hash = "sha256:8cd1dae91bcaf184ce32d739711f9e53573a642b8108e8623add06a122794d5f", size = 1197016, upload-time = "2026-11-24T12:34:32.531Z" },
+    { url = "https://files.pythonhosted.org/packages/33/bc/61ea85fa949726b21b0019f728e66f72e5606ccfdb66b5068466cbdf2de0/pylibsrtp-1.1.0-cp311-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:646d5433c2c6538837d203f6d3934549113814f6cfe54b57c4a1d4e030b2c2a0", size = 1271712, upload-time = "2026-11-24T12:34:34.982Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/3d/5cc2d6c53a47f09b97f5999227d8d17ec36d0f7ab9c412fedd7a1eefadbd/pylibsrtp-1.1.0-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:703a3668e5526bd40ca7ae78d7a8e2e874a7c35c0a507d2e84f369d44b58ca5d", size = 1140593, upload-time = "2026-11-24T12:34:36.437Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/ec/9f4126489dd1ae2ebe8bffc5286f794cceddef2e5267bd7d9f6289e5a363/pylibsrtp-1.1.0-cp311-abi3-musllinux_1_2_i686.whl", hash = "sha256:189606da772ffa9c17ccc201fbe5fb37b1751eb8b93c17d094cd08c1942536f3", size = 1215472, upload-time = "2026-11-24T12:34:38.108Z" },
+    { url = "https://files.pythonhosted.org/packages/87/05/052169f3422ffaa0c855806533b6cabc745cf026c380a0fbde18fcaaef88/pylibsrtp-1.1.0-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:1594c592cf33c73867bcc8e23b66945ba2f627c5ba4ce0b33e7966918221deba", size = 1284577, upload-time = "2026-11-24T12:34:39.727Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/fc/f7c0b9a516d3ada63e2954e1a3a5afc084fa36068366b7d736f5759f3247/pylibsrtp-1.1.0-cp311-abi3-win32.whl", hash = "sha256:e8e64c58b2d9f53505f296c257e75ba8bb0e8d817bb5618360bcadf3a84aefec", size = 516248, upload-time = "2026-11-24T12:34:40.961Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/76/54faba0ff2553888bfaf43cf113fa284e74fe8072192105df3bf3e1d5bac/pylibsrtp-1.1.0-cp311-abi3-win_amd64.whl", hash = "sha256:0090ad6c0e8452abd1573a6ec017770d815c16f44de682212886e43f099119db", size = 738572, upload-time = "2026-11-24T12:34:42.4Z" },
+    { url = "https://files.pythonhosted.org/packages/00/53/8f8ec186483cbfffc11d54307d8aa5aacdd07e1ae26ab0b400027d9dec39/pylibsrtp-1.1.0-cp311-abi3-win_arm64.whl", hash = "sha256:4e4649e4da47ea84ab5c16da73b62f79eafb7e03d2c66ff29c0a978d64096047", size = 576300, upload-time = "2026-11-24T12:34:43.704Z" },
 ]
 
 [[package]]

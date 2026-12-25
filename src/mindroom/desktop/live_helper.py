@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 __all__ = ["LiveHelper"]
 _DENIED = "Live desktop negotiation failed."
+_OBSERVATION_REPLY_SECONDS = 2.0  # Leave headroom for pairing and transport within the agent's 3s request timeout.
+
+type _ReservedObservation = tuple[str, int, asyncio.TimerHandle]
 
 
 class LiveHelper:
@@ -66,6 +69,8 @@ class LiveHelper:
         self._ready = asyncio.Event()
         self._monitor: asyncio.Task[None] | None = None
         self._work: asyncio.Task[None] | None = None
+        self._work_generation = 0
+        self._reserved_observation: _ReservedObservation | None = None
         self._challenge: tuple[str, float] | None = None
         self._until = time.monotonic() + 10
         self.closed = False
@@ -171,6 +176,7 @@ class LiveHelper:
                     self._send({"ready": True})
                     self._ready.set()
             elif body == {"cancel": True}:
+                self._clear_reserved_observation()
                 self._live.interrupt()
             elif body == {"close": True}:
                 self.close()
@@ -179,27 +185,85 @@ class LiveHelper:
                 and isinstance(request := body.get("id"), str)
                 and isinstance(command := body.get("command"), dict)
             ):
-                if self._work is not None and not self._work.done():
-                    self._send({"id": request, "result": {"ok": False, "error": "busy"}})
-                else:
-                    self._work = asyncio.create_task(self._reply(request, command, self._live.generation))
+                self._admit(request, command)
             else:
                 self.close()
         except Exception:
             self.close()
 
-    async def _reply(self, request: str, command: dict[str, object], generation: int) -> None:
+    def _admit(self, request: str, command: dict[str, object]) -> None:
+        generation = self._live.generation
+        if self._work is None or self._work.done():
+            self._work_generation = generation
+            self._work = asyncio.create_task(self._run(request, command, generation))
+        elif (
+            generation != self._work_generation
+            and self._reserved_observation is None
+            and command == {"action": "observe"}
+        ):
+            timer = asyncio.get_running_loop().call_later(
+                _OBSERVATION_REPLY_SECONDS,
+                self._expire_reserved_observation,
+            )
+            self._reserved_observation = request, generation, timer
+        else:
+            self._send({"id": request, "result": {"ok": False, "error": "busy"}})
+
+    def _clear_reserved_observation(self) -> None:
+        reserved, self._reserved_observation = self._reserved_observation, None
+        if reserved is not None:
+            reserved[2].cancel()
+
+    def _expire_reserved_observation(self) -> None:
+        reserved, self._reserved_observation = self._reserved_observation, None
+        if reserved is None:
+            return
+        request, generation, _ = reserved
+        if generation != self._live.generation:
+            return
+        try:
+            self._send({"id": request, "result": {"ok": False, "error": "busy"}})
+        except Exception:
+            self.close()
+
+    async def _run(self, request: str, command: dict[str, object], generation: int) -> None:
+        reserved = None
+        try:
+            while True:
+                await self._reply(request, command, generation, reserved)
+                next_observation = self._reserved_observation
+                if next_observation is None or next_observation is reserved:
+                    return
+                # execute() has released serialization, but the reply timer still covers capture.
+                reserved = next_observation
+                request, generation, _ = reserved
+                self._work_generation = generation
+                command = {"action": "observe"}
+        finally:
+            self._clear_reserved_observation()
+
+    async def _reply(
+        self,
+        request: str,
+        command: dict[str, object],
+        generation: int,
+        reserved: _ReservedObservation | None,
+    ) -> None:
         try:
             if generation != self._live.generation:
+                return
+            if not self._live.valid():
+                self.close()
                 return
             result = await self._live.execute(command)
             if generation != self._live.generation:
                 return
-            jpeg = result.pop("jpeg", None)
-            if isinstance(jpeg, bytes):
-                for start in range(0, len(jpeg), 6000):
-                    self._send({"id": request, "chunk": base64.b64encode(jpeg[start : start + 6000]).decode()})
-            self._send({"id": request, "result": result})
+            if reserved is None or self._reserved_observation is reserved:
+                jpeg = result.pop("jpeg", None)
+                if isinstance(jpeg, bytes):
+                    for start in range(0, len(jpeg), 6000):
+                        self._send({"id": request, "chunk": base64.b64encode(jpeg[start : start + 6000]).decode()})
+                self._send({"id": request, "result": result})
             if result.get("error") == "user_takeover":
                 self.close()
         except Exception:
@@ -210,6 +274,7 @@ class LiveHelper:
         if self.closed:
             return
         self.closed = True
+        self._clear_reserved_observation()
         self._bridge.live_answer = None
         self._answered.set()
         self._ready.set()

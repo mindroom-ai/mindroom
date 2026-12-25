@@ -135,7 +135,6 @@ _._refresh_token  # google-auth stores refresh token in a read-only-property bac
 _.__package__  # unused attribute (src/mindroom/tool_system/plugin_imports.py)
 _.__path__  # unused attribute (src/mindroom/tool_system/plugin_imports.py)
 sys_path  # unused variable (src/mindroom/tool_system/plugins.py)
-label_selector  # unused variable (src/mindroom/workers/backends/kubernetes_resources.py)
 send_file_message  # Public Matrix file-delivery helper exercised by tests/test_send_file_message.py (src/mindroom/matrix/client_delivery.py)
 _.invite_user  # hook plugins call this public Matrix admin method (src/mindroom/hooks/types.py, src/mindroom/hooks/matrix_admin.py)
 _.force_join_user  # hook plugins call this public Matrix admin method (src/mindroom/hooks/types.py, src/mindroom/hooks/matrix_admin.py)
@@ -223,7 +222,6 @@ _.validate_agents  # unused method (src/mindroom/config/approval.py)
 _.validate_arguments  # unused method (src/mindroom/config/approval.py)
 _.validate_script  # unused method (src/mindroom/config/approval.py)
 _.reject_non_bool_mcp_read_only  # Pydantic field validator (src/mindroom/config/approval.py)
-_.reject_bool_timeout_days  # unused method (src/mindroom/config/approval.py)
 _.validate_threshold_choice  # unused method (src/mindroom/config/models.py)
 _.validate_lazy_flags  # unused method (src/mindroom/config/models.py)
 _._validate_set_by  # unused method (src/mindroom/thread_tags.py)
@@ -402,16 +400,9 @@ _.reported_tokens_7d  # FastAPI response field (src/mindroom/usage/codex_connect
 _._get_firing  # Store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _._pending_responses  # Internal journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
 _.validate_tool_spellings_across_layers  # Pydantic model validator (src/mindroom/config/main.py)
-_.validate_secret_env  # Pydantic field validator (src/mindroom/config/triggers.py)
 _.validate_allowed_repos  # Pydantic field validator (src/mindroom/config/triggers.py)
-_.validate_allowed_events  # Pydantic field validator (src/mindroom/config/triggers.py)
-_.validate_subscribers  # Pydantic field validator (src/mindroom/config/triggers.py)
 _.validate_public_key  # Pydantic field validator (src/mindroom/config/triggers.py)
 _.validate_key_id  # Pydantic field validator (src/mindroom/config/triggers.py)
-_.validate_allowed_kinds  # Pydantic field validator (src/mindroom/config/triggers.py)
-_.validate_signature_header  # Pydantic field validator (src/mindroom/config/triggers.py)
-_.validate_kind_header  # Pydantic field validator (src/mindroom/config/triggers.py)
-_.validate_event_id_header  # Pydantic field validator (src/mindroom/config/triggers.py)
 _.validate_kind_field  # Pydantic field validator (src/mindroom/config/triggers.py)
 _.validate_event_source_keys  # Pydantic field validator (src/mindroom/config/triggers.py)
 _.validate_script_check_allowed_tools  # Pydantic field validator (src/mindroom/config/triggers.py)
@@ -486,3 +477,18 @@ _._only_one_body  # Pydantic model validator.
 _._validate_error  # Pydantic model validator.
 _._validate_response  # Pydantic model validator.
 _.polls  # Toolkit method discovered via @tool (src/mindroom/custom_tools/polls.py)
+
+_._validate_native_video_model  # Pydantic model validator (src/mindroom/config/calls.py)
+
+# The pinned DuplexModel and DuplexSession invoke these through LiveKit (src/mindroom/matrix_rtc/live_webrtc.py).
+_.audio_gate
+_.audio_stream
+_._append_items
+_._generate_reply
+_._update_instructions
+_._update_options
+_._update_tools
+_.pts  # aiortc's encoder reads the PyAV media clock.
+_.time_base  # aiortc's encoder reads the PyAV media clock.
+_.is_context  # Public RequestMessage field (src/mindroom/hooks/context.py)
+_.continue_with  # Public AfterAnswerContext method (src/mindroom/hooks/context.py)

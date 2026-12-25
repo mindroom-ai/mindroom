@@ -12,6 +12,7 @@ This page lists the built-in commands and covers `/help`, `/hi`, `/config`, and 
 | `/help [topic]` | Get help on commands or a specific topic | [`/help`](#help) |
 | `/hi` | Show the welcome message again | [`/hi`](#hi) |
 | `/goal [task\|pause\|resume\|clear]` | Start, inspect, pause, resume, or clear a persistent goal | [`/goal`](#goal) |
+| `/now [<status> [45m\|2h\|1d]\|clear]` | Show, set, or clear what you are up to for a while, so your agents know | [Personal Status](https://docs.mindroom.chat/tools/matrix-and-attachments/#personal-status) |
 | `/list_schedules` | List pending scheduled tasks | [Scheduling](https://docs.mindroom.chat/scheduling/#list_schedules) |
 | `/cancel_schedule <id>` | Cancel a scheduled task | [Scheduling](https://docs.mindroom.chat/scheduling/#cancel_schedule) |
 | `/jobs` | List the background jobs running in this thread, or in the whole room when sent outside any thread | [Background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) |

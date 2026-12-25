@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import astuple, dataclass, fields, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from mindroom.goal_rules import OUTCOMES, Action, Outcome, objective_error
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 
 from .identity import agent_of_principal, encode_thread_id
@@ -21,23 +22,13 @@ if TYPE_CHECKING:
     from .backend import Transaction, TransactionBackend
 
 __all__ = [
-    "MAX_OBJECTIVE",
-    "OUTCOMES",
-    "Action",
     "Goal",
     "GoalStore",
-    "Outcome",
     "finish_bound",
     "halt",
-    "objective_error",
     "pause_bound",
 ]
 
-MAX_OBJECTIVE = 4000
-
-Outcome = Literal["achieved", "partial", "blocked"]
-OUTCOMES = get_args(Outcome)
-type Action = Literal["complete", "wait", "pause"]
 type _Change = Action | Literal["resume", "bind", "wake", "empty", "progress"]
 
 
@@ -104,17 +95,6 @@ class Goal:
 
 _COLUMNS = tuple(f.name for f in fields(Goal))
 _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
-
-
-def objective_error(objective: str) -> str | None:
-    """Validate a trimmed task before proposing, admitting or storing it."""
-    if not objective:
-        return "Provide a non-blank goal."
-    if "\x00" in objective:
-        return "Remove NUL characters from the goal."
-    if len(objective) > MAX_OBJECTIVE:
-        return f"Keep the goal within {MAX_OBJECTIVE} characters."
-    return None
 
 
 def _reply_stopped(tx: Transaction, reply_id: str) -> bool:

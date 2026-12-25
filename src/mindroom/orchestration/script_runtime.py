@@ -7,6 +7,7 @@ import ipaddress
 import math
 import socket
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -21,6 +22,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.authorization import accessed_entities, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind, worker_backend_kind
 from mindroom.delegation.lifecycle import bot_in_room
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
@@ -60,8 +62,6 @@ from mindroom.tool_system.worker_routing import (
     parse_tool_execution_identity_payload,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 
 from .runtime import cancel_task, create_logged_task
@@ -111,6 +111,42 @@ class ScriptReloadBlockedError(_ScriptRuntimeLifecycleError):
 
 def _unfinished_run_counts(runs: Sequence[ScriptRunRecord]) -> tuple[int, int]:
     return len(runs), sum(1 for run in runs if run.cancel_requested_at is None)
+
+
+@dataclass(frozen=True, slots=True)
+class _ReloadChanges:
+    """What a config or plugin reload changes for unfinished script runs."""
+
+    removed_agents: set[str]
+    isolation_changes: set[str]
+    script_tool_removals: set[tuple[str, str]]
+    script_check_disabled: bool
+    script_check_agent_removals: set[str]
+    process_authority_changes: set[str]
+    plugins_changed: bool
+
+    @property
+    def reach_changed_agents(self) -> set[str]:
+        """Return the agents whose workers may reach something else after the reload."""
+        return self.removed_agents | self.isolation_changes | self.process_authority_changes
+
+    def revocation_reason(self, run: ScriptRunRecord) -> str | None:
+        """Return why the reload revokes this run, or None when it leaves the run alone."""
+        if self.plugins_changed:
+            return PLUGIN_TOOLS_CHANGED
+        if run.agent_name in self.removed_agents:
+            return OWNER_AGENT_REMOVED
+        if run.agent_name in self.isolation_changes:
+            return AGENT_ISOLATION_CHANGED
+        if (
+            (self.script_check_disabled or run.agent_name in self.script_check_agent_removals)
+            if run.run_kind == "script_check"
+            else (run.agent_name, run.run_kind) in self.script_tool_removals
+        ):
+            return WORKFLOW_TOOL_REMOVED if run.run_kind == "workflow" else SCRIPT_TOOL_REMOVED
+        if run.agent_name in self.process_authority_changes:
+            return WORKER_CONFIGURATION_CHANGED
+        return None
 
 
 class _BackgroundApprovalManager(Protocol):
@@ -405,6 +441,9 @@ class ScriptRuntimeLifecycle:
     reconcile_interval_seconds: float = 30.0
     # Runs after each pass has recorded which runs ended; the workflow engine ends its runs from it.
     after_reconcile: Callable[[], Awaitable[None]] | None = None
+    # Workflow decisions wake this same loop without reconciling every script attempt again.
+    reconcile_workflow_controls: Callable[[], Awaitable[None]] | None = None
+    workflow_control_changed: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _api_ready: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _started: bool = field(default=False, init=False, repr=False)
     _start_requested: bool = field(default=False, init=False, repr=False)
@@ -478,21 +517,38 @@ class ScriptRuntimeLifecycle:
         self.broker.close_call_admission()
         self._api_ready.clear()
         self.manager.gateway_url = ""
+        await self.cancel_maintenance()
+        self._started = False
+
+    async def cancel_maintenance(self) -> None:
+        """Cancel and join startup first, since it can create the maintenance task."""
         startup_task, self._startup_task = self._startup_task, None
         await cancel_task(startup_task)
         maintenance_task, self._maintenance_task = self._maintenance_task, None
         await cancel_task(maintenance_task)
-        self._started = False
 
     async def _maintenance_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_pass = loop.time() + self.reconcile_interval_seconds
         while self._started:
-            await asyncio.sleep(self.reconcile_interval_seconds)
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(next_pass):
+                    await self.workflow_control_changed.wait()
             if not self._started:
                 return
+            self.workflow_control_changed.clear()
+            due = loop.time() >= next_pass
             try:
-                await self._run_complete_pass()
+                if due:
+                    await self._run_complete_pass()
+                elif self.reconcile_workflow_controls is not None:
+                    async with asyncio.timeout(self.pass_timeout_seconds / 2):
+                        await self.reconcile_workflow_controls()
             except Exception:
                 logger.exception("script_maintenance_cycle_failed")
+            finally:
+                if due:
+                    next_pass = loop.time() + self.reconcile_interval_seconds
 
     async def _refresh_worker_backend(
         self,
@@ -679,22 +735,25 @@ class ScriptRuntimeLifecycle:
         ):
             return
 
-        script_check_disabled = not _script_check_policy_enabled(new_config)
-        script_check_agent_removals = {
-            agent_name for agent_name in continuing_agents if not agent_supports_script_check(new_config, agent_name)
-        }
+        changes = _ReloadChanges(
+            removed_agents=removed_agents,
+            isolation_changes=isolation_changes,
+            script_tool_removals=script_tool_removals,
+            script_check_disabled=not _script_check_policy_enabled(new_config),
+            script_check_agent_removals={
+                agent_name
+                for agent_name in continuing_agents
+                if not agent_supports_script_check(new_config, agent_name)
+            },
+            process_authority_changes=process_authority_changes,
+            plugins_changed=plugins_changed,
+        )
 
         async def apply_update_pass(runs: Sequence[ScriptRunRecord]) -> None:
             await self._apply_update_pass(
                 runs,
-                removed_agents=removed_agents,
-                isolation_changes=isolation_changes,
-                script_tool_removals=script_tool_removals,
-                script_check_disabled=script_check_disabled,
-                script_check_agent_removals=script_check_agent_removals,
-                process_authority_changes=process_authority_changes,
+                changes,
                 authorization_config=new_config if authorization_changed else None,
-                plugins_changed=plugins_changed,
             )
 
         if plugins_changed:
@@ -808,63 +867,29 @@ class ScriptRuntimeLifecycle:
     async def _apply_update_pass(
         self,
         runs: Sequence[ScriptRunRecord],
+        changes: _ReloadChanges,
         *,
-        removed_agents: set[str],
-        isolation_changes: set[str],
-        script_tool_removals: set[tuple[str, str]],
-        script_check_disabled: bool,
-        script_check_agent_removals: set[str],
-        process_authority_changes: set[str],
         authorization_config: Config | None,
-        plugins_changed: bool,
     ) -> None:
-        unauthorized_ids = {
-            run.run_id
-            for run in runs
-            if authorization_config is not None
-            and self.resolver.is_authorized(run, config=authorization_config) is not True
-        }
-        affected_agents = removed_agents | isolation_changes | process_authority_changes
-        affected = (
-            runs
-            if plugins_changed
-            else [
-                run
-                for run in runs
-                if run.run_id in unauthorized_ids
-                or run.agent_name in affected_agents
-                or (
-                    (script_check_disabled or run.agent_name in script_check_agent_removals)
-                    if run.run_kind == "script_check"
-                    else (run.agent_name, run.run_kind) in script_tool_removals
-                )
-            ]
-        )
-        await self._interrupt_runs(
-            affected,
-            reason_for=lambda run: (
-                OWNER_AUTHORIZATION_REVOKED
-                if run.run_id in unauthorized_ids
-                else _reload_reason_for(
-                    run,
-                    removed_agents=removed_agents,
-                    isolation_changes=isolation_changes,
-                    script_tool_removals=script_tool_removals,
-                    script_check_disabled=script_check_disabled,
-                    script_check_agent_removals=script_check_agent_removals,
-                    process_authority_changes=process_authority_changes,
-                    plugins_changed=plugins_changed,
-                )
-            ),
-        )
+        reasons: dict[str, str] = {}
+        for run in runs:
+            if (
+                authorization_config is not None
+                and self.resolver.is_authorized(run, config=authorization_config) is not True
+            ):
+                reasons[run.run_id] = OWNER_AUTHORIZATION_REVOKED
+            elif (reason := changes.revocation_reason(run)) is not None:
+                reasons[run.run_id] = reason
+        affected = [run for run in runs if run.run_id in reasons]
+        await self._interrupt_runs(affected, reason_for=lambda run: reasons[run.run_id])
 
         unfinished = await asyncio.to_thread(self.store.list_runs, include_finished=False)
-        if plugins_changed and unfinished:
+        if changes.plugins_changed and unfinished:
             raise ScriptReloadBlockedError(_PLUGIN_RELOAD_UNFINISHED_MESSAGE)
         # A worker run the reload could not stop keeps what its worker can reach and the reload takes away, such as
         # knowledge mounts, so the reload fails instead of publishing over it. A revoked owner or script tool is
         # enforced through the broker, which already refuses the run's calls.
-        reach_changed_agents = removed_agents | isolation_changes | process_authority_changes
+        reach_changed_agents = changes.reach_changed_agents
         reach_changed_run_ids = {
             run.run_id for run in affected if not run.local_unsafe and run.agent_name in reach_changed_agents
         }
@@ -1280,10 +1305,7 @@ class ScriptRuntimeLifecycle:
         self.broker.close_call_admission()
         shutdown_deadline = asyncio.get_running_loop().time() + timeout_seconds
         self._start_requested = False
-        startup_task, self._startup_task = self._startup_task, None
-        await cancel_task(startup_task)
-        maintenance_task, self._maintenance_task = self._maintenance_task, None
-        await cancel_task(maintenance_task)
+        await self.cancel_maintenance()
 
         try:
             await run_coroutine_until_complete(self.manager.begin_shutdown())
@@ -1447,34 +1469,6 @@ def _agent_has_tool(config: Config, agent_name: str, tool_name: str) -> bool:
 def _script_check_policy_enabled(config: Config) -> bool:
     pol = config.triggers
     return pol.is_reactive_active and pol.script_check_enabled
-
-
-def _reload_reason_for(
-    run: ScriptRunRecord,
-    *,
-    removed_agents: set[str],
-    isolation_changes: set[str],
-    script_tool_removals: set[tuple[str, str]],
-    script_check_disabled: bool,
-    script_check_agent_removals: set[str],
-    process_authority_changes: set[str],
-    plugins_changed: bool,
-) -> str:
-    if plugins_changed:
-        return PLUGIN_TOOLS_CHANGED
-    if run.agent_name in removed_agents:
-        return OWNER_AGENT_REMOVED
-    if run.agent_name in isolation_changes:
-        return AGENT_ISOLATION_CHANGED
-    if (
-        (script_check_disabled or run.agent_name in script_check_agent_removals)
-        if run.run_kind == "script_check"
-        else (run.agent_name, run.run_kind) in script_tool_removals
-    ):
-        return WORKFLOW_TOOL_REMOVED if run.run_kind == "workflow" else SCRIPT_TOOL_REMOVED
-    if run.agent_name in process_authority_changes:
-        return WORKER_CONFIGURATION_CHANGED
-    return OWNER_AUTHORIZATION_REVOKED
 
 
 def _script_retention_seconds(runtime_paths: RuntimePaths) -> float:

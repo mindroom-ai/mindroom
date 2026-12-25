@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 
 from mindroom.ai_run_metadata import model_payload
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -460,7 +459,6 @@ __all__ = [
     "register_echo_tool",
     "running_task",
     "setup_turn",
-    "shutdown_approval_runtime",
     "stop_reply",
     "stream_status",
     "streaming_metadata_config",

@@ -70,6 +70,8 @@ _EXPORTS = [
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
+    "EVENT_TURN_AFTER_ANSWER",
+    "EVENT_TURN_BEFORE_REQUEST",
     "EVENT_TURN_ENDED",
     "EVENT_TURN_PAUSED",
     "EVENT_TURN_RESOLVE_PLAN",
@@ -79,6 +81,7 @@ _EXPORTS = [
     "ROUTER_AGENT_NAME",
     "TRUSTED_INTERNAL_RELAY_SOURCE_KIND",
     "VOICE_PREFIX",
+    "AfterAnswerContext",
     "AfterResponseContext",
     "AgentLifecycleContext",
     "ApprovalAlias",
@@ -91,6 +94,7 @@ _EXPORTS = [
     "AtlassianConnectionConfig",
     "Audio",
     "AutomationContext",
+    "BeforeRequestContext",
     "BeforeResponseContext",
     "BoundTurnRerunner",
     "CancelledResponseContext",
@@ -132,6 +136,10 @@ _EXPORTS = [
     "HookRoomStateEventsQuerier",
     "HookRoomStateSnapshotQuerier",
     "Image",
+    "InteractiveAnswerRefusedError",
+    "InteractiveAnswerResult",
+    "InteractiveAnswerStatus",
+    "InteractivePrompt",
     "JudgmentCompletedContext",
     "JudgmentSummary",
     "ManagedEntity",
@@ -166,6 +174,8 @@ _EXPORTS = [
     "PublicFetchError",
     "PublicFetchResult",
     "ReactionReceivedContext",
+    "RequestMessage",
+    "RequestToolCall",
     "ResolvedWorkerTarget",
     "ResponseDraft",
     "ResponseResult",
@@ -217,6 +227,7 @@ _EXPORTS = [
     "WorkerServiceError",
     "WorkerServiceState",
     "WorkflowPlan",
+    "answer_interactive_question",
     "atlassian_connection_oauth_provider",
     "automation",
     "automation_threads",
@@ -263,6 +274,7 @@ _EXPORTS = [
     "shared_room_ids",
     "stop_worker_service",
     "tool",
+    "tool_approval_arguments",
     "toolkit_functions",
     "write_agent_file",
     "write_file_within_root",
@@ -416,7 +428,9 @@ _SIGNATURES = {
         "placement)"
     ),
     "ResponseDraft": "(response_text, response_kind, tool_trace, extra_content, envelope, suppress)",
-    "ResponseResult": "(response_text, response_event_id, delivery_kind, response_kind, envelope)",
+    "ResponseResult": (
+        "(response_text, response_event_id, delivery_kind, response_kind, envelope, *, interactive_prompt, revision_event_id)"
+    ),
     "RoomMemberJoinedContext": (
         f"({_HOOK}, agent_name, room_id, event_id, user_id, sender_id, display_name, avatar_url, membership, "
         f"prev_membership, *, {_HOOK_HELPERS})"
@@ -444,7 +458,13 @@ _SIGNATURES = {
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, result, "
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
+    "InteractiveAnswerResult": "(status)",
+    "InteractivePrompt": "(creator_agent, question_text, options, option_labels, source_event_id, recommended_key)",
     "ToolApprovalDecisionResult": "(status)",
+    "AfterAnswerContext": f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, session_id, messages, message_received_depth, answer, continuations)",
+    "BeforeRequestContext": f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, session_id, messages, message_received_depth, model_name, token_limit)",
+    "RequestMessage": "(*, role, text, id, tool_calls, tool_call_id, tool_name, has_media, is_context)",
+    "RequestToolCall": "(*, id, name, arguments)",
     "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
     "ToolBeforeBatchContext": (
         f"({_TOOL_HOOK}, calls, agent_name, room_id, thread_id, requester_id, session_id, message_received_depth, shown)"
@@ -503,6 +523,7 @@ _SIGNATURES = {
     "current_execution_identity": "()",
     "current_plugin_context": "(plugin_name)",
     "decide_tool_approval": "(approval_id, *, acting_user_id, approve, auto_approve_minutes, reason)",
+    "answer_interactive_question": "(question_event_id, *, revision_event_id, option, acting_user_id)",
     "dump_worker_target": "(target)",
     "emit_custom_event": "(plugin_name, event_name, payload)",
     "ensure_worker_service": "(context, service, target)",
@@ -553,6 +574,7 @@ _SIGNATURES = {
         "(function, /, *, name, description, returns, offer_background_after, offer_output_path, read_only, "
         "required_capability, capability_verifier, capability_error_formatter)"
     ),
+    "tool_approval_arguments": "(approval_id, *, acting_user_id)",
     "toolkit_functions": "(toolkit)",
     "write_agent_file": "(raw_path, payload, *, workspace_root, file_access)",
     "write_file_within_root": "(root, relative_path, payload, *, file_mode, dir_mode, exclusive)",
@@ -566,6 +588,7 @@ _ANNOTATION_TYPES = [
     "EventSourceReceiptReadError",
     "MemoryCallContext",
     "MemoryResult",
+    "InteractiveAnswerRefusedError",
     "OAuthConnectionRequired",
     "OAuthProviderError",
     "RuntimePaths",
@@ -667,6 +690,8 @@ _MEMBERS = {
     "mindroom.plugin_api.ScheduleFiredContext": {"send_message": _SEND_MESSAGE},
     "mindroom.plugin_api.MessageEnrichContext": {"add_metadata": "(self, key, text, *, cache_policy, persist)"},
     "mindroom.plugin_api.SystemEnrichContext": {"add_instruction": "(self, key, text, *, cache_policy)"},
+    "mindroom.plugin_api.AfterAnswerContext": {"continue_with": "(self, text)", "stop": "(self)"},
+    "mindroom.plugin_api.BeforeRequestContext": {"count_tokens": "(self, messages)"},
     "mindroom.plugin_api.ToolBatchCall": {"decline": "(self, reason)", "set_stage": "(self, stage)"},
     "mindroom.plugin_api.ToolBeforeCallContext": {"chat_preview": "(self)", "decline": "(self, reason)"},
     "mindroom.plugin_api.ToolAfterCallContext": {"chat_preview": "(self)"},
@@ -832,6 +857,8 @@ _CONSTANTS = {
     "EVENT_TOOL_BEFORE_CALL": "tool:before_call",
     "EVENT_TOOL_ENVIRONMENT": "tool:environment",
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
+    "EVENT_TURN_AFTER_ANSWER": "turn:after_answer",
+    "EVENT_TURN_BEFORE_REQUEST": "turn:before_request",
     "EVENT_TURN_ENDED": "turn:ended",
     "EVENT_TURN_PAUSED": "turn:paused",
     "EVENT_TURN_RESOLVE_PLAN": "turn:resolve_plan",
@@ -932,7 +959,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 71), "cf9d9a436dd88804ec9353132bc62ebc17f5679a3cc997751cfefb5088657bfc")
+_PINNED_VERSION = ((1, 73), "22c6c32547cf511e26fed9e535111c38e0c2f292312c776ec0faa4453992ce8d")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1261,6 +1288,11 @@ def test_approval_info_types_resolve_runtime_annotations() -> None:
     assert request_hints["expires_at"] is datetime
     assert request_hints["scheduled_for"] == datetime | None
     assert decision_hints["outcome"] is plugin_api.ApprovalOutcome
+
+
+def test_response_result_resolves_runtime_annotations() -> None:
+    """Plugins can inspect the interactive prompt's type at runtime."""
+    assert get_type_hints(plugin_api.ResponseResult)["interactive_prompt"] == plugin_api.InteractivePrompt | None
 
 
 def test_event_source_receipt_types_resolve_runtime_annotations() -> None:

@@ -10,7 +10,7 @@ leader hooks and storage, yielding raw events rather than a reply document.
 from __future__ import annotations
 
 from contextlib import aclosing, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -25,7 +25,7 @@ from mindroom.config.resolution import entity_timezone
 from mindroom.error_handling import describe_reply_error, log_reply_error, model_error_labels
 from mindroom.execution_preparation import (
     ThreadHistoryRenderLimits,
-    prepare_bound_team_run_context,
+    prepare_execution_context,
     render_prepared_messages_text,
     transient_turn_messages,
 )
@@ -33,23 +33,16 @@ from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import TurnInput
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import with_native_history
-from mindroom.history.request_messages import build_request, replayed_history
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
-from mindroom.hooks.enrichment import (
-    render_enrichment_block,
-    render_system_enrichment_block,
-    render_transient_context,
-)
-from mindroom.llm.message_meta import EMPTY_META
-from mindroom.llm.messages import Message, wake_prompt_event
+from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
+from mindroom.llm.messages import Message, render_transient_context, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
-from mindroom.media_inputs import MediaInputs
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.model_usage import context_input_tokens_from_counts
 from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
@@ -68,7 +61,6 @@ from mindroom.response_turn import (
     detached_turn_context,
     discard_empty_reply_messages,
     is_empty_reply,
-    pause_without_approval_error,
     paused_attempt_from_response,
     publish_error_run_metadata,
     replays_as_turn,
@@ -91,7 +83,7 @@ from mindroom.teams.presentation import (
     TeamStreamPresentation,
     format_team_header,
 )
-from mindroom.teams.resume import TeamResume, continued_team_pause, drive_team_delegations, settle_team_no_report
+from mindroom.teams.resume import continued_team_pause, settle_team_no_report
 from mindroom.teams.runtime import leader_tool_specs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.notices import turn_start_job_context_messages
@@ -110,10 +102,10 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.request_messages import TurnMessages
+    from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.turn_recorder import TurnRecorder
-    from mindroom.history.types import CompactionLifecycle, PreparedHistoryState, ScopeSummary
+    from mindroom.history.types import CompactionLifecycle
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
     from mindroom.llm.provider import ModelSelected
@@ -126,7 +118,6 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import OrchestratorRuntime
     from mindroom.teams.members import BuiltTeam
     from mindroom.teams.runtime import TeamRunEvent, TeamUsageHook
-    from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TeamTurnModelSelection, TurnBudget
@@ -148,31 +139,6 @@ type TeamStreamChunk = str | StructuredStreamChunk | FailedReply
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _PreparedTeamExecution:
-    """One team turn's prepared input: the turn around its prompt, the history it replays, and its run metadata."""
-
-    turn: TurnMessages
-    history: tuple[Message, ...]
-    summary: ScopeSummary | None
-    run_metadata: dict[str, Any] | None
-    prepared_history: PreparedHistoryState
-    # Configured model name resolved at preparation time. Run metadata must use
-    # this snapshot instead of re-resolving, because the per-thread override
-    # store can change mid-run (for example via the thread_model tool).
-    runtime_model_name: str
-    media: MediaInputs = field(default_factory=MediaInputs)
-
-    @property
-    def prompt_text(self) -> str:
-        """Return the prompt-visible text derived from the turn's messages."""
-        return render_prepared_messages_text(self.turn.in_request_order())
-
-    def run_input(self) -> list[Message]:
-        """Return one attempt's request body, media on the prompt: the summary, the replayed history, then the turn."""
-        return build_request(summary=self.summary, history=self.history, turn=self.turn, media=self.media)
-
-
 @with_ai_policy_scope(lambda *, config, built, **_: built.ai_policy_scope(config))
 async def _prepare_materialized_team_execution(
     ctx: ResponseTurnContext,
@@ -180,21 +146,14 @@ async def _prepare_materialized_team_execution(
     scope_context: ScopeSessionContext,
     built: BuiltTeam,
     message: str,
-    thread_history: Sequence[ResolvedVisibleMessage] | None,
     config: Config,
     runtime_paths: RuntimePaths,
     runtime_model: TurnModel,
     response_sender_id: str | None,
-    current_sender_id: str | None,
-    current_timestamp_ms: float | None = None,
-    current_prompt_is_structured: bool = False,
-    current_event_id: str | None = None,
-    compaction_lifecycle: CompactionLifecycle | None = None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
-    pipeline_timing: DispatchPipelineTiming | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
-) -> _PreparedTeamExecution:
-    """Prepare one built team's turn: its prompt and unseen context, the scope's history, and the run metadata."""
+) -> tuple[PreparedExecutionContext, dict[str, Any]]:
+    """Prepare one built team's turn, and return what its leader is sent and the run's metadata."""
     spec = built.spec
     leader = spec.leader
     if job_messages := await turn_start_job_context_messages():
@@ -202,49 +161,33 @@ async def _prepare_materialized_team_execution(
     transient_turn_context = render_transient_context(
         (render_enrichment_block(list(ctx.transient_enrichment_items)),),
     )
-    prepared_execution = await prepare_bound_team_run_context(
+    prepared = await prepare_execution_context(
         ctx,
         scope_context=scope_context,
-        leader_system_messages=leader.system_messages,
-        leader_tools=leader_tool_specs(spec),
         model=leader.model,
+        runtime_model=runtime_model,
+        request_template=ModelRequest(messages=(), tools=leader_tool_specs(spec)),
+        system_messages=leader.system_messages,
+        history_settings=built.history_settings,
         prompt=message,
         transient_context_messages=(
             *owner_effects.context_messages(),
             *transient_turn_messages(ctx, transient_turn_context),
         ),
-        thread_history=thread_history,
-        runtime_paths=runtime_paths,
-        config=config,
-        timezone=built.timezone,
-        history_settings=built.history_settings,
-        active_model_name=runtime_model.model_name,
-        active_context_window=runtime_model.context_window,
         response_sender_id=response_sender_id,
-        current_sender_id=current_sender_id,
-        current_timestamp_ms=current_timestamp_ms,
-        current_event_id=current_event_id,
-        current_prompt_is_structured=current_prompt_is_structured,
-        compaction_lifecycle=compaction_lifecycle,
+        config=config,
+        runtime_paths=runtime_paths,
+        timezone=built.timezone,
         thread_history_render_limits=thread_history_render_limits,
-        pipeline_timing=pipeline_timing,
         pruned_tool_output_version=offered_tool_output_version(leader),
     )
-    prepared_history = prepared_execution.prepared_history
-    if pipeline_timing is not None:
-        pipeline_timing.mark("history_ready")
-        note_prepared_history_timing(pipeline_timing, prepared_history)
-    # The stored team history this request replays under the resolved plan, and the scope summary.
-    history, summary = replayed_history(
-        scope_context.session,
-        scope_context.scope,
-        built.history_settings,
-        prepared_history.replay_plan,
-    )
-    run_extra_content = build_prepared_history_metadata_content(prepared_history)
+    if ctx.pipeline_timing is not None:
+        ctx.pipeline_timing.mark("history_ready")
+        note_prepared_history_timing(ctx.pipeline_timing, prepared.prepared_history)
+    run_extra_content = build_prepared_history_metadata_content(prepared.prepared_history)
     run_metadata = build_matrix_run_metadata(
         ctx.reply_to_event_id,
-        prepared_execution.unseen_event_ids,
+        prepared.unseen_event_ids,
         room_id=ctx.room_id,
         thread_id=ctx.thread_id,
         requester_id=ctx.requester_id,
@@ -252,15 +195,7 @@ async def _prepare_materialized_team_execution(
         extra_metadata=deep_merge_metadata(without_run_usage(ctx.matrix_run_metadata), run_extra_content),
         owner_run=ctx.owner_run,
     )
-    return _PreparedTeamExecution(
-        turn=prepared_execution.turn,
-        history=tuple(history),
-        summary=summary,
-        run_metadata=run_metadata,
-        prepared_history=prepared_history,
-        runtime_model_name=runtime_model.model_name,
-        media=prepared_execution.media,
-    )
+    return prepared, run_metadata
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +205,7 @@ async def _prepare_materialized_team_execution(
 
 def _leader_run(
     built: BuiltTeam,
-    prepared: _PreparedTeamExecution,
+    prepared: PreparedExecutionContext,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -450,13 +385,12 @@ async def detached_team_events(
             preserve_raw_prompt=model_prompt is not None,
             owner_run=owner_run,
         )
-        prepared = await _prepare_materialized_team_execution(
+        prepared, run_metadata = await _prepare_materialized_team_execution(
             ctx,
             scope_context=scope_context,
             built=built,
             owner_effects=owner_effects,
             message=ctx.prompt if model_prompt is None else model_prompt,
-            thread_history=ctx.thread_history,
             config=config,
             runtime_paths=runtime_paths,
             runtime_model=resolve_turn_model(
@@ -466,7 +400,6 @@ async def detached_team_events(
                 None,
             ),
             response_sender_id=None,
-            current_sender_id=None,
         )
     prompt_text = prepared.prompt_text
     request_context = build_llm_request_log_context(
@@ -482,7 +415,7 @@ async def detached_team_events(
         prompt=prompt_text if model_prompt is None else prompt,
         model_prompt=model_prompt,
         full_prompt=prompt_text,
-        metadata=prepared.run_metadata,
+        metadata=run_metadata,
     )
     shell_scope = ShellBackgroundScope()
 
@@ -514,7 +447,7 @@ async def detached_team_events(
             prepared.run_input(),
             run_id=str(uuid4()),
             user_id=ctx.requester_id,
-            metadata=prepared.run_metadata,
+            metadata=run_metadata,
             records=None,
         )
 
@@ -699,33 +632,24 @@ class _TeamTurn:
                 configured_team_name=self.configured_team_name,
                 timezone=self.timezone,
                 system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
+                member_enrichment_items=self.ctx.member_enrichment_items,
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
-        prepared = await _prepare_materialized_team_execution(
-            replace(
-                self.ctx,
-                prompt_meta=EMPTY_META if run.record.prompt_folded else self.ctx.prompt_meta,
-                owner_run=owner,
-            ),
+        ctx = continuation_state.attempt_context(replace(self.ctx, owner_run=owner), folded=run.record.prompt_folded)
+        prepared, run_metadata = await _prepare_materialized_team_execution(
+            ctx,
             scope_context=run.scope,
             built=built,
             owner_effects=owner_effects,
-            message=continuation_state.active_prompt,
-            thread_history=self.ctx.thread_history,
+            message=ctx.prompt,
             config=config,
             runtime_paths=self.runtime_paths,
             runtime_model=runtime_model,
             response_sender_id=self.spec.response_sender_id,
-            current_sender_id=self.ctx.current_sender_id or self.ctx.requester_id,
-            current_timestamp_ms=continuation_state.active_current_timestamp_ms,
-            current_event_id=continuation_state.active_current_event_id,
-            current_prompt_is_structured=continuation_state.active_current_prompt_is_structured,
-            compaction_lifecycle=self.ctx.compaction_lifecycle,
             thread_history_render_limits=_MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS,
-            pipeline_timing=self.ctx.pipeline_timing,
         )
-        run.run_metadata = prepared.run_metadata
+        run.run_metadata = run_metadata
         turn = prepared.turn
         run.turn_input = TurnInput(context=turn.context, prompt_runtime_event=wake_prompt_event(turn.prompt.meta))
         presentation = TeamStreamPresentation.new(
@@ -744,8 +668,9 @@ class _TeamTurn:
             runtime_model_name=prepared.runtime_model_name,
             prepared_history=prepared.prepared_history,
             hold_no_reply=self.spec.allow_standalone_no_report and not self.ctx.allow_no_report_response,
+            silent=self.ctx.allow_no_report_response,
         )
-        metadata = with_prior_usage(prepared.run_metadata, run.prior_usage)
+        metadata = with_prior_usage(run_metadata, run.prior_usage)
         if live_ai_run is not None:
             live_ai_run.set_prepared_context(
                 config,
@@ -772,7 +697,7 @@ class _TeamTurn:
         )
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
         if run.model_call_budget is not None and run.model_call_budget.limit is not None:
-            storage = replace(storage, before_persist=partial(self._before_persist_attempt, run, continuation_state))
+            storage = replace(storage, before_persist=partial(self._before_persist_attempt, run))
         on_usage_updated = (
             team_usage_progress_hook(
                 live_ai_run,
@@ -798,9 +723,9 @@ class _TeamTurn:
             model_call_budget=run.model_call_budget,
         )
         request_context = self.request_log_context(
-            prompt=continuation_state.active_prompt,
+            prompt=ctx.prompt,
             run_input=run_input,
-            metadata=prepared.run_metadata,
+            metadata=run_metadata,
         )
         with bind_llm_request_log_context(**request_context):
             if self.ctx.pipeline_timing is not None:
@@ -814,20 +739,6 @@ class _TeamTurn:
                 prior_provider_calls=run.prior_provider_calls,
                 records=attempt.records,
             )
-        events = drive_team_delegations(
-            events,
-            TeamResume(
-                leader=leader,
-                records=attempt.records,
-                plan=prepared.prepared_history.replay_plan,
-                user_id=self.ctx.requester_id,
-            ),
-            team_name=self.entity_name,
-            config=config,
-            runtime_paths=self.runtime_paths,
-            execution_identity=execution_identity,
-            refresh_scheduler=self.spec.orchestrator.knowledge_refresh_scheduler,
-        )
         return attempt, stream_with_llm_request_log_context(events, request_context=request_context)
 
     async def run_attempt(
@@ -845,8 +756,7 @@ class _TeamTurn:
             on_model_resolved=on_model_resolved,
             live_ai_run=live_ai_run,
         )
-        quiet = self.ctx.allow_no_report_response
-        visible_check = attempt.hold_no_reply
+        quiet = attempt.silent
         shown: str | None = None
         try:
             async with closing_async_stream(events):
@@ -886,13 +796,13 @@ class _TeamTurn:
         attempt.presentation = attempt.presentation.document(progress=False)
         silent_answer = (
             settle_team_no_report(attempt.presentation, record, record.ended_member_runs, quiet=quiet)
-            if quiet or visible_check
+            if quiet or attempt.hold_no_reply
             else None
         )
-        # Visible checks hand off the terminal document separately, without publishing withheld prose as progress.
-        if not visible_check:
-            chunk = StructuredStreamChunk(silent_answer) if silent_answer is not None else attempt.chunk(finished=True)
-            if (chunk.content or silent_answer is not None) and chunk.content != shown:
+        # Visible checks hand off withheld prose separately, and a silent no-report has no final document.
+        if not attempt.hold_no_reply and silent_answer is None:
+            chunk = attempt.chunk(finished=True)
+            if chunk.content and chunk.content != shown:
                 shown = chunk.content
                 yield chunk
         yield AttemptResolved(
@@ -930,10 +840,8 @@ class _TeamTurn:
         The pause freezes that document; the approval card says what it waits for.
         """
         paused = paused_attempt_from_response(record, toolkit_owners=attempt.team.tool_owners())
-        if paused is None:
-            raise pause_without_approval_error(record, entity_label="team")
         return replace(
-            continued_team_pause(attempt.pause_document(record), paused, quiet=self.ctx.allow_no_report_response),
+            continued_team_pause(attempt.pause_document(record), paused),
             runtime_model_name=attempt.runtime_model_name,
             team_member_model_names=tuple(sorted(attempt.members.model_names.items())),
         )
@@ -963,7 +871,9 @@ class _TeamTurn:
         rendered = header + (body_text or NO_TEAM_RESPONSE)
         if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
-        terminal = silent_answer or attempt.presentation.render_body(finished=True) if attempt.hold_no_reply else None
+        terminal = silent_answer
+        if terminal is None and attempt.hold_no_reply:
+            terminal = attempt.presentation.render_body(finished=True)
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer
@@ -995,7 +905,6 @@ class _TeamTurn:
     def _before_persist_attempt(
         self,
         run: TurnRunState,
-        continuation: TurnContinuationRunState,
         record: AnyRunRecord,
     ) -> None:
         """Decide budget stops before the leader's record is stored."""
@@ -1005,7 +914,6 @@ class _TeamTurn:
         completed_attempt_followup(
             self.ctx,
             run,
-            continuation,
             is_empty=empty,
             tool_executions=run_tool_executions(record),
         )
@@ -1056,19 +964,6 @@ class _TeamTurn:
             config=self.config,
             execution_identity=self.execution_identity,
             team_name=self.configured_team_name,
-        )
-
-    def initial_continuation(self) -> TurnContinuationRunState:
-        """Return the turn's first continuation state, which answers the team's message."""
-        return TurnContinuationRunState.initial(
-            prompt=self.ctx.prompt,
-            model_prompt=None,
-            current_timestamp_ms=self.ctx.current_timestamp_ms,
-            current_prompt_is_structured=self.ctx.current_prompt_is_structured,
-            current_event_id=self.ctx.reply_to_event_id,
-            run_id=self.ctx.run_id,
-            continuation_model_prompt_tail="",
-            owner_run=self.ctx.owner_run,
         )
 
 
@@ -1175,7 +1070,7 @@ async def _team_response_stream(
         return turn.failure_reply(error, active_model=active)[0]
 
     def terminal_chunk(text: str) -> TeamStreamChunk:
-        if spec.allow_standalone_no_report and not turn.ctx.allow_no_report_response:
+        if spec.allow_standalone_no_report or turn.ctx.allow_no_report_response:
             return StructuredStreamChunk(text, terminal_only=True)
         return text
 
@@ -1190,7 +1085,6 @@ async def _team_response_stream(
         turn.ctx,
         adapter,
         sinks,
-        continuation=turn.initial_continuation(),
         runtime_paths=turn.runtime_paths,
     )
     # Close the driver generator deterministically when this wrapper unwinds so

@@ -16,6 +16,7 @@ from mindroom.matrix_rtc import call_manager
 from mindroom.matrix_rtc.live_control import live_control_turn
 from mindroom.matrix_rtc.live_desktop import delegated_desktop
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge
+from mindroom.matrix_rtc.screen_share import ScreenShare
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse, LiveVoiceAgentOptions
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
@@ -30,12 +31,12 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge
-    from mindroom.matrix_rtc.screen_share import ScreenShare
     from tests.test_matrix_rtc_live_voice_sdk import _ProviderHTTP
 
 _TOPIC = "mindroom.desktop.live.v1"
 _IDENTITY = "@alice:example.org:CHAT"
 _SHARE = "8cb9e89d-da5a-48cc-bf64-7838631332c5"
+_PUBLICATION = ScreenShare("!r:x", "@alice:example.org", "CHAT", _SHARE, "TR_screen")
 pytestmark = pytest.mark.usefixtures("provider")
 
 
@@ -64,7 +65,8 @@ def room(monkeypatch: pytest.MonkeyPatch) -> _Room:
     def factory(local_identity: str, e2ee_enabled: bool) -> LiveVoiceBridge:
         media = LiveVoiceBridge(local_identity=local_identity, e2ee_enabled=e2ee_enabled)
         media._room = room
-        monkeypatch.setattr(media, "data_encryption_ready", lambda: True, raising=False)
+        if e2ee_enabled:
+            monkeypatch.setattr(media, "data_encryption_ready", lambda: True)
         return media
 
     monkeypatch.setattr(audio, "FakeLiveBridge", factory)
@@ -86,9 +88,10 @@ def _options(respond: AsyncMock | None = None) -> LiveVoiceAgentOptions:
 async def test_only_current_reliable_peer_share_crosses_ipc(room: _Room) -> None:
     """Both directions pin the participant, share, and registration, never broadcasting."""
     seen: list[str | None] = []
-    async with audio.proxy_bridge() as (bridge, _, children):
+    async with audio.proxy_bridge() as (bridge, media, children):
         bridge.set_participant_identities(frozenset({_IDENTITY}))
         await bridge.start_agent(_options())
+        await _start_screen(bridge, cast("LiveVoiceBridge", media[0]), room)
         send = bridge.bind_desktop(seen.append, identity=_IDENTITY, share_id=_SHARE)
         send("YQ==")
         send("Yg==")
@@ -141,9 +144,10 @@ async def test_only_current_reliable_peer_share_crosses_ipc(room: _Room) -> None
 async def test_loss_fences_desktop_not_voice(room: _Room, loss: str) -> None:
     """No roster grace, silent overflow, or resurrected sender."""
     seen: list[str | None] = []
-    async with audio.proxy_bridge() as (bridge, _, children):
+    async with audio.proxy_bridge() as (bridge, media, children):
         bridge.set_participant_identities(frozenset({_IDENTITY}))
         await bridge.start_agent(_options())
+        await _start_screen(bridge, cast("LiveVoiceBridge", media[0]), room)
         send = bridge.bind_desktop(seen.append, identity=_IDENTITY, share_id=_SHARE)
         send("YQ==")
         await audio._until(lambda: room.publish.called)
@@ -160,6 +164,10 @@ async def test_loss_fences_desktop_not_voice(room: _Room, loss: str) -> None:
         elif loss == "overflow":
             with pytest.raises(RuntimeError):
                 send("YQ==" * 3001)
+        elif loss == "participant_connected":
+            other = SimpleNamespace(identity="another", track_publications={})
+            room.remote_participants[other.identity] = other
+            room.emit(loss, other)
         else:
             room.emit(loss)
         if loss not in {"roster", "vacate", "overflow"}:
@@ -179,9 +187,10 @@ async def test_slow_publication_cannot_queue_unbounded_work(room: _Room) -> None
         await asyncio.Event().wait()
 
     room.publish.side_effect = stall
-    async with audio.proxy_bridge() as (bridge, _, children):
+    async with audio.proxy_bridge() as (bridge, media, children):
         bridge.set_participant_identities(frozenset({_IDENTITY}))
         await bridge.start_agent(_options())
+        await _start_screen(bridge, cast("LiveVoiceBridge", media[0]), room)
         send = bridge.bind_desktop(seen.append, identity=_IDENTITY, share_id=_SHARE)
         send("YQ==")
         await audio._until(lambda: room.publish.called)
@@ -203,7 +212,7 @@ async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_canc
     """The first request works. Speech over it fences that turn and its queue before a rebind."""
     active: list[bool] = []
     release = asyncio.Event()
-    async with audio.proxy_bridge() as (bridge, _, children):
+    async with audio.proxy_bridge() as (bridge, media, children):
         bridge.set_participant_identities(frozenset({_IDENTITY}))
 
         async def respond(*_args: object) -> CallAgentResponse:
@@ -214,6 +223,7 @@ async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_canc
 
         await bridge.start_agent(_options(AsyncMock(side_effect=respond)))
         await provider.socket.next_event("session.start")
+        await _start_screen(bridge, cast("LiveVoiceBridge", media[0]), room)
         seen: list[str | None] = []
 
         def receive(packet: str | None) -> None:
@@ -252,9 +262,15 @@ async def test_provider_barge_in_invalidates_queued_work_and_sends_priority_canc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loss", ["speech", "mute", "stop"])
-async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
+@pytest.mark.parametrize("encrypted", [True, False])
+@pytest.mark.parametrize(
+    ("loss", "native_action"),
+    [("speech", None), ("mute", None), ("stop", None), ("stop", "click")],
+)
+async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(  # noqa: PLR0915 - one paired turn lifecycle
+    encrypted: bool,
     loss: str,
+    native_action: str | None,
     room: _Room,
     provider: _ProviderHTTP,
     monkeypatch: pytest.MonkeyPatch,
@@ -265,7 +281,12 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
     shown = asyncio.Event()
     link.host.approve(monkeypatch, shown)
     paths = tools.test_runtime_paths(tmp_path)
-    config = tools._ollama_config(paths, tools=["desktop"], include_default_tools=False, memory_backend="none")
+    config = tools._ollama_config(
+        paths,
+        tools=["desktop", "calculator"],
+        include_default_tools=False,
+        memory_backend="none",
+    )
     runtime = tools._runtime_context(config=config, runtime_paths=paths, target=tools._room_target())
     build = tools._cached_call_build(config, paths, runtime)
     call = ToolCallContext(run_id="turn", session_id="call", user_id=link.share.user_id)
@@ -280,11 +301,28 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
                 allowed=lambda _: True,
                 share=bridge.current_screen_share,
                 received=lambda: bool(seen),
+                native_action=native_action,
             ) as (selected, window):
                 assert window
+                if native_action is not None:
+                    assert set(selected.spec.model_functions) == {"desktop_control"}
+                    tool = selected.spec.model_functions["desktop_control"]
+                    assert tool.parameters["properties"]["action"]["enum"] == ["click"]
+                    not_yet = await tool.entrypoint(action="click", x=5, y=20)
+                    assert "No action sent" in not_yet
+                    assert not shown.is_set()
                 image = window()
                 assert image
                 seen.append(image.content == _JPEG)
+                if native_action is not None:
+                    mismatched = await selected.spec.model_functions["desktop_control"].entrypoint(
+                        action="drag",
+                        x=5,
+                        y=20,
+                        end_x=25,
+                        end_y=40,
+                    )
+                    assert "No action sent" in mismatched
                 if len(seen) == 1:
                     await run_tool_call(
                         selected.spec.model_functions["desktop_control"],
@@ -298,11 +336,13 @@ async def test_gpt_live_cancels_a_real_encrypted_desktop_confirmation(
         link.helper.packet(json.loads(payload)["packet"])
 
     room.publish.side_effect = publish
-    async with audio.proxy_bridge() as (bridge, media, children):
+    async with audio.proxy_bridge(encrypted=encrypted) as (bridge, media, children):
         bridge.set_participant_identities(frozenset({_IDENTITY}))
         await bridge.start_agent(_options(AsyncMock(side_effect=respond)))
         await provider.socket.next_event("session.start")
         share = link.share
+        with pytest.raises(RuntimeError, match="transport unavailable"):
+            bridge.bind_desktop(Mock(), identity=share.identity, share_id=share.share_id)
         await _start_screen(bridge, cast("LiveVoiceBridge", media[0]), room, share)
         _bind_active_call(bridge, link, paths, monkeypatch)
         link.receive = lambda packet: (
@@ -346,15 +386,21 @@ async def _start_screen(
     bridge: ProcessLiveVoiceBridge,
     media: LiveVoiceBridge,
     room: _Room,
-    share: ScreenShare,
+    share: ScreenShare = _PUBLICATION,
 ) -> None:
-    room.e2ee_manager = SimpleNamespace(enabled=True)
     room.peer.track_publications = {}
-    media._installed.add(_IDENTITY)
+    if bridge.media_e2ee:
+        room.e2ee_manager = SimpleNamespace(enabled=True)
+        media._installed.add(_IDENTITY)
+    else:
+        room.e2ee_manager = rtc.E2EEManager(0, None)
     bridge.update_screen(share, active=True, allowed=lambda: True)
     await audio._until(lambda: media._screen is not None)
     assert media._screen
-    media._screen._on_frame(share.share_id, time.monotonic_ns() // 1_000_000)
+    grant = media._screen._consent
+    assert grant is not None
+    assert grant.share_id == share.share_id
+    grant.on_sample(grant.share_id, time.monotonic_ns() // 1_000_000)
     await audio._until(lambda: bridge.current_screen_share() is share)
 
 
@@ -405,12 +451,18 @@ def _bind_active_call(
     manager._runtime_paths = paths
     manager._shutting_down = False
     manager._departed_rooms = set()
-    session = SimpleNamespace(deps=SimpleNamespace(bridge=bridge), members=(link.share,))
+    manager._observes_call_room = lambda _room_id: True
+    session = SimpleNamespace(
+        deps=SimpleNamespace(bridge=bridge),
+        members=(link.share,),
+        e2ee_enabled=bridge.media_e2ee,
+    )
     manager._rooms = {
         link.share.room_id: SimpleNamespace(
-            room=SimpleNamespace(encrypted=True),
+            room=SimpleNamespace(encrypted=bridge.media_e2ee),
             session=session,
             requester_id=link.share.user_id,
+            screen_revision=0,
         ),
     }
     monkeypatch.setattr(manager, "is_authorized_call_member", Mock(return_value=True))
@@ -425,9 +477,10 @@ async def test_binding_ack_is_local_and_cannot_resurrect_lost_listener(
 ) -> None:
     """Losing a reader wakes the waiter, even if its child sends a belated ACK during the next bind."""
     seen: list[str | None] = []
-    async with audio.proxy_bridge() as (bridge, _, children):
+    async with audio.proxy_bridge() as (bridge, media, children):
         bridge.set_participant_identities(frozenset({_IDENTITY}))
         await bridge.start_agent(_options())
+        await _start_screen(bridge, cast("LiveVoiceBridge", media[0]), room)
         with monkeypatch.context() as delayed:
             delayed.setattr(bridge, "_send", Mock())
             bridge.bind_desktop(seen.append, identity=_IDENTITY, share_id=_SHARE)

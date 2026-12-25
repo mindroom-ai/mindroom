@@ -195,6 +195,7 @@ async def upload_speech(call_id: str, request: Request, caller: _SignedIn) -> di
     """Transcribe one stretch of ``audio`` with its start time ``startedAt``.
 
     Check who sends it and reserve a bounded form read before accepting audio; external forms also name a source.
+    Acknowledge with the first persisted line; live polling returns all lines.
     """
     slot = await caller.service.reserve_upload(call_id, caller.user_id)
     try:
@@ -311,6 +312,7 @@ def _line_json(line: StoredLine) -> dict[str, object]:
         "seconds": line.seconds,
         "kind": line.kind,
         **({"speaker": "others"} if line.speaker_role == "remote" else {}),
+        **({"remoteSpeaker": line.remote_speaker} if line.remote_speaker is not None else {}),
     }
     return {**said, "text": line.text} if line.kind == "speech" else {**said, "reason": line.reason}
 

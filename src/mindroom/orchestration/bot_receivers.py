@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from mindroom.command_catalog_receiver import register_command_catalog_receiver
 from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
 from mindroom.email_invites.receiver import register_email_invite_receiver
+from mindroom.matrix.http_protocol import matrix_http_enabled
 from mindroom.matrix.http_receiver import MatrixHttpReceiver
 from mindroom.model_catalog_receiver import register_model_catalog_receiver
 from mindroom.usage.limits_receiver import register_provider_usage_receiver
@@ -66,14 +67,15 @@ async def register_bot_receivers(
         answers_in_room=answers_in_room,
         callback_wrapper=callback_wrapper,
     )
-    client.on_matrix_http_event = MatrixHttpReceiver(
-        client=client,
-        runtime_paths=runtime_paths,
-        answers_in_room=lambda room_id: bot.orchestrator.http_room_steward(room_id) is bot,
-        # Addressed RPCs can arrive before the first sync frame settles.
-        target_getter=lambda: bot.orchestrator.matrix_http_target if bot.running and bot.accepting_work else None,
-        start_task=partial(bot.create_owned_task, name="matrix_http"),
-    ).receive
+    if matrix_http_enabled(runtime_paths):
+        client.on_matrix_http_event = MatrixHttpReceiver(
+            client=client,
+            runtime_paths=runtime_paths,
+            answers_in_room=lambda room_id: bot.orchestrator.http_room_steward(room_id) is bot,
+            # Addressed RPCs can arrive before the first sync frame settles.
+            target_getter=lambda: bot.orchestrator.matrix_http_target if bot.running and bot.accepting_work else None,
+            start_task=partial(bot.create_owned_task, name="matrix_http"),
+        ).receive
     register_provider_usage_receiver(
         client=client,
         runtime_paths=runtime_paths,

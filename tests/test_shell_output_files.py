@@ -42,6 +42,7 @@ from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import _format_named_worker_result
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import configure_toolkit_functions, toolkit_function
 from mindroom.tools import shell as shell_module
@@ -982,7 +983,8 @@ async def test_cli_shortens_a_published_shell_spill_without_saving_another_file(
     receipt = value.saved_output
     assert len(json.dumps(receipt, ensure_ascii=False).encode()) > _INLINE_BUDGET
 
-    result = project_cli_result(receipt, ToolOutputFilePolicy(tmp_path), "run_shell_command")
+    key = ToolKey("shell", "run_worker_command" if named else "run_shell_command")
+    result = project_cli_result(receipt, ToolOutputFilePolicy(tmp_path), key)
 
     projected = _receipt(result)
     preview = str(projected["preview"])
@@ -1008,7 +1010,7 @@ def test_cli_shortens_shell_preview_text_that_only_resembles_a_status(tmp_path: 
             },
         },
         ToolOutputFilePolicy(tmp_path),
-        "run_shell_command",
+        ToolKey("shell", "run_shell_command"),
     )
     assert len(json.dumps(result, ensure_ascii=False).encode()) <= _INLINE_BUDGET
     receipt = _receipt(result)
@@ -1019,14 +1021,27 @@ def test_cli_shortens_shell_preview_text_that_only_resembles_a_status(tmp_path: 
     assert receipt["truncated_at_bytes"] == 64 << 20
 
 
-def test_cli_projects_large_inline_shell_output_as_a_tail(tmp_path: Path) -> None:
+@pytest.mark.parametrize("named", [False, True], ids=["ordinary", "named"])
+def test_cli_projects_large_inline_shell_output_as_a_tail(tmp_path: Path, named: bool) -> None:
     """The smaller CLI budget should not turn a shell tail into a generic head preview."""
-    text = "Exit code 7\nOutput:\nhead\n" + "x" * 20_000 + "\nlast"
-    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), "run_shell_command")
+    header = ("[worker: build, started]\n" if named else "") + "Exit code 7\n"
+    text = header + "Output:\nhead\n" + "x" * 20_000 + "\nlast"
+    key = ToolKey("shell", "run_worker_command" if named else "run_shell_command")
+    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), key)
     receipt = _receipt(result)
     assert receipt["preview_position"] == "tail"
-    assert str(receipt["preview"]).startswith("Exit code 7\n")
+    assert str(receipt["preview"]).startswith(header)
     assert str(receipt["preview"]).endswith("\nlast")
+    assert (tmp_path / str(receipt["path"])).read_text() == text
+
+
+def test_cli_projects_lookalike_worker_function_as_a_generic_result(tmp_path: Path) -> None:
+    """A function outside the shell toolkit does not get a shell tail just because of its name."""
+    text = "first\n" + "x" * 20_000 + "\nlast"
+    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), ToolKey("other", "run_worker_command"))
+    receipt = _receipt(result)
+    assert str(receipt["preview"]).startswith("first\n")
+    assert "\nlast" not in str(receipt["preview"])
     assert (tmp_path / str(receipt["path"])).read_text() == text
 
 
@@ -1034,7 +1049,7 @@ def test_cli_auto_saves_unspilled_output_with_a_spill_notice_in_its_body(tmp_pat
     """A copied spill notice inside command output is data, not a receipt for the current call."""
     path = f"mindroom_tool_outputs/shell-spill-{'a' * 32}.txt"
     text = f"[worker: build]\nExit code 7\nOutput:\nTranscript:\n[Full output saved to {path}]\n" + "x" * _INLINE_BUDGET
-    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), "run_shell_command")
+    result = project_cli_result(text, ToolOutputFilePolicy(tmp_path), ToolKey("shell", "run_worker_command"))
 
     assert isinstance(result, dict)
     saved = result["mindroom_tool_output"]

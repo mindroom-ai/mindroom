@@ -37,7 +37,7 @@ This configuration runs one agent in a `lobby` room, with `ANTHROPIC_API_KEY` se
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
 
 agents:
   assistant:
@@ -88,6 +88,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `personal_agents` | Templates that give each onboarded user their own agent | [Personal Agents](https://docs.mindroom.chat/personal-agents/#personal-agents) |
 | `budgets` | Default monthly spending cap per user and the fallback model | [Budgets](https://docs.mindroom.chat/budgets/) |
 | `prompts` | Built-in prompt overrides | [Built-In Prompt Overrides](#built-in-prompt-overrides) |
+| `matrix_user` | Encrypted rooms for personal agents acting as their owners | [Matrix user tools](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) |
 | `matrix_sync` | Matrix sync transport and limits | [Matrix Sync](https://docs.mindroom.chat/matrix/#matrix-sync) |
 | `event_journal` | Storage for the Matrix event journal | [Event Journal](https://docs.mindroom.chat/deployment/storage/#event-journal) |
 | `database` | Shared PostgreSQL defaults for session history and workflow runs | [PostgreSQL for sessions and workflows](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows) |
@@ -282,6 +283,7 @@ Provider keys from the environment or `.env` also supply shared credentials, as 
 | `MINDROOM_DASHBOARD_ALLOWED_HOSTS` | Comma-separated extra host names that unauthenticated dashboard or `/v1` requests may address (see [Authorization](https://docs.mindroom.chat/authorization/#unauthenticated-dashboard-host-names)) | _(none)_ |
 | `MINDROOM_DASHBOARD_CORS_ALLOWED_ORIGINS` | Comma-separated origins allowed credentialed dashboard CORS responses; cookie and trusted-upstream mutations still require the app's own origin, or `MINDROOM_DASHBOARD_URL` on that host | `http://localhost:3003`, `http://localhost:5173`, `http://127.0.0.1:3003`, `http://127.0.0.1:5173`, or the hosted public origins when `MINDROOM_PUBLIC_URL` is set |
 | `MINDROOM_DASHBOARD_CORS_ALLOW_ALL_ORIGINS` | `true` allows every dashboard API origin while disabling credentialed CORS responses; without dashboard authentication, origins outside `MINDROOM_DASHBOARD_ALLOWED_HOSTS` are still refused | _(unset)_ |
+| `MINDROOM_MATRIX_HTTP_ENABLED` | Set to `false` (or any nonblank value other than `1`, `true`, `yes`, or `on`, ignoring case and surrounding whitespace) and restart MindRoom to stop serving the client API over Matrix messages; MindRoom Chat then needs a reachable direct API address (for example, behind an HTTPS reverse proxy or access gateway) | `true` (blank values count as unset) |
 | `MINDROOM_ENABLE_API_DOCS` | `false` hides the generated API docs at `/docs`, `/redoc`, and `/openapi.json` | `true` (`false` on hosted platform instances) |
 | `OPENAI_COMPAT_API_KEYS` | Comma-separated API keys for `/v1/*` requests (see [OpenAI-Compatible API](https://docs.mindroom.chat/openai-api/)) | _(none; `/v1` is locked without this or the flag below)_ |
 | `OPENAI_COMPAT_ALLOW_UNAUTHENTICATED` | `true` allows unauthenticated `/v1/*` access for local development only | _(unset)_ |

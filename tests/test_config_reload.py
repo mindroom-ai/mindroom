@@ -48,6 +48,7 @@ from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.model_defaults import OPENAI_LIVE_NATIVE_VIDEO
 from mindroom.orchestration.config_updates import (
     _AGENT_LIVE_FIELDS,
     _TEAM_LIVE_FIELDS,
@@ -1810,7 +1811,7 @@ def _write_hook_plugins_config(
 ) -> None:
     """Write the config file of the plugin reload tests: one agent and ``plugin_entries`` in order."""
     config_data = {
-        "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-5"}},
+        "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-6"}},
         "router": {"model": "default"},
         "agents": {"assistant": {"display_name": "Assistant", "role": role, "model": "default", "rooms": ["lobby"]}},
         "administrators": ["@owner:localhost"],
@@ -3385,6 +3386,25 @@ def test_config_update_plan_restarts_delegated_call_agent_when_referenced_model_
 
     assert plan.restart == in_call
     assert plan.requires_response_drain is bool(in_call)
+
+
+def test_config_update_plan_restarts_idle_call_agent_when_native_video_toggles() -> None:
+    """Native opt-in is part of manager construction, unlike a change to voice or model."""
+    config = _runtime_bound_config(
+        Config(
+            agents={"general": AgentConfig(display_name="General Agent")},
+            calls=_delegated_calls_for("general", model=None, backend="live"),
+            router=RouterConfig(model="default"),
+        ),
+    )
+    config.calls.profiles["voice"].model = OPENAI_LIVE_NATIVE_VIDEO
+    opted_in = config.model_copy(deep=True)
+    profile = opted_in.calls.resolve_agent_config("general")
+    assert profile.backend == "live"
+    profile.native_video = True
+    bots = _call_bots({"general"}, in_call=frozenset())
+    for before, after in ((config, opted_in), (opted_in, config)):
+        assert build_config_update_plan(current_config=before, new_config=after, bots=bots).restart == {"general"}
 
 
 @pytest.mark.parametrize("backend", ["cascaded", "live"])

@@ -6,15 +6,17 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
 from unittest.mock import AsyncMock, Mock
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import nio
 import pytest
+from nio.crypto import OutboundGroupSession
 
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.thread_links import ThreadLinksTools
+from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -32,19 +34,24 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-THREAD_LINK_FIXTURE = Path(__file__).resolve().parents[2] / "docs/dev/thread-links-v1.json"
+THREAD_LINK_FIXTURE = Path(__file__).resolve().parents[2] / "docs/dev/thread-links-v2.json"
 
 
 class _LinkArguments(TypedDict, total=False):
     room_id: str
     thread_id: str
-    result_page: int
 
 
 class ThreadLinksMatrix:
-    """Serve Matrix point reads, relations, and scoped room history over one event stream."""
+    """Serve Matrix point reads and relations over one event stream."""
 
-    def __init__(self, context: ToolRuntimeContext, journal_store: EventJournalStore) -> None:
+    def __init__(
+        self,
+        context: ToolRuntimeContext,
+        journal_store: EventJournalStore,
+        *,
+        wire_sends: bool = False,
+    ) -> None:
         self.fixture = json.loads(THREAD_LINK_FIXTURE.read_text())
         self.store = journal_store.principal("links")
         self.events: dict[tuple[str, str], dict[str, Any]] = {}
@@ -52,9 +59,9 @@ class ThreadLinksMatrix:
         self.fail_room: str | None = None
         self.fail_type: str | None = None
         self.lost_type: str | None = None
-        self.hidden_history_events: set[str] = set()
         self.attempts: list[tuple[str, str, dict[str, Any]]] = []
         self.context = context
+        self.decrypt_relations = False
         self.state_overrides: dict[str, nio.RoomGetStateResponse] = {}
         client = context.client
         client.rooms = {}
@@ -64,15 +71,19 @@ class ThreadLinksMatrix:
         target = MessageTarget.resolve("!work:example.org", "$planning", "$suggestion")
         for room_id in (target.room_id, "!notes:example.org"):
             self.add_room(room_id)
-        cast("AsyncMock", client.room_get_state).side_effect = self._room_state
-        cast("AsyncMock", client.joined_members).side_effect = lambda room_id: nio.JoinedMembersResponse.from_dict(
-            {"joined": {user_id: {} for user_id in self.rooms[room_id].users}},
-            room_id,
+        client.room_get_state = AsyncMock(side_effect=self._room_state)
+        client.joined_members = AsyncMock(
+            side_effect=lambda room_id: nio.JoinedMembersResponse.from_dict(
+                {"joined": {user_id: {} for user_id in self.rooms[room_id].users}},
+                room_id,
+            ),
         )
-        cast("AsyncMock", client.room_get_event).side_effect = self.get_event
+        client.room_get_event = AsyncMock(side_effect=self.get_event)
         client.room_get_event_relations = Mock(side_effect=self.relations)
+        client.room_messages = AsyncMock(side_effect=AssertionError("Unexpected room history request"))
         client._send = AsyncMock(side_effect=self.send_http)
-        client.room_send = AsyncMock(side_effect=self.send_event)
+        if not wire_sends:
+            client.room_send = AsyncMock(side_effect=self.send_event)
         client.upload = AsyncMock(return_value=(nio.UploadResponse("mxc://example.org/uploaded"), None))
         self.context = replace(
             context,
@@ -103,6 +114,28 @@ class ThreadLinksMatrix:
         self.rooms[room_id] = room
         return room
 
+    def encrypt_room(self, room_id: str) -> None:
+        """Enable Megolm with a real outbound session ready to send without key-sharing HTTP."""
+        client = self.context.client
+        assert client.olm is not None
+        self.rooms[room_id].encrypted = True
+        client.encrypted_rooms.add(room_id)
+        client.olm.create_outbound_group_session(room_id)
+        client.olm.outbound_group_sessions[room_id].mark_as_shared()
+
+    def encrypted_event(self, event: dict[str, Any], *, with_key: bool = True) -> dict[str, Any]:
+        """Build a real Megolm wire event, optionally from a session not shared with the agent."""
+        room, kind, content = event["room_id"], event["type"], event["content"]
+        wire_type, wire_content = self.context.client.encrypt(room, kind, content)
+        if not with_key:
+            session = OutboundGroupSession()
+            session.mark_as_shared()
+            wire_content.update(
+                session_id=session.id,
+                ciphertext=session.encrypt(json.dumps({"room_id": room, "type": kind, "content": content})),
+            )
+        return {**event, "type": wire_type, "content": wire_content}
+
     def get_event(self, room: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
         """Serve an original or the homeserver's current redaction of it."""
         source = self.events.get((room, event_id))
@@ -121,37 +154,42 @@ class ThreadLinksMatrix:
                 and relation.get("event_id") == event_id
                 and (kwargs.get("event_type") is None or event["type"] == kwargs["event_type"])
             ):
-                parsed = nio.Event.parse_event(event)
+                parsed = nio.Event.parse_event({key: value for key, value in event.items() if key != "room_id"})
                 assert isinstance(parsed, nio.Event)
+                if self.decrypt_relations and isinstance(parsed, nio.MegolmEvent):
+                    parsed.room_id = room_id
+                    parsed = self.context.client.decrypt_event(parsed)
+                    assert isinstance(parsed, nio.Event)
+                    assert parsed.decrypted
                 yield parsed
 
-    async def send_http(self, response_class: type, _method: str, path: str, *, response_data: tuple[str]) -> object:
-        """Serve original wire events and bounded room history separately from the journal."""
+    async def send_http(
+        self,
+        response_class: type,
+        _method: str,
+        path: str,
+        data: str | None = None,
+        response_data: tuple[str, ...] = (),
+    ) -> object:
+        """Read original events or accept a PUT after the real client has encoded it."""
         url = urlsplit(path)
-        (room,) = response_data
-        if response_class is RawRoomEventResponse:
-            event_id = unquote(url.path.rsplit("/", 1)[-1])
-            source = self.events.get((room, event_id))
-            return (
-                RawRoomEventResponse.from_dict(source, room)
-                if source is not None
-                else nio.RoomGetEventError("Missing", "M_NOT_FOUND")
+        if response_class is nio.RoomSendResponse:
+            kind, tx = map(unquote, url.path.rsplit("/", 2)[-2:])
+            assert data is not None
+            return await self.send_event(
+                room_id=response_data[0],
+                message_type=kind,
+                tx_id=tx,
+                content=json.loads(data),
             )
-        assert url.path.endswith("/messages")
-        filter_types = json.loads(parse_qs(url.query)["filter"][0])["types"]
-        assert filter_types == ["io.mindroom.thread.link"]
-        return response_class.from_dict(
-            {
-                "chunk": [
-                    event
-                    for (room_id, _), event in reversed(tuple(self.events.items()))
-                    if room_id == room
-                    and event["type"] in filter_types
-                    and event["event_id"] not in self.hidden_history_events
-                ][:100],
-                "start": "recent",
-            },
-            room,
+        assert response_class is RawRoomEventResponse, f"Unexpected Matrix request: {url.path}"
+        (room,) = response_data
+        event_id = unquote(url.path.rsplit("/", 1)[-1])
+        source = self.events.get((room, event_id))
+        return (
+            RawRoomEventResponse.from_dict(source, room)
+            if source is not None
+            else nio.RoomGetEventError("Missing", "M_NOT_FOUND")
         )
 
     async def send_event(self, *, room_id: str, message_type: str, content: dict[str, Any], **kwargs: Any) -> object:  # noqa: ANN401
@@ -191,7 +229,6 @@ class ThreadLinksMatrix:
         if views := ingestion_timeline_views(
             room_id=room_id,
             source=event,
-            self_sender=self.context.client.user_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         ):
             await self.store.admit(*views)
@@ -204,15 +241,14 @@ class ThreadLinksMatrix:
         **extra: object,
     ) -> None:
         """Insert a human message with optional Matrix relations."""
-        await self.ingest(
-            {
-                "room_id": room,
-                "event_id": event_id,
-                "type": "m.room.message",
-                "sender": "@casey:example.org",
-                "content": {"msgtype": "m.text", "body": body, **extra},
-            },
-        )
+        event = {
+            "room_id": room,
+            "event_id": event_id,
+            "type": "m.room.message",
+            "sender": "@casey:example.org",
+            "content": {"msgtype": "m.text", "body": body, **extra},
+        }
+        await self.ingest(self.encrypted_event(event) if self.rooms[room].encrypted else event)
 
     async def tool(
         self,
@@ -231,3 +267,15 @@ class ThreadLinksMatrix:
 def server(context: ToolRuntimeContext, journal_store: EventJournalStore) -> ThreadLinksMatrix:
     """A two-room Matrix transport over a real test journal."""
     return ThreadLinksMatrix(context, journal_store)
+
+
+@pytest.fixture
+def encrypted_server(
+    context: ToolRuntimeContext,
+    journal_store: EventJournalStore,
+    tmp_path: Path,
+) -> ThreadLinksMatrix:
+    """Replace transport, not nio's custom-event encryption or Megolm decryption."""
+    client = MindRoomAsyncClient("https://example.org", store_path=str(tmp_path))
+    client.restore_login("@actual_general:localhost", "LINKS", "token")
+    return ThreadLinksMatrix(replace(context, client=client), journal_store, wire_sends=True)

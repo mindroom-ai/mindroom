@@ -12,10 +12,10 @@ from mindroom.attachments.storage import register_local_attachment
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.file_locks import file_lock_is_held
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import TurnRestrictions
+from tests.support.thread_links import encrypted_server as encrypted_server  # noqa: PLC0414
 from tests.support.thread_links import server as server  # noqa: PLC0414
 from tests.test_matrix_agent_discovery import context as context  # noqa: PLC0414
 
@@ -63,17 +63,39 @@ async def test_successful_sends_share_the_tool_pair_and_can_be_unlinked(
     assert [(room, kind) for room, kind, _ in markers] == [(work, _MARKER), (dest, _MARKER)]
     first, second = [content for _, _, content in markers]
     assert first["id"] == second["id"]
-    for half, local_root in ((first, "$planning"), (second, root)):
-        assert half["op"] == "link"
-        assert half[SUPPRESS_PUSH_KEY] is True
-        assert half[TURN_RESTRICTIONS_KEY] == outgoing[TURN_RESTRICTIONS_KEY]
-        assert half["m.relates_to"] == {"rel_type": "m.reference", "event_id": local_root}
+    stamp = server.fixture["restrictionStamp"]["content"]
+    for half, local_root, peer_room, peer_root in ((first, "$planning", dest, root), (second, root, work, "$planning")):
+        assert half == {
+            **stamp,
+            "id": first["id"],
+            "peer_room_id": peer_room,
+            "peer_thread_id": peer_root,
+            "m.relates_to": {"rel_type": "m.reference", "event_id": local_root},
+            TURN_RESTRICTIONS_KEY: outgoing[TURN_RESTRICTIONS_KEY],
+        }
     assert (await server.tool())["links"] == [{"room_id": dest, "thread_id": root}]
     assert not (await server.tool("link", room_id=dest, thread_id=root))["changed"]
     assert (await _message(server, action="send", room_id=dest, thread_id=root, message="Update"))["status"] == "ok"
     assert sum(kind == _MARKER for _, kind, _ in server.attempts) == 2
     assert (await server.tool("unlink", room_id=dest, thread_id=root))["changed"]
     assert (await server.tool())["links"] == []
+
+
+async def test_encrypted_send_automatically_links_threads(encrypted_server: ThreadLinksMatrix) -> None:
+    """Link the encrypted root acknowledged by matrix_message without a separate tool call."""
+    server = encrypted_server
+    work, notes = server.rooms
+    for room in (work, notes):
+        server.encrypt_room(room)
+    await server.message(work, "$planning")
+    result = await _message(server, action="send", room_id=notes, new_thread=True, message="Continue here")
+    assert result["status"] == "ok", result
+    assert [(room, kind) for room, kind, _ in server.attempts] == [
+        (notes, "m.room.encrypted"),
+        (work, "m.room.encrypted"),
+        (notes, "m.room.encrypted"),
+    ]
+    assert (await server.tool())["links"] == [{"room_id": notes, "thread_id": result["event_id"]}]
 
 
 @pytest.mark.parametrize("scenario", ["timeline", "ordinary-reply", "source-timeline", "not-a-root", "privacy"])

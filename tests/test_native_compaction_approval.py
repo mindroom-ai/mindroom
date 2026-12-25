@@ -12,11 +12,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import agents
-from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
@@ -25,11 +24,13 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.native_compaction import replay_basis, request_replay_basis
-from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
-from mindroom.run_storage import RunStorage
+from mindroom.response_turn import (
+    CompletedApprovalRun,
+    ResponsePausedForApproval,
+)
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.approval_continuation_helpers import resume_agent_attempt
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _team_session, record_native_checkpoint
 from tests.identity_helpers import entity_ids
@@ -38,14 +39,13 @@ from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers
 from tests.team_turn_helpers import SESSION_ID, delegate, member_approval, squad_turn
-from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
     from pathlib import Path
 
-    from mindroom.agent_loop.build import AgentBuild
     from mindroom.llm.provider import ModelRequest, StreamEvent
+    from mindroom.session_storage.store import ConversationStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -175,7 +175,8 @@ async def _resume(
     paused: RunRecord,
     *,
     history: tuple[RunRecord, ...] = (),
-) -> AgentBuild:
+    later: tuple[RunRecord, ...] = (),
+) -> ConversationStore:
     paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(
         Config.model_validate(
@@ -200,28 +201,18 @@ async def _resume(
     )
     install_model_providers(monkeypatch, {"default": model})
     store = create_session_storage("general", config, paths, identity)
-    build = agents.create_agent(
-        "general",
+    session = new_scope_session(session_id="session-1", scope=HistoryScope(kind="agent", scope_id="general"))
+    for run in (*history, paused, *later):
+        store.save_run(session, run, record_usage=False)
+    await resume_agent_attempt(
+        paused,
         config,
         paths,
-        identity,
-        knowledge=None,
-        model=turn_model(config, paths, "general"),
-        plugins=config_plugins(config, paths),
+        agent_name="general",
+        calls=(ApprovalCall("call-1", "lookup", "general", 2**62, ApprovalDecision.DENIED, "Declined"),),
+        identity=identity,
     )
-    session = new_scope_session(session_id="session-1", scope=HistoryScope(kind="agent", scope_id="general"))
-    for run in (*history, paused):
-        store.save_run(session, run, record_usage=False)
-    runner = ResumeRunner(
-        build=build,
-        config=config,
-        runtime_paths=paths,
-        model_name="default",
-        storage=RunStorage(store, session, HistoryScope(kind="agent", scope_id="general")),
-        user_id=identity.requester_id,
-    )
-    await forward_resume(runner.events(paused, ResumeDecisions(denied={"call-1": "Declined"})), None, paused=paused)
-    return build
+    return store
 
 
 @pytest.mark.parametrize("disable_before_pause", [False, True])
@@ -380,52 +371,7 @@ async def test_agent_resume_derives_basis_with_intervening_turn_or_falls_back_wh
     paused = replace(_paused_record(saved=saved, portable=True), agent_id="general")
     # Pause happened after ``earlier``; ``intervening`` completed while approval was pending.
     model = _compacting_model(checkpoint_turns=() if checkpoint_before_pause else (0,))
-    paths = test_runtime_paths(tmp_path)
-    config = bind_runtime_paths(
-        Config.model_validate(
-            {
-                "defaults": {"tools": []},
-                "memory": {"backend": "none"},
-                "agents": {"general": {"display_name": "General", "tools": ["calculator"]}},
-                "models": {"default": {"provider": "synthetic", "id": "synthetic"}},
-            },
-        ),
-        paths,
-    )
-    entity_ids(config, paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@user:localhost",
-        room_id="!room:localhost",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="session-1",
-    )
-    install_model_providers(monkeypatch, {"default": model})
-    store = create_session_storage("general", config, paths, identity)
-    build = agents.create_agent(
-        "general",
-        config,
-        paths,
-        identity,
-        knowledge=None,
-        model=turn_model(config, paths, "general"),
-        plugins=config_plugins(config, paths),
-    )
-    scope = HistoryScope(kind="agent", scope_id="general")
-    session = new_scope_session(session_id="session-1", scope=scope)
-    for run in (earlier, paused, intervening):
-        store.save_run(session, run, record_usage=False)
-    runner = ResumeRunner(
-        build=build,
-        config=config,
-        runtime_paths=paths,
-        model_name="default",
-        storage=RunStorage(store, session, scope),
-        user_id=identity.requester_id,
-    )
-    await forward_resume(runner.events(paused, ResumeDecisions(denied={"call-1": "Declined"})), None, paused=paused)
+    store = await _resume(tmp_path, monkeypatch, model, paused, history=(earlier,), later=(intervening,))
 
     [resumed_request] = model.requests
     if checkpoint_before_pause:

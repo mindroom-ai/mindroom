@@ -499,7 +499,7 @@ describe("ModelConfig", () => {
   it("keeps a non-OpenAI model's base URL when its row is saved", async () => {
     const gateway = {
       provider: "anthropic",
-      id: "claude-sonnet-5-5",
+      id: "claude-sonnet-5-6",
       extra_kwargs: { base_url: "https://gateway.example/anthropic" },
     };
     addModels({ gateway });
@@ -1185,7 +1185,7 @@ describe("ModelConfig", () => {
     if (!row) throw new Error("row not found");
 
     fireEvent.change(within(row).getByDisplayValue("anthropic"), {
-      target: { value: "claude 5.5" },
+      target: { value: "claude 5.6" },
     });
     fireEvent.click(within(row).getByRole("button", { name: "Save" }));
 

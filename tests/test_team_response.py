@@ -28,7 +28,14 @@ from mindroom.event_journal.approval_calls import ApprovalCall, approval_argumen
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext, ToolBeforeCallContext
+from mindroom.hooks.context import (
+    AfterAnswerContext,
+    BeforeRequestContext,
+    HookBindings,
+    RequestMessage,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+)
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -58,6 +65,7 @@ from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
+from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
@@ -95,6 +103,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.hooks.types import HookCallback
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
     from mindroom.tool_system.events import StructuredStreamChunk
@@ -154,7 +163,7 @@ def _team(
         scripts={"default": leader, "general-model": general, "research-model": research},
         mode=mode,
     )
-    # A reply that pauses for approval or for the native delegation driver needs background tool jobs off.
+    # Turn off background jobs to exercise reply-owned approvals and inline delegation.
     team.config.background_tool_jobs.enabled = False
     if approval_rules:
         team.config.tool_approval = ToolApprovalConfig(rules=list(approval_rules))
@@ -1136,7 +1145,8 @@ _RETAINED = (
 )
 _DELEGATION_RUNNING = (
     '- The `delegate_task_to_member` tool was still running with input {"member_id": "general", "task": "Work"}; '
-    "no output was available before interruption, so it may already have taken effect; check before repeating it."
+    "no output was available before interruption, so it may already have taken effect; "
+    "check before repeating it, and do not report it as succeeded unless verified."
 )
 
 
@@ -1209,7 +1219,8 @@ async def test_a_stop_during_a_member_s_call_records_the_call_as_still_running(
         f"{_RETAINED}\n"
         f"{_DELEGATION_RUNNING}\n"
         '- The `touch` tool was still running with input {"label": "ls", "wait": true}; '
-        "no output was available before interruption, so it may already have taken effect; check before repeating it."
+        "no output was available before interruption, so it may already have taken effect; "
+        "check before repeating it, and do not report it as succeeded unless verified."
     )
 
 
@@ -1408,7 +1419,6 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["general-model"] = ScriptedModel([answer("After approval.")])
     published: list[str] = []
-    trace: list[Any] = []
 
     async def progress(chunk: StructuredStreamChunk) -> None:
         published.append(chunk.content)
@@ -1418,7 +1428,6 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
         approved=True,
         approvals=(_approval("call-touch", "dangerous"),),
         show_tool_calls=True,
-        tool_trace_collector=trace,
         progress=progress,
     )
 
@@ -1433,35 +1442,33 @@ async def test_a_resume_shows_the_saved_document_first_then_each_change_and_coll
     assert "**GeneralAgent**: Before approval.\n\n🔧 `touch` [1]\n\nAfter approval." in result.response_text
     assert result.response_text.endswith("Done.")
     assert result.metadata_content[AI_RUN_METADATA_KEY]["status"] == "completed"
-    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in trace] == [
+    assert [(entry.tool_call_id, entry.member_id, entry.type) for entry in result.tool_trace] == [
         ("call-touch", "general", "tool_call_completed"),
         ("call-team", None, "tool_call_completed"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_a_resume_whose_reply_hides_tool_calls_collects_no_trace(
+async def test_a_resume_whose_reply_hides_tool_calls_still_returns_its_trace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probe: type[ProbeToolkit],
 ) -> None:
-    """A resumed team run whose reply hides tool calls hands its caller no tool trace."""
+    """A resumed team run returns the calls its reply hides, so only the delivery decides what is shown."""
     team, paused = await _pause_on_general(tmp_path, monkeypatch)
     team.models["default"] = ScriptedModel([answer("Done.")])
     team.models["general-model"] = ScriptedModel([answer("After approval.")])
-    trace: list[Any] = []
 
     result = await team.resume(
         paused,
         approved=True,
         approvals=(_approval("call-touch", "dangerous"),),
         show_tool_calls=False,
-        tool_trace_collector=trace,
     )
 
     assert isinstance(result, CompletedApprovalRun)
     assert probe.calls == ["dangerous"]
-    assert trace == []
+    assert [entry.tool_call_id for entry in result.tool_trace] == ["call-touch", "call-team"]
 
 
 @pytest.mark.asyncio
@@ -1614,3 +1621,57 @@ async def test_a_resume_whose_history_cannot_be_opened_builds_no_member(
         )
 
     materialize.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_team_loop_hooks_use_leader_and_member_identities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member running under the leader's room account still uses its own hook filter and context."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegation", "checker", "Inspect"), answer("Finished.")],
+        checker=[answer("Checked.")],
+    )
+    observed: list[tuple[str, str]] = []
+    member_execution_agents: list[str | None] = []
+
+    def observe(label: str, agent_name: str) -> None:
+        observed.append((label, agent_name))
+        if agent_name == "checker":
+            identity = current_execution_identity()
+            member_execution_agents.append(identity.agent_name if identity is not None else None)
+
+    def callbacks(agent: str) -> tuple[HookCallback, HookCallback]:
+        @hook("turn:before_request", name=f"rewrite-{agent}", agents=[agent])
+        async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+            observe(agent, ctx.agent_name)
+            return (*ctx.messages, RequestMessage(role="user", text=f"Only for {agent}"))
+
+        @hook("turn:after_answer", name=f"finished-{agent}", agents=[agent])
+        async def finished(ctx: AfterAnswerContext) -> None:
+            observe(ctx.answer, ctx.agent_name)
+
+        return rewrite, finished
+
+    plugins = publish_hook_plugin(
+        team.config,
+        team.runtime_paths,
+        "team-loop",
+        [*callbacks("squad"), *callbacks("checker")],
+    )
+    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    await team.respond()
+    assert observed == [
+        ("squad", "squad"),
+        ("checker", "checker"),
+        ("Checked.", "checker"),
+        ("squad", "squad"),
+        ("Finished.", "squad"),
+    ]
+    assert member_execution_agents == ["checker", "checker"]
+    for name in ("checker", "squad"):
+        model = team.models["default" if name == "squad" else "checker-model"]
+        assert all(r.messages[-1].content == f"Only for {name}" for r in model.requests)

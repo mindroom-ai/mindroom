@@ -53,7 +53,7 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, ...)` starts a new conversation with a configured agent and returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, ...)` runs a configured agent and returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
@@ -61,6 +61,7 @@ print(result.text)
 | `agent` | The configured agent that answers. |
 | `prompt` | The message it answers. |
 | `storage` | Directory for history, outputs, and workspaces. Omit it or pass `None` to use temporary storage. |
+| `key` | Reopen a conversation and continue or reuse its send. Requires explicit `storage`. |
 | `config_dir` | The directory for relative plugin paths and `.env`, defaulting to `storage`; no `config.yaml` is needed unless a tool reads or edits it. |
 | `toolkits`, `hooks` | In-process [toolkit grants and hook callbacks](#in-process-tools-and-hooks) for this invocation only. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
@@ -183,7 +184,8 @@ Pass `on_approval` to `HeadlessSession`, `from_agent()`, `run_turn()`, `run_agen
 The sync or async callback receives a `HeadlessApprovalRequest` containing the tool, its detached arguments, and the current agent and requester.
 Return `True` to approve that call only, `False` to deny, or `HeadlessApprovalDecision(False, "Reason for denying")` to give the agent a reason.
 The callback applies only to foreground native tool calls from a standard agent or configured team member; it does not grant approvals inside Code Mode, delegated subagents, or workflow jobs.
-It cannot be used with `minimal=True`, and there is no pause and resume across processes.
+It cannot be used with `minimal=True`.
+A [keyed send](#continue-after-a-crash) asks again if the script died while waiting for approval.
 Without a callback gated calls remain hidden or refused.
 
 Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeout takes precedence, and if neither is set, `tool_approval.timeout_days` applies.
@@ -216,7 +218,7 @@ async def summarize_readme(config):
 
 ## Keep a conversation open
 
-`HeadlessSession(config, *, agent, storage=None, ...)` takes the connection, approval, and turn-default options from `run_turn()`, plus an optional `session_id`.
+`HeadlessSession(config, *, agent, storage=None, ...)` takes the connection, approval, and turn-default options from `run_turn()`, plus an optional `session_id` or `key`.
 It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
 Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
 
@@ -231,7 +233,7 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, key=None, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
 `goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
@@ -245,13 +247,53 @@ It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an 
 Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
 The next `send()` starts a new turn with a fresh budget.
 Close the original session before reopening it: only one session for a given session database and ID can be open in a process.
-Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
+Omit `session_id` and `key` for a fresh conversation.
+`run_turn()` starts fresh unless you pass `key`.
 
 `HeadlessSession` and `run_team()` accept `config_path` to tell tools which file the mapping came from and default `config_dir` to the resolved config file's parent.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
 Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Calling `await session.close()` or exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
+
+## Continue after a crash
+
+Pass a `key` and explicit `storage`, then run the same script again after a crash.
+`run_turn()` and `run_agent()` use the key for both the conversation and the send.
+For several steps, open a keyed `HeadlessSession` and give each send its own key.
+
+```python
+from mindroom.headless import HeadlessSession, run_turn
+
+
+async def fix_tests(config):
+    return await run_turn(config, agent="coder", prompt="Fix the failing tests", storage="runs", key="fix-tests")
+
+
+async def release(config):
+    async with HeadlessSession(config, agent="coder", storage="runs", key="release-42") as session:
+        plan = await session.send("Plan the release", key="plan")
+        done = await session.send("Carry out the plan", key="carry-out")
+        return plan, done
+```
+
+| If the script crashed… | Running it again… |
+|---|---|
+| Before any prose or tool calls were saved | Starts the send over. |
+| Between tool calls | Continues without repeating finished calls. |
+| During a tool call | Tells the agent the call may have taken effect, so it can check before repeating it. |
+| While waiting for `on_approval` | Asks again. |
+| After the answer | Returns it without calling the model or emitting events. |
+| Between two steps | Returns the first answer, then runs the second step. |
+
+A key belongs to one prompt, and sending it with another is an error.
+A second script cannot open the same conversation while the first runs.
+A cost limit also counts what was spent before the crash, except for the model request or subagent that was cut off.
+A failed answer is not saved, so running the script again tries again.
+An answer that stopped at a limit or was interrupted is saved like any other, and a new key goes on from there.
+`max_model_calls` counts from zero each time you run the script.
+A send that was cut short stays out of the conversation until you send it again.
+With PostgreSQL, always use the same `storage` for the same key, and do not share one schema between projects.
 
 ## Let an agent run a workflow
 
@@ -366,6 +408,7 @@ If discovery fails for one of those servers, `required: true` raises an `MCPConn
 
 `run_turn` and `run_workflow` load enabled [plugins](https://docs.mindroom.chat/plugins/) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
 Provider-issued tool batches in `run_turn` also run [`tool:before_batch`](https://docs.mindroom.chat/hooks/#planning-tool-batches); concurrent calls from `run_workflow` do not.
+[Model-loop hooks](https://docs.mindroom.chat/hooks/#model-request-and-answer-hooks) also run in headless turns, including team members, subagents, and workflow agent nodes.
 If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
 Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
 Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
@@ -380,7 +423,7 @@ Different agents may have different instances with the same name, but a grant ca
 These functions are available to standard and minimal agents, Code Mode, and workflow `tool()` calls under the usual tool restrictions.
 They run in the calling process with its permissions, and MindRoom does not connect or close them; toolkits with `requires_connect=True` are not supported.
 
-Pass `hooks=[callback]` with async functions decorated with [`@hook`](https://docs.mindroom.chat/hooks/) to add tool hooks without installing a plugin.
+Pass `hooks=[callback]` with async functions decorated with [`@hook`](https://docs.mindroom.chat/hooks/) to add tool or model-loop hooks without installing a plugin.
 Each callback follows its decorator's priority and filters alongside configured plugin hooks. Its context remains active until the owning `run_turn()`, `run_workflow()`, or `HeadlessSession` exits. For a session, the lifetime spans all `send()` calls even though callbacks run only during a send.
 
 ## Subagents

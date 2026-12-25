@@ -52,7 +52,7 @@ models:
 models:
   opus:
     provider: claude_code
-    id: claude-opus-5-5
+    id: claude-opus-5-6
     fallbacks: [sol, bedrock-opus]  # tried in this order
   sol:
     provider: codex

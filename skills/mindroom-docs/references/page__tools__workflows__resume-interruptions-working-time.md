@@ -5,16 +5,18 @@
 
 `workflow_write(action="resume", run_id=...)` works on a run that ended in any state: `failed`, `cancelled`, `interrupted`, or `completed`.
 A run that has not ended is refused with `Run <id> is still running. Cancel it first.`
+Switching into or out of [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) requires starting a new run instead of resuming an existing one, even with `rerun`.
 The next attempt runs the script from the top, and each call gets its saved result instead of running again.
-Resume retries only calls proven not to have started.
-A call that may have written (a tool that raised, an agent that made tool calls) is `indeterminate`: check its effect, then name it in `rerun`.
+Resume retries failed or cancelled calls whose records rule out writes, except intentional skips.
+A call that may have written is `indeterminate`: check its effect, then name it in `rerun`.
 
 - A call that completed with the same arguments returns its saved result at once.
-- A call that failed or was cancelled before its tool was started, or an agent before it started a tool call, runs again.
-  Any other call that did not complete is `indeterminate`: no write is made twice unless `rerun` names its call.
-- In each sequence of calls, the first call that runs again makes every call after it run again too, because it may have changed what they see.
+- A failed or cancelled call ordinarily runs again when its record rules out writes.
+- An intentionally skipped reviewer with the same call identity raises the recorded `AgentError(kind="skipped")` again, even when an earlier result changes.
+  An explicit `rerun` or changing the review prompt allows a new review.
+- In each sequence of calls, the first call that runs again makes later calls run again too, apart from retained skips and indeterminate calls.
   Each item of a `foreach` and each function of a `parallel` is a sequence of its own, so one item that runs again leaves the other items alone; the calls after that fan-out run again.
-- A `cached=False` call always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
+- A `tool()` or `shell()` call with `cached=False` always runs again; the calls after it are reused when it returns the same result as before, compared whole and as JSON, so `1` and `1.0` differ.
   That also holds when the call's arguments were edited, as long as no call before it ran again and `rerun` does not name it.
 - A call that ended `indeterminate` raises a `WorkflowError` with `kind="indeterminate"` on every attempt, whatever its arguments are now (`AgentError` for agent turns, `ToolError` for tools).
   Check its effect, then name it in `rerun`, for example `workflow_write(action="resume", run_id=..., rerun=["n4"])`, to run it again; `workflow_read(action="get", run_id=..., nodes="failed")` lists the IDs.
@@ -45,6 +47,10 @@ A restart of MindRoom, a plugin reload, a worker configuration change, or a lost
 The run's job stays `running`, and within about a minute of the interruption, or of MindRoom's start, the run gets its next attempt, which replays the script as a resume does.
 A write that finished before the interruption is not made again, and neither is a write whose end is unknown: that call is `indeterminate`, as described above.
 A run whose script had already returned its report ends with that report and gets no new attempt.
+
+The rules below describe ordinary recovery, which can retry queued calls.
+When a live amendment protects earlier calls, the next attempt retries a queued call only if it can prove the work did not start and queueing the call had no effect.
+If queueing drained session mail, withdrew unread mail from the call it replaced, or may have had an effect, the next attempt keeps the `interrupted` outcome instead of rerunning the call.
 
 - The next attempt starts once the requester's access to the agent in the run's room is confirmed; while MindRoom cannot check it yet, for example because the agent's bot has not synced or room membership is still loading after a start, the run waits `starting`.
   Every attempt is checked in this way when it starts, the first one of a run and one that `workflow_write(action="resume", ...)` asked for included.

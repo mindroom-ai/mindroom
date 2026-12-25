@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,7 +22,8 @@ from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.chat_ui import ChatUITools, show_computer_once
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
-from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT
+from mindroom.matrix.large_messages import EDIT_MESSAGE_SIZE_LIMIT, calculate_event_size
+from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -40,11 +42,15 @@ from tests.chat_ui_contract_fixture import (
 from tests.chat_ui_contract_fixture import (
     sent_chat_ui_content as _sent_content,
 )
+from tests.reply_span_helpers import reply_span
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.reply_scope import SpanHandle
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
@@ -120,15 +126,19 @@ def test_show_canvas_instructions_prefer_canvas_over_ascii_and_note_mermaid() ->
     assert "Prefer show_canvas over ASCII art; use ```mermaid fences for simple inline diagrams." in description
 
 
-def test_show_canvas_guidance_places_new_canvases_below_the_reply() -> None:
-    """Canvas docstring notes that a new canvas renders below the reply text without duplicating in instructions."""
-    default_instructions = ChatUITools().instructions
+def test_show_canvas_guidance_copies_place_as_a_standalone_paragraph() -> None:
+    """The model gets placement guidance only in the offered Canvas tool schema."""
     toolkit = ChatUITools(enable_show_canvas=True)
     description = toolkit_offers(toolkit, "show_canvas").description or ""
+    guidance = (
+        "Use each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines."
+    )
 
-    assert "below your reply text" not in default_instructions
-    assert "below your reply text" not in toolkit.instructions
-    assert "below your reply text" in description
+    assert "one call per independent example" in description
+    assert guidance in description
+    assert "below your reply" not in description
+    assert "`place`" not in toolkit.instructions
+    assert "`place`" not in ChatUITools().instructions
 
 
 def test_show_canvas_schema_documents_state_lifecycle_and_update_inputs() -> None:
@@ -219,7 +229,6 @@ async def test_ui_notice_survives_live_ingress_and_history_projection(tmp_path: 
     views = ingestion_timeline_views(
         room_id=ROOM_ID,
         source=source,
-        self_sender=context.client.user_id,
         provenance=nio.TimelineEventProvenance.LIVE,
     )
 
@@ -258,7 +267,6 @@ async def test_canvas_notice_and_its_edit_create_no_agent_work(tmp_path: Path) -
                 "type": "m.room.message",
                 "content": content,
             },
-            self_sender=context.client.user_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -1676,46 +1684,122 @@ async def test_canvas_page_update_presentation_is_revision_specific(
         assert canvas["width"] == 390
 
 
+def _canvas_reply(journal_store: EventJournalStore) -> AbstractAsyncContextManager[SpanHandle]:
+    return reply_span(
+        journal_store.principal("researcher"),
+        source_event_id="$request",
+        room_id=ROOM_ID,
+        thread_id=THREAD_ID,
+        entity_name="researcher",
+    )
+
+
 @pytest.mark.asyncio
-async def test_canvas_page_size_probe_counts_presentation_fields(
+async def test_canvas_edit_size_probe_counts_original_authority_and_presentation(
     tmp_path: Path,
+    journal_store: EventJournalStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The edit-envelope measurement includes raw and width before deciding whether to upload."""
-    context = _context(tmp_path)
+    """The create decides inline HTML versus upload using the complete future edit envelope."""
+    context = replace(_context(tmp_path), _matrix_reply_available=True)
     _serve_upload(context)
-    probes = []
+    probe = MagicMock(wraps=calculate_event_size)
+    monkeypatch.setattr(chat_ui_module, "calculate_event_size", probe)
+    show_page = partial(ChatUITools().show_canvas, title="Plans", inline=True, share_state=True, raw=True, width=1440)
 
-    def measure(content: dict[str, object]) -> int:
-        probes.append(content)
-        return EDIT_MESSAGE_SIZE_LIMIT + 1
+    async with _canvas_reply(journal_store) as span:
+        with tool_runtime_context(context):
+            assert json.loads(await show_page(html="x"))["status"] == "ok"
+            sample = probe.call_args.args[0]
+            sent = _sent_content(context)["io.mindroom.ui_action"]
+            assert sample["m.new_content"]["io.mindroom.ui_action"] == sent
+            assert {key: sent[key] for key in ("inline", "share_state", "reply_id")} == {
+                "inline": True,
+                "share_state": True,
+                "reply_id": span.reply_id,
+            }
+            assert sent["canvas"] == {"title": "Plans", "html": "x", "raw": True, "width": 1440}
+            at_limit = "x" * (EDIT_MESSAGE_SIZE_LIMIT - calculate_event_size(sample) + 1)
+            assert json.loads(await show_page(html=at_limit))["status"] == "ok"
+            assert _sent_content(context)["io.mindroom.ui_action"]["canvas"]["html"] == at_limit
+            context.client.upload.assert_not_awaited()
+            over_limit = await show_page(html=at_limit + "x")
 
-    monkeypatch.setattr(chat_ui_module, "calculate_event_size", measure)
-    with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().show_canvas(title="Plans", html=CANVAS_HTML, raw=True, width=1440))
-
-    assert result["status"] == "ok"
-    assert probes[0]["m.new_content"]["io.mindroom.ui_action"]["canvas"] == {
-        "title": "Plans",
-        "html": CANVAS_HTML,
-        "raw": True,
-        "width": 1440,
-    }
+    assert json.loads(over_limit)["place"]
+    assert "document" in _sent_content(context)["io.mindroom.ui_action"]["canvas"]
     context.client.upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "label"),
+    [("Énergie (2026)", "Canvas: Énergie (2026)"), ("[Click](https://other.example) <b>now</b>", "Canvas")],
+)
+async def test_bound_canvas_returns_a_safe_standalone_matrix_link(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    title: str,
+    label: str,
+) -> None:
+    """The tool uses the resolved thread and encodes the returned event ID as one URL component."""
+    context = _context(tmp_path, event_id="$id/with#reserved?ends(])%")
+    context = replace(context, target=replace(context.target, source_thread_id=None), _matrix_reply_available=True)
+    async with _canvas_reply(journal_store) as span:
+        with tool_runtime_context(context):
+            result = json.loads(await ChatUITools().show_canvas(title=title, html=CANVAS_HTML, inline=True))
+        metadata = _sent_content(context)["io.mindroom.ui_action"]
+        assert metadata["reply_id"] == span.reply_id
+    href = "https://matrix.to/#/%21room%3Aexample.org/%24id%2Fwith%23reserved%3Fends%28%5D%29%25"
+    assert result["place"] == f"[{label}]({href})"
+    assert markdown_to_html(f"Before.\n\n{result['place']}\n\nAfter.").splitlines() == [
+        "<p>Before.</p>",
+        f'<p><a href="{href}">{label}</a></p>',
+        "<p>After.</p>",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["detached", "other-room", "other-thread", "other-agent", "panel", "refused"])
+async def test_canvas_places_only_successful_inline_creates_owned_by_the_reply(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    scenario: str,
+) -> None:
+    """Inherited scopes cannot bind an unrelated or detached UI action, and failures return no link."""
+    context = _context(
+        tmp_path,
+        room_id="!other:example.org" if scenario == "other-room" else ROOM_ID,
+        thread_id="$other" if scenario == "other-thread" else THREAD_ID,
+        agent_name="general" if scenario == "other-agent" else "researcher",
+    )
+    context = replace(context, _matrix_reply_available=scenario != "detached")
+    if scenario == "refused":
+        context.client.room_send.return_value = nio.RoomSendError("refused", "M_FORBIDDEN")
+    async with _canvas_reply(journal_store):
+        with tool_runtime_context(context):
+            result = json.loads(
+                await ChatUITools().show_canvas(title="Plans", html=CANVAS_HTML, inline=scenario != "panel"),
+            )
+    assert "place" not in result
+    assert result["status"] == ("error" if scenario == "refused" else "ok")
+    if scenario != "refused":
+        assert "reply_id" not in _sent_content(context)["io.mindroom.ui_action"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("inline", [None, False, True])
 async def test_show_canvas_inline_marks_request(tmp_path: Path, inline: bool | None) -> None:
     """Only an explicitly inline new canvas asks Chat to show the page in the conversation."""
-    context = _context(tmp_path)
+    context = replace(_context(tmp_path), _matrix_reply_available=True)
     options = {} if inline is None else {"inline": inline}
 
     with tool_runtime_context(context):
         result = json.loads(await ChatUITools().show_canvas(title="Plans", html=CANVAS_HTML, **options))
 
     assert result["status"] == "ok"
+    assert "place" not in result
     metadata = _sent_content(context)["io.mindroom.ui_action"]
+    assert "reply_id" not in metadata
     if inline:
         assert metadata["inline"] is True
     else:
@@ -1725,19 +1809,26 @@ async def test_show_canvas_inline_marks_request(tmp_path: Path, inline: bool | N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("original_inline", [False, True])
 @pytest.mark.parametrize("inline", [False, True])
-async def test_show_canvas_update_keeps_original_inline(tmp_path: Path, original_inline: bool, inline: bool) -> None:
+async def test_show_canvas_update_keeps_original_inline(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    original_inline: bool,
+    inline: bool,
+) -> None:
     """An edit repeats the first request's display mode, regardless of the update's argument."""
-    context = _context(tmp_path)
+    context = replace(_context(tmp_path), _matrix_reply_available=True)
     original = _canvas_source(context, **({"inline": True} if original_inline else {}))
     _serve_event(context, original)
     context.client.room_send.return_value = nio.RoomSendResponse("$edit", ROOM_ID)
 
-    with tool_runtime_context(context):
-        result = json.loads(
-            await ChatUITools().show_canvas(html="<p>2</p>", canvas_event_id="$canvas", inline=inline),
-        )
+    async with _canvas_reply(journal_store):
+        with tool_runtime_context(context):
+            result = json.loads(
+                await ChatUITools().show_canvas(html="<p>2</p>", canvas_event_id="$canvas", inline=inline),
+            )
 
     assert result["status"] == "ok"
+    assert "place" not in result
     metadata = _sent_content(context)["m.new_content"]["io.mindroom.ui_action"]
     if original_inline:
         assert metadata["inline"] is True

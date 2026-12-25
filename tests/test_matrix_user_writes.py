@@ -80,7 +80,7 @@ THREAD_PATH = f"/_matrix/client/v1/rooms/{ROOM}/relations/$root/m.thread"
 # An alias, which the homeserver's directory resolves.
 ALIAS = "#planning:example.com"
 DIRECTORY_PATH = f"{CLIENT}/directory/room/{ALIAS}"
-ENCRYPTED = "The room is encrypted, and nothing is sent as your owner into an encrypted room."
+ENCRYPTED = "The room is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 REACTION_KEY = "emoji must be one emoji, at most 8 characters and without spaces."
 MEGOLM = {"algorithm": "m.megolm.v1.aes-sha2"}
 # What a send to Bob, who has no DM with the owner, answers.
@@ -633,7 +633,6 @@ async def _approve(
             continuation,
             paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
             tool_context=turn,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -1207,7 +1206,7 @@ async def test_join_leave_invite_create_room(config: Config, paths: RuntimePaths
 
     assert results == [
         ok_result("join", room_id=ROOM),
-        ok_result("invite", room_id=ROOM),
+        ok_result("invite", room_id=ROOM, note="This invite does not share encrypted history."),
         ok_result("leave", room_id=OTHER_ROOM),
         ok_result("create_room", room_id="!trip:example.com"),
     ]

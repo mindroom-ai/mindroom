@@ -16,12 +16,11 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
-from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call
@@ -49,8 +48,6 @@ from mindroom.tool_system.tool_function import (
     turn_restrictions_refusal,
 )
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
-from mindroom.workers.named import named_workers_refusal
-from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -174,12 +171,11 @@ class PreparedAgentToolCatalog:
     """One turn's catalog of the agent's tools, each under the registered tool it comes from.
 
     Tools run under ``authority``: the agent's Matrix runtime or its headless requester and identity.
-    ``run`` is the turn's run identity, whose session holds the state its calls share and receives the catalog's
-    checkpoints and delegations; ``store`` is the store they write, and ``record`` is the run itself once known: the live run after its first
-    tool batch is planned, or the stored run a recovery continues. ``middleware`` is the build's tool-call policy,
-    which every call runs through, and ``max_tool_calls_per_turn`` bounds the calls of one turn. The toolkits it
-    connects, the ones a run reaches only through it and every deferred toolkit it materializes, stay connected until
-    it closes.
+    ``run`` identifies the turn and holds the session its calls share. ``store`` stores that session's checkpoints.
+    ``record`` is the live run once its first tool batch is planned, or the stored run an approval resumes.
+    ``middleware`` is the build's tool-call policy, which every call runs through, and ``max_tool_calls_per_turn``
+    bounds the calls of one turn. The toolkits it connects, the ones a run reaches only through it and every deferred
+    toolkit it materializes, stay connected until it closes.
     """
 
     run: RunContext
@@ -202,7 +198,7 @@ class PreparedAgentToolCatalog:
     _closes: list[ToolkitClose] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
-        """Refuse a run outside a stored session, since the catalog's checkpoints and delegations write its session."""
+        """Require a stored session for the catalog's checkpoints."""
         if isinstance(self.run.session, UnstoredSession):
             msg = "A tool catalog needs a run that belongs to a session"
             raise TypeError(msg)
@@ -248,14 +244,7 @@ class PreparedAgentToolCatalog:
 
     def worker_target(self) -> ResolvedWorkerTarget:
         """Resolve the bound agent's current routing, including any session-specific placement."""
-        identity = self.effective_execution_identity
-        target = resolve_agent_execution(
-            identity.agent_name,
-            self.config,
-            self.runtime_paths,
-            execution_identity=identity,
-        ).worker_target
-        return replace(target, placement=placement_for_session(identity.session_id))
+        return self.authority.worker_target()
 
     @contextmanager
     def tool_scope(self) -> Iterator[None]:
@@ -265,7 +254,7 @@ class PreparedAgentToolCatalog:
 
     @property
     def session(self) -> ConversationSession:
-        """Return the session the turn's run belongs to, which the catalog's checkpoints and delegations write."""
+        """Return the session where this turn saves checkpoints."""
         session = self.run.session
         assert not isinstance(session, UnstoredSession)
         return session
@@ -280,7 +269,7 @@ class PreparedAgentToolCatalog:
         binding: PreparedAgentToolBinding,
         authorize: Callable[[], Awaitable[None]] | None,
         *,
-        exclusive: bool = True,
+        exclusive: bool,
         admit: Callable[[], AgentToolCallStep | AgentToolCallWaiting | None] | None = None,
     ) -> AsyncIterator[AgentToolCallStep | AgentToolCallWaiting | None]:
         """Run ``admit`` under the authority gate; yield its early event, if any, while pinning the catalog."""
@@ -524,24 +513,6 @@ def _failure(
     return AgentToolCallStep("completed", binding.key, call)
 
 
-def _invalid_arguments_reason(
-    binding: PreparedAgentToolBinding,
-    arguments: dict[str, object],
-) -> str | None:
-    """Explain an explicitly requested but unavailable named worker without opening the shell's schema."""
-    if (
-        binding.key == ToolKey("shell", SHELL_FUNCTION)
-        and not {"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}.isdisjoint(arguments)
-        and "worker" not in binding.function.parameters.get("properties", {})
-    ):
-        catalog = binding.catalog
-        reason = named_workers_refusal(catalog.agent_name, catalog.config, catalog.runtime_paths)
-        # A CLI call reports this as a named-worker refusal, as it does one its shell raises.
-        note_call_refusal()
-        return reason or "Named workers need a shell that runs in a worker."
-    return None
-
-
 def _check_resolves(
     requirement: RunRequirement,
     binding: PreparedAgentToolBinding,
@@ -564,7 +535,7 @@ def _check_resolves(
             binding.function.require_explicit_approval
             and execution.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
         )
-        or not requirement.is_resolved()
+        or requirement.needs_confirmation
         or requirement.confirmation is None
         or binding.function.gate not in (None, ToolGate.JOB, paused_for)
     ):
@@ -612,7 +583,7 @@ def execute_agent_shell_call(
     Only the response owner supplies this leaf, which runs the binding's own shell
     function, so CLI calls from inside the command can use the catalog meanwhile.
     """
-    if binding.key.function != SHELL_FUNCTION:
+    if binding.key not in {ToolKey("shell", SHELL_FUNCTION), ToolKey("shell", "run_worker_command")}:
         msg = "Shell leaf replacement requires the canonical shell function"
         raise ValueError(msg)
     return _execute_agent_tool_call(
@@ -645,7 +616,10 @@ def _admit_call(
             nullable = binding.function.nullable_optional_parameters
             validate_tool_arguments(validation_parameters, arguments, nullable_optional_parameters=nullable)
     except InvalidToolArgumentsError as exc:
-        return _failure(binding, call_id, arguments, _invalid_arguments_reason(binding, arguments) or str(exc))
+        # This canonical worker command cannot have dispatched when its arguments fail admission.
+        if binding.key == ToolKey("shell", WORKER_SHELL_FUNCTION):
+            note_call_refusal()
+        return _failure(binding, call_id, arguments, str(exc))
     limit = catalog.max_tool_calls_per_turn
     if limit is not None and catalog._call_count >= limit:
         return _failure(binding, call_id, arguments, "Tool call limit reached")
@@ -662,14 +636,12 @@ def _admit_call(
     # A call that resumes from its decision runs now, so only a fresh call plans its execution.
     execution = binding.function.planned_execution(call_id, arguments) if requirement is None else None
     if execution is not None and execution.is_paused:
-        if execution.external_execution_required:
-            catalog._call_count += 1
         return AgentToolCallWaiting(RunRequirement(execution))
     catalog._call_count += 1
     return None
 
 
-def structured_result_preview(text: str) -> str:
+def _structured_result_preview(text: str) -> str:
     """Bound only the trace's UTF-8 text, not the structured result going back to the caller."""
     limit = 4096
     prefix = text[:limit].encode("utf-8", errors="replace")
@@ -677,6 +649,24 @@ def structured_result_preview(text: str) -> str:
         return prefix.decode()
     marker = "\n[Tool result preview truncated]"
     return prefix[: limit - len(marker)].decode(errors="ignore") + marker
+
+
+def _prepared_authority_checkpoint(
+    binding: PreparedAgentToolBinding,
+    authorize: Callable[[], Awaitable[None]],
+) -> Callable[[], None]:
+    """Let the off-loop worker proxy recheck the exact prepared binding on its owner loop."""
+    loop = asyncio.get_running_loop()
+
+    async def check() -> None:
+        binding.catalog._check_binding(binding)
+        await authorize()
+        binding.catalog._check_binding(binding)
+
+    def reauthorize() -> None:
+        asyncio.run_coroutine_threadsafe(check(), loop).result()
+
+    return reauthorize
 
 
 async def _execute_agent_tool_call(
@@ -720,8 +710,13 @@ async def _execute_agent_tool_call(
                 with cli_dispatch_scope():
                     context = catalog.run.call_context(
                         call_id,
-                        human_approved=requirement is not None and requirement.tool_execution.human_approved,
+                        execution=requirement.tool_execution if requirement is not None else None,
                     )
+                    if authorize is not None and binding.key in {
+                        ToolKey("shell", SHELL_FUNCTION),
+                        ToolKey("shell", "run_worker_command"),
+                    }:
+                        context = replace(context, reauthorize=_prepared_authority_checkpoint(binding, authorize))
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:
                         params = function.parameters if validation_parameters is None else validation_parameters
@@ -730,7 +725,7 @@ async def _execute_agent_tool_call(
                     outcome = model_tool_outcome(function, result)
                     structured = result if structured_result_requested() else None
                     if structured is not None:
-                        outcome = replace(outcome, content=structured_result_preview(outcome.content))
+                        outcome = replace(outcome, content=_structured_result_preview(outcome.content))
         if outcome.images or outcome.audios or outcome.videos or outcome.files:
             yield AgentToolCallMedia(replace(outcome, structured_content=None))
         kind = "continuation_required" if outcome.stop_after_call else "completed"
@@ -758,5 +753,4 @@ __all__ = [
     "cli_dispatch_scope",
     "execute_agent_shell_call",
     "execute_agent_tool_call",
-    "structured_result_preview",
 ]

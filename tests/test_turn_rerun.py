@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import nio
 import pytest
 
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
@@ -20,7 +20,8 @@ from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.conversation_text import is_draft_run
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.reply_lifecycle import ReplyState, SpanOutcome
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
@@ -539,7 +540,7 @@ async def test_a_routed_reply_uses_its_visible_source_for_freshness(
     for event in (_room_message("$visible", 10), _room_message("$later", 20)):
         await principal.admit(
             _inbound_event("!room:localhost", event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event("!room:localhost", event, EventKind.MESSAGE, self_sender=turn.bot.matrix_id.full_id),
+            projected_event("!room:localhost", event),
         )
     seen: list[TurnRerunResult] = []
 
@@ -654,7 +655,7 @@ async def test_deleting_the_original_question_fences_a_published_rerun_approval(
         )
         await principal.admit(
             _inbound_event(target.room_id, redaction, EventKind.REDACTION, EventClass.CONTEXT_ONLY),
-            _projected_event(target.room_id, redaction, EventKind.REDACTION, self_sender=bot.matrix_id.full_id),
+            projected_event(target.room_id, redaction),
         )
         fenced = await principal.approvals.approval_continuation(waiting.approval_id)
         assert fenced is not None

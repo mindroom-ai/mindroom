@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
-from heapq import nsmallest
 from typing import TYPE_CHECKING, Any
 
 import nio
 from aiohttp import ClientError
 from nio.api import RelationshipType
 
-from mindroom.contacts.store import is_contact_room, read_contacts
+from mindroom.contacts.store import is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow, is_thread_summary_content
 from mindroom.matrix.client_visible_messages import (
@@ -20,12 +19,12 @@ from mindroom.matrix.client_visible_messages import (
     is_visible_room_message,
     room_timeline_event_source,
 )
+from mindroom.matrix.conversation_hydration import readable_event
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.history_visibility import is_valid_history_timestamp
-from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
-from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event, raw_room_messages_page
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError, raw_room_event
 from mindroom.matrix.thread_fork_access import RoomAudience, read_room_audience, room_audience_has_history
-from mindroom.matrix.thread_links import LINK_EVENT_TYPE, Endpoint, is_event_id, is_room_id
+from mindroom.matrix.thread_links import Endpoint, is_event_id, is_room_id
 from mindroom.matrix.thread_membership import (
     ThreadMembershipAccess,
     ThreadResolution,
@@ -35,8 +34,6 @@ from mindroom.matrix.thread_membership import (
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
 
 if TYPE_CHECKING:
-    from collections.abc import Set as AbstractSet
-
     from nio.events import BadEventType
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -54,54 +51,14 @@ class LinkAccess:
     _rooms: dict[str, tuple[RoomAudience, RoomReadHistoryWindow] | None] = field(default_factory=dict)
     _events: dict[tuple[str, str], dict[str, Any] | None] = field(default_factory=dict)
 
-    async def discovery_rooms(self, *, limit: int) -> list[str]:
-        """Verify only one small window of cached room candidates."""
-        ctx = self.context
-        output = await self.room(ctx.room_id)
-        if output is None or output[0].history.visibility == "world_readable":
-            return []
-        config, paths = ctx.current_config, ctx.runtime_paths
-        audience = output[0].members | {ctx.requester_id}
-        required = [equivalent_requester_ids(member, config, paths) for member in audience]
-        excluded = {ctx.room_id, *ctx.client.encrypted_rooms}
-        excluded.update(record.room_id for record in read_contacts(paths).contacts if record.room_id is not None)
-
-        def includes_audience(joined: AbstractSet[str]) -> bool:
-            return all(not joined.isdisjoint(ids) for ids in required)
-
-        # Only complete cached rosters can rule out a candidate. Never backfill failed live checks.
-        candidates = nsmallest(
-            limit,
-            (
-                room_id
-                for room_id, room in ctx.client.rooms.items()
-                if room_id not in excluded
-                and not room.encrypted
-                and is_room_id(room_id)
-                and (not room_membership_is_complete(room) or includes_audience(cached_joined_member_ids(room)))
-            ),
-        )
-
-        async def verify(room_id: str) -> str | None:
-            with suppress(TimeoutError):
-                async with asyncio.timeout(2):
-                    source = await self.room(room_id)
-                    if source is not None and includes_audience(source[0].history.joined_members.keys()):
-                        return room_id
-            return None
-
-        return [room_id for room_id in await asyncio.gather(*(verify(room_id) for room_id in candidates)) if room_id]
-
     def cached_encrypted(self, room_id: str) -> bool:
-        """Treat either sync encryption signal as a denial, even after a clear snapshot."""
+        """Recognize encryption reported by sync, even after a clear snapshot."""
         client = self.context.client
         cached = client.rooms.get(room_id)
         return room_id in client.encrypted_rooms or (cached is not None and cached.encrypted)
 
     async def room(self, room_id: str) -> tuple[RoomAudience, RoomReadHistoryWindow] | None:
-        """Require a proven clear room, tool read scope, and current requester membership."""
-        if self.cached_encrypted(room_id):
-            return None
+        """Require known room state, tool read scope, and current requester membership."""
         if room_id not in self._rooms:
             self._rooms[room_id] = await self._read_room(room_id)
         return self._rooms[room_id]
@@ -120,36 +77,31 @@ class LinkAccess:
             audience = await read_room_audience(ctx.client, room_id)
         except LINK_READ_ERRORS:
             return None
-        if audience is None or audience.encrypted or ctx.client.user_id not in audience.history.joined_members:
+        if audience is None or ctx.client.user_id not in audience.history.joined_members:
             return None
         if not (audience.history.joined_members.keys() & equivalent_requester_ids(ctx.requester_id, config, paths)):
             return None
         return audience, RoomReadHistoryWindow(ctx, room_id, audience.history, _for_requester=True)
 
-    @staticmethod
-    def event_source(room_id: str, event: nio.Event | BadEventType | None) -> dict[str, Any] | None:
-        """Accept only original cleartext timeline events, never decrypted history."""
-        if not isinstance(event, nio.Event) or isinstance(event, nio.MegolmEvent) or event.decrypted:
+    def timeline_event(self, room_id: str, event: nio.Event | BadEventType | None) -> nio.Event | None:
+        """Read a non-redacted timeline event, decrypting wire events with available keys."""
+        # Check the envelope first: nio does not carry redaction metadata forward when decrypting.
+        if not isinstance(event, nio.Event) or room_timeline_event_source(event, room_id) is None:
             return None
-        return room_timeline_event_source(event, room_id)
-
-    async def recent_markers(self, room_id: str) -> list[dict[str, Any]]:
-        """Read one bounded page of original cleartext markers for discovery."""
-        if await self.room(room_id) is None:
-            return []
-        try:
-            page = await raw_room_messages_page(
-                self.context.client,
-                room_id,
-                start=None,
-                event_types=(LINK_EVENT_TYPE,),
-            )
-        except RoomThreadsPageError:
-            return []
-        return [source for event in page.chunk[:100] if (source := self.event_source(room_id, event)) is not None]
+        if isinstance(event, nio.MegolmEvent):
+            wire_relation = event.source["content"].get("m.relates_to", ...)
+            event.room_id = room_id  # Room-scoped relations may omit room_id.
+            event = readable_event(self.context.client, event)
+            if (
+                event is None
+                or room_timeline_event_source(event, room_id) is None
+                or event.source["content"].get("m.relates_to", ...) != wire_relation
+            ):
+                return None
+        return event
 
     async def visible(self, room_id: str, timestamp: object, *, output_room_id: str | None = None) -> bool:
-        """Check requester and output audience history for clear evidence."""
+        """Check requester and output audience history for link evidence."""
         output_room_id = self.context.room_id if output_room_id is None else output_room_id
         if room_id == output_room_id:
             source = output = await self.room(room_id)
@@ -193,15 +145,15 @@ class LinkAccess:
         return None
 
     def _message_source(self, room_id: str, event: nio.Event | BadEventType | None) -> dict[str, Any] | None:
-        source = self.event_source(room_id, event)
+        event = self.timeline_event(room_id, event)
         if (
-            source is not None
+            event is not None
             and (is_visible_room_message(event) or is_visible_poll_start_event(event))
-            and isinstance(content := source.get("content"), dict)
+            and isinstance(content := event.source.get("content"), dict)
             # Derived summaries can require a full (potentially encrypted) history walk.
             and not is_thread_summary_content(content)
         ):
-            return source
+            return event.source
         return None
 
     async def root(self, endpoint: Endpoint, *, output_room_id: str | None = None) -> dict[str, Any] | None:

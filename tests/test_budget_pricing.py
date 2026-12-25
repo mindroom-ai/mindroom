@@ -24,23 +24,15 @@ from mindroom.budgets.pricing import (
 from mindroom.budgets.run_budget import RunCostBudget
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, ModelPricingTier
-from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.llm.usage import ModelMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
 from mindroom.providers.registry import build_model_provider
 from mindroom.usage.evidence import attempt_evidence
 from mindroom.usage.settlement import price_run_usage
+from tests.support.usage import usage_paths
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-def _paths(tmp_path: Path) -> RuntimePaths:
-    return resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={},
-    )
 
 
 def test_openai_cache_reads_are_charged_out_of_input() -> None:
@@ -83,23 +75,23 @@ def test_price_table_keys_models_by_their_recorded_provider_identity(tmp_path: P
             "codex": ModelConfig(provider="codex", id="gpt-6.1-sol"),
             "opus": ModelConfig(
                 provider="anthropic",
-                id="claude-opus-5-5",
+                id="claude-opus-5-6",
                 api_key="key",
                 pricing=ModelPricing(input=5, output=25),
             ),
         },
     )
-    paths = _paths(tmp_path)
+    paths = usage_paths(tmp_path)
 
     table = model_prices(config)
 
     sol = build_model_provider(config, paths, "sol").identity
     opus = build_model_provider(config, paths, "opus").identity
     codex = build_model_provider(config, paths, "codex").identity
-    assert set(table) == {(sol.provider, "gpt-6.1-sol"), (opus.provider, "claude-opus-5-5")}
+    assert set(table) == {(sol.provider, "gpt-6.1-sol"), (opus.provider, "claude-opus-5-6")}
     assert (codex.provider, "gpt-6.1-sol") not in table
     assert table[(sol.provider, "gpt-6.1-sol")].input_includes_cache is True
-    assert table[(opus.provider, "claude-opus-5-5")].input_includes_cache is False
+    assert table[(opus.provider, "claude-opus-5-6")].input_includes_cache is False
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "bedrock_claude", "vertexai_claude"])
@@ -111,7 +103,7 @@ def test_anthropic_family_providers_report_cache_outside_input(provider: str) ->
         models={
             "claude": ModelConfig(
                 provider=provider,
-                id="claude-sonnet-5-5",
+                id="claude-sonnet-5-6",
                 api_key="key" if provider == "anthropic" else None,
                 extra_kwargs=extra,
                 pricing=ModelPricing(input=3, output=15),

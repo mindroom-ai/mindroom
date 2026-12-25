@@ -16,19 +16,27 @@ __all__ = [
     "AGENT_CLI_WINDOW_ENV",
     "AGENT_CLI_WINDOW_HEADER",
     "SHELL_FUNCTION",
+    "WORKER_SHELL_FUNCTION",
     "AgentCliShellEnv",
     "bound_agent_cli_shell_env",
     "current_agent_cli_shell_env",
+    "is_shell_command",
     "unbound_agent_cli_shell_env",
 ]
 
 # The shell tool's command function; minimal Bash and the native shell window run commands through it.
 SHELL_FUNCTION = "run_shell_command"
+WORKER_SHELL_FUNCTION = "run_worker_command"
 AGENT_CLI_URL_ENV = "MINDROOM_AGENT_CLI_URL"
 AGENT_CLI_TOKEN_ENV = "MINDROOM_AGENT_CLI_TOKEN"  # noqa: S105 - environment variable name
 AGENT_CLI_WINDOW_ENV = "MINDROOM_AGENT_CLI_WINDOW"
 # `mindroom-agent` sends its command's window back with each request.
 AGENT_CLI_WINDOW_HEADER = "X-MindRoom-Agent-CLI-Window"
+
+
+def is_shell_command(toolkit: str | None, function: str) -> bool:
+    """Match either command belonging to the shell toolkit, not a lookalike function elsewhere."""
+    return toolkit == "shell" and function in {SHELL_FUNCTION, WORKER_SHELL_FUNCTION}
 
 
 @dataclass(frozen=True, slots=True)

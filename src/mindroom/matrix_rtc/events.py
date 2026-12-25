@@ -73,6 +73,11 @@ class CallMember:
     expires_ms: int
     livekit_service_url: str | None = None
 
+    @property
+    def membership_identity(self) -> tuple[str, str, int]:
+        """Identify this join: refreshes repeat its creation timestamp, while rejoins replace it."""
+        return self.user_id, self.device_id, self.created_ts
+
     def is_expired(self, now_ms: int) -> bool:
         """Whether the membership state event has outlived its validity window."""
         return now_ms >= self.created_ts + self.expires_ms
@@ -92,6 +97,7 @@ def build_membership_content(
     livekit_service_url: str,
     expires_ms: int,
     created_ts: int | None = None,
+    native_video: bool = False,
 ) -> dict[str, Any]:
     """Build ``org.matrix.msc3401.call.member`` content for a room-scoped call."""
     content: dict[str, Any] = {
@@ -107,6 +113,10 @@ def build_membership_content(
     }
     if created_ts is not None:
         content["created_ts"] = created_ts
+    if native_video:
+        content["io.mindroom.native_video"] = True
+        content["io.mindroom.native_camera"] = True
+        content["io.mindroom.native_ios_screen"] = True
     return content
 
 

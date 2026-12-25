@@ -448,7 +448,7 @@ def test_claude_identifies_a_request_by_whether_it_replays_earlier_thinking(
     thinking: dict[str, object],
 ) -> None:
     """A thinking setting that sends no binding leaves earlier thinking out, so no size reported before describes it."""
-    config = {"api_key": "parity-test-key", "id": "claude-sonnet-5-5", "provider": "anthropic"}
+    config = {"api_key": "parity-test-key", "id": "claude-sonnet-5-6", "provider": "anthropic"}
     (tmp_path / "default").mkdir()
     (tmp_path / "changed").mkdir()
     default = provider_for(config, tmp_path / "default", httpx2.AsyncClient())

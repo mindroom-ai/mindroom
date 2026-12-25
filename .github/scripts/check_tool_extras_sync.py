@@ -32,6 +32,7 @@ IGNORED_GROUPS: set[str] = {
     "kubernetes",
     "matrix-e2ee",
     "matrix_calls",
+    "matrix_live_video",
     "numpy",
     "sentence-transformers",
     "supabase",

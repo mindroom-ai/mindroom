@@ -224,6 +224,10 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.73 adds [model request and answer hooks](hooks.md#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](hooks.md#gate).
+A plugin that uses any of these declares `"mindroom_plugin_api": "1.73"` in its manifest.
+
+Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin), [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin), and [`ResponseResult.interactive_prompt` and `revision_event_id`](hooks.md#message-objects).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
 Plugins that create provider attempts can leave it unset.
@@ -718,7 +722,8 @@ Inside a Matrix-connected agent run, `mindroom.plugin_api.get_tool_runtime_conte
 It carries `room_id`, `thread_id`, `resolved_thread_id`, `requester_id`, `agent_name`, the Matrix client, the active config, and runtime paths.
 `thread_id` is the thread the inbound message named, while `resolved_thread_id` is the conversation thread after plain replies are resolved to their thread.
 `context.execution_identity` names who the call runs for: the agent, inside a team the member that called the tool, the account that answers, the requester, and the conversation.
-`mindroom.plugin_api.current_execution_identity()` returns that identity also for calls without a Matrix conversation, such as OpenAI-compatible API and MCP gateway calls, or `None` outside a tool call.
+`mindroom.plugin_api.current_execution_identity()` also returns the identity in model-loop hooks and in runs without a Matrix conversation, such as headless turns, OpenAI-compatible API calls, and MCP gateway calls.
+It returns `None` when no execution identity is bound.
 `context.hooks` is a `HookBindings` with the turn's hook capabilities, such as `message_sender`, `room_state_querier`, `room_state_putter`, and `matrix_admin`, each `None` when the turn has none.
 `await context.hooks.message_sender(room_id, body, thread_id, source_hook, extra_content, *, trigger_dispatch=False, mentions=None, wake_mentioned=True)` sends a message from the turn's bot, with `source_hook` such as `"my-plugin:my-tool"` naming what sent it; `extra_content`, `trigger_dispatch`, `mentions`, and `wake_mentioned` work as in a hook's [`ctx.send_message`](hooks.md#sending-messages), but the message does not carry the turn's requester.
 `context.turn_id` names the agent turn the call belongs to, which that turn's hooks carry as `ctx.turn_id`, or is `None` for a call outside a turn, such as a background script's; in a delegated subagent's turn, `context.parent_turn_id` names the turn that delegated it.
@@ -755,6 +760,9 @@ async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
 ```
 
 ### Redacting credentials
+
+The built-in `shell.run_worker_command` appears as `run_shell_command` to [tool hooks](hooks.md#gate), so existing shell policies continue to apply.
+Check `ctx.arguments.get("worker")` when your policy needs to distinguish a named-worker call.
 
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
 
@@ -1907,7 +1915,6 @@ Implement unused optional methods as no-ops, returning `None` or `MemoryEntrypoi
 
 An empty result or missing read is not a refusal; raise `MemoryNotFoundError(memory_id)` for a missing mutation target, `MemoryPolicyError()` to refuse access, and `MemoryBackendUnavailableError()` for an outage.
 The last two report `Memory access denied.` and `Memory backend unavailable.`, respectively; unexpected provider errors are reported as unavailable without their raw details.
-A refusal during automatic recall or entrypoint loading stops the reply before model dispatch, whereas a failed automatic save does not undo a delivered reply.
 Only put a safe partial-search notice in `MemorySearchOutcome.degraded_reason`, never a denial or a raw provider error.
 
 ### Prompt reuse and reply references
@@ -1917,12 +1924,18 @@ Opt into `supports_entrypoint_context` only for stable, file-like text safe for 
 Keep dynamic or audience-dependent material in recall, not the preamble.
 Turn-local placement does not erase replayed history, summaries, saved tool results, displayed progress, provider caches, or earlier replies, and a final transform cannot take back text already streamed or data already seen by the model.
 
+A denial or outage during automatic recall or entrypoint loading, including an entrypoint reload after compaction, aborts preparation of a fresh reply before its model request is dispatched.
+A refusal from a tool during generation affects only that operation, and a deferred save failure does not undo a delivered reply.
+These pre-generation checks do not cover resumed attempts that reuse stored prompts, prior history or summaries, or changes to the audience or policy after recall.
+
 Call `ctx.expose(token)` for every contribution you return to a reply, including recall, search, list, get, and any similar rows returned by add.
 For an entrypoint, record a reference to the entire reusable source on each turn it is read, even if MindRoom keeps its previous copy in the preamble.
 `ctx.turn_id` matches the response hooks for the same turn, including team member calls and replies resumed after approval, and is `None` outside a turn.
 `ctx.exposures` returns an immutable tuple of contributions so far, `()` for an empty reply ledger, or `None` when there is no reply ledger.
 A deferred `store_conversation` receives the completed reply's frozen tuple, including contributions after approval, and `ctx.expose()` has no effect there or on detached calls.
-Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots, approval retention, and delivered event ID.
+Exposure records are provenance, not permission to publish.
+Plugin API 1.71 does not provide a send-time authorization hook that rechecks reply memory against the live audience.
+Use non-secret strings and see [Reply memory exposures](hooks.md#reply-memory-exposures) for the snapshots and approval retention.
 
 ## Event sources
 
@@ -2194,6 +2207,8 @@ A plugin that uses the bridge states `"mindroom_plugin_api": "1.21"` in its mani
 
 A route reaches a worker service of its own plugin, or a server the agent runs in its worker, such as a web app it started from its shell, through `await worker_relay(connection, target)` from `mindroom.plugin_http`.
 `target` is the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` returned, so the caller's room and agent checks have run, or one a tool of the plugin recorded, also [across restarts](#keeping-a-target-across-restarts).
+An `AgentWorkspace` obtained by room and agent reaches the normal worker.
+To relay to a server started in a [thread worker](deployment/sandbox-proxy.md#thread-workers), use the target captured by a tool in that turn rather than rebuilding it from the room and agent.
 A tool with `requires_primary_runtime=True` passes its plugin's [context](#plugin-context) instead of `connection`, and only its own agent's `resolve_worker_target()`, since the relay checks no caller.
 It never starts the worker: it answers 503 with `The agent's worker is not running.` until the agent's first tool call there or an `ensure_worker_service` starts it, and after idle cleanup stops it, and 503 without a dedicated worker backend.
 
@@ -2605,7 +2620,9 @@ async def on_button(approval_id: str, user_id: str, choice: str) -> None:
 ```
 
 Before offering an approve button, check `ctx.approval.approvable` and `ctx.approval.arguments_truncated`.
-If the preview is truncated but the card is approvable, direct the requester to the Matrix card to review the full arguments.
+If the preview is truncated but the card is approvable, show the requester the full arguments before they approve: `await tool_approval_arguments(approval_id, *, acting_user_id)` returns them as the card shows them, or you can link to the Matrix card.
+Reading uses the same access rules as deciding and raises `ToolApprovalDecisionRefusedError` if access is refused or the card is not approvable.
+It raises `LookupError` for an unknown or finished approval and `RuntimeError` when MindRoom is not running, the card cannot be read, or it is called during a tool call.
 If the card is not approvable, offer only a deny button: approving raises `ToolApprovalDecisionRefusedError` without deciding the card, while denying still works.
 
 `await decide_tool_approval(approval_id, *, acting_user_id, approve, auto_approve_minutes=None, reason=None)` records the requester's decision and edits the card.
@@ -2621,7 +2638,35 @@ A timed approval also raises `ToolApprovalDecisionRefusedError` if the card does
 It raises `RuntimeError` if MindRoom is not running, if the agent that posted the card is not in its room, if the homeserver's current membership could not be verified, or if called during a tool call.
 MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered, such as by mapping a Slack user to the Matrix ID they linked, before deciding for them.
 **Security for Matrix-based plugins:** Verify the sender is a real human and ignore messages marked `io.mindroom.agent_authored`, even when their Matrix sender looks like the requester. Otherwise an agent could trigger approvals on a user's behalf.
-A plugin that uses it declares `"mindroom_plugin_api": "1.47"` in its manifest.
+Declare `"mindroom_plugin_api": "1.47"` or higher to use `decide_tool_approval`, and `"mindroom_plugin_api": "1.72"` or higher to use `tool_approval_arguments`.
+
+## Answering interactive questions from a plugin
+
+A plugin can offer the options of an agent's [interactive question](interactive.md) somewhere else, such as buttons in a chat app, by calling `answer_interactive_question` from `mindroom.plugin_api` when someone picks one:
+
+```python
+from mindroom.plugin_api import InteractiveAnswerRefusedError, answer_interactive_question
+
+
+async def on_button(question_event_id: str, revision_event_id: str, user_id: str, option: int) -> None:
+    # user_id is the Matrix ID of the person who pressed the button, as the plugin verified it.
+    try:
+        await answer_interactive_question(
+            question_event_id, revision_event_id=revision_event_id, option=option, acting_user_id=user_id,
+        )
+    except InteractiveAnswerRefusedError as error:
+        ...  # Show the person str(error).
+```
+
+Use the [after-response hook](hooks.md#message-objects) to build the buttons from `interactive_prompt`: keep `response_event_id` as `question_event_id` and `revision_event_id` with them.
+The numeric keys `"1"` through `"n"` of `options` and `option_labels` give the button order; pass the selected number as an `int`.
+MindRoom posts the answer on the person's behalf as "<name> chose <number>: <label>", targeting only that question revision even if older questions are still open.
+The result's `status` is `"submitted"` when Matrix accepted the message, not necessarily when it won the selection.
+It is `"already_answered"` if the revision was already answered or `"not_found"` if it is no longer visible, is unknown, or its agent is not running.
+It raises `InteractiveAnswerRefusedError` if the person cannot send messages or use the agent in that room, the room is a contact room, or the option does not exist.
+It raises `TypeError` if `option` is not an `int`, and `RuntimeError` if MindRoom is not running, no MindRoom account is in the room, the room's membership could not be verified, the answer could not be sent, or it is called during a tool call.
+MindRoom trusts the `acting_user_id` it is given, so the plugin must verify who answered before answering for them.
+A plugin that uses it declares `"mindroom_plugin_api": "1.72"` in its manifest.
 
 ## People, agents, and administrators
 

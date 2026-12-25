@@ -39,23 +39,12 @@ from mindroom.matrix_content_keys import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from mindroom.event_journal.projection import ProjectedEvent
-
-__all__ = ["is_transport_progress_revision", "is_transport_progress_source", "is_unfinished_reply"]
+__all__ = ["is_transport_progress_source", "is_unfinished_reply"]
 
 # The only two statuses that promise another revision is coming. Everything
 # else is the last thing this message will ever say, including the three ways a
 # stream ends badly.
 _TRANSPORT_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING})
-
-
-def is_transport_progress_revision(event: ProjectedEvent, *, self_sender: str) -> bool:
-    """Return whether one event is this bot's own still-running streaming edit."""
-    if event.sender != self_sender:
-        return False
-    if replacement_target(event.content) is None:
-        return False
-    return visible_content(event.content).get(STREAM_STATUS_KEY) in _TRANSPORT_STREAM_STATUSES
 
 
 def is_unfinished_reply(content: Mapping[str, object]) -> bool:

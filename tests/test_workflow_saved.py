@@ -273,7 +273,6 @@ def test_sdk_run_calls_main_in_a_child_lane(gateway: FakeWorkflowGateway, sdk: M
     assert gateway.nodes[0]["args"] == {
         "op": "run",
         "name": "helper",
-        "source_sha256": hashlib.sha256(helper_source).hexdigest(),
     }
     assert gateway.nodes[0]["meta"]["members"] == ["/0:run"]
 
@@ -311,7 +310,10 @@ def test_sdk_run_stops_at_depth_limit(gateway: FakeWorkflowGateway, sdk: ModuleT
     gateway.sources["loop"] = b"from mindroom.workflow import run\ndef main(args):\n    return run('loop')\n"
     with pytest.raises(sdk.WorkflowError, match="depth"):
         sdk.run("loop")
-    assert gateway.requests[2][1].endswith("/sources/loop?key=%2F0%3Arun%400")
+    assert [path.rsplit("/", 1)[-1] for method, path in gateway.requests if method == "GET"][:2] == [
+        "loop?key=%400",
+        "loop?key=%2F0%3Arun%400",
+    ]
 
 
 @pytest.mark.usefixtures("in_main")
@@ -325,7 +327,6 @@ def test_sdk_run_source_failure_keeps_call_key(gateway: FakeWorkflowGateway, sdk
 
     assert sdk.run("sub") == "ok"
     assert [path.rsplit("/", 1)[-1] for method, path in gateway.requests if method == "GET"] == [
-        "missing?key=%400",
         "sub?key=%400",
     ]
     assert gateway.nodes[0]["key"] == "@0"

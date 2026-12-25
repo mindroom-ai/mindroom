@@ -19,20 +19,28 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.execution_preparation import _PreparedExecutionContext
+from mindroom.delegation.personas import _inline_persona
+from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
-from mindroom.hooks.enrichment import render_transient_context
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.registry import PublishedIndexResolution, get_published_index
-from mindroom.llm.messages import Message, system_text
+from mindroom.llm.messages import Message, render_transient_context, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.response_shutdown_diagnostics import (
+    ResponseShutdownPhase,
+    ResponseShutdownPhaseTrace,
+    context_with_response_shutdown_trace,
+)
 from mindroom.timing import DispatchPipelineTiming
+from mindroom.workers.models import WorkerSandboxConfig
 from tests.fakes.scripted_model import ScriptedModel
 from tests.history_helpers import replay_settings
+from tests.identity_helpers import persist_entity_accounts
+from tests.memory_plugin_support import SYNTHETIC_PLUGIN
 from tests.memory_test_support import memory_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.turn_mocks import install_model_providers, make_turn_context
@@ -41,6 +49,8 @@ from tests.support.turn_preparation import prepare_agent_and_prompt_for_test
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
 
 
 async def _assert_loop_heartbeats_while_pending(task: asyncio.Task) -> None:
@@ -203,6 +213,13 @@ async def test_knowledge_base_lookup_runs_off_event_loop(
     assert resolution.availability is KnowledgeAvailability.INITIALIZING
 
 
+def _paths_with_accounts(config: Config, tmp_path: Path) -> RuntimePaths:
+    """Return runtime paths whose agents have the Matrix accounts their replies are sent from."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, runtime_paths)
+    return runtime_paths
+
+
 def _prompt_preparation_config(memory_backend: str = "mem0") -> Config:
     return Config.model_validate(
         {"agents": {"general": {"display_name": "General", "role": "test", "memory_backend": memory_backend}}},
@@ -242,11 +259,12 @@ def _prepared_execution(
     *,
     unseen_event_ids: Sequence[str] = (),
     prepared_context_tokens: int | None = None,
-) -> _PreparedExecutionContext:
-    return _PreparedExecutionContext(
+) -> PreparedExecutionContext:
+    return PreparedExecutionContext(
         prepared_history=PreparedHistoryState(prepared_context_tokens=prepared_context_tokens, native_history=None),
         unseen_event_ids=list(unseen_event_ids),
         turn=TurnMessages(prompt=Message(role="user", content=prompt), transient=tuple(transient)),
+        runtime_model_name="default",
     )
 
 
@@ -273,12 +291,12 @@ async def test_prepare_agent_and_prompt_builds_agent_off_event_loop(
     )
     monkeypatch.setattr(
         ai_module,
-        "prepare_agent_execution_context",
+        "prepare_execution_context",
         AsyncMock(return_value=_prepared_execution("hello")),
     )
 
     config = Config.model_validate({"agents": {"general": {"display_name": "General", "role": "test"}}})
-    runtime_paths = test_runtime_paths(tmp_path)
+    runtime_paths = _paths_with_accounts(config, tmp_path)
     prepare_task = asyncio.get_running_loop().create_task(
         prepare_agent_and_prompt_for_test(
             make_turn_context("general"),
@@ -336,22 +354,22 @@ async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_histor
         agent_finished.set()
         return build
 
-    async def prepare_history(*_args: object, **kwargs: object) -> _PreparedExecutionContext:
+    async def prepare_history(*_args: object, **kwargs: object) -> PreparedExecutionContext:
         history_started.set()
         assert memory_finished.is_set()
         assert agent_finished.is_set()
-        assert kwargs["build"] is build
+        assert kwargs["model"] is build.spec.model
         assert kwargs["prompt"] == "raw prompt\n\nmodel metadata"
         assert system_text(kwargs["system_messages"]).endswith("existing context\n\nsession memory")
         assert len(kwargs["transient_context_messages"]) == 1
         assert kwargs["transient_context_messages"][0].content == render_transient_context(("turn memory",))
         assert kwargs["transient_context_messages"][0].is_turn_context is True
-        assert kwargs["resolved_runtime_model"].model_name == "default"
+        assert kwargs["runtime_model"].model_name == "default"
         return _prepared_execution(kwargs["prompt"], kwargs["transient_context_messages"])
 
     monkeypatch.setattr(ai_module, "build_memory_prompt_parts", gated_memory)
     monkeypatch.setattr(ai_module, "create_agent", gated_create_agent)
-    monkeypatch.setattr(ai_module, "prepare_agent_execution_context", prepare_history)
+    monkeypatch.setattr(ai_module, "prepare_execution_context", prepare_history)
 
     config = _prompt_preparation_config(memory_backend)
     pipeline_timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
@@ -359,7 +377,7 @@ async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_histor
         prepare_agent_and_prompt_for_test(
             make_turn_context("general"),
             prompt="raw prompt",
-            runtime_paths=test_runtime_paths(tmp_path),
+            runtime_paths=_paths_with_accounts(config, tmp_path),
             config=config,
             model_prompt="model metadata",
             pipeline_timing=pipeline_timing,
@@ -388,7 +406,7 @@ async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_histor
 
     assert prepared_run.build is build
     assert system_text(prepared_run.spec.system_messages).endswith("existing context\n\nsession memory")
-    assert prepared_run.prompt_text.startswith("raw prompt\n\nmodel metadata")
+    assert prepared_run.execution.prompt_text.startswith("raw prompt\n\nmodel metadata")
     assert pipeline_timing.metadata["prompt_branches_parallel"] is True
     assert pipeline_timing.metadata["prompt_branches_memory_backend"] == memory_backend
     assert "prompt_branches_start" in pipeline_timing.marks
@@ -419,7 +437,7 @@ async def test_prepare_agent_and_prompt_keeps_cold_default_workspace_serial(
     prepare_history = AsyncMock(return_value=_prepared_execution("hello"))
     monkeypatch.setattr(
         ai_module,
-        "prepare_agent_execution_context",
+        "prepare_execution_context",
         prepare_history,
     )
 
@@ -446,15 +464,69 @@ async def test_prepare_agent_and_prompt_keeps_cold_default_workspace_serial(
     prepared = await prepare_agent_and_prompt_for_test(
         make_turn_context("mind"),
         prompt="hello",
-        runtime_paths=test_runtime_paths(tmp_path),
+        runtime_paths=_paths_with_accounts(config, tmp_path),
         config=config,
         pipeline_timing=pipeline_timing,
     )
 
     assert prepared.build is build
-    assert prepare_history.await_args.kwargs["resolved_runtime_model"].model_name == "default"
+    assert prepare_history.await_args.kwargs["runtime_model"].model_name == "default"
     assert pipeline_timing.metadata["prompt_branches_parallel"] is False
     assert pipeline_timing.metadata["prompt_branches_serial_reason"] == "default_workspace_scaffold_pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "skip"),
+    [
+        ("none", None),
+        (f"plugin:{SYNTHETIC_PLUGIN}", None),
+        ("file", "persona"),
+        ("file", "sandbox"),
+        ("file", "minimal"),
+        ("mem0", "persona"),
+        ("mem0", "sandbox"),
+        ("mem0", "minimal"),
+    ],
+)
+async def test_prompt_preparation_does_not_probe_workspace_or_resolve_a_provider_early(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    skip: str | None,
+) -> None:
+    """Disabled, skipped and independently named plugin turns need no overlap-specific I/O."""
+    probe = MagicMock(side_effect=AssertionError("unexpected workspace readiness probe"))
+    resolve = MagicMock(side_effect=AssertionError("unexpected early provider resolution"))
+    memory = AsyncMock(return_value=MemoryPromptParts())
+    build = MagicMock(return_value=_build())
+    monkeypatch.setattr(ai_module, "agent_build_can_overlap_file_memory", probe)
+    monkeypatch.setattr("mindroom.memory.functions.resolve_memory_backend", resolve)
+    monkeypatch.setattr(ai_module, "build_memory_prompt_parts", memory)
+    monkeypatch.setattr(ai_module, "create_agent", build)
+    timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
+    config, paths = _prompt_preparation_config(backend), test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    await prepare_agent_and_prompt_for_test(
+        make_turn_context("general"),
+        prompt="hello",
+        runtime_paths=paths,
+        config=config,
+        pipeline_timing=timing,
+        persona=_inline_persona("You are a reviewer.", None, None, None) if skip == "persona" else None,
+        worker_sandbox=WorkerSandboxConfig() if skip == "sandbox" else None,
+        agent_mode="minimal" if skip == "minimal" else None,
+    )
+    assert memory.await_count == (0 if skip else 1)
+    probe.assert_not_called()
+    resolve.assert_not_called()
+    build.assert_called_once()
+    parallel = backend == "mem0"
+    assert timing.metadata["prompt_branches_parallel"] is parallel
+    assert timing.metadata["prompt_branches_memory_backend"] == backend
+    assert "prompt_branches_serial_reason" not in timing.metadata
+    assert ("prompt_branches_start" in timing.marks) is parallel
+    assert ("prompt_branches_ready" in timing.marks) is parallel
 
 
 @pytest.mark.asyncio
@@ -462,9 +534,11 @@ async def test_serial_agent_build_cancellation_drains_the_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation must wait for a serial build before it propagates."""
+    """A skipped File turn drains its serial build under agent-preparation diagnostics."""
     build_started = threading.Event()
     release_build = threading.Event()
+    timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
+    trace = ResponseShutdownPhaseTrace()
 
     def blocked_create_agent(*_args: object, **_kwargs: object) -> AgentBuild:
         build_started.set()
@@ -480,13 +554,19 @@ async def test_serial_agent_build_cancellation_drains_the_build(
             prompt="hello",
             runtime_paths=test_runtime_paths(tmp_path),
             config=_prompt_preparation_config("file"),
+            agent_mode="minimal",
+            pipeline_timing=timing,
         ),
+        context=context_with_response_shutdown_trace(trace),
     )
     try:
         assert await asyncio.to_thread(build_started.wait, 5)
+        assert timing.metadata["prompt_branches_parallel"] is False
+        assert timing.marks["memory_prepare_ready"] <= timing.marks["agent_build_start"]
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()
+        assert trace.phase == ResponseShutdownPhase.AGENT_PREPARATION
 
         release_build.set()
         with pytest.raises(asyncio.CancelledError):
@@ -494,6 +574,7 @@ async def test_serial_agent_build_cancellation_drains_the_build(
     finally:
         release_build.set()
         await asyncio.gather(task, return_exceptions=True)
+    assert trace.phase == ResponseShutdownPhase.RESPONSE_EXECUTION
 
 
 @pytest.mark.asyncio
@@ -505,9 +586,9 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
     reusable_build = _build("caller context")
     create_agent_mock = MagicMock(side_effect=AssertionError("caller-owned build must not be rebuilt"))
 
-    async def prepare_history(*_args: object, **kwargs: object) -> _PreparedExecutionContext:
-        assert kwargs["build"] is reusable_build
-        assert kwargs["resolved_runtime_model"].model_name == "default"
+    async def prepare_history(*_args: object, **kwargs: object) -> PreparedExecutionContext:
+        assert kwargs["model"] is reusable_build.spec.model
+        assert kwargs["runtime_model"].model_name == "default"
         transient_messages = kwargs["transient_context_messages"]
         assert [message.content for message in transient_messages] == [render_transient_context(("turn memory",))]
         return _prepared_execution(
@@ -528,13 +609,16 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
         ),
     )
     monkeypatch.setattr(ai_module, "create_agent", create_agent_mock)
-    monkeypatch.setattr(ai_module, "prepare_agent_execution_context", prepare_history)
+    probe = MagicMock(side_effect=AssertionError("reusable build must not probe workspace readiness"))
+    monkeypatch.setattr(ai_module, "agent_build_can_overlap_file_memory", probe)
+    monkeypatch.setattr(ai_module, "prepare_execution_context", prepare_history)
 
+    config = _prompt_preparation_config("file")
     prepared = await prepare_agent_and_prompt_for_test(
         make_turn_context("general"),
         prompt="hello",
-        runtime_paths=test_runtime_paths(tmp_path),
-        config=_prompt_preparation_config("file"),
+        runtime_paths=_paths_with_accounts(config, tmp_path),
+        config=config,
         reusable_build=reusable_build,
     )
 
@@ -542,9 +626,10 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
     assert system_text(prepared.spec.system_messages).endswith("caller context\n\nsession memory")
     # The build's own prompt is never changed by a turn.
     assert reusable_build.prompt.turn_context == "caller context"
-    assert prepared.unseen_event_ids == ["$memory"]
-    assert prepared.prepared_history.prepared_context_tokens == 42
+    assert prepared.execution.unseen_event_ids == ["$memory"]
+    assert prepared.execution.prepared_history.prepared_context_tokens == 42
     create_agent_mock.assert_not_called()
+    probe.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -561,13 +646,13 @@ async def test_parallel_file_prompt_matches_sequential_output_and_bookkeeping(
             transient_turn_context="retrieved memory",
         )
 
-    async def prepare_history(*_args: object, **kwargs: object) -> _PreparedExecutionContext:
+    async def prepare_history(*_args: object, **kwargs: object) -> PreparedExecutionContext:
         transient_messages = tuple(kwargs["transient_context_messages"])
         history_inputs.append(
             (
                 kwargs["prompt"],
                 tuple(message.content for message in transient_messages),
-                kwargs["resolved_runtime_model"].model_name,
+                kwargs["runtime_model"].model_name,
             ),
         )
         return _prepared_execution(
@@ -579,10 +664,10 @@ async def test_parallel_file_prompt_matches_sequential_output_and_bookkeeping(
 
     monkeypatch.setattr(ai_module, "build_memory_prompt_parts", prepare_memory)
     monkeypatch.setattr(ai_module, "create_agent", lambda *_args, **_kwargs: _build("base context"))
-    monkeypatch.setattr(ai_module, "prepare_agent_execution_context", prepare_history)
+    monkeypatch.setattr(ai_module, "prepare_execution_context", prepare_history)
 
     config = _prompt_preparation_config("file")
-    runtime_paths = test_runtime_paths(tmp_path)
+    runtime_paths = _paths_with_accounts(config, tmp_path)
     monkeypatch.setattr(ai_module, "agent_build_can_overlap_file_memory", lambda *_args: False)
     sequential = await prepare_agent_and_prompt_for_test(
         make_turn_context("general"),
@@ -603,11 +688,11 @@ async def test_parallel_file_prompt_matches_sequential_output_and_bookkeeping(
     def shape(messages: Sequence[Message]) -> list[tuple[str, object, bool]]:
         return [(message.role, message.content, message.is_turn_context) for message in messages]
 
-    assert shape(parallel.turn.in_request_order()) == shape(sequential.turn.in_request_order())
-    assert parallel.prompt_text == sequential.prompt_text
-    assert parallel.unseen_event_ids == sequential.unseen_event_ids == ["$one", "$two"]
-    assert parallel.prepared_history == sequential.prepared_history
-    assert parallel.runtime_model_name == sequential.runtime_model_name
+    assert shape(parallel.execution.turn.in_request_order()) == shape(sequential.execution.turn.in_request_order())
+    assert parallel.execution.prompt_text == sequential.execution.prompt_text
+    assert parallel.execution.unseen_event_ids == sequential.execution.unseen_event_ids == ["$one", "$two"]
+    assert parallel.execution.prepared_history == sequential.execution.prepared_history
+    assert parallel.execution.runtime_model_name == sequential.execution.runtime_model_name
     assert parallel.spec.system_messages
     assert system_text(parallel.spec.system_messages) == system_text(sequential.spec.system_messages)
     assert system_text(parallel.spec.system_messages).endswith("base context\n\nsession memory")

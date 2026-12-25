@@ -8,7 +8,7 @@ import threading
 import time
 import wave
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from structlog.testing import capture_logs
@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 from mindroom.call_transcripts import service as service_module
 from mindroom.call_transcripts.access import CallRefusedError, ExternalRoom
 from mindroom.call_transcripts.notes import ModelNotesWriter
+from mindroom.call_transcripts.segments import SpeechResult, SpeechSegment
 from mindroom.call_transcripts.service import (
     AgentCallRoom,
     Call,
@@ -289,6 +290,7 @@ class FakeTranscriber:
     """Speech-to-text that answers ``text``, optionally waiting at ``gate`` first."""
 
     text: str | None = "Hello there"
+    segments: tuple[SpeechSegment, ...] = ()
     gate: asyncio.Event | None = None
     started: asyncio.Event = field(default_factory=asyncio.Event)
     requests: list[tuple[str, str, float]] = field(default_factory=list)
@@ -305,7 +307,7 @@ class FakeTranscriber:
         seconds: float,
         mime_type: str = "audio/wav",
         prompt: str | None = None,
-    ) -> str | None:
+    ) -> SpeechResult | None:
         """Record the request and answer ``text``."""
         del config
         assert audio.startswith({"audio/wav": b"RIFF", "audio/ogg": b"OggS"}[mime_type])
@@ -315,7 +317,7 @@ class FakeTranscriber:
         self.started.set()
         if self.gate is not None:
             await self.gate.wait()
-        return self.text
+        return None if self.text is None else SpeechResult(self.text, self.segments)
 
 
 @dataclass
@@ -2344,6 +2346,7 @@ async def test_speech_from_someone_in_the_call_becomes_a_line(world: World) -> N
     """A stretch is transcribed under its speaker, timed by when it was said and its header's length."""
     call = await world.service.join(ROOM, ANN)
     world.clock.advance(30)
+    world.transcriber.segments = (SpeechSegment(500, 1500, "Hello there", 1),)  # Ignored on a native call.
 
     line = await world.say(call.id, ANN, ago=5, seconds=2.5)
 
@@ -2356,6 +2359,7 @@ async def test_speech_from_someone_in_the_call_becomes_a_line(world: World) -> N
         "Hello there",
         None,
     )
+    assert line.remote_speaker is None
     assert world.transcriber.requests == [(call.id, ANN, 2.5)]
     assert world.store.lines(call.id) == [line]
 
@@ -2635,6 +2639,34 @@ async def test_the_transcript_waits_for_a_stretch_still_being_transcribed(world:
 
     [message] = world.room.transcripts
     assert message.transcript.turns == (_Turn(sender=ANN, text="Hello there"),)
+
+
+@pytest.mark.asyncio
+async def test_external_call_can_end_during_remote_transcription_without_losing_the_batch(world: World) -> None:
+    """Inference does not hold the room lock, but finalization waits for all admitted speech."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    await world.settled()
+    world.clock.advance(10)
+    world.transcriber.gate = asyncio.Event()
+    world.transcriber.segments = (SpeechSegment(0, 1000, "Hello", 1), SpeechSegment(1000, 2000, "there", 2))
+    upload = asyncio.create_task(
+        world.service.speech(call.id, ANN, audio=_wav(), started_at=START + 6, speaker_role="remote"),
+    )
+    try:
+        await world.transcriber.started.wait()
+        await world.service.leave(call.id, ANN)
+        world.clock.advance(DELAY)
+        await world.tick()
+        assert world.room.transcripts == []
+    finally:
+        world.transcriber.gate.set()
+        await upload
+    await world.tick()
+    [message] = world.room.transcripts
+    assert [(turn.text, turn.remote_speaker, turn.offset_seconds) for turn in message.transcript.turns] == [
+        ("Hello", 1, 6),
+        ("there", 2, 7),
+    ]
 
 
 @pytest.mark.parametrize("slow", ["overlaps_pause", "add_speech"], ids=["being-let-in", "being-written"])
@@ -3183,10 +3215,11 @@ async def test_a_live_call_between_people_comes_before_an_agent_call(world: Worl
 
 @pytest.mark.asyncio
 async def test_external_roles_share_one_speech_budget(world: World) -> None:
-    """Source-specific slots don't double the recorder's transcriptions per minute."""
+    """The shared budget counts uploads, not lanes or the number of rows an upload adds."""
     call = await world.service.join(ROOM, ANN, source_kind="external")
     world.clock.advance(10)
     audio = _wav(0.25)
+    world.transcriber.segments = (SpeechSegment(0, 100, "Hello", 1), SpeechSegment(100, 250, "there", 2))
     for n in range(240):
         await world.service.speech(
             call.id,
@@ -3200,3 +3233,55 @@ async def test_external_roles_share_one_speech_budget(world: World) -> None:
             await world.service.speech(call.id, ANN, audio=audio, started_at=world.clock.now - 1, speaker_role=role)
         assert refused.value.code == "too-many-requests"
     assert len(world.transcriber.requests) == 240
+    lines = world.store.lines(call.id)
+    assert len(lines) == 360
+    assert sum(line.seconds for line in lines) == pytest.approx(60.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", [None, True, 0, 17, "2", 2.0])
+async def test_unknown_remote_label_keeps_valid_segments(world: World, label: object) -> None:
+    """An invalid label is omitted without throwing away otherwise valid spans or words."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(10)
+    world.transcriber.text = "Hello\n there"
+    world.transcriber.segments = (
+        SpeechSegment(0, 500, " Hello ", cast("int | None", label)),
+        SpeechSegment(1000, 2000, "there", 16),
+    )
+    await world.service.speech(call.id, ANN, audio=_wav(), started_at=START + 5, speaker_role="remote")
+    assert [(line.text, line.remote_speaker, line.seconds) for line in world.store.lines(call.id)] == [
+        ("Hello", None, 0.5),
+        ("there", 16, 1.0),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "segments"),
+    [
+        ("Hello there", (SpeechSegment(-1, 2000, "Hello there", 1),)),
+        ("Hello there", (SpeechSegment(10, 10, "Hello there", 1),)),
+        ("Hello there", (SpeechSegment(0, 2001, "Hello there", 1),)),
+        ("Hello there", (SpeechSegment(500, 1000, "Hello", 1), SpeechSegment(0, 500, "there", 2))),
+        ("Hello there", (SpeechSegment(0, 1000, "Hello", 1), SpeechSegment(999, 1500, "there", 2))),
+        ("Hello", (SpeechSegment(0, 1000, "Hello", 1), SpeechSegment(1000, 2000, "  ", 2))),
+        ("Hello there", (SpeechSegment(0, 2000, "Hello", 1),)),
+        ("Hello there", (SpeechSegment(0, 2000, "there Hello", 1),)),
+        (" ".join(["word"] * 65), tuple(SpeechSegment(i * 10, (i + 1) * 10, "word", 1) for i in range(65))),
+    ],
+    ids=["negative", "empty-span", "past-audio", "unordered", "overlap", "blank", "partial", "mismatch", "too-many"],
+)
+async def test_bad_remote_split_keeps_one_full_others_line(
+    world: World,
+    text: str,
+    segments: tuple[SpeechSegment, ...],
+) -> None:
+    """Bad splits neither lose nor duplicate words from the original result."""
+    call = await world.service.join(ROOM, ANN, source_kind="external")
+    world.clock.advance(10)
+    world.transcriber.text, world.transcriber.segments = text, segments
+    first = await world.service.speech(call.id, ANN, audio=_wav(), started_at=START + 6, speaker_role="remote")
+    [line] = world.store.lines(call.id)
+    assert first == line
+    assert (line.text, line.remote_speaker, line.speaker_role, line.seconds) == (text, None, "remote", 2.0)

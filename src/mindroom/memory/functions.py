@@ -12,6 +12,9 @@ from mindroom.ai_policy import (
     AIPolicyError,
     agent_ai_policy_scope,
     entity_ai_policy_scope,
+    is_mem0_extraction_allowed,
+    require_embedder_allowed,
+    require_mem0_llm_allowed,
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
@@ -24,7 +27,7 @@ from mindroom.tool_system.context_scope import get_detached_requester_context, g
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins
 
-from ._backend import resolve_memory_backend
+from ._backend import memory_provider_behavior, resolve_memory_backend
 from ._policy import caller_memory_backend
 from .contracts import (
     MemoryAddResult,
@@ -43,12 +46,14 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.config.memory import MemoryBackend
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookRoomStateEventsQuerier, HookRoomStateSnapshotQuerier
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+    from ._backend import PromptMemoryOverlap
     from .contracts import MemoryExposure, MemoryOperation, MemoryProvider
     from .entrypoint_snapshots import ConversationRef
     from .runtime import MemoryRuntime
@@ -58,16 +63,21 @@ __all__ = [
     "MemoryPromptParts",
     "MemorySource",
     "add_agent_memory",
+    "allows_completed_conversation_write",
     "append_agent_daily_memory",
     "build_memory_prompt_parts",
+    "completed_conversation_destination",
     "conversation_entrypoint_preamble",
     "delete_agent_memory",
     "get_agent_memory",
     "list_all_agent_memories",
     "memory_capabilities",
+    "prepare_tool_memory_add",
+    "prompt_memory_overlap",
     "search_agent_memories",
     "store_conversation_memory",
     "update_agent_memory",
+    "uses_core_embedder_degradation",
 ]
 
 logger = get_logger(__name__)
@@ -90,6 +100,48 @@ class MemorySource:
     room_state_snapshot_querier: HookRoomStateSnapshotQuerier | None = None
     turn_id: str | None = None
     exposures: tuple[MemoryExposure, ...] | None = None
+
+
+def prompt_memory_overlap(config: Config, agent_name: str) -> tuple[MemoryBackend, PromptMemoryOverlap]:
+    """Describe recall scheduling without opening the provider or inspecting the workspace."""
+    selector = caller_memory_backend(config, agent_name)
+    return selector, memory_provider_behavior(selector).prompt_overlap
+
+
+def completed_conversation_destination(
+    config: Config,
+    caller: str | Sequence[str],
+    *,
+    team_name: str | None = None,
+) -> MemoryBackend | None:
+    """Select the completed-turn destination, leaving solo File memory to auto-flush."""
+    selector = caller_memory_backend(config, caller, team_name=team_name)
+    behavior = memory_provider_behavior(selector)
+    if selector == "none" or (isinstance(caller, str) and behavior.defers_solo_completed_conversation):
+        return None
+    return selector
+
+
+def allows_completed_conversation_write(selector: MemoryBackend, pinned_config: Config, live_config: Config) -> bool:
+    """Recheck host extraction policy without changing the turn's pinned destination or config."""
+    if memory_provider_behavior(selector).enforces_mem0_extraction_policy:
+        return is_mem0_extraction_allowed(pinned_config, live_config)
+    return True
+
+
+def prepare_tool_memory_add(config: Config, agent_name: str) -> bool:
+    """Enforce host pre-add policy and report whether to run a host similarity search."""
+    behavior = memory_provider_behavior(caller_memory_backend(config, agent_name))
+    if behavior.enforces_mem0_add_policy:
+        # A rejected add must not send its content in the similar-memory lookup either.
+        require_embedder_allowed(config)
+        require_mem0_llm_allowed(config)
+    return behavior.uses_host_similar_lookup
+
+
+def uses_core_embedder_degradation(config: Config, agent_name: str) -> bool:
+    """Return whether search degradation warrants core embedder guidance."""
+    return memory_provider_behavior(caller_memory_backend(config, agent_name)).uses_core_embedder_degradation
 
 
 def _dispatch_plugins(plugins: ConfigPlugins, config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
@@ -500,8 +552,9 @@ async def build_memory_prompt_parts(
     execution_identity: ToolExecutionIdentity | None = None,
     *,
     conversation: ConversationRef | None = None,
+    recall: bool = True,
 ) -> MemoryPromptParts:
-    """Split stable entrypoint context from turn-local searched memories.
+    """Split stable entrypoint context from turn-local searched memories (omitted when ``recall`` is false).
 
     A turn in ``conversation`` keeps the entrypoint that conversation last sent while its inlined copy only gains lines,
     anywhere in a file within its preload limit, and its prompt cache may be warm.
@@ -511,7 +564,7 @@ async def build_memory_prompt_parts(
         if call is None:
             return MemoryPromptParts()
         backend, ctx = call
-        search_outcome = await _search(backend, ctx, prompt, recall=True)
+        search_outcome = await _search(backend, ctx, prompt, recall=True) if recall else MemorySearchOutcome(results=[])
         label = backend.context_label
         entrypoint = (
             await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))
@@ -528,13 +581,13 @@ async def build_memory_prompt_parts(
     # signal: a broken embedder would otherwise look like an agent with no
     # relevant memories, the original ISSUE-237 failure shape.
     degradation_notice = ""
-    if search_outcome.degraded_reason is not None and ctx.backend.startswith("plugin:"):
-        degradation_notice = search_outcome.degraded_reason
-    elif search_outcome.degraded_reason is not None:
-        degradation_notice = (
-            f"Semantic memory search is unavailable this turn ({search_outcome.degraded_reason}); "
-            "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
-        )
+    if (reason := search_outcome.degraded_reason) is not None:
+        degradation_notice = reason
+        if memory_provider_behavior(ctx.backend).uses_core_embedder_degradation:
+            degradation_notice = (
+                f"Semantic memory search is unavailable this turn ({reason}); "
+                "stored memories may be missing or keyword-only. Do not claim to have checked stored memories."
+            )
 
     memory_context = (
         format_memories_as_context(

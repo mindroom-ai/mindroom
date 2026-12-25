@@ -13,8 +13,8 @@ import pytest
 import yaml
 
 from mindroom.config.main import Config
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import resolve_runtime_paths
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends.kubernetes_config import (
     KubernetesWorkerBackendConfig,
     kubernetes_backend_config_signature,
@@ -100,9 +100,9 @@ def _pod_template(
         worker_key="v1:tenant-123:shared:general",
         worker_id="mindroom-worker-test",
         state_subpath="workers/test",
-        startup_manifest_hash="startup-hash",
+        startup_annotations={},
         launch=_build_worker_launch_config(Config(), tool_validation_snapshot={}),
-        private_agent_names=None,
+        workspace_mounts=(),
     )
 
 

@@ -12,7 +12,6 @@ import pytest_asyncio
 
 from mindroom import workflow
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
-from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
@@ -206,13 +205,13 @@ async def test_only_changed_node_wakes_until_the_attempt_ends(
 ) -> None:
     """Settling a tool does not make unrelated timer polls read SQLite; cancel or supersede wakes them both."""
     reads: Counter[str] = Counter()
-    read = nodes.node_by_id
+    read = stack.store.node_by_id
 
-    def count(engine: engine_module.WorkflowEngine, run_id: str, node_id: str) -> WorkflowNode:
+    def count(run_id: str, node_id: str) -> WorkflowNode | None:
         reads[node_id] += 1
-        return read(engine, run_id, node_id)
+        return read(run_id, node_id)
 
-    monkeypatch.setattr(nodes, "node_by_id", count)
+    monkeypatch.setattr(stack.store, "node_by_id", count)
     monkeypatch.setattr(nodes, "RECHECK_SECONDS", 10)
     released = asyncio.Event()
     stack.counting_tool.after_effect = released.wait

@@ -177,7 +177,7 @@ async def capture_observation_snapshot(
     timeout_seconds: float | None = _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS,
     diff: bool = True,
 ) -> dict[str, Any] | None:
-    """Capture a compact post-action snapshot, carrying any dialog metadata or fallback warning."""
+    """Capture a compact post-action snapshot, carrying any dialog metadata or snapshot warning."""
     is_closed = getattr(tab.page, "is_closed", None)
     if callable(is_closed) and is_closed():
         return None

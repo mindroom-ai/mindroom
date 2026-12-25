@@ -28,11 +28,13 @@ from mindroom.delegation.lifecycle import (
     bot_in_room,
     caller_grants_child,
     delegation_grant,
+    running_child_run,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.storage import freeze_delegation_storage
+from mindroom.delegation.workers import dedicated_worker_caller_refusal
 from mindroom.event_journal import turn_rows
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_message_result
@@ -197,7 +199,7 @@ def _transport_allows_actor(config: Config, recipient: str, actor: str) -> bool:
 
 def _is_subagent_job(job: BackgroundJob) -> bool:
     """Return whether a restart leaves the job running to continue it: a subagent's turn continues, a tool call never."""
-    return job.kind == "delegation"
+    return job.kind == "delegation" and (job.depth == 0 or is_workflow_node_job(job))
 
 
 def _continues(job: BackgroundJob) -> bool:
@@ -428,7 +430,10 @@ class ToolJobRuntimeCoordinator:
             return "denied"
         if owner.agent_name not in config.agents:
             return "denied"
-        entities = accessed_entities(config, owner.recipient, owner.agent_name)
+        answers_for_caller = job.depth == 0 or is_workflow_node_job(job)
+        entities = (
+            accessed_entities(config, owner.recipient, owner.agent_name) if answers_for_caller else {owner.agent_name}
+        )
         tools = config_plugins(config, self.runtime_paths).tools
         runs: bool | None = True
         if job.kind == "delegation":
@@ -474,7 +479,7 @@ class ToolJobRuntimeCoordinator:
             )
         ):
             return "denied"
-        if not _transport_allows_actor(config, owner.recipient, owner.agent_name):
+        if answers_for_caller and not _transport_allows_actor(config, owner.recipient, owner.agent_name):
             return "denied"
         access = self._requester_access(config, owner.requester_id, owner.room_id, entities)
         return "pending" if runs is None and access == "allowed" else access
@@ -511,8 +516,8 @@ class ToolJobRuntimeCoordinator:
         arguments: Mapping[str, Any] | None = None,
     ) -> None:
         """Recheck retained functions immediately before application execution."""
-        if isinstance(tool.toolkit, JobTools):
-            return  # Every action checks its exact stored owner through the runtime.
+        if isinstance(tool.toolkit, JobTools) and running_child_run() is None:
+            return  # Root controls check their exact stored owner through the runtime.
 
         config = self.config_provider()
         if tool.sandboxed and get_tool_runtime_context() is None and (detached := get_detached_requester_context()):
@@ -542,11 +547,9 @@ class ToolJobRuntimeCoordinator:
             if isinstance(construction, dict) and isinstance(construction.get("name"), str)
             else None
         )
-        if tool.sandboxed and edges:
-            # The immediate caller granted this sandbox, not necessarily the transport or root agent.
-            caller = config.agents.get(edges[-1][0])
-            if caller is None or not caller.dedicated_subagent_workers:
-                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
+        # The immediate caller granted this sandbox, not necessarily the transport or root agent.
+        if tool.sandboxed and edges and dedicated_worker_caller_refusal(edges[-1][0], config, self.runtime_paths):
+            _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="dedicated_worker_revoked")
 
         # Evaluate caller, transport, delegation, and requester access before inspecting tool availability.
         root = edges[0][0] if edges else owner.agent_name
@@ -588,6 +591,11 @@ class ToolJobRuntimeCoordinator:
         if caller_failure is not None:
             _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason=caller_failure)
 
+        if isinstance(tool.toolkit, JobTools):
+            if not edges:
+                _refuse_execution(owner, tool, constructed_toolkit=constructed_name, reason="job_owner_mismatch")
+            return
+
         live_plugins = config_plugins(config, self.runtime_paths)
         check_local = partial(
             locally_allowed,
@@ -599,7 +607,7 @@ class ToolJobRuntimeCoordinator:
             depth=len(edges),
             authority=dict(tool.authority),
             runtime_paths=self.runtime_paths,
-            require_worker=tool.sandboxed,
+            sandboxed=tool.sandboxed,
         )
         if not check_local(tools=live_plugins.tools):
             diagnostic = (

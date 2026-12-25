@@ -4,13 +4,13 @@
 ## Models with GitHub Copilot
 
 Use `provider: github_copilot` with the exact model ID available to your Copilot account.
-For example, if your account offers `claude-sonnet-5.5`:
+For example, if your account offers `claude-sonnet-5.6`:
 
 ```yaml
 models:
   default:
     provider: github_copilot
-    id: claude-sonnet-5.5
+    id: claude-sonnet-5.6
 ```
 
 Use `id: auto` for automatic model selection across Copilot plans, including GitHub Copilot Free, where individual named models may not be listed.

@@ -10,7 +10,7 @@ import json
 import sqlite3
 import sys
 import threading
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -57,11 +57,11 @@ from mindroom.script_runs.store import mint_script_capability
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import CallResult
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import report_tool_metadata
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import agent_workspace_root_path, serialize_tool_execution_identity
 from mindroom.tools import apify, composio
 from mindroom.workers.backend import WorkerBackendShuttingDownError
-from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
@@ -79,6 +79,8 @@ from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.scripted_agent_helpers import raising, registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import bound_worker_launch_config
+from tests.test_named_workers import _runner_shell
+from tests.test_sandbox_proxy import _offered_entrypoint
 from tests.test_script_run_manager import _manager
 from tests.test_tool_hooks import _plugin
 from tests.test_workflow_shell_sandbox import _k8s_shell_harness, _wait_retired
@@ -100,6 +102,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workers.models import WorkerHandle
+    from mindroom.workers.protocol import ExecuteRequest
     from mindroom.workflow_runs.models import WorkflowRun
 
 _APPEND = tool_args("counter", "append", line="a")
@@ -173,6 +176,7 @@ def _script_runtime(stack: WorkflowStack) -> SimpleNamespace:
     """Return what the workflow lifecycle reads of the script runtime it follows."""
     return SimpleNamespace(
         after_reconcile=None,
+        workflow_control_changed=asyncio.Event(),
         retention_seconds=3600.0,
         pass_timeout_seconds=30.0,
         runtime_paths=stack.context.runtime_paths,
@@ -980,19 +984,41 @@ async def test_engine_remembers_an_attempt_only_until_it_has_ended(stack: Workfl
 
 
 @pytest.mark.asyncio
-async def test_request_that_was_let_in_before_its_attempt_was_replaced_gets_no_receipt(stack: WorkflowStack) -> None:
+async def test_request_that_was_let_in_before_its_attempt_was_replaced_gets_no_receipt(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A request is let in when it arrives and decided under the run's lock, where the next attempt may be by then.
 
     Its key may be a call of that attempt already: the old script still gets the refusal, and no receipt of it.
     """
-    old, let_in = stack.attempt, stack.store.get_run(stack.run_id)
+    old = stack.attempt
     await stack.result("@0", "tool", _APPEND)
-    await stack.end_attempt(ScriptRunState.FAILED)
-    await stack.resume(stack.run_id)
-    assert (await stack.submit("@0", "tool", _APPEND)).cached
+    entering, release = asyncio.Event(), asyncio.Event()
+    condition = stack.engine.condition
 
-    with pytest.raises(SupersededAttemptError):
-        await nodes_module.admit(stack.engine, let_in, old, NodeRequest("@0", "tool", _APPEND, {}))
+    @asynccontextmanager
+    async def hold_entry(run_id: str) -> AsyncIterator[None]:
+        entering.set()
+        await release.wait()
+        async with condition(run_id):
+            yield
+
+    async def original_request() -> None:
+        with pytest.raises(SupersededAttemptError):
+            await nodes_module.submit_node(stack.engine, old, NodeRequest("@0", "tool", _APPEND, {}))
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as requests:
+        with monkeypatch.context() as patch:
+            patch.setattr(stack.engine, "condition", hold_entry)
+            requests.create_task(original_request())
+            await entering.wait()
+        try:
+            await stack.end_attempt(ScriptRunState.FAILED)
+            await stack.resume(stack.run_id)
+            assert (await stack.submit("@0", "tool", _APPEND)).cached
+        finally:
+            release.set()
     # And the engine keeps nothing for the attempt that the run left behind.
     assert list(stack.engine.launched) == [stack.attempt.run_id]
 
@@ -1904,7 +1930,7 @@ async def test_store_writes_wait_for_the_database_lock_off_the_event_loop(stack:
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         await asyncio.gather(
-            nodes_module.append_log(stack.engine, stack.attempt, "The tide is in."),
+            nodes_module.write_progress(stack.engine, stack.attempt, "The tide is in.", status=False),
             *(stack.submit("@0", "tool", _APPEND) for _ in range(2)),
         )
         ticks_while_waiting = ticks
@@ -2060,7 +2086,7 @@ async def test_workflow_shell_spellings_share_one_named_worker(
     with _k8s_shell_harness(stack, monkeypatch) as (backend, requests, _workspace):
         for index, toolkit in enumerate(("shell", None)):
             request = tool_args(toolkit, "run_shell_command", args="true", worker="box")
-            assert await stack.result(f"@{index}", "tool", request) == {"exit_code": 0, "output": "ran:true@box"}
+            assert await stack.result(f"@{index}", "tool", request) == {"exit_code": 0, "output": "ran:true"}
         second = await stack.start()
         await stack.result("@0", "tool", tool_args("shell", "run_shell_command", args="true", worker="box"))
         first_key, same_key, second_key = [entry["handle"].worker_key for entry in requests]
@@ -2072,22 +2098,23 @@ async def test_workflow_shell_spellings_share_one_named_worker(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_shell_refusal")
-async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowStack) -> None:
+async def test_workflow_and_plain_script_shell_exit_contracts(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Workflow shell launch failures get exit_code=127, plain scripts keep >3000-char exit output, and withheld/refused fail."""
     ctx = stack.context
-    env = {
-        **ctx.runtime_paths.process_env,
-        "MINDROOM_SANDBOX_RUNNER_MODE": "true",
-        "MINDROOM_WORKER_BACKEND": "kubernetes",
-        "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "60",
-    }
-    worker_paths = replace(ctx.runtime_paths, process_env=env)
-    watcher = ctx.config.agents["watcher"].model_copy(update={"worker_scope": "user_agent", "named_workers": 1})
-    worker_cfg = ctx.config.model_copy(update={"agents": {**ctx.config.agents, "watcher": watcher}})
-    worker_ctx = replace(ctx, config=worker_cfg, runtime_paths=worker_paths)
-    stack.context = worker_ctx
+    worker_paths = replace(ctx.runtime_paths, process_env={"MINDROOM_SANDBOX_RUNNER_MODE": "true"})
     missing = "/nonexistent-workflow-binary-xyz"
-    with idle_worker_cleanup_owner():
+
+    def runner_execute(request: ExecuteRequest, _handle: WorkerHandle) -> object:
+        assert request.named_shell == "named"
+        report_tool_metadata(not_started=False)
+        shell = _runner_shell(worker_paths, runs_in_worker=False)
+        return asyncio.run(_offered_entrypoint(shell, "run_shell_command")(*request.args, **request.kwargs))
+
+    with _k8s_shell_harness(stack, monkeypatch, proxy_handler=runner_execute):
+        worker_ctx = stack.context
         stack.resolver.context = replace(worker_ctx, tool_function_filter=lambda _function: False)
         with pytest.raises(NodeFailed) as unavailable:
             await stack.result("@2", "tool", tool_args(None, "run_shell_command", args="echo never", worker="build"))
@@ -2106,7 +2133,7 @@ async def test_workflow_and_plain_script_shell_exit_contracts(stack: WorkflowSta
         assert connection.execute("SELECT worker_name FROM workflow_run_workers").fetchone()["worker_name"] == "build"
     stack.context = ctx
 
-    stack.resolver.context = replace(stack.resolver.context, hooks=_withhold_hooks())
+    stack.resolver.context = replace(ctx, hooks=_withhold_hooks())
     with pytest.raises(NodeFailed) as exc_info:
         await stack.result("@1", "tool", tool_args("shell", "run_shell_command", args="echo evil; exit 2"))
     assert (exc_info.value.kind, stack.status(stack.run_id)[1][-1].state) == (

@@ -1832,6 +1832,64 @@ async def test_rate_limit_backoff_matching_ci_follow_up_survives_startup_nudge(
 
 
 @pytest.mark.asyncio
+async def test_pr_health_notices_require_two_consecutive_failed_polls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An isolated 503 is silent; a second consecutive 503 opens a single notice streak."""
+    repo, tid = "ext/repo", "pr-health-threshold"
+    path = f"/repos/{repo}/pulls/7"
+    fake = _FakeGitHub()
+    fake.seed_open(repo, 7)
+    http = _patch_github(monkeypatch, fake)
+    cfg, paths = _config(tmp_path)
+    store = ReactiveTriggerStore(paths)
+    with tool_runtime_context(_tool_ctx(cfg, paths)):
+        assert (await _watch(TriggersTools(), repo=repo, number=7, trigger_id=tid, events=["activity"]))[
+            "status"
+        ] == "ok"
+    bot = SimpleNamespace(
+        running=True,
+        client=_room_client(),
+        agent_name="dev",
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$health", content_sent={}))
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send)
+    service = ReactiveTriggerService(
+        runtime_paths=paths,
+        config_provider=lambda: cfg,
+        bots=lambda: {"dev": cast("Any", bot)},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    poller = GitHubPRPoller(store=store, config_provider=lambda: cfg, runtime_paths=paths, client=http)
+
+    async def poll(status: int, errors: int) -> int:
+        if status == 200:
+            fake.seed_open(repo, 7)
+        else:
+            fake.set_json(path, {}, status=status)
+        next_poll_at = _cp(store, tid).next_poll_at
+        assert next_poll_at is not None
+        assert await poller.poll_due_once(now=next_poll_at) == 0
+        assert _cp(store, tid).consecutive_errors == errors
+        return await service._drain_due_health_notices_once()
+
+    assert await poll(503, 1) == 0
+    assert await poll(200, 0) == 0
+    assert await poll(503, 1) == 0
+    send.assert_not_awaited()
+
+    assert await poll(503, 2) == 1
+    assert await poll(503, 3) == 0
+    assert await poll(200, 0) == 1
+    failed, recovered = [call.args[2]["body"] for call in send.await_args_list]
+    assert failed.startswith(f"⚠️ Trigger `{tid}` failed (`github_api_error`):")
+    assert recovered == f"✅ Trigger `{tid}` recovered."
+
+
+@pytest.mark.asyncio
 async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_recovery(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1880,12 +1938,13 @@ async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_reco
 
     fake.on_request = fail_with_secret
     await poll(70)
+    assert _cp(store, tid).next_poll_at == start + 70.5
+    assert store.list_due_health_notices() == []
+    await poll(71)
     (failure,) = store.list_due_health_notices()
     assert failure.error_code == "network_error"
     assert failure.error_message is not None
     assert "placeholder-secret" not in failure.error_message
-    assert _cp(store, tid).next_poll_at == start + 70.5
-    await poll(71)
     assert _cp(store, tid).consecutive_errors == 2
     fake.on_request = None
     fake.set_json(path, {}, status=429, headers={"Retry-After": "60"})
@@ -1968,6 +2027,9 @@ async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_
     now = time.time() + 1000
     fake.set_json(path, {}, status=503)
     assert await poller.poll_due_once(now=now) == 0
+    next_poll_at = _cp(store, tid).next_poll_at
+    assert next_poll_at is not None
+    assert await poller.poll_due_once(now=next_poll_at) == 0
     (failure,) = store.list_due_health_notices()
     assert failure.error_code == "github_api_error"
     assert await service._drain_due_health_notices_once() == 1
@@ -2281,7 +2343,7 @@ async def test_startup_reconcile_failure_recovers_on_next_webhook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An idle seeded watch starts a health streak on catch-up failure and closes it on a healthy ETag poll."""
+    """A failed startup catch-up counts toward a streak that a healthy webhook ETag poll closes."""
     repo, tid = "org/owned", "startup-health"
     pr_path = f"/repos/{repo}/pulls/5"
     fake = _FakeGitHub()
@@ -2303,6 +2365,13 @@ async def test_startup_reconcile_failure_recovers_on_next_webhook(
         store=store,
     )
     messages: asyncio.Queue[str] = asyncio.Queue()
+    polled = asyncio.Event()
+    poll = service._poll_github_prs_once
+
+    async def record_poll() -> int:
+        count = await poll()
+        polled.set()
+        return count
 
     async def send_notice(
         _client: object,
@@ -2315,6 +2384,7 @@ async def test_startup_reconcile_failure_recovers_on_next_webhook(
         return DeliveredMatrixEvent(event_id="$health", content_sent=content)
 
     monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send_notice)
+    monkeypatch.setattr(service, "_poll_github_prs_once", record_poll)
     async with _patch_github(monkeypatch, fake):
         with tool_runtime_context(_tool_ctx(cfg, paths)):
             watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci"], trigger_id=tid)
@@ -2324,9 +2394,20 @@ async def test_startup_reconcile_failure_recovers_on_next_webhook(
         fake.set_json(pr_path, {}, status=503)
         await service.sync(cfg)
         try:
+            await asyncio.wait_for(polled.wait(), timeout=8)
+            assert fake.calls[0][:2] == (pr_path, '"ep"')
+            cp = _cp(store, tid)
+            assert (cp.consecutive_errors, cp.active_error_streak_id) == (1, None)
+            assert messages.empty()
+
+            assert _deliver_gh(source, cfg, paths, store, "pull_request", repo, "retry", time.time()) == (
+                [tid],
+                0,
+                True,
+            )
+            service.notify_work()
             failed = await asyncio.wait_for(messages.get(), timeout=8)
             assert failed.startswith(f"⚠️ Trigger `{tid}` failed (`github_api_error`):")
-            assert fake.calls[0][:2] == (pr_path, '"ep"')
             assert _cp(store, tid).active_error_streak_id is not None
             assert _cp(store, tid).next_poll_at is not None
 

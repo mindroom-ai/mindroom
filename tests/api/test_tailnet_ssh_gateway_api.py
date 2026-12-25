@@ -51,6 +51,7 @@ from mindroom.tailnet_ssh import links as link_service
 from mindroom.tailnet_ssh.links import GatewayStatus, StatusReport, _ConnectRefused
 from mindroom.tailnet_ssh.store import Link, read_links, update_links
 from mindroom.worker_computer.sessions import ComputerSessionStore
+from mindroom.workers import in_use
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerMaintenanceResult, WorkerSpec, WorkerSshEndpoint
 from tests.listener_helpers import record_listener_sockets
@@ -607,10 +608,14 @@ async def test_both_maintenance_paths_keep_ssh_workers_after_failed_reload(
         loop.call_soon_threadsafe(stop_event.set)
         return WorkerMaintenanceResult((), ())
 
-    monkeypatch.setattr(workers_api, "maintain_workers", maintain)
+    monkeypatch.setattr(in_use, "maintain_workers", maintain)
     for module in (workers_api, api_main):
-        monkeypatch.setattr(module, "lease_configured_primary_worker_manager", lambda _paths: nullcontext(manager))
-    monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths: 0.01)
+        monkeypatch.setattr(
+            module,
+            "lease_configured_primary_worker_manager",
+            lambda _paths, **_kwargs: nullcontext(manager),
+        )
+    monkeypatch.setattr(api_main, "worker_cleanup_interval_seconds", lambda _paths, **_kwargs: 0.01)
 
     await asyncio.wait_for(
         api_main._worker_cleanup_loop(stop_event, api_app, touch_live_workers=lambda _manager: None),

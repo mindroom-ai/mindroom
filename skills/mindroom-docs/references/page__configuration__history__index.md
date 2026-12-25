@@ -34,7 +34,7 @@ With compaction enabled, MindRoom also checks every model request of a reply aga
 models:
   default:
     provider: anthropic
-    id: claude-sonnet-5-5
+    id: claude-sonnet-5-6
     context_window: 1000000  # 1M tokens
 
 defaults:
@@ -72,7 +72,7 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; a shorter provider timeout still applies |
+| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider timeouts and the 60-second idle ceiling still apply |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
@@ -124,7 +124,10 @@ Run-local compaction keeps recall available for the current run only; replies re
 
 Compaction deletes no stored history; only Matrix redaction, regenerating an edited message, and conversation deletion remove runs.
 Redacting a message, including one the agent never answered, removes the first stored run that read, answered, or wrote it, and every later run, from an agent's or team's history before that agent or team next replies in the conversation (for a private agent, its next reply to that requester).
-Until then the text stays in local storage; a reply that continues after a tool approval, and a voice-call reply, do not remove it first.
+A reply that paused for a tool approval sees `[message deleted]` in place of the text of messages deleted while it waited.
+If it answers several messages together and one of them was deleted, it no longer sees the files sent with any of them.
+What the agent or team wrote, did, or summarized stays until its next ordinary reply, `/compact`, or an idle compaction cuts the history, even when the deleted message was one of its own replies, and so does the text of an edit when only the edit was deleted.
+A reply that keeps running while an approval waits, such as a minimal-mode agent's, keeps the text it has read, and voice-call replies do not remove redacted history first.
 Redacting a Matrix event that a compacted run consumed rolls compaction back to just before that run, removing that run and everything after it, instead of clearing the whole conversation.
 Editing a message whose reply compacted history during the reply rolls that compaction back too, so the regenerated reply never sees a summary of the reply it replaces.
 

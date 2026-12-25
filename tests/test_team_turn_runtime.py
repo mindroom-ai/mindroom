@@ -27,14 +27,15 @@ from structlog.testing import capture_logs
 from mindroom import ai_runtime, loop_hooks, response_turn
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.manager import get_approval_store
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.delegation.state import DelegationState, child_execution_identity
+from mindroom.constants import subagent_sessions_dir
+from mindroom.delegation.state import DelegationChild, SubagentPersona, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content, persist_interrupted_replay_snapshot
@@ -46,7 +47,7 @@ from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import Message, system_text
-from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.matrix.users import AgentMatrixUser
@@ -71,12 +72,14 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk, tool_markers_in_text
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_record import SourceDisposition
-from tests.agent_tool_helpers import UnansweredCallTools
+from tests.access_schema_support import with_responder_access
+from tests.agent_loop.helpers import gated
 from tests.ai_user_id_helpers import _install_inert_post_response_effects
 from tests.approval_continuation_helpers import (
     carries_approval_receipt,
@@ -86,12 +89,10 @@ from tests.approval_continuation_helpers import (
     request_call_ids,
 )
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
-from tests.delegation_helpers import _saved_approval_calls
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.fakes.summary_model import summary_model
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.runtime_fixture_helpers import make_matrix_client_mock, test_runtime_paths
-from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import handle_card_response_for_test, initialize_approval_store_for_test
 from tests.support.common import TEST_PASSWORD
 from tests.support.plugins import GENERATION_PROBE_TOOL, publish_test_plugins, write_generation_probe_plugin
@@ -115,14 +116,14 @@ from tests.team_turn_helpers import (
     rendered,
     squad_turn,
 )
-from tests.teams.squad import member as squad_member
+from tests.test_reply_records_turns import _last_trace_events
 from tests.test_tool_hooks import _plugin
 from tests.tool_job_helpers import saved_jobs, tool_job_runtime
 from tests.turn_dispatch_helpers import nothing_else_queued
 from tests.usage_helpers import usage_rows
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -1040,7 +1041,8 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The team resumes the persisted member shell call before running its follow-up."""
-    from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
+    from mindroom.approval.placement import _approval_tool_digest  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import ApprovalCall  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -1055,9 +1057,11 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
         tmp_path,
         monkeypatch,
         leader=[delegate("call-team", "checker", "Run it"), answer("Done.")],
-        checker=[calls(tool_call("run_shell_command", "call-shell", **args)), answer("Approved.")],
+        checker=[calls(tool_call("run_worker_command", "call-shell", **args)), answer("Approved.")],
         approval_rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
     )
+    checker_model = team.models["checker-model"]
+    checker_model.capabilities = replace(checker_model.capabilities, native_tool_search=True)
     team.runtime_paths = replace(
         team.runtime_paths,
         process_env={
@@ -1067,8 +1071,10 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
         },
     )
+    team.orchestrator.runtime_paths = team.runtime_paths
     checker = team.config.agents["checker"]
     checker.tools = ["shell"]
+    checker.worker_tools = ["shell"]
     checker.worker_scope = "user_agent"
     checker.named_workers = 1
     team.runtime = replace(team.runtime, runtime_paths=team.runtime_paths, turn_id="named-team-approval")
@@ -1085,15 +1091,21 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
         assert posts == []
         paused = raised.value.paused
         assert paused.toolkit_owners == {
+            ("checker", "run_worker_command"): "shell",
             ("checker", "run_shell_command"): "shell",
             ("checker", "read_tool_output"): "read_tool_output",
         }
         call = ApprovalCall(
             tool_call_id="call-shell",
-            tool_name="run_shell_command",
+            tool_name="run_worker_command",
             invoking_agent="checker",
             toolkit_name="shell",
-            arguments_digest=approval_arguments_digest(args),
+            arguments_digest=_approval_tool_digest(
+                "run_worker_command",
+                args,
+                team.runtime_paths,
+                toolkit_name="shell",
+            ),
             expires_at_ns=2**62,
         )
         result = await team.resume(paused, approved=True, approvals=(call,))
@@ -1120,7 +1132,6 @@ async def test_a_member_approval_pauses_the_team_with_the_member_s_identity_and_
     assert paused.toolkit_owners[("checker", "touch")] == PROBE_TOOL
     # The writer never ran, so it was never built and owns none of the team's calls.
     assert not any(member == "writer" for member, _function in paused.toolkit_owners)
-    assert paused.approval_agent_name is None
     assert paused.runtime_model_name == "default"
     assert paused.team_member_model_names == (("checker", "checker-model"), ("writer", "writer-model"))
     assert [member["id"] for member in paused.response_presentation_state["members"]] == [
@@ -1236,43 +1247,6 @@ async def test_an_approved_member_call_resumes_the_stored_team_run_and_renders_t
     assert (member.tools[0].confirmed, member.tools[0].result) == (True, "touched dangerous")
     # The leader reads the member's result where it read the pause notice, as it reads a member that never paused.
     assert team.models["default"].requests[-1].messages[-1].content == "Touched."
-
-
-class _HandOffProbe(UnansweredCallTools):
-    """The squad's probe functions plus ``hand_off``, which pauses for an answer from outside the loop that nothing gives."""
-
-    unanswered = frozenset({"hand_off"})
-
-    def __init__(self) -> None:
-        probe = ProbeToolkit()
-        super().__init__(name="probe", tools=[probe.touch, probe.scope, probe.dig, probe.model, self.hand_off])
-
-    async def hand_off(self) -> str:
-        """Hand the work to an external executor."""
-        return "handed off"
-
-
-@pytest.mark.asyncio
-async def test_a_team_approval_resume_that_pauses_on_a_call_nothing_answers_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A member that pauses again on an externally executed call no approval asks about fails the team's resume."""
-    with registered_toolkit(PROBE_TOOL, _HandOffProbe):
-        team, raised = await _pause_on_the_checker(tmp_path, monkeypatch)
-        team.models["checker-model"] = ScriptedModel([calls(tool_call("hand_off", "call-hand"))])
-
-        # The failure names the call the team waits for.
-        with pytest.raises(RuntimeError, match=r"team run 'run-1' paused on \['hand_off'\] without an approval"):
-            await team.resume(
-                raised.paused,
-                approved=True,
-                approvals=(member_approval("call-touch", "dangerous"),),
-            )
-
-    assert ProbeToolkit.calls == ["dangerous"]
-    record, _members = team.stored_runs()
-    assert record.status is RunStatus.paused
 
 
 @pytest.mark.asyncio
@@ -1491,55 +1465,6 @@ async def test_an_approval_resume_repeats_the_request_the_leader_and_the_member_
 
 
 @pytest.mark.asyncio
-async def test_a_member_continued_after_its_own_delegation_in_an_approval_resume_never_reads_the_receipt(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only the runs the approval resumes read its receipt, each once, and keep it for the rest of the run.
-
-    The resumed leader hands the writer a fresh task; the writer delegates to the helper and continues with the
-    helper's answer. No approval resumed the writer, so neither of its requests carries the receipt.
-    """
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "checker", "Touch it")],
-        checker=[calls(tool_call("touch", "call-touch", label="dangerous"), metrics=usage(10, 1))],
-        helper=[],
-        approval_rules=_TOUCH_NEEDS_APPROVAL,
-    )
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(show_tool_calls=False)
-    paused = raised.value.paused
-    team.models["default"] = ScriptedModel(
-        [delegate("call-polish", "writer", "Polish it"), answer("The writer polished it.", usage(50, 5))],
-    )
-    team.models["checker-model"] = ScriptedModel([answer("Touched.")])
-    team.models["writer-model"] = ScriptedModel(
-        [
-            calls(tool_call("run_subagent", "call-sub", agent_name="helper", task="Dig"), metrics=usage(10, 1)),
-            answer("Polished with the helper's find."),
-        ],
-    )
-    team.models["helper-model"] = ScriptedModel([answer("Helper found it.")])
-    call = member_approval("call-touch", "dangerous")
-    decided = (replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),)
-    receipt = _build_approval_receipt(decided)
-
-    with approval_receipt_context(decided, run_id=paused.run_id):
-        result = await team.resume(paused, approved=True, approvals=(call,))
-
-    def carries(model: str) -> list[bool]:
-        return [any(receipt in str(m.content) for m in r.messages) for r in team.models[model].requests]
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert carries("checker-model") == [True]
-    assert carries("default") == [True, True]
-    assert carries("writer-model") == [False, False]
-    assert carries("helper-model") == [False]
-
-
-@pytest.mark.asyncio
 async def test_each_approval_of_a_chained_team_approval_reaches_the_runs_it_resumes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1587,26 +1512,87 @@ async def test_each_approval_of_a_chained_team_approval_reaches_the_runs_it_resu
 
 
 @pytest.mark.asyncio
-async def test_a_denied_member_call_never_runs_and_the_member_answers_the_denial(
+@pytest.mark.parametrize(
+    ("agent", "peer"),
+    [("checker", False), ("squad", False), ("squad", True)],
+    ids=["member", "leader", "leader-with-peer"],
+)
+async def test_a_denied_team_call_never_runs_and_the_live_and_final_reply_show_it_as_denied(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+    *,
+    peer: bool,
 ) -> None:
-    team, raised = await _pause_on_the_checker(tmp_path, monkeypatch)
-    team.models["default"] = ScriptedModel([answer("The checker declined.", usage(50, 5))])
-    team.models["checker-model"] = ScriptedModel([answer("I did not touch it.")])
+    if agent == "checker":
+        team, raised = await _pause_on_the_checker(tmp_path, monkeypatch, show_tool_calls=True)
+        paused = raised.paused
+        model_name = "checker-model"
+        team.models["default"] = ScriptedModel([answer("The checker declined.", usage(50, 5))])
+    else:
+        monkeypatch.setattr(
+            "mindroom.teams.members.tool_output_offer",
+            lambda: OwnerToolOffer(gated(ProbeToolkit().touch)),
+        )
+        peer_call = (
+            [tool_call("delegate_task_to_member", "delegate", member_id="checker", task="Check it")] if peer else []
+        )
+        team = squad_turn(
+            tmp_path,
+            monkeypatch,
+            leader=[calls(*peer_call, tool_call("touch", "call-touch", label="dangerous"))],
+            checker=[calls(tool_call("touch", "peer", label="safe"))] if peer else (),
+            approval_rules=_TOUCH_NEEDS_APPROVAL,
+        )
+        with pytest.raises(ResponsePausedForApproval) as raised_leader:
+            await team.stream(show_tool_calls=True)
+        paused = raised_leader.value.paused
+        model_name = "default"
 
+    [pending] = [entry for entry in paused.tool_trace if entry.tool_call_id == "call-touch"]
+    assert pending.type == "tool_call_started"
+    live_denial, answered_after_denial = asyncio.Event(), asyncio.Event()
+
+    async def publish(chunk: StructuredStreamChunk) -> None:
+        trace = chunk.tool_trace or ()
+        if any(entry.tool_call_id == "call-touch" and entry.type == "tool_call_completed" for entry in trace):
+            assert_denied(trace)
+            live_denial.set()
+
+    async def check_live_denial() -> None:
+        await asyncio.wait_for(live_denial.wait(), 5)
+        answered_after_denial.set()
+
+    def assert_denied(trace: Sequence[ToolTraceEntry]) -> None:
+        [call] = [entry for entry in trace if entry.tool_call_id == "call-touch"]
+        assert (call.type, call.is_error, call.result_preview) == ("tool_call_completed", True, "Declined by requester")
+
+    follow_up = [Await(check_live_denial)]
+    approvals = [member_approval("call-touch", "dangerous", agent=agent)]
+    if peer:
+        approvals.append(member_approval("peer", "safe"))
+        team.models["checker-model"] = ScriptedModel([[*follow_up, *answer("Checked it.")]])
+        follow_up = []
+    model = team.models[model_name] = ScriptedModel([[*follow_up, *answer("I did not touch it.")]])
     result = await team.resume(
-        raised.paused,
-        approved=False,
-        approvals=(member_approval("call-touch", "dangerous"),),
+        paused,
+        approved={"call-touch": False, "peer": True} if peer else False,
+        approvals=approvals,
+        show_tool_calls=True,
+        progress=publish,
     )
 
     assert isinstance(result, CompletedApprovalRun)
-    assert ProbeToolkit.calls == []
-    assert team.models["checker-model"].requests[-1].messages[-1].content == "Declined by requester"
-    _, [member] = team.stored_runs()
-    assert member.tools is not None
-    assert (member.tools[0].confirmed, member.tools[0].is_error) == (False, True)
+    assert answered_after_denial.is_set()
+    assert ProbeToolkit.calls == (["safe"] if peer else [])
+    assert model.requests[-1].messages[-1].content == "Declined by requester"
+    assert_denied(result.tool_trace)
+    assert "⏳" not in result.response_text
+    leader, members = team.stored_runs()
+    answered = members[0] if agent == "checker" else leader
+    assert answered.tools is not None
+    [call] = [tool for tool in answered.tools if tool.tool_call_id == "call-touch"]
+    assert (call.confirmed, call.is_error) == (False, True)
 
 
 @pytest.mark.asyncio
@@ -2339,9 +2325,47 @@ def _delegate_to_helper(task: str) -> list[ScriptStep]:
     return calls(tool_call("run_subagent", "call-sub", agent_name="helper", task=task), metrics=usage(10, 1))
 
 
-def _delegation_state(team: TeamTurn) -> tuple[TeamRunRecord, RunRecord, DelegationState]:
+def _children(team: TeamTurn) -> list[DelegationChild]:
+    return [
+        DelegationChild.from_dict(json.loads(path.read_text())["child"])
+        for path in subagent_sessions_dir(team.runtime_paths).glob("*.json")
+    ]
+
+
+def _delegation_state(team: TeamTurn) -> tuple[TeamRunRecord, RunRecord, list[DelegationChild]]:
     record, [member] = team.stored_runs()
-    return record, member, DelegationState.from_metadata(record.metadata)
+    return record, member, _children(team)
+
+
+@pytest.mark.asyncio
+async def test_a_member_can_author_a_persona_only_for_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inline delegation resolves self as the member who issued the call, not the team or another agent."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.")],
+        writer=[
+            calls(
+                tool_call("run_subagent", "foreign", agent_name="helper", task="Check", system_prompt="Member prompt"),
+            ),
+            calls(tool_call("run_subagent", "self", task="Check", system_prompt="Member prompt")),
+            answer("Child's response."),
+            answer("Writer done."),
+        ],
+        helper=[answer("Must not run")],
+    )
+    team.config.agents["writer"].delegate_to.append("writer")
+    with_responder_access(team.config, "writer", users=[REQUESTER_ID])
+    assert "Consensus." in await team.respond()
+    [child] = _children(team)
+    assert (child.caller_agent_name, child.child_agent_name) == ("writer", "writer")
+    assert child.persona == SubagentPersona(source_kind="inline", source_name="", system_prompt="Member prompt")
+    assert not team.models["helper-model"].requests
+    request = team.models["writer-model"].requests[-1]
+    [refusal] = [message for message in request.messages if message.tool_call_id == "foreign"]
+    assert refusal.content == (
+        "Cannot author a subagent for 'helper': system_prompt, tools, skills, knowledge, and profile apply only to yourself."
+    )
 
 
 @pytest.mark.asyncio
@@ -2349,7 +2373,7 @@ async def test_a_member_s_delegation_runs_its_child_and_the_team_continues_with_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A member's ``run_subagent`` pauses the team run; the driver runs the child, then the member and the leader continue."""
+    """A member's ``run_subagent`` completes inline before the member and the leader continue."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -2380,7 +2404,7 @@ async def test_a_member_s_delegation_runs_its_child_and_the_team_continues_with_
     assert member.tools is not None
     assert member.tools[0].tool_name == "run_subagent"
     assert "Helper found it." in str(member.tools[0].result)
-    [child] = state.children
+    [child] = state
     assert (child.caller_agent_name, child.child_agent_name, child.status) == ("writer", "helper", "completed")
     helper_store = create_session_storage("helper", team.config, team.runtime_paths, child_execution_identity(child))
     helper_run = helper_store.get_run(child.run_id)
@@ -2429,26 +2453,6 @@ async def test_a_member_keeps_its_hooks_across_its_delegation_continuation(
     )
 
 
-def test_a_copy_of_a_member_build_keeps_the_hooks_of_its_runs() -> None:
-    """A member's build is a frozen spec that holds its runs' hooks, so ``replace`` must carry them over.
-
-    A copy continues a run with the hooks the run started with, and a new run gets one set whichever copy runs it.
-    """
-    made: list[LoopHooks] = []
-
-    def new_hooks() -> LoopHooks:
-        made.append(LoopHooks())
-        return made[-1]
-
-    writer = replace(squad_member("writer", "Writer", ScriptedModel([])).build(), new_hooks=new_hooks)
-    first = writer.hooks("run-1")
-    copy = replace(writer, request_template=ModelRequest(messages=()))
-
-    assert copy.hooks("run-1") is first
-    assert copy.hooks("run-2") is writer.hooks("run-2")
-    assert len(made) == 2
-
-
 @pytest.mark.asyncio
 async def test_two_members_delegations_under_one_call_id_each_run_once_and_the_team_continues(
     tmp_path: Path,
@@ -2485,19 +2489,19 @@ async def test_two_members_delegations_under_one_call_id_each_run_once_and_the_t
         ("checker", RunStatus.completed),
         ("writer", RunStatus.completed),
     ]
-    state = DelegationState.from_metadata(record.metadata)
-    assert sorted((child.caller_agent_name, child.status) for child in state.children) == [
+    state = _children(team)
+    assert sorted((child.caller_agent_name, child.status) for child in state) == [
         ("checker", "completed"),
         ("writer", "completed"),
     ]
     answers: dict[str, str] = {}
-    for child in state.children:
+    for child in state:
         identity = child_execution_identity(child)
         helper_run = create_session_storage("helper", team.config, team.runtime_paths, identity).get_run(child.run_id)
         assert helper_run is not None
         answers[child.caller_agent_name] = str(helper_run.content)
     assert sorted(answers.values()) == ["Helper one.", "Helper two."]
-    # The driver's events about each member's call land in that member's slot, each call finished with its child.
+    # Each member's completed delegation is shown in its own slot.
     completed = []
     for entry in chunks[-1].tool_trace or []:
         if entry.tool_name != "run_subagent":
@@ -2571,6 +2575,45 @@ async def test_a_team_continues_after_a_member_s_delegation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visible_check", "opening"),
+    [
+        pytest.param(False, "Asking the writer.", id="blocking-message"),
+        pytest.param(True, "No", id="visible-check"),
+    ],
+)
+async def test_a_team_reply_keeps_the_leaders_opening_when_it_has_no_more_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    visible_check: bool,
+    opening: str,
+) -> None:
+    """An automatic delegation can end with only the leader's text from before the inline delegation, even a held `No`."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[
+            calls(
+                tool_call("delegate_task_to_member", "call-team", member_id="writer", task="Research it"),
+                content=opening,
+                metrics=usage(40, 4),
+            ),
+            [TurnCompleted(message=Message(role="assistant", content=None), stop_reason="end")],
+        ],
+        writer=[_delegate_to_helper("Dig"), answer("")],
+        helper=[answer("Helper found it.")],
+    )
+
+    text = await team.reply(stream=visible_check, show_tool_calls=False, allow_standalone_no_report=visible_check)
+
+    record, _, state = _delegation_state(team)
+    assert (record.status, record.content) == (RunStatus.completed, opening)
+    assert [child.status for child in state] == ["completed"]
+    assert text == f"{HEADER}\n**Team Consensus**:\n\n{opening}"
+    assert team.recorder.assistant_text == text
+
+
+@pytest.mark.asyncio
 async def test_a_team_reply_shows_what_a_member_wrote_before_and_after_its_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2606,282 +2649,6 @@ async def test_a_team_reply_shows_what_a_member_wrote_before_and_after_its_deleg
         "Asking the helper.",
         "Writer: the helper found it.",
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("visible_check", "opening"),
-    [
-        pytest.param(False, "Asking the writer.", id="blocking-message"),
-        pytest.param(True, "No", id="visible-check"),
-    ],
-)
-async def test_a_team_reply_whose_leader_says_nothing_more_shows_what_it_wrote_before_its_member_paused(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    visible_check: bool,
-    opening: str,
-) -> None:
-    """An automatic delegation can end with only the leader's text from before the pause, even a held `No`."""
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[
-            calls(
-                tool_call("delegate_task_to_member", "call-team", member_id="writer", task="Research it"),
-                content=opening,
-                metrics=usage(40, 4),
-            ),
-            [TurnCompleted(message=Message(role="assistant", content=None), stop_reason="end")],
-        ],
-        writer=[_delegate_to_helper("Dig"), answer("")],
-        helper=[answer("Helper found it.")],
-    )
-
-    text = await team.reply(stream=visible_check, show_tool_calls=False, allow_standalone_no_report=visible_check)
-
-    record, _, state = _delegation_state(team)
-    assert (record.status, record.content) == (RunStatus.completed, opening)
-    assert [child.status for child in state.children] == ["completed"]
-    assert text == f"{HEADER}\n**Team Consensus**:\n\n{opening}"
-    assert team.recorder.assistant_text == text
-
-
-@pytest.mark.asyncio
-async def test_a_team_paused_on_its_child_s_approval_resumes_through_the_delegation_driver(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The approval a member's child needs is asked through the team's pause; approving it resumes child, member, and leader."""
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.", usage(50, 5))],
-        writer=[_delegate_to_helper("Dig"), answer("Writer: dug.")],
-        helper=[calls(tool_call("touch", "call-helper", label="deep"), metrics=usage(5, 1)), answer("Dug deep.")],
-        approval_rules=_TOUCH_NEEDS_APPROVAL,
-    )
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(show_tool_calls=False)
-
-    paused = raised.value.paused
-    assert ProbeToolkit.calls == []
-    record, member, state = _delegation_state(team)
-    assert (record.status, member.status) == (RunStatus.paused, RunStatus.paused)
-    [child] = state.children
-    assert (child.caller_agent_name, child.child_agent_name, child.status) == ("writer", "helper", "paused")
-    assert state.pending_child_id == child.delegation_id
-    [tool] = paused.tools
-    assert (tool.tool_name, tool.tool_call_id) == ("touch", f"{child.delegation_id}:call-helper")
-    assert paused.toolkit_owners == {("helper", "touch"): PROBE_TOOL}
-    assert team.recorder.outcome == "suspended"
-
-    result = await team.resume(paused, approved=True, approvals=_saved_approval_calls(state))
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert ProbeToolkit.calls == ["deep"]
-    assert result.response_text == f"{HEADER}**Writer**: Writer: dug.\n\n\n**Team Consensus**:\n\nConsensus."
-    record, member, state = _delegation_state(team)
-    assert (record.status, member.status) == (RunStatus.completed, RunStatus.completed)
-    assert [child.status for child in state.children] == ["completed"]
-    assert "Dug deep." in str(team.models["writer-model"].requests[-1].messages[-1].content)
-
-
-@pytest.mark.asyncio
-async def test_a_child_that_pauses_again_after_its_approval_shows_the_leader_s_earlier_text_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A team paused on its member's child shows what the leader wrote before the pause once when the child asks again.
-
-    The delegation driver hands back the stored team run unresumed, whose content is that text, which the restored
-    document already shows.
-    """
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[
-            calls(
-                tool_call("delegate_task_to_member", "call-team", member_id="writer", task="Research it"),
-                content="Asking the writer.",
-                metrics=usage(40, 4),
-            ),
-            answer("Consensus.", usage(50, 5)),
-        ],
-        writer=[_delegate_to_helper("Dig"), answer("Writer: dug.")],
-        helper=[
-            calls(tool_call("touch", "call-helper", label="deep"), metrics=usage(5, 1)),
-            calls(tool_call("touch", "call-helper-again", label="deeper"), metrics=usage(5, 1)),
-            answer("Dug deeper."),
-        ],
-        approval_rules=_TOUCH_NEEDS_APPROVAL,
-    )
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(show_tool_calls=False)
-    first = raised.value.paused
-    assert first.response_text.count("Asking the writer.") == 1
-    _, _, state = _delegation_state(team)
-
-    again = await team.resume(first, approved=True, approvals=_saved_approval_calls(state))
-
-    assert isinstance(again, PausedAttempt)
-    assert ProbeToolkit.calls == ["deep"]
-    assert again.response_text.count("Asking the writer.") == 1
-
-
-@pytest.mark.asyncio
-async def test_a_member_s_delegation_card_adds_no_marker_and_the_approved_reply_shows_the_call_finished(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The card asking about a member's ``run_subagent`` shows that call once, pending; the resume finishes it."""
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.", usage(50, 5))],
-        writer=[_delegate_to_helper("Dig"), answer("Writer: dug.")],
-        helper=[answer("Dug.")],
-        approval_rules=[ApprovalRuleConfig(match="run_subagent", action="require_approval")],
-    )
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream()
-
-    paused = raised.value.paused
-    [tool] = paused.tools
-    assert (tool.tool_name, tool.tool_call_id) == ("run_subagent", "writer:call-sub")
-    assert [(entry.tool_name, entry.member_id) for entry in paused.tool_trace] == [
-        ("run_subagent", "writer"),
-        ("delegate_task_to_member", None),
-    ]
-    # The leader's delegation was answered with the member's pause; only the member's call still waits.
-    assert (paused.response_text.count("🔧"), paused.response_text.count("⏳")) == (2, 1)
-    _, _, state = _delegation_state(team)
-
-    result = await team.resume(paused, approved=True, approvals=_saved_approval_calls(state), show_tool_calls=True)
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert result.response_text == (
-        f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1]\n\nWriter: dug.\n\n\n"
-        "**Team Consensus**:\n\n🔧 `delegate_task_to_member` [2]\n\nConsensus."
-    )
-    record, member, state = _delegation_state(team)
-    assert (record.status, member.status) == (RunStatus.completed, RunStatus.completed)
-    assert [child.status for child in state.children] == ["completed"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("approval_rule", "helper", "helper_flags", "caller"),
-    [
-        pytest.param(
-            "touch",
-            [calls(tool_call("touch", "call-helper", label="deep"), metrics=usage(5, 1)), answer("Dug deep.")],
-            [False, True],
-            "helper-model",
-            id="child-call",
-        ),
-        pytest.param("run_subagent", [answer("Dug.")], [False], "writer-model", id="delegation-card"),
-    ],
-)
-async def test_a_member_continued_with_the_result_of_a_delegation_an_approval_decided_reads_the_receipt_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    approval_rule: str,
-    helper: list[list[ScriptStep]],
-    helper_flags: list[bool],
-    caller: str,
-) -> None:
-    """The member whose delegation the approval answers reads its receipt once, as the leader the card belongs to does.
-
-    The approval decides the helper's call the writer's delegation waits on, or the card of the writer's delegation
-    itself; the writer then continues with the helper's answer. A helper the approved card starts runs fresh and
-    never reads the receipt. The run that made the decided call reads it under the id that run gave it, though its
-    card names it ``<delegation-id>:call-helper`` or ``writer:call-sub``; every other reader holds no such call and
-    reads the card's id.
-    """
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.", usage(50, 5))],
-        writer=[_delegate_to_helper("Dig"), answer("Writer: dug.")],
-        helper=helper,
-        approval_rules=[ApprovalRuleConfig(match=approval_rule, action="require_approval")],
-    )
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(show_tool_calls=False)
-    paused = raised.value.paused
-    _, _, state = _delegation_state(team)
-    approvals = _saved_approval_calls(state)
-    decided = tuple(
-        replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True) for call in approvals
-    )
-
-    with approval_receipt_context(decided, run_id=paused.run_id):
-        result = await team.resume(paused, approved=True, approvals=approvals)
-
-    def carries(model: str) -> list[bool]:
-        return [carries_approval_receipt(request) for request in team.models[model].requests]
-
-    assert isinstance(result, CompletedApprovalRun)
-    # Each model's fresh request, then its first request after the approval.
-    assert carries("helper-model") == helper_flags
-    assert carries("writer-model") == [False, True]
-    assert carries("default") == [False, True]
-    [card_id] = [call.tool_call_id for call in approvals]
-    own_id = card_id.rpartition(":")[2]
-    for model in dict.fromkeys((caller, "writer-model", "default")):
-        [resumed] = [request for request in team.models[model].requests if carries_approval_receipt(request)]
-        assert receipt_call_ids(resumed) == [own_id if model == caller else card_id], model
-        assert (own_id in request_call_ids(resumed)) is (model == caller), model
-
-
-@pytest.mark.asyncio
-async def test_a_member_reads_its_earlier_delegation_card_under_its_own_call_id_after_a_chained_approval(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The writer's second receipt records its delegation card from the first approval under the writer's own id.
-
-    The first approval decides the card of the writer's ``run_subagent`` (``writer:call-sub``); the writer then makes a
-    gated call of its own, which the second approval decides. The second receipt records both calls, as the response
-    runner composes it, and the writer reads both under the ids its own request holds.
-    """
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.", usage(50, 5))],
-        writer=[
-            _delegate_to_helper("Dig"),
-            calls(tool_call("touch", "call-touch", label="after"), metrics=usage(10, 1)),
-            answer("Writer: done."),
-        ],
-        helper=[answer("Dug.")],
-        approval_rules=[
-            ApprovalRuleConfig(match="run_subagent", action="require_approval"),
-            ApprovalRuleConfig(match="touch", action="require_approval"),
-        ],
-    )
-    with pytest.raises(ResponsePausedForApproval) as raised:
-        await team.stream(show_tool_calls=False)
-    _, _, state = _delegation_state(team)
-    [card] = _saved_approval_calls(state)
-    touch = replace(member_approval("call-touch", "after"), invoking_agent="writer")
-    card_decided, touch_decided = (
-        replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True) for call in (card, touch)
-    )
-
-    with approval_receipt_context((card_decided,), run_id=raised.value.paused.run_id):
-        repaused = await team.resume(raised.value.paused, approved=True, approvals=(card,))
-    assert isinstance(repaused, PausedAttempt)
-    with approval_receipt_context((card_decided, touch_decided), run_id=repaused.run_id):
-        result = await team.resume(repaused, approved=True, approvals=(touch,))
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert card.tool_call_id == "writer:call-sub"
-    first, second = [request for request in team.models["writer-model"].requests if carries_approval_receipt(request)]
-    assert receipt_call_ids(first) == ["call-sub"]
-    assert receipt_call_ids(second) == ["call-sub", "call-touch"]
-    assert request_call_ids(second) == ["call-sub", "call-touch"]
 
 
 def _wait_to_be_cancelled(started: asyncio.Event) -> Await:
@@ -3140,11 +2907,13 @@ async def test_a_stopped_team_turn_records_what_its_leader_wrote_before_its_memb
 
 
 @pytest.mark.asyncio
-async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_document(
+@pytest.mark.parametrize("outcome", ["stopped", "failed"])
+async def test_a_team_turn_interrupted_after_its_run_ended_records_the_finished_document(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
-    """A Stop that lands after the run ended, before the turn settles, records the finished reply's document.
+    """A Stop or settlement error after the run ended records the finished reply's document.
 
     The checker failed before any text and shows its error, which the document added once the team run ended.
     """
@@ -3154,6 +2923,9 @@ async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_docu
     async def stop_once_the_run_ended() -> None:
         if not finishing.is_set():
             finishing.set()
+            if outcome == "failed":
+                msg = "Could not settle finished turn"
+                raise RuntimeError(msg)
             await asyncio.Event().wait()
         await finalize_consumption()
 
@@ -3166,54 +2938,18 @@ async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_docu
     )
     task = asyncio.create_task(team.respond(show_tool_calls=False))
     await asyncio.wait_for(finishing.wait(), timeout=5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    if outcome == "stopped":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert "Could not settle finished turn" in await task
 
     record, [member] = team.stored_runs()
     assert (record.status, member.status) == (RunStatus.completed, RunStatus.error)
     assert team.recorder.outcome == "interrupted"
     assert team.recorder.assistant_text == "**Checker**: Checker overloaded\n\n\n**Team Consensus**:\n\nDone."
-
-
-class _ExternalProbeToolkit(UnansweredCallTools):
-    """The members' probe with ``touch`` pausing for an answer from outside the loop: nothing resumes a run paused on it."""
-
-    unanswered = frozenset({"touch"})
-
-    def __init__(self) -> None:
-        super().__init__(name="probe", tools=[ProbeToolkit().touch])
-
-
-@pytest.mark.asyncio
-async def test_a_team_turn_that_fails_after_its_run_ended_records_the_document_it_built(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A turn whose run paused on a call nothing can resume fails, and records the document its run built.
-
-    The members are in their configured slots: the writer paused on its call with the text it wrote before it, and the
-    checker failed before any text and shows its error, which the document added once the team run ended. The members'
-    rows stay as the run left them; the turn's interrupted record takes the team run's place.
-    """
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-check", "checker", "Check"), delegate("call-write", "writer", "Write")],
-        checker=[[_provider_fails("Checker overloaded", status_code=503)]],
-        writer=[calls(tool_call("touch", "call-touch", label="outside"), content="Let me touch it.")],
-    )
-
-    with registered_toolkit(PROBE_TOOL, _ExternalProbeToolkit):
-        reply = await team.respond(show_tool_calls=False)
-
-    assert "without an approval to ask for" in reply
-    record, members = team.stored_runs()
-    assert [run.status for run in (record, *members)] == [RunStatus.completed, RunStatus.error, RunStatus.paused]
-    assert record.metadata is not None
-    assert record.metadata["mindroom_original_status"] == "error"
-    assert (team.recorder.outcome, team.recorder.original_status) == ("interrupted", RunStatus.error)
-    assert team.recorder.assistant_text == "**Writer**: Let me touch it.\n\n**Checker**: Checker overloaded"
+    assert team.recorder.original_status is (RunStatus.cancelled if outcome == "stopped" else RunStatus.error)
 
 
 def _team_bot(team: TeamTurn, entity: str = "squad") -> AgentBot:
@@ -3641,15 +3377,21 @@ async def test_team_goal_pauses_at_limit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    ("streaming", "stop"),
+    [(True, False), (False, False), (False, True)],
+    ids=["streaming", "blocking", "stop"],
+)
 async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply_shows_the_call_finished(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    *,
+    stop: bool,
 ) -> None:
     """Through ``ResponseRunner`` with tool calls shown, the card asks about the member's call, shown once in its slot.
 
-    The approved resume finishes that call where the pause showed it pending.
+    Approval or Stop finishes that call where the pause showed it pending.
     """
     team = squad_turn(
         tmp_path,
@@ -3666,15 +3408,31 @@ async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply
             team_mode="coordinate",
         )
 
-        assert _card_calls(cards) == [("run_subagent", "writer:call-sub")]
+        assert _card_calls(cards) == [("run_subagent", "call-sub")]
         assert _shown(bot) == (
             f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1] ⏳\n\n\n**Team Consensus**:\n\n🔧 `delegate_task_to_member` [2]"
         )
         continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
         assert continuation is not None
         assert (continuation.state, continuation.show_tool_calls) == ("waiting", True)
+        assert [(call.tool_call_id, call.invoking_agent) for call in continuation.calls] == [("call-sub", "writer")]
 
-        await _approve(bot, "$card-1")
+        if stop:
+            assert await bot._user_stop_reconciler.finalize(continuation.response_event_id, 5, room_id=ROOM_ID)
+            await bot._response_runner.handoff_approval_source(EVENT_ID)
+            await bot._response_runner.inbox.wait_for_source_owned_inbox_responses()
+        else:
+            await _approve(bot, "$card-1")
+
+    if stop:
+        [call] = [entry for entry in _last_trace_events(bot) if entry["tool_name"] == "run_subagent"]
+        assert (call["type"], call["is_error"], call["result_preview"]) == (
+            "tool_call_completed",
+            True,
+            "Tool approval request ended because the reply was stopped.",
+        )
+        assert not team.models["helper-model"].requests
+        return
 
     assert _shown(bot) == (
         f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1]\n\nWriter: dug.\n\n\n"
@@ -3683,7 +3441,7 @@ async def test_a_member_s_gated_delegation_posts_its_card_and_the_approved_reply
     assert await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID) is None
     record, member, state = _delegation_state(team)
     assert (record.status, member.status) == (RunStatus.completed, RunStatus.completed)
-    assert [child.status for child in state.children] == ["completed"]
+    assert [child.status for child in state] == ["completed"]
 
 
 @pytest.mark.asyncio
@@ -3712,7 +3470,7 @@ async def test_a_member_s_next_gated_delegation_during_the_resume_posts_the_next
         )
         await _approve(bot, "$card-1")
 
-        assert _card_calls(cards) == [("run_subagent", "writer:call-sub"), ("run_subagent", "writer:call-sub-2")]
+        assert _card_calls(cards) == [("run_subagent", "call-sub"), ("run_subagent", "call-sub-2")]
         assert _shown(bot) == (
             f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1]\n\n🔧 `run_subagent` [2] ⏳\n\n\n"
             "**Team Consensus**:\n\n🔧 `delegate_task_to_member` [3]"
@@ -3720,6 +3478,7 @@ async def test_a_member_s_next_gated_delegation_during_the_resume_posts_the_next
         continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
         assert continuation is not None
         assert continuation.state == "waiting"
+        assert [(call.tool_call_id, call.invoking_agent) for call in continuation.calls] == [("call-sub-2", "writer")]
 
         await _approve(bot, "$card-2")
 
@@ -3730,59 +3489,8 @@ async def test_a_member_s_next_gated_delegation_during_the_resume_posts_the_next
     assert await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID) is None
     record, member, state = _delegation_state(team)
     assert (record.status, member.status) == (RunStatus.completed, RunStatus.completed)
-    assert [child.status for child in state.children] == ["completed", "completed"]
-
-
-@pytest.mark.asyncio
-async def test_a_member_s_child_s_gated_delegation_posts_its_card_in_the_team_slot_and_finishes_there(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A gated ``run_subagent`` of the member's child is asked about under the child's id, in the team's own slot."""
-    team = squad_turn(
-        tmp_path,
-        monkeypatch,
-        leader=[delegate("call-team", "writer", "Research it"), answer("Consensus.", usage(50, 5))],
-        writer=[_delegate_to_helper("Dig"), answer("Writer: dug.")],
-        helper=[
-            calls(tool_call("run_subagent", "call-deep", agent_name="checker", task="Dig deeper"), metrics=usage(5, 1)),
-            answer("Helper: dug deeper."),
-        ],
-        checker=[answer("Dug deeper.")],
-        approval_rules=[ApprovalRuleConfig(match="run_subagent", action="require_approval")],
-    )
-    team.config.agents["helper"].delegate_to = ["checker"]
-    async with _approving_team_bot(team) as (bot, cards):
-        await bot._response_runner.generate_team_response_helper(
-            _request(),
-            member_names=team.member_names,
-            team_mode="coordinate",
-        )
-        await _approve(bot, "$card-1")
-
-        _, _, state = _delegation_state(team)
-        [child] = state.children
-        assert _card_calls(cards) == [
-            ("run_subagent", "writer:call-sub"),
-            ("run_subagent", f"{child.delegation_id}:call-deep"),
-        ]
-        # The writer's call still waits on its child; the child's call shows in the team's slot.
-        assert _shown(bot) == (
-            f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1] ⏳\n\n\n"
-            "**Team Consensus**:\n\n🔧 `delegate_task_to_member` [2]\n\n🔧 `run_subagent` [3] ⏳"
-        )
-        assert team.models["checker-model"].requests == []
-
-        await _approve(bot, "$card-2")
-
-    assert _shown(bot) == (
-        f"{HEADER}**Writer**:\n\n🔧 `run_subagent` [1]\n\nWriter: dug.\n\n\n"
-        "**Team Consensus**:\n\n🔧 `delegate_task_to_member` [2]\n\n🔧 `run_subagent` [3]\n\nConsensus."
-    )
-    assert await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID) is None
-    assert len(team.models["checker-model"].requests) == 1
-    *_, helper_result = [m for m in team.models["writer-model"].requests[-1].messages if m.role == "tool"]
-    assert "Helper: dug deeper." in str(helper_result.content)
-    record, member, state = _delegation_state(team)
-    assert (record.status, member.status) == (RunStatus.completed, RunStatus.completed)
-    assert [child.status for child in state.children] == ["completed"]
+    assert [child.status for child in state] == ["completed", "completed"]
+    first, second = [req for req in team.models["writer-model"].requests if carries_approval_receipt(req)]
+    assert receipt_call_ids(first) == ["call-sub"]
+    assert receipt_call_ids(second) == ["call-sub", "call-sub-2"]
+    assert request_call_ids(second) == ["call-sub", "call-sub-2"]

@@ -54,6 +54,7 @@ class CommandType(Enum):
     ENCRYPT = "encrypt"  # Room encryption enablement command
     E2EE = "e2ee"  # Encryption diagnostics command
     HI = "hi"  # Welcome message command
+    NOW = "now"  # The sender's personal status
     GOAL = "goal"
     PLUGIN = "plugin"
     UNKNOWN = "unknown"  # Special type for unrecognized commands
@@ -107,6 +108,7 @@ _COMMAND_DOCS = {
     CommandType.E2EE: ("/e2ee", "Show encryption diagnostics for this room"),
     CommandType.HI: ("/hi", "Show welcome message"),
     CommandType.GOAL: ("/goal <task>", "Start a persistent goal, or use /goal to inspect it"),
+    CommandType.NOW: ("/now [<status> [45m|2h|1d]|clear]", "Tell your agents what you are up to for a while"),
 }
 # Every noncanonical spelling the parser accepts; the first word of each syntax is the canonical spelling.
 _COMMAND_ALIASES = {
@@ -194,6 +196,7 @@ COMMAND_TYPES_WITH_SIDE_EFFECTS = frozenset(
         CommandType.REPLY_MODE,
         CommandType.AUTO_APPROVE,
         CommandType.ENCRYPT,
+        CommandType.NOW,
     },
 )
 
@@ -271,6 +274,7 @@ class _CommandParser:
     REPLY_MODE_PATTERN = _builtin_pattern(CommandType.REPLY_MODE, r"(?:\s+(.+))?")
     AUTO_APPROVE_PATTERN = _builtin_pattern(CommandType.AUTO_APPROVE, r"(?:\s+(.+))?")
     ENCRYPT_PATTERN = _builtin_pattern(CommandType.ENCRYPT, r"(?:\s+(.+))?")
+    NOW_PATTERN = _builtin_pattern(CommandType.NOW, r"(?:\s+(.+))?")
     E2EE_PATTERN = _builtin_pattern(CommandType.E2EE)
     HI_PATTERN = _builtin_pattern(CommandType.HI)
 
@@ -285,6 +289,7 @@ class _CommandParser:
         (REPLY_MODE_PATTERN, CommandType.REPLY_MODE),
         (AUTO_APPROVE_PATTERN, CommandType.AUTO_APPROVE),
         (ENCRYPT_PATTERN, CommandType.ENCRYPT),
+        (NOW_PATTERN, CommandType.NOW),
     )
 
     def parse(  # noqa: C901, PLR0911, PLR0912
@@ -526,7 +531,8 @@ Usage: `/encrypt [confirm]` - Enable end-to-end encryption for the current room
 
 How it works:
 - Enabling encryption is **irreversible**; a room can never go back to unencrypted
-- People joining later cannot read messages sent before they joined
+- People invited later can read earlier messages if the room's history setting is `shared` or `world_readable`;
+  people who join another way cannot
 - Managed rooms can also be encrypted from config via `room_defaults.encrypted: true`
   or `rooms.<key>.encrypted: true`""",
     ("thread_mode", "thread-mode", "threadmode"): """**Thread Mode Command**

@@ -19,14 +19,16 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval import inbound as approval_inbound
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
+from mindroom.approval.card_actions import handle_matrix_approval_action
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
-from mindroom.approval.tool_approval import handle_matrix_approval_action
+from mindroom.approval.transport import _offload_oversized_full_arguments
 from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.matrix import large_messages, media
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,
@@ -43,6 +45,7 @@ from mindroom.plugin_api import (
     decide_tool_approval,
     get_tool_runtime_context,
     hook,
+    tool_approval_arguments,
 )
 from mindroom.tool_approval_grants import approval_binding
 from mindroom.tool_system.context_scope import bind_current_tool_call
@@ -63,8 +66,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.approval.card_actions import MatrixApprovalAction
     from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
-    from mindroom.approval.tool_approval import MatrixApprovalAction
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
     from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.event_journal.store import EventJournalStore
@@ -379,6 +382,104 @@ async def test_a_tool_call_cannot_decide_an_approval(approvals: _Approvals) -> N
         assert await _job_decision(journal, card.call) is None
 
 
+@pytest.mark.parametrize("truncated", [False, True], ids=["short", "inline"])
+async def test_the_requester_reads_an_encrypted_rooms_frozen_card(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    *,
+    truncated: bool,
+) -> None:
+    """Both an untruncated preview and inline full arguments come from the frozen card, not the encrypted event."""
+    journal, manager, heard = approvals
+    command = "echo " * 400 if truncated else "echo hello"
+    await _card(journal, manager, "arguments", command=command)
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    assert requested.approval.arguments_truncated is truncated
+    approval_client.rooms["!room:test"].encrypted = True
+    approval_client.room_get_event = AsyncMock()
+
+    assert await tool_approval_arguments("card-arguments", acting_user_id=_REQUESTER) == {"command": command}
+    approval_client.room_get_event.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("refusal", ["someone-else", "left-room", "lost-access", "decided", "expired", "missing"])
+async def test_only_the_authorized_requester_can_read_a_pending_card(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    approval_runtime: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+) -> None:
+    """The same requester, membership and responder checks protect reading as deciding."""
+    journal, manager, _heard = approvals
+    event_id = await _card(journal, manager, "first")
+    who, delivery_id = _REQUESTER, "card-first"
+    if refusal == "someone-else":
+        who = "@mallory:test"
+    elif refusal == "left-room":
+        approval_client.joined_members.return_value = joined_members_response("!room:test", "@someone:test")
+    elif refusal == "lost-access":
+        access = approval_runtime.config.agents["code"].access
+        assert access is not None
+        access.users = ["@someone:test"]
+    elif refusal == "decided":
+        assert (await _approve(manager, event_id, seconds=None)).consumed
+    elif refusal == "expired":
+        monkeypatch.setattr(plugin_decisions, "time", SimpleNamespace(time_ns=lambda: _CARD_DEADLINE_NS))
+    else:
+        delivery_id = "unknown"
+
+    error = ToolApprovalDecisionRefusedError if refusal in {"someone-else", "left-room", "lost-access"} else LookupError
+    with pytest.raises(error):
+        await tool_approval_arguments(delivery_id, acting_user_id=who)
+    if refusal == "lost-access":
+        approval_client.joined_members.assert_awaited_once_with("!room:test")
+
+
+@pytest.mark.parametrize("download_status", ["ok", "damaged", "missing", "failed"])
+async def test_the_requester_reads_the_frozen_encrypted_sidecar(
+    approvals: _Approvals,
+    approval_client: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    download_status: str,
+) -> None:
+    """Read the real card's encrypted argument file, and never settle for a damaged or missing payload."""
+    journal, manager, heard = approvals
+    client = cast("nio.AsyncClient", approval_client)
+    upload = AsyncMock(return_value=(nio.UploadResponse.from_dict({"content_uri": "mxc://test/args"}), None))
+    monkeypatch.setattr(large_messages, "upload_media_bytes", upload)
+
+    async def prepare(room: str, _thread: str | None, content: dict, _sender: str) -> dict:
+        return await _offload_oversized_full_arguments(client, room, content)
+
+    manager.transport.prepare_approval_event = prepare
+    command = "echo " * 400
+    await _card(journal, manager, "sidecar", command=command)
+    await heard.wait_for(1)
+    [requested] = heard.requested()
+    assert requested.approval.approvable
+    assert requested.approval.arguments_truncated
+    upload.assert_awaited_once()
+    ciphertext = upload.await_args.args[1]
+    assert command.encode() not in ciphertext
+    download = AsyncMock(
+        return_value={"ok": ciphertext, "damaged": ciphertext[:-1], "missing": None}.get(download_status),
+    )
+    if download_status == "failed":
+        download.side_effect = OSError("Matrix download failed")
+    monkeypatch.setattr(media, "download_mxc_bytes", download)
+    if download_status == "ok":
+        assert await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER) == {"command": command}
+    else:
+        with pytest.raises(RuntimeError, match="could not be read") as error:
+            await tool_approval_arguments("card-sidecar", acting_user_id=_REQUESTER)
+        if download_status == "failed":
+            assert error.value.__cause__ is download.side_effect
+    download.assert_awaited_once_with(client, "mxc://test/args", max_bytes=2 * 1024 * 1024)
+
+
 async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
     approvals: _Approvals,
     approval_runtime: SimpleNamespace,
@@ -399,6 +500,8 @@ async def test_a_plugin_can_only_deny_a_card_with_unreviewable_arguments(
     assert requested.approval.approvable is False
     assert requested.approval.auto_approve_minutes == ()
 
+    with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
+        await tool_approval_arguments("card-long", acting_user_id=_REQUESTER)
     with pytest.raises(ToolApprovalDecisionRefusedError, match="full arguments could not be shown"):
         await decide_tool_approval("card-long", acting_user_id=_REQUESTER, approve=True)
     card = await journal.principal("router@shared").approvals.approval_card_for_delivery(delivery_id="card-long")
@@ -500,8 +603,9 @@ async def test_a_failed_live_membership_lookup_refuses_to_decide(
     else:
         approval_client.joined_members.return_value = nio.JoinedMembersError("unavailable", room_id="!room:test")
 
-    with pytest.raises(RuntimeError, match="Could not verify room membership for this approval"):
+    with pytest.raises(RuntimeError, match="Could not verify room membership for this approval") as error:
         await decide_tool_approval("card-first", acting_user_id=_REQUESTER, approve=True)
+    assert isinstance(error.value.__cause__, TimeoutError if raises else nio.RemoteProtocolError)
 
 
 async def test_a_live_joined_alias_counts_as_the_requester(

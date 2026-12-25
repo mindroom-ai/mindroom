@@ -20,8 +20,10 @@ if TYPE_CHECKING:
     from .replies import PostCommitEffect
 
 __all__ = [
+    "FOLLOW_UP_ID_PREFIX",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
+    "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
     "AdmissionFacts",
     "AdmissionResult",
     "ConversationCursor",
@@ -128,6 +130,10 @@ TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCH
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
 
+FOLLOW_UP_ID_PREFIX = "job-follow-up:"
+# Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.
+WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX = f"{FOLLOW_UP_ID_PREFIX}workflow-control:"
+
 
 class SemanticConsumer(StrEnum):
     """The one application consumer that claimed a multi-purpose event.
@@ -160,6 +166,7 @@ class IngestionRecordDisposition(StrEnum):
     SEMANTIC_EVENT = "semantic_event"
     ROOM_LIFECYCLE = "room_lifecycle"
     HISTORY_LOSS = "history_loss"
+    ROOM_HISTORY = "room_history"
     COMPATIBILITY_ONLY = "compatibility_only"
 
 
@@ -424,7 +431,7 @@ class RefreshRequest:
 class ConversationPage:
     """One bounded page of a conversation.
 
-    ``messages`` never contains a message whose visible revision was redacted;
+    ``messages`` never contains a message with a recorded redaction of its visible revision;
     such a message appears in ``refresh_pending`` instead. A caller that must
     not omit content resolves the refresh and reads again, and a caller that
     must not block ignores it. Neither can see the redacted revision.
@@ -433,6 +440,10 @@ class ConversationPage:
     messages: tuple[VisibleMessage, ...]
     refresh_pending: tuple[RefreshRequest, ...]
     next_cursor: ConversationCursor | None
+    # Read alongside the messages: a later, wider walk cannot certify this page.
+    hydration_truncated: bool = False
+    # A thread walk cannot discover redactions missed by room recovery.
+    room_recovery_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)

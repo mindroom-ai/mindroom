@@ -127,7 +127,6 @@ async def activate_interactive_prompt(
             sender=sender,
             origin_server_ts=1_000,
             content=content,
-            replaces_event_id=question_event_id if revision_event_id is not None else None,
             redacts_event_id=None,
         ),
     )
@@ -173,12 +172,11 @@ def live_turn_tools_for_test(
 ) -> LiveTurnTools:
     """Build one CLI turn's live tools with the options a test names, which include its output-file policy.
 
-    The others take a top-level turn's values: no context documents or knowledge refresh.
+    The others take a top-level turn's values: no context documents.
     """
     turn_options: dict[str, Any] = {
         "context": {},
         "delegation_depth": 0,
-        "refresh_scheduler": None,
     }
 
     async def authorize_call(_owner: LiveTurnTools, key: "ToolKey | str", arguments: dict[str, object]) -> None:

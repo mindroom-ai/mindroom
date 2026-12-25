@@ -85,12 +85,14 @@ def test_chat_contract_e2e_triggers_on_shared_fixtures(event: str) -> None:
     assert {
         "tests/authorization_helpers.py",
         "tests/chat_ui_contract_fixture.py",
+        "tests/fixtures/inline-canvas-placement-v1.json",
         "tests/fixtures/provider_usage_contract.json",
         "tests/fixtures/thread-workflow-cases.json",
         "tests/fixtures/tool-positions-v1.json",
         "tests/identity_helpers.py",
         "tests/live_frames/fixtures/**",
         "tests/runtime_fixture_helpers.py",
+        "tests/test_inline_canvas_placement_contract.py",
     }.issubset(paths)
 
 

@@ -71,11 +71,11 @@ A reply its user stops settles its run the same way at once, since no replay con
 A run stopped before it called a tool settles the same way once a response of it had begun, and so does an attempt that continues an approved run's turn.
 The note is MindRoom's, not the agent's words, so memory extraction, compaction hooks and the knowledge graph keep the text the stopped response showed and leave the note out.
 A run stopped before its first response began, a team's reply, and a turn that another cancellation ended, such as a failed delivery, keep the prose record of what the reply showed.
-An approved run stopped while it still works after its approval keeps the cancelled row it stored, which history skips.
+A reply stopped after its approved run has started keeps what the run did in history, just like any other stopped reply.
 A recovered run is history like any finished run, so the agent's limits, the request's budget and compaction apply to it unchanged; the replay's prompt therefore still lists the bounded previews of the recorded tool calls, after the cached prefix, so a request that history trimmed or folded still names the calls whose effects stand.
 The retry of an edit's regeneration recovers that edit's own attempts the same way, so the edit's commit, which every retry repeats, removes what answered the text before the edit and keeps the runs that read the edit itself; a newer edit's regeneration takes over no attempt and starts fresh.
 A turn restarts cut short more than twice stops continuing from its recovered runs and takes them out of history, in case continuing from them is what stops it, which leaves it the bounded previews of its recorded tool calls.
-An approved run's resume saves no checkpoint, since the paused row is what an approval cut short settles from; a run that paused for a subagent without tool jobs is continued by its own turn with the subagent's answer and checkpoints as before.
+An approved run's resume saves no checkpoint, since the paused row is what an approval cut short settles from.
 A subagent job's child is the exception: its job asks for its approvals and resumes each paused row once, so nothing settles from that row, and its approved resume checkpoints as its fresh run does, and before each approved call, because a crash that left the paused row would end its job where a restart continues it.
 An interrupted edit regeneration also stays pending: a retry of the same edit recovers its attempts as above, and a newer edit's regeneration starts fresh, because it replaced the prompt the stopped attempts answered; a regeneration's approved resume that was cut short continues below what it showed, as an interrupted turn does.
 
@@ -187,8 +187,9 @@ The user-visible history behavior is on [Conversation history](../configuration/
 - Deleting a human message that a route answers for deletes that route, hidden or an old visible relay (the router relayed visibly in every release before the router-free change, v2026.11.459 the newest when written): the routed reply ends, and its approval wait with it, exactly as for a directly sent message, because reply discovery matches exact logical ids and the redacted alias is resolved to its sources first.
 - Nothing durable records that history cleanup is owed: every response derives it from the recorded redactions, so a crash between redaction and cleanup, or a redacted event no turn owns, needs no recovery path.
 - Approval creation and source-redaction admission serialize, so an approval cannot acquire a source that a deletion already settled.
-- Redacted replay can stay in local session storage until its history scope next serves a response, because cleanup runs only then.
-  Approval continuations, manual compaction, and voice-call turns do not run the check either.
+- Redacted replay can stay in local session storage until the next ordinary reply, manual compaction, or idle compaction in its history scope cuts it.
+  An approval continuation blanks deleted message text in the stored runs without cutting the history, because a cut would also remove the waiting run.
+  An approval waited for in place resumes no stored run, so its reply keeps what it read, and voice-call turns do not run the redaction check.
 - Semantic memory backends such as Mem0 keep their own lifecycle and are not changed by this cleanup.
 
 ## Approval Event Client Contract
@@ -200,7 +201,7 @@ Clients consume approval events under these rules, which this repository's code 
 - Clients associate approval history with the response through `response_event_id`, never by tool names or argument similarity.
   A paused reply's cards always carry it.
   A background job's card for the reply's own tool call carries it when that reply showed an event before making the call, and names the job in `background_run_id` as `tool-job:<job_id>`, the `job_id` of the call's job handle.
-  A job card without it names no reply: a background subagent's card, whose call is the child's, or a card for a call made before its reply showed an event, such as every card of a silent schedule, a contact turn, or a participation-judged turn that does not stream, and the card of a call that is the first output of a turn that compacts first.
+  A job card without it names no reply: a background subagent's card, whose call is the child's, or a card for a call made before its reply showed an event, such as a card of a contact turn or a participation-judged turn that does not stream, and the card of a call that is the first output of a turn that compacts first.
   The field names the reply, not the call: an edit regenerates a reply in place, so a job its earlier generation started can still hold a pending card naming the same event as the new generation's cards, and a client prefers the job that the call's job handle names when the call has one.
 - Clients render compact history from the original event plus its latest same-sender terminal edit, taking complete argument evidence from the original, inline or as its Matrix attachment, because terminal edits omit it.
 - Only the originating grant card carries mutable auto-approval controls, and revocation or expiry never changes the historical authorization of calls the grant covered.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.dispatch_source import (
@@ -17,7 +17,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
     UNATTENDED_TURN_RESTRICTIONS,
@@ -213,6 +213,7 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
         "source_kind": origin.source_kind,
         "trust": origin.trust.value,
         "acts_for_requester": origin.acts_for_requester,
+        **({"direct_human_authored": True} if origin._human_authored else {}),
         "automation_origin": origin.automation_origin,
         "silent": origin.silent,
         "restrictions": origin.restrictions.to_dict(),
@@ -260,6 +261,8 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         #   continuation paused before contact turns let another sender's message run for an agent's owner.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
+        # The earlier human_authored bit also covered relays and could describe only the latest event of a batch.
+        _human_authored=stored.get("direct_human_authored") is True,
         silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
         automation_origin=automation_origin,
         restrictions=restrictions,
@@ -284,7 +287,6 @@ class ApprovalContinuation:
     state: ApprovalContinuationState
     # Every earlier generation's calls, each decided before the continuation advanced past it, in pause order.
     earlier_calls: tuple[ApprovalCall, ...] = ()
-    delegation_storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
     show_tool_calls: bool = True
     # The identity the paused run executed under; the resumed run and its tools execute under it again.
     execution_identity: ToolExecutionIdentity = field(kw_only=True)
@@ -298,10 +300,22 @@ class ApprovalContinuation:
     team_member_names: tuple[str, ...] = ()
     team_member_model_names: tuple[tuple[str, str], ...] = ()
     team_mode: str | None = None
+    # Raw envelope text for hooks and memory writes. The paused run owns the model-facing prompt.
     request_body: str = ""
     attachment_ids: tuple[str, ...] = ()
     # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
+    # LEGACY_COMPAT: Approval continuation contexts without runtime attachment IDs.
+    # Legacy format: stored continuations have attachment_ids but no runtime_attachment_ids key.
+    # Last legacy release: v2026.12.142, the newest when written; the first release with this change writes both.
+    # Handling: absence reads as empty, never inferring access from the paused call's arguments.
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_runtime_attachments.
     runtime_attachment_ids: tuple[str, ...] = ()
+    # LEGACY_COMPAT: Approval continuations without a memory checkpoint.
+    # Legacy format: context_json has no memory_exposures or memory_destination key.
+    # Last legacy release: v2026.12.390, newest when written; the first release with this change stores
+    #   ordered selector/token pairs and the intended conversation destination before FINAL.
+    # Handling: missing references read as empty; an uncheckpointed FINAL retains live destination selection.
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
     memory_exposures: tuple[tuple[str, str], ...] = ()
     # None until FINAL is checkpointed; "none" explicitly forbids a conversation write.
     memory_destination: str | None = None
@@ -352,56 +366,44 @@ class ApprovalContinuation:
         return self.sources.pending_event_ids
 
 
-def _context(continuation: ApprovalContinuation) -> dict[str, object]:
-    """Return the opaque response snapshot stored beside normalized routing facts."""
-    return {
-        "cli_call": continuation.cli_call,
-        "run_id": continuation.run_id,
-        "continuation_count": continuation.continuation_count,
-        "session_id": continuation.session_id,
-        "entity_kind": continuation.entity_kind,
-        "requester_id": continuation.requester_id,
-        "delegation_storage_bindings": continuation.delegation_storage_bindings,
-        "execution_identity": serialize_tool_execution_identity(continuation.execution_identity),
-        "runtime_model_name": continuation.runtime_model_name,
-        **(
-            {"budget_fallback_from": continuation.budget_fallback_from}
-            if continuation.budget_fallback_from is not None
-            else {}
-        ),
-        **({"routing_metadata": continuation.routing_metadata} if continuation.routing_metadata is not None else {}),
-        "team_member_names": list(continuation.team_member_names),
-        "team_member_model_names": [list(item) for item in continuation.team_member_model_names],
-        "team_mode": continuation.team_mode,
-        "request_body": continuation.request_body,
-        "attachment_ids": list(continuation.attachment_ids),
-        "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
-        **({"memory_exposures": continuation.memory_exposures} if continuation.memory_exposures else {}),
-        **(
-            {"memory_destination": continuation.memory_destination}
-            if continuation.memory_destination is not None
-            else {}
-        ),
-        "mentioned_agents": list(continuation.mentioned_agents),
-        "hook_source": continuation.hook_source,
-        "message_received_depth": continuation.message_received_depth,
-        "dispatch_policy_source_kind": continuation.dispatch_policy_source_kind,
-        "correlation_id": continuation.correlation_id,
-        "reply_to_event_id": continuation.reply_to_event_id,
-        "turn_id": continuation.turn_id,
-        "history_scope": continuation.history_scope.to_metadata() if continuation.history_scope is not None else None,
-        "scheduled_history_budget": (
-            asdict(continuation.scheduled_history_budget) if continuation.scheduled_history_budget is not None else None
-        ),
-        "silent_schedule": continuation.silent_schedule,
-        **({"participation_turn": True} if continuation.participation_turn else {}),
-        "origin": _origin_to_dict(continuation.origin),
-        "memory_prompt": continuation.memory_prompt,
-        "memory_thread_history": [
-            {"sender": turn.sender, "body": turn.body} for turn in continuation.memory_thread_history
-        ],
-        "thread_summary_message_count_hint": continuation.thread_summary_message_count_hint,
-    }
+# The row, its calls, the paused span, and that span's reply hold these fields. ``context_json`` holds every other
+# field under its own name.
+_ROW_FIELDS = frozenset(
+    {
+        "approval_id",
+        "entity_name",
+        "room_id",
+        "thread_id",
+        "response_event_id",
+        "sources",
+        "final_delivery_id",
+        "calls",
+        "earlier_calls",
+        "state",
+        "show_tool_calls",
+        "runtime_generation",
+        "failure",
+        "generation",
+        "span_id",
+        "claim_span_id",
+    },
+)
+_CONTEXT_FIELDS = tuple(item.name for item in fields(ApprovalContinuation) if item.name not in _ROW_FIELDS)
+
+
+def _context_json(continuation: ApprovalContinuation) -> str:
+    """Encode the response facts not owned by another part of the journal."""
+    return _json({name: getattr(continuation, name) for name in _CONTEXT_FIELDS})
+
+
+def _encode(value: object) -> dict[str, object]:
+    """Encode the facts of a continuation that are records of their own."""
+    return _origin_to_dict(value) if isinstance(value, TurnOrigin) else asdict(cast("Any", value))
+
+
+def _tuples(value: object) -> object:
+    """Return stored lists as the tuples a continuation holds."""
+    return tuple(_tuples(item) for item in value) if isinstance(value, list) else value
 
 
 def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
@@ -414,7 +416,7 @@ def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
 
 def _json(value: Mapping[str, object]) -> str:
     """Encode one stable JSON object for both durable backends."""
-    return json.dumps(dict(value), ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return json.dumps(dict(value), default=_encode, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
 
 
 def get(
@@ -458,6 +460,11 @@ def _from_rows(
         msg = f"Approval continuation {row['approval_id']!r} has a non-object context"
         raise TypeError(msg)
     stored = cast("dict[str, Any]", context)
+    # LEGACY_COMPAT: Retired subagent storage bindings in approval contexts.
+    # Legacy format: `delegation_storage_bindings` in approval context JSON when a reply waited on a subagent.
+    # Last legacy release: v2026.12.646 at removal; the replacement does not write it.
+    # Handling: read only current context fields and ignore the retired key.
+    # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_delegation_bindings_are_ignored
     # The paused span and its reply own the run's room, thread, event, entity, sources, and visibility.
     span_id = cast("str | None", row["span_id"])
     span = None if span_id is None else reply_spans.load(transaction, principal_id, span_id)
@@ -486,63 +493,18 @@ def _from_rows(
         )
     ):
         budget = ScheduledHistoryBudget(limit=0, source_event_id=span.sources.logical_source_event_ids[-1])
-    return ApprovalContinuation(
-        cli_call=cast("dict[str, object] | None", stored["cli_call"]),
-        approval_id=str(row["approval_id"]),
-        run_id=cast("str", stored["run_id"]),
-        continuation_count=int(stored["continuation_count"]),
-        session_id=cast("str", stored["session_id"]),
-        entity_kind=cast("Literal['agent', 'team']", stored["entity_kind"]),
-        entity_name=reply.entity_name,
-        room_id=reply.room_id,
-        thread_id=reply.thread_id,
-        requester_id=cast("str", stored["requester_id"]),
-        response_event_id=reply.event_id,
-        sources=span.sources,
-        final_delivery_id=span.delivery_id,
-        calls=tuple(approval_calls.reply_call(call) for call in call_rows if int(call["generation"]) == generation),
-        earlier_calls=tuple(
-            approval_calls.reply_call(call) for call in call_rows if int(call["generation"]) < generation
-        ),
-        state="claimed" if claimed else cast("ApprovalContinuationState", row["state"]),
-        delegation_storage_bindings=cast(
-            "dict[str, dict[str, object]]",
-            stored["delegation_storage_bindings"],
-        ),
-        show_tool_calls=_shows_tool_calls(reply.presentation),
-        execution_identity=parse_tool_execution_identity_payload(
+    facts: dict[str, Any] = {name: _tuples(stored[name]) for name in _CONTEXT_FIELDS if name in stored}
+    facts |= {
+        "execution_identity": parse_tool_execution_identity_payload(
             stored["execution_identity"],
             error_prefix="Approval continuation execution_identity",
         ),
-        runtime_model_name=cast("str | None", stored["runtime_model_name"]),
-        budget_fallback_from=cast("str | None", stored.get("budget_fallback_from")),
-        routing_metadata=cast("dict[str, object] | None", stored.get("routing_metadata")),
-        team_member_names=tuple(cast("list[str]", stored["team_member_names"])),
-        team_member_model_names=tuple(
-            (str(item[0]), str(item[1])) for item in cast("list[list[str]]", stored["team_member_model_names"])
+        "history_scope": HistoryScope.from_metadata(stored["history_scope"]),
+        "scheduled_history_budget": budget,
+        "origin": origin,
+        "memory_thread_history": tuple(
+            ApprovalMemoryTurn(turn["sender"], turn["body"]) for turn in stored["memory_thread_history"]
         ),
-        team_mode=cast("str | None", stored["team_mode"]),
-        request_body=cast("str", stored["request_body"]),
-        attachment_ids=tuple(cast("list[str]", stored["attachment_ids"])),
-        # LEGACY_COMPAT: Approval continuation contexts without runtime attachment IDs.
-        # Legacy format: stored continuations have attachment_ids but no runtime_attachment_ids key.
-        # Last legacy release: v2026.12.142, the newest when written; the first release with this change writes both.
-        # Handling: absence reads as empty, never inferring access from the paused call's arguments.
-        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_runtime_attachments.
-        runtime_attachment_ids=tuple(cast("list[str]", stored.get("runtime_attachment_ids", []))),
-        # LEGACY_COMPAT: Approval continuations without a memory checkpoint.
-        # Legacy format: context_json has no memory_exposures or memory_destination key.
-        # Last legacy release: v2026.12.390, newest when written; the first release with this change stores
-        #   ordered selector/token pairs and the intended conversation destination before FINAL.
-        # Handling: missing references read as empty; an uncheckpointed FINAL retains live destination selection.
-        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_memory_exposures.
-        memory_exposures=tuple((str(backend), str(token)) for backend, token in stored.get("memory_exposures", ())),
-        memory_destination=cast("str | None", stored.get("memory_destination")),
-        mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
-        hook_source=cast("str | None", stored["hook_source"]),
-        message_received_depth=int(stored["message_received_depth"]),
-        dispatch_policy_source_kind=cast("str | None", stored["dispatch_policy_source_kind"]),
-        correlation_id=cast("str | None", stored["correlation_id"]),
         # LEGACY_COMPAT: Approval continuations stored without the event their reply answers.
         # Legacy format: the stored context of an approval continuation had no reply_to_event_id key.
         # Last legacy release: every release before the router-free change ships, v2026.11.459 the newest when written,
@@ -551,8 +513,8 @@ def _from_rows(
         # Handling: absence reads as the turn's newest source, the event a resume answered before the upgrade, and as
         #   no event for a job follow-up, whose source is no Matrix event.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_without_a_reply_target_loads_with_the_event_its_resume_answered.
-        reply_to_event_id=(
-            cast("str | None", stored["reply_to_event_id"])
+        "reply_to_event_id": (
+            stored["reply_to_event_id"]
             if "reply_to_event_id" in stored
             else None
             if origin.intent is TurnIntent.JOB_FOLLOW_UP
@@ -566,21 +528,23 @@ def _from_rows(
         # Handling: absence reads as the approval's ID, so each resume and the settlement of a reply paused before the
         #   upgrade carry one turn ID, though not the one the paused turn's earlier hooks carried.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_without_a_turn_id_loads_with_its_approval_id.
-        turn_id=cast("str | None", stored.get("turn_id")) or str(row["approval_id"]),
-        history_scope=HistoryScope.from_metadata(stored["history_scope"]),
-        scheduled_history_budget=budget,
-        silent_schedule=cast("dict[str, str] | None", stored.get("silent_schedule")),
-        participation_turn=stored.get("participation_turn") is True,
-        origin=origin,
-        memory_prompt=cast("str | None", stored["memory_prompt"]),
-        memory_thread_history=tuple(
-            ApprovalMemoryTurn(
-                sender=cast("str", turn["sender"]),
-                body=cast("str", turn["body"]),
-            )
-            for turn in cast("list[dict[str, object]]", stored["memory_thread_history"])
+        "turn_id": stored.get("turn_id") or str(row["approval_id"]),
+    }
+    return ApprovalContinuation(
+        **facts,
+        approval_id=str(row["approval_id"]),
+        entity_name=reply.entity_name,
+        room_id=reply.room_id,
+        thread_id=reply.thread_id,
+        response_event_id=reply.event_id,
+        sources=span.sources,
+        final_delivery_id=span.delivery_id,
+        calls=tuple(approval_calls.reply_call(call) for call in call_rows if int(call["generation"]) == generation),
+        earlier_calls=tuple(
+            approval_calls.reply_call(call) for call in call_rows if int(call["generation"]) < generation
         ),
-        thread_summary_message_count_hint=cast("int | None", stored["thread_summary_message_count_hint"]),
+        state="claimed" if claimed else cast("ApprovalContinuationState", row["state"]),
+        show_tool_calls=_shows_tool_calls(reply.presentation),
         runtime_generation=(
             (None if claim_span is None else claim_span.bot_generation)
             if claimed
@@ -588,7 +552,7 @@ def _from_rows(
         ),
         failure=failure_of_row(row),
         generation=generation,
-        span_id=cast("str | None", row["span_id"]),
+        span_id=span_id,
         claim_span_id=claim_span_id,
     )
 
@@ -646,7 +610,7 @@ def create(
             continuation.runtime_generation,
             None if continuation.failure is None else continuation.failure.kind.value,
             None if continuation.failure is None else continuation.failure.detail,
-            _json(_context(continuation)),
+            _context_json(continuation),
             time.time_ns(),
         ),
     )
@@ -775,7 +739,6 @@ class ApprovalAdvance:
     session_id: str
     calls: tuple[ApprovalCall, ...]
     runtime_model_name: str | None = None
-    delegation_storage_bindings: dict[str, dict[str, object]] | None = None
     cli_call: dict[str, object] | None = None
     continuation_count: int | None = None
     runtime_attachment_ids: tuple[str, ...] = ()
@@ -802,11 +765,6 @@ class ApprovalAdvance:
             continuation_count=current.continuation_count
             if self.continuation_count is None
             else self.continuation_count,
-            delegation_storage_bindings=(
-                current.delegation_storage_bindings
-                if self.delegation_storage_bindings is None
-                else self.delegation_storage_bindings
-            ),
             state=state,
             runtime_generation=publication_owner,
             failure=None,
@@ -830,7 +788,7 @@ class ApprovalAdvance:
                 state,
                 next_generation,
                 publication_owner,
-                _json(_context(advanced)),
+                _context_json(advanced),
                 principal_id,
                 self.approval_id,
                 self.claimant_generation,

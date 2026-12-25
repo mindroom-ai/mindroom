@@ -16,7 +16,7 @@ import pytest
 
 from mindroom.config.models import CompactionOverrideConfig
 from mindroom.config.resolution import entity_model_name
-from mindroom.execution_preparation import prepare_agent_execution_context, prepare_bound_team_run_context
+from mindroom.execution_preparation import prepare_execution_context
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import (
     estimate_prompt_visible_history_tokens,
@@ -142,8 +142,7 @@ def _compaction_plan(
 
 
 def test_prepare_scope_history_boundary_does_not_accept_execution_identity() -> None:
-    assert "execution_identity" not in inspect.signature(prepare_agent_execution_context).parameters
-    assert "execution_identity" not in inspect.signature(prepare_bound_team_run_context).parameters
+    assert "execution_identity" not in inspect.signature(prepare_execution_context).parameters
     assert "execution_identity" not in inspect.signature(prepare_scope_history).parameters
 
 

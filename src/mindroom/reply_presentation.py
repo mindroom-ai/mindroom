@@ -16,6 +16,7 @@ message uses.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -55,6 +56,7 @@ __all__ = [
     "format_error_note",
     "is_interrupted_partial_reply",
     "note_segment",
+    "pending_span_ids",
     "project_active_answer",
     "project_answer",
     "render",
@@ -73,6 +75,7 @@ INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
 _RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
 _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
 STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
+_INTERRUPTED_TOOL_RESULT_PREVIEW = "Interrupted before returning a result; outcome unknown."
 
 
 def _format_stream_error_note(error: Exception | str) -> str:
@@ -170,6 +173,8 @@ class Segment:
     # A team document's restorable state; ``text`` is its rendered body.
     team_state: Mapping[str, object] | None = None
     note: NoteKind | None = None
+    # Aligned with tool_trace when a frozen display needs to reconcile pending cards from several spans.
+    trace_span_ids: tuple[str | None, ...] = ()
 
     def __post_init__(self) -> None:
         """Reject segments that mix answer and note fields."""
@@ -263,9 +268,23 @@ def render_body(presentation: Presentation) -> tuple[str, tuple[ToolTraceEntry, 
     return (body or presentation.placeholder), trace
 
 
+def _entry_span_id(segment: Segment, index: int) -> str | None:
+    return segment.trace_span_ids[index] if index < len(segment.trace_span_ids) else segment.span_id
+
+
 def with_display_body(presentation: Presentation, body: str, trace: tuple[ToolTraceEntry, ...]) -> Presentation:
     """Freeze a whole display body separately from the canonical segments that produced it."""
-    return replace(presentation, segments=(Segment(kind="answer", text=body, tool_trace=trace),), trailing_note=None)
+    trace_span_ids: tuple[str | None, ...] = ()
+    if any(entry.type == "tool_call_started" for entry in trace):
+        source_spans = tuple(
+            _entry_span_id(segment, index)
+            for segment in presentation.segments
+            for index in range(len(segment.tool_trace))
+        )
+        if len(source_spans) == len(trace) and any(span_id is not None for span_id in source_spans):
+            trace_span_ids = source_spans
+    segment = Segment(kind="answer", text=body, tool_trace=trace, trace_span_ids=trace_span_ids)
+    return replace(presentation, segments=(segment,), trailing_note=None)
 
 
 def render_stream_body(
@@ -311,32 +330,97 @@ def render(presentation: Presentation, *, state: str) -> RenderedReply:
     )
 
 
-def with_trailing_note(presentation: Presentation, note: Segment) -> Presentation:
+def pending_span_ids(presentation: Presentation) -> tuple[str, ...]:
+    """Return the spans whose presentation still shows a pending tool card."""
+    return tuple(
+        dict.fromkeys(
+            span_id
+            for segment in presentation.segments
+            for index, entry in enumerate(segment.tool_trace)
+            if entry.type == "tool_call_started" and (span_id := _entry_span_id(segment, index)) is not None
+        ),
+    )
+
+
+def with_trailing_note(
+    presentation: Presentation,
+    note: Segment,
+    *,
+    recorded_by_span: Mapping[str, Sequence[ToolTraceEntry]] | None = None,
+) -> Presentation:
     """Return the presentation with its trailing note replaced.
 
     A note other than the approval wait ends the reply's work, so its running calls stop showing as running.
     """
     if note.note is not NoteKind.APPROVAL_WAIT:
-        presentation = replace(presentation, segments=tuple(_cut_short(segment) for segment in presentation.segments))
+        records = recorded_by_span or {}
+        presentation = replace(
+            presentation,
+            segments=tuple(_cut_short(segment, recorded_by_span=records) for segment in presentation.segments),
+        )
     return replace(presentation, trailing_note=note)
 
 
-def _cut_short(work: Segment) -> Segment:
-    """Return a segment whose running calls no longer show as running, since the span that ran them ended.
+def _cut_short(work: Segment, *, recorded_by_span: Mapping[str, Sequence[ToolTraceEntry]]) -> Segment:
+    """Resolve a stopped segment's pending cards using recorded results, or mark their outcomes unknown.
 
     A later attempt is told about them only from the reply's tool-call records, which keep a recorded call as started.
     """
+    if not any(entry.type == "tool_call_started" for entry in work.tool_trace):
+        return work
+    # Providers can reuse IDs within a span; only reconcile keys that identify one call in both traces.
+    shown_keys = tuple(
+        (_entry_span_id(work, index), entry.tool_name, entry.tool_call_id)
+        for index, entry in enumerate(work.tool_trace)
+    )
+    shown_counts = Counter(shown_keys)
+    completed_calls: dict[tuple[str | None, str, str | None], ToolTraceEntry] = {}
+    for span_id in {span_id for span_id, _, _ in shown_keys if span_id is not None}:
+        recorded = recorded_by_span.get(span_id, ())
+        recorded_counts = Counter((entry.tool_name, entry.tool_call_id) for entry in recorded)
+        for entry in recorded:
+            tool_key = (entry.tool_name, entry.tool_call_id)
+            shown_key = (span_id, *tool_key)
+            if (
+                entry.type == "tool_call_completed"
+                and entry.tool_call_id is not None
+                and recorded_counts[tool_key] == shown_counts[shown_key] == 1
+            ):
+                completed_calls[shown_key] = entry
     text = work.text
-    for index, entry in enumerate(work.tool_trace, start=1):
+    trace = list(work.tool_trace)
+    for index, entry in enumerate(work.tool_trace):
         if entry.type == "tool_call_started":
-            text = complete_pending_tool_block(text, entry.tool_name, index)
-    trace = tuple(replace(entry, type="tool_call_completed") for entry in work.tool_trace)
-    return replace(work, text=text, tool_trace=trace)
+            text = complete_pending_tool_block(text, entry.tool_name, index + 1)
+            completed = completed_calls.get(shown_keys[index])
+            if completed is None:
+                is_error = True
+                result_preview = entry.result_preview or _INTERRUPTED_TOOL_RESULT_PREVIEW
+                truncated = entry.truncated
+            else:
+                is_error = completed.is_error
+                result_preview = completed.result_preview
+                truncated = entry.truncated or completed.truncated
+            trace[index] = replace(
+                entry,
+                type="tool_call_completed",
+                is_error=is_error,
+                result_preview=result_preview,
+                truncated=truncated,
+                started_at=None,
+            )
+    return replace(work, text=text, tool_trace=tuple(trace), trace_span_ids=())
 
 
-def after_restart(possibly_shown: Presentation, *, config_change: bool = False) -> Presentation:
+def after_restart(
+    possibly_shown: Presentation,
+    *,
+    config_change: bool = False,
+    recorded_by_span: Mapping[str, Sequence[ToolTraceEntry]] | None = None,
+) -> Presentation:
     """Continue below the shown work, keeping earlier notes between answers, not in them."""
     work: list[Segment] = []
+    records = recorded_by_span or {}
     for segment in possibly_shown.segments:
         if segment.kind == "note":
             work.append(segment)
@@ -345,7 +429,7 @@ def after_restart(possibly_shown: Presentation, *, config_change: bool = False) 
         if text == possibly_shown.placeholder:
             text = ""
         if text or segment.tool_trace:
-            work.append(_cut_short(replace(segment, text=text)))
+            work.append(_cut_short(replace(segment, text=text), recorded_by_span=records))
     # If the last replay showed nothing, replace its note rather than stacking another beneath it.
     while work and work[-1].kind == "note":
         work.pop()
@@ -381,7 +465,7 @@ def current_answer(presentation: Presentation, span_id: str | None) -> Segment |
     return None
 
 
-def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix", "marker"] | None = None) -> Segment:
+def project_answer(answer: Segment, *, hold_no_reply: Literal["prefix"] | None = None) -> Segment:
     """Give a visible segment its kind before delivery or checkpointing."""
     text, kind = project_reply_text(answer.text, answer.tool_trace, hold_no_reply=hold_no_reply)
     return replace(answer, text=text, kind="answer" if kind == "answer" else "progress")
@@ -391,10 +475,10 @@ def project_active_answer(
     presentation: Presentation,
     span_id: str,
     *,
-    hold_no_reply: Literal["prefix", "marker"] | None = "prefix",
+    hold_no_reply: Literal["prefix"] | None = "prefix",
 ) -> Presentation:
-    """Hold no-report text only in the current answer, leaving earlier segments intact."""
-    answer = current_answer(presentation, span_id) if hold_no_reply is not None else None
+    """Project the current answer, leaving earlier segments intact."""
+    answer = current_answer(presentation, span_id)
     if answer is None or (shown := project_answer(answer, hold_no_reply=hold_no_reply)) == answer:
         return presentation
     return replace(presentation, segments=(*presentation.segments[:-1], shown))
@@ -425,6 +509,8 @@ def _encode_segment(segment: Segment) -> dict[str, object]:
         encoded["span_id"] = segment.span_id
     if segment.tool_trace:
         encoded["tool_trace"] = list(serialize_tool_trace(segment.tool_trace, include_internal=True))
+    if segment.trace_span_ids:
+        encoded["trace_span_ids"] = segment.trace_span_ids
     if segment.team_state is not None:
         encoded["team_state"] = dict(segment.team_state)
     if segment.note is not None:
@@ -441,6 +527,7 @@ def _decode_segment(raw: object) -> Segment:
     text = item.get("text")
     span_id = item.get("span_id")
     trace = item.get("tool_trace", [])
+    trace_span_ids = item.get("trace_span_ids", [])
     team_state = item.get("team_state")
     note = item.get("note")
     if (
@@ -448,6 +535,8 @@ def _decode_segment(raw: object) -> Segment:
         or not isinstance(text, str)
         or (span_id is not None and not isinstance(span_id, str))
         or not isinstance(trace, list)
+        or not isinstance(trace_span_ids, list)
+        or not all(span is None or isinstance(span, str) for span in trace_span_ids)
         or (team_state is not None and not isinstance(team_state, dict))
         or (note is not None and not isinstance(note, str))
     ):
@@ -462,6 +551,7 @@ def _decode_segment(raw: object) -> Segment:
         tool_trace=tuple(deserialize_tool_trace(cast("list[Mapping[str, object]]", trace))),
         team_state=cast("dict[str, object] | None", team_state),
         note=NoteKind(note) if note is not None else None,
+        trace_span_ids=tuple(trace_span_ids),
     )
 
 

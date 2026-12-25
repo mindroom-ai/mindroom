@@ -18,12 +18,12 @@ import yaml
 
 from mindroom.api import computers
 from mindroom.config.main import Config
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.tool_system.media_transport import encode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest
 from tests.test_docker_worker_backend import _backend
 from tests.test_shell_async import _make_runtime_paths

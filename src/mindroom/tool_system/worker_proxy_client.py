@@ -10,7 +10,8 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -26,6 +27,7 @@ from mindroom.runtime_env_policy import (
     scrub_active_service_venv_path_prepends,
     shell_path_prepend_entries,
 )
+from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.output_files import saved_output_envelope
@@ -45,9 +47,17 @@ from mindroom.tool_system.tool_function import (
     note_native_tool_failure,
     tool_outcome,
 )
-from mindroom.workers.in_flight import acquire_worker_in_flight
-from mindroom.workers.models import WorkerHandle, normalize_sandbox_runner_api_root, worker_api_endpoint
+from mindroom.workers.backend import AuxiliaryWorkerTouchError
+from mindroom.workers.in_use import acquire_worker_in_flight
+from mindroom.workers.models import (
+    WorkerHandle,
+    WorkerOperation,
+    normalize_sandbox_runner_api_root,
+    runner_operation_url,
+    worker_api_endpoint,
+)
 from mindroom.workers.protocol import (
+    MAX_FILE_RESPONSE_LINE,
     WORKER_PROTOCOL_VERSION,
     CancelRequest,
     ExecuteRequest,
@@ -63,11 +73,10 @@ from mindroom.workers.protocol import (
     ViewFileRequest,
     ViewFileResponse,
     WorkerFailure,
+    WorkerFileBatch,
 )
 
 if TYPE_CHECKING:
-    import ssl
-
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.tool_system.runtime_context import CallOutputStream
@@ -142,36 +151,13 @@ _WorkerProxyClientFactory = Callable[..., AbstractContextManager[_WorkerProxyCli
 _REAL_HTTPX_CLIENT = httpx.Client
 
 
-@functools.lru_cache(maxsize=4)
-def _cached_default_ssl_context(
-    cache_key: tuple[str, int, int, int, int] | None,
-) -> ssl.SSLContext:
-    del cache_key
-    return httpx.create_ssl_context(verify=True)
-
-
-def _default_ssl_context() -> ssl.SSLContext:
-    if os.environ.get("SSL_CERT_DIR"):
-        return httpx.create_ssl_context(verify=True)
-    ssl_cert_file = os.environ.get("SSL_CERT_FILE")
-    if not ssl_cert_file:
-        return _cached_default_ssl_context(None)
-    try:
-        stat_result = Path(ssl_cert_file).stat()
-    except OSError:
-        return httpx.create_ssl_context(verify=True)
-    return _cached_default_ssl_context(
-        (ssl_cert_file, stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size),
-    )
-
-
 def _open_worker_http_client(
     client_factory: _WorkerProxyClientFactory,
     *,
     timeout: float,
 ) -> AbstractContextManager[_WorkerProxyClient]:
     if client_factory is _REAL_HTTPX_CLIENT:
-        return client_factory(timeout=timeout, verify=_default_ssl_context())
+        return client_factory(timeout=timeout, verify=httpx_ssl_context(os.environ))
     return client_factory(timeout=timeout)
 
 
@@ -269,9 +255,9 @@ def _record_proxy_exception_for_worker(
 ) -> None:
     """Record one failed request against the worker unless the worker answered that the request was at fault.
 
-    A worker that refused a request says why in a typed failure, so only that failure's kind, a timeout, or a
-    connection that never got an answer decide; any other HTTP error, such as a missing route or a rejected token,
-    and a broken or malformed answer mean the worker cannot serve this primary.
+    Typed failures follow their reported kind, and timeouts only refresh last use. A connection that is refused or
+    breaks does not identify the serving pod, so ask the backend to recheck readiness on next use. Untyped HTTP
+    errors and invalid or missing result bodies still stop dedicated workers.
     """
     if worker_handle is None:
         return
@@ -291,6 +277,7 @@ def _record_proxy_exception_for_worker(
         str(exc),
         startup_count=worker_handle.startup_count,
         incarnation=worker_handle.incarnation,
+        stop=not isinstance(exc, httpx.TransportError),
     )
 
 
@@ -304,6 +291,12 @@ def _is_request_level_proxy_transport_error(exc: Exception) -> bool:
     return False
 
 
+def _touch_answering_worker(worker_manager: WorkerBackend, worker_handle: WorkerHandle | None) -> None:
+    if worker_handle is not None:
+        with suppress(AuxiliaryWorkerTouchError):
+            worker_manager.touch_worker(worker_handle.worker_key)
+
+
 def record_proxy_response_failure_for_worker(
     *,
     worker_handle: WorkerHandle | None,
@@ -315,7 +308,7 @@ def record_proxy_response_failure_for_worker(
     if worker_handle is None:
         return
     if failure_kind == "tool":
-        worker_manager.touch_worker(worker_handle.worker_key)
+        _touch_answering_worker(worker_manager, worker_handle)
         return
     worker_manager.record_failure(
         worker_handle.worker_key,
@@ -333,32 +326,40 @@ def _checked_worker_answer[Answer: ExecuteResponse | SaveAttachmentResponse | Vi
     worker_manager: WorkerBackend,
     operation: str,
     failure: str,
+    bookkeeping: ExitStack | None = None,
 ) -> Answer:
     """Return one successful worker answer, recording a malformed or failed one against the worker.
 
     A failed answer that blames the tool does not count against the worker.
     """
+    record = functools.partial(
+        record_proxy_response_failure_for_worker,
+        worker_handle=worker_handle,
+        worker_manager=worker_manager,
+    )
+    record_failure = record if bookkeeping is None else functools.partial(bookkeeping.callback, record)
     try:
         answer = response_model.model_validate(data)
     except ValidationError as exc:
         error = f"Sandbox {operation} returned a malformed response: {exc.error_count()} invalid field(s)."
-        record_proxy_response_failure_for_worker(
-            worker_handle=worker_handle,
-            worker_manager=worker_manager,
-            error=error,
-            failure_kind=None,
-        )
+        record_failure(error=error, failure_kind=None)
         raise RuntimeError(error) from exc
     if answer.ok:
         return answer
     error = answer.error or failure
-    record_proxy_response_failure_for_worker(
-        worker_handle=worker_handle,
-        worker_manager=worker_manager,
-        error=error,
-        failure_kind=answer.failure_kind,
-    )
+    record_failure(error=error, failure_kind=answer.failure_kind)
     raise RuntimeError(error)
+
+
+def _operation_url(
+    worker_handle: WorkerHandle | None,
+    config: WorkerProxyClientConfig,
+    operation: WorkerOperation,
+) -> str:
+    """Return the URL of one operation on the dedicated worker, or on the shared runner without one."""
+    if worker_handle is not None:
+        return worker_api_endpoint(worker_handle, operation)
+    return runner_operation_url(normalize_sandbox_runner_api_root(config.proxy_url or ""), operation)
 
 
 def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse](
@@ -379,11 +380,7 @@ def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse]
 
     try:
         headers = worker_request_headers(worker_handle, config=config)
-        request_url = (
-            worker_api_endpoint(worker_handle, worker_operation)
-            if worker_handle is not None
-            else f"{normalize_sandbox_runner_api_root(config.proxy_url or '')}/{worker_operation}"
-        )
+        request_url = _operation_url(worker_handle, config, worker_operation)
         with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
             response = client.post(request_url, json=request.model_dump(mode="json"), headers=headers)
             _raise_for_worker_status(response)
@@ -408,11 +405,12 @@ def post_worker_proxy_request[Answer: SaveAttachmentResponse | ViewFileResponse]
 class WorkerCallCancellation:
     """Stop a worker call its caller stopped waiting for, or keep it from being dispatched."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, separate_runner_completion: bool = False) -> None:
         self.request_id = secrets.token_hex(16)
         self._lock = threading.Lock()
         self._cancelled = False
         self._stop: Callable[[], None] | None = None
+        self._runner_settled = Future[None]() if separate_runner_completion else None
 
     def _arm(self, stop: Callable[[], None]) -> None:
         """Keep the runner stop request until it is needed; refuse to dispatch an abandoned call."""
@@ -430,12 +428,19 @@ class WorkerCallCancellation:
     def cancel(self) -> bool:
         """Ask the runner to stop the call in the background; return True if cancelled before dispatch."""
         with self._lock:
+            if self._cancelled:
+                return self._stop is None
             self._cancelled = True
             stop = self._stop
         if stop is not None:
             threading.Thread(target=stop, name="mindroom-worker-cancel", daemon=True).start()
             return False
         return True
+
+    def runner_completion_after_cancel(self) -> asyncio.Future[None] | None:
+        """Fence dispatch now; if already armed, keep ownership through runner settlement."""
+        assert self._runner_settled is not None
+        return None if self.cancel() else asyncio.wrap_future(self._runner_settled)
 
 
 def _post_execute_cancel(
@@ -501,16 +506,22 @@ async def _post_execute_stdin(
     return StdinResponse.model_validate(response.json()).open
 
 
-def _ndjson_lines(chunks: Iterator[bytes]) -> Iterator[str]:
+def _ndjson_lines(chunks: Iterator[bytes], *, max_line: int | None = None) -> Iterator[str]:
     """Split a streamed body on newlines alone, since JSON text may hold other Unicode line separators."""
     pending = bytearray()
     for chunk in chunks:
         start = 0
         while (end := chunk.find(b"\n", start)) != -1:
+            if max_line is not None and len(pending) + end - start > max_line:
+                msg = "Worker file response exceeded its wire limit."
+                raise ValueError(msg)
             pending += chunk[start:end]
             yield pending.decode("utf-8")
             pending = bytearray()
             start = end + 1
+        if max_line is not None and len(pending) + len(chunk) - start > max_line:
+            msg = "Worker file response exceeded its wire limit."
+            raise ValueError(msg)
         pending += chunk[start:]
     if pending:
         yield pending.decode("utf-8")
@@ -522,6 +533,7 @@ def _read_execute_stream(
     deadline: float | None,
     cancellation: WorkerCallCancellation | None,
     on_frame: Callable[[dict[str, object]], None] | None = None,
+    max_line: int | None = None,
 ) -> dict[str, object] | None:
     """Relay a call's progress until its result line; None when that line is not a JSON object.
 
@@ -533,7 +545,7 @@ def _read_execute_stream(
     stop_reading: float | None = None
     # Time spent handing frames to a slow reader is not time waited for the runner.
     handed_on = 0.0
-    for line in _ndjson_lines(response.iter_bytes()):
+    for line in _ndjson_lines(response.iter_bytes(), max_line=max_line):
         if not line:
             continue
         frame = _json_object(json.loads(line))
@@ -566,17 +578,13 @@ def _arm_cancellation_and_stdin(
     client: _WorkerProxyClient,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
-    runner_api_root: str,
+    config: WorkerProxyClientConfig,
     headers: dict[str, str],
     stream: CallOutputStream | None,
 ) -> dict[str, object]:
     if cancellation is None:
         return {}
-    cancel_url = (
-        worker_api_endpoint(worker_handle, "execute-cancel")
-        if worker_handle is not None
-        else f"{runner_api_root}/execute/cancel"
-    )
+    cancel_url = _operation_url(worker_handle, config, "execute-cancel")
     # Arm before leasing credentials, so an abandoned call leases none.
     cancellation._arm(
         functools.partial(_post_execute_cancel, client_factory, cancel_url, headers, cancellation.request_id),
@@ -593,21 +601,37 @@ def _track_shell_scope_remote(
     *,
     client_factory: _WorkerProxyClientFactory,
     worker_handle: WorkerHandle | None,
-    runner_api_root: str,
+    config: WorkerProxyClientConfig,
     headers: dict[str, str],
 ) -> str | None:
     if shell_scope is None:
         return None
-    kill_url = (
-        worker_api_endpoint(worker_handle, "shell-scope-kill")
-        if worker_handle is not None
-        else f"{runner_api_root}/execute/shell-scope/kill"
-    )
+    kill_url = _operation_url(worker_handle, config, "shell-scope-kill")
     shell_scope.track_remote_start(
         kill_url,
         functools.partial(_post_kill_shell_scope, client_factory, kill_url, headers, shell_scope.scope_id),
     )
     return kill_url
+
+
+def _finish_shell_scope_remote(
+    shell_scope: ShellBackgroundScope | None,
+    tracked_kill_url: str | None,
+    *,
+    backgrounded: bool,
+    in_flight_release: Callable[[], None] | None,
+) -> None:
+    lease_adopted = False
+    try:
+        if shell_scope is not None and tracked_kill_url is not None:
+            lease_adopted = shell_scope.track_remote_end(
+                tracked_kill_url,
+                backgrounded=backgrounded,
+                release_lease=in_flight_release,
+            )
+    finally:
+        if in_flight_release is not None and not lease_adopted:
+            in_flight_release()
 
 
 def _stream_execute_response(
@@ -638,6 +662,7 @@ def _stream_execute_response(
             deadline=deadline,
             cancellation=cancellation,
             on_frame=on_frame,
+            max_line=MAX_FILE_RESPONSE_LINE if payload.get("files") is not None else None,
         )
 
 
@@ -668,6 +693,7 @@ def execute_worker_proxy_request(
     stream: CallOutputStream | None = None,
     on_frame: Callable[[dict[str, object]], None] | None = None,
     shell_scope: ShellBackgroundScope | None = None,
+    on_files: Callable[[WorkerFileBatch], None] | None = None,
 ) -> object:
     """Execute one tool call through the sandbox proxy or selected dedicated worker.
 
@@ -683,53 +709,45 @@ def execute_worker_proxy_request(
 
     in_flight_release: Callable[[], None] | None = None
     tracked_kill_url: str | None = None
+    runner_settled = cancellation._runner_settled if cancellation is not None else None
+    bookkeeping = ExitStack() if runner_settled is not None else None
     # Treat any failed or cancelled /execute as possibly backgrounded; only a decoded shell_backgrounded=False skips kill.
     maybe_backgrounded = True
     try:
         try:
             headers = worker_request_headers(worker_handle, config=config) | output_write_tracking_headers()
-            runner_api_root = normalize_sandbox_runner_api_root(config.proxy_url or "")
-            execute_url = (
-                worker_api_endpoint(worker_handle, "execute")
-                if worker_handle is not None
-                else f"{runner_api_root}/execute"
-            )
-            lease_url = (
-                worker_api_endpoint(worker_handle, "leases")
-                if worker_handle is not None
-                else f"{runner_api_root}/leases"
-            )
+            execute_url = _operation_url(worker_handle, config, "execute")
+            lease_url = _operation_url(worker_handle, config, "leases")
             with _open_worker_http_client(client_factory, timeout=config.proxy_timeout_seconds) as client:
                 run_as_job = job_owns_execution()
                 sent: dict[str, object] = {
                     "run_as_job": run_as_job,
-                    "structured_result": structured_result_requested(),
+                    "structured_result": structured_result_requested() or request.files is not None,
                     **({"shell_scope_id": shell_scope.scope_id} if shell_scope is not None else {}),
-                }
-                sent.update(
-                    _arm_cancellation_and_stdin(
+                    **_arm_cancellation_and_stdin(
                         cancellation,
                         client=client,
                         client_factory=client_factory,
                         worker_handle=worker_handle,
-                        runner_api_root=runner_api_root,
+                        config=config,
                         headers=headers,
                         stream=stream,
                     ),
-                )
-                lease_id = _create_credential_lease(
-                    client,
-                    config=config,
-                    lease_url=lease_url,
-                    headers=headers,
-                    credentials_manager=credentials_manager,
-                    tool_name=request.tool_name,
-                    function_name=request.function_name,
-                    worker_target=worker_target,
-                    primary_built_service=primary_built_service,
-                    worker_grantable_credentials=worker_grantable_credentials,
-                )
-                if lease_id is not None:
+                }
+                if (
+                    lease_id := _create_credential_lease(
+                        client,
+                        config=config,
+                        lease_url=lease_url,
+                        headers=headers,
+                        credentials_manager=credentials_manager,
+                        tool_name=request.tool_name,
+                        function_name=request.function_name,
+                        worker_target=worker_target,
+                        primary_built_service=primary_built_service,
+                        worker_grantable_credentials=worker_grantable_credentials,
+                    )
+                ) is not None:
                     sent["lease_id"] = lease_id
                 payload = request.model_copy(update=sent).model_dump(mode="json")
                 # A scoped call auto-backgrounds at 120s even inside a subagent job, so only unscoped job calls are unbounded.
@@ -747,7 +765,7 @@ def execute_worker_proxy_request(
                     shell_scope,
                     client_factory=client_factory,
                     worker_handle=worker_handle,
-                    runner_api_root=runner_api_root,
+                    config=config,
                     headers=headers,
                 )
                 data = _stream_execute_response(
@@ -762,33 +780,45 @@ def execute_worker_proxy_request(
                 )
         except Exception as exc:
             note_tool_output_write()  # A lost response cannot prove that no output was written.
-            _record_proxy_exception_for_worker(
-                exc,
-                worker_handle=worker_handle,
-                worker_manager=worker_manager,
+            record = (
+                _record_proxy_exception_for_worker
+                if bookkeeping is None
+                else functools.partial(bookkeeping.callback, _record_proxy_exception_for_worker)
             )
+            record(exc, worker_handle=worker_handle, worker_manager=worker_manager)
             raise
         finally:
             if stream is not None:
                 # The client that reached the command's stdin is closed.
                 stream.write_stdin = None
 
-        answer = _checked_execute_answer(data, worker_handle=worker_handle, worker_manager=worker_manager)
+        answer = _checked_execute_answer(
+            data,
+            worker_handle=worker_handle,
+            worker_manager=worker_manager,
+            bookkeeping=bookkeeping,
+        )
         maybe_backgrounded = answer.shell_backgrounded
     finally:
-        lease_adopted = False
-        try:
-            if shell_scope is not None and tracked_kill_url is not None:
-                lease_adopted = shell_scope.track_remote_end(
+        with bookkeeping or nullcontext():
+            try:
+                _finish_shell_scope_remote(
+                    shell_scope,
                     tracked_kill_url,
                     backgrounded=maybe_backgrounded,
-                    release_lease=in_flight_release,
+                    in_flight_release=in_flight_release,
                 )
-        finally:
-            if in_flight_release is not None and not lease_adopted:
-                in_flight_release()
-    if worker_handle is not None:
-        worker_manager.touch_worker(worker_handle.worker_key)
+            finally:
+                # Scratch API bookkeeping stays on the lease-owning thread, but no longer owns a runner request.
+                if runner_settled is not None:
+                    runner_settled.set_result(None)
+    _touch_answering_worker(worker_manager, worker_handle)
+    if (
+        request.files is not None
+        and not answer.is_error
+        and (failure := _deliver_command_files(answer, on_files, cancellation)) is not None
+    ):
+        return failure
     if answer.shell_backgrounded and not answer.is_error and isinstance(answer.result, str):
         return ToolReceiptText(answer.result)
     return (
@@ -798,11 +828,32 @@ def execute_worker_proxy_request(
     )
 
 
+def _deliver_command_files(
+    answer: ExecuteResponse,
+    on_files: Callable[[WorkerFileBatch], None] | None,
+    cancellation: WorkerCallCancellation | None,
+) -> ToolOutcome | None:
+    if cancellation is not None and cancellation.cancelled:
+        raise asyncio.CancelledError
+    detail = "Worker did not return a completed file transfer."
+    if answer.files is not None and on_files is not None and not answer.shell_backgrounded:
+        try:
+            on_files(answer.files)
+        except OSError:
+            detail = "Workspace access or permission changed."
+        except ValueError as exc:
+            detail = str(exc)
+        else:
+            return None
+    return ToolOutcome(content=f"Command ended, but file transfer failed: {detail}", is_error=True)
+
+
 def _checked_execute_answer(
     data: object,
     *,
     worker_handle: WorkerHandle | None,
     worker_manager: WorkerBackend,
+    bookkeeping: ExitStack | None,
 ) -> ExecuteResponse:
     try:
         answer = _checked_worker_answer(
@@ -812,6 +863,7 @@ def _checked_execute_answer(
             worker_manager=worker_manager,
             operation="execute",
             failure="Sandbox execution failed.",
+            bookkeeping=bookkeeping,
         )
     except Exception:
         note_tool_output_write()
@@ -874,6 +926,10 @@ def strip_primary_shell_settings(tool_name: str, overrides: dict[str, object]) -
     """Keep primary-only shell settings out of worker requests and leases."""
     if tool_name != "shell":
         return
+    # The primary already checked the authored filter against the public function.
+    # The runner only executes the authorized leaf, including worker commands lowered to ordinary shell.
+    overrides.pop("include_tools", None)
+    overrides.pop("exclude_tools", None)
     overrides.pop("local_sandbox", None)
     overrides.pop("local_sandbox_network", None)
     if not isinstance(configured := overrides.get("shell_path_prepend"), str):

@@ -49,13 +49,19 @@ def compare(path: Path, root: Path) -> Comparison:
     with deterministic() as determinism:
         backend = MaskedBackend(root, scenario.kind, determinism)
         for index, action in enumerate(scenario.actions):
-            outcome = _json(backend.apply(action))
+            step = recorded["steps"][index]
+            if action.kind in {"cli_delegate", "delegation_state"} and step["outcome"] is None:
+                # The recording wrote retired state here. Later digests can depend on that write.
+                mask = "delegation_snapshot_not_read"
+                backend.used.add(mask)
+                comparison.diverged = (mask, index)
+                break
+            outcome = _json(backend.replay_recorded(action))
             if backend.diverged is not None:
                 comparison.diverged = (backend.diverged.mask, index)
                 break
-            step = recorded["steps"][index]
             assert outcome == step["outcome"], f"step {index} {action}: outcome {step['outcome']!r} -> {outcome!r}"
-            observed = with_defaults(_json(backend.old_view(backend.observe())))
+            observed = with_defaults(_json(backend.old_view(backend.observe())), backend.used)
             full = recorded["full"].get(str(index))
             for key, value in observed.items():
                 if digest(value) != step["digests"][key]:
@@ -63,7 +69,7 @@ def compare(path: Path, root: Path) -> Comparison:
                     pytest.fail(f"step {index} {action}: {key}: {where}")
             comparison.compared_steps += 1
         else:
-            final = with_defaults(_json(backend.old_view(backend.observe())))
+            final = with_defaults(_json(backend.old_view(backend.observe())), backend.used)
             assert first_difference(recorded["final"], final) is None, first_difference(recorded["final"], final)
     comparison.used = backend.used
     return comparison

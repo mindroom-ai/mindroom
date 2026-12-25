@@ -22,6 +22,7 @@ This page also covers automatic thread summaries.
 - [`react`] - Add an emoji reaction to a message in the current room, and do nothing else.
 - [`email_invite`] - Invite people to the current room by email, after someone who may invite approves.
 - [`reminders`](#reminders) - Get a private reminder about a Matrix message.
+- [`personal_status`](#personal-status) - Let an agent set what you are up to for a while.
 - [`thread_model`](../configuration/models.md#thread_model) - List models or show, switch, and reset the current thread's model override.
 - [`matrix_api`] - Low-level Matrix event, state, redaction, and search calls with explicit IDs.
 - [`matrix_user`] - Read Matrix as a personal agent's owner and, when they ask, write as them.
@@ -60,6 +61,21 @@ Reminders belong to the requester and arrive in a private encrypted direct messa
   Supply notes yourself rather than having the agent copy from the source message.
   Shared-room replies hide notes, and creating or updating a reminder for another room there also hides its source details.
 - `cancel` uses the `reminder_id` to cancel your pending reminder.
+
+## Personal Status
+
+Tell your agents "on my way", "tired" or "focus mode" once, and every agent and team that answers your messages takes it into account until it ends.
+
+- `/now` shows your status, `/now on my way 45m` sets it, and `/now clear` removes it.
+  The length can be `45m`, `2h`, `1h30m` or `1d`, from 1 minute to 7 days; without one the status lasts 2 hours.
+- An agent with `personal_status` in its `tools` can set or clear a status when you say what you are up to.
+  It never changes a status you set yourself.
+- You can also set it, and keep, change or discard an agent's, in MindRoom Chat.
+
+You have one status everywhere, of at most 200 characters on one line.
+It is not secret: agents see it with your own messages, along with when, by whom and from which message it was set, and may mention it in a shared room.
+A conversation keeps it with the messages it came with, so clearing it only affects your next messages.
+Scheduled runs and voice calls do not get it.
 
 ## [`matrix_room`]
 
@@ -132,16 +148,19 @@ matrix_voice_message(
 Enable `thread_links` on an agent to work with links from its current thread.
 The tool uses normal [tool approvals](../tool-approval.md) and supports action-scoped grants.
 
-- `thread_links(action="list", thread_id=None, room_id=None, result_page=0)` returns linked pairs as counterpart `room_id` and `thread_id` values.
-  Supply a counterpart to check it directly, or pass `next_result_page` for more results from the same discovery window.
+- `thread_links(action="list", thread_id=None, room_id=None)` returns visible counterparts as `room_id` and `thread_id` values.
+  Supply a counterpart to check only that pair.
 - `thread_links(action="link", thread_id="$otherThread", room_id=None)` adds a two-way link without adding a reply or copying history.
 - `thread_links(action="unlink", thread_id="$otherThread", room_id=None)` removes links to the counterpart from either end, including links created by [`matrix_message`](matrix-message.md).
 
 Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
-Lists report `coverage: "partial"`: discovery checks recent markers in the current room and at most eight other rooms, not the full room list or history.
-The original human requester must be joined to both unencrypted rooms.
-The requester and everyone in the output audience, including managed agents, must be able to read the linked roots and their markers.
+Links work within or across encrypted and unencrypted rooms.
+The original human requester must be joined to both rooms.
+The linked roots and markers must fall within the Matrix history visibility of the requester and everyone in the output audience, including managed agents.
+An unfiltered list can omit links whose peers cannot be verified.
+A filtered list returns an error if the selected pair cannot be verified.
+In an encrypted room, only the newest 300 references to a thread root are read, so an older link in a thread with many scheduled runs or poll votes is neither listed nor unlinked.
 Contact rooms are excluded.
 Pasted URLs and forks do not create links.
 
@@ -159,7 +178,8 @@ Without `thread_id`, `action="tag"` and `action="untag"` use the current thread;
 Without `thread_id`, `action="list"` lists the current thread only when no `room_id`, tag filter, or `include_untagged=True` is given; passing any of those without `thread_id` (or calling outside a thread) lists the whole room.
 
 Tag names that are already valid IDs of up to 50 characters are kept; other input is lowercased and hyphenated into a tag of at most 25 characters.
-Use `thread_tags(action="list")` to discover tags you can read. Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
+Use `thread_tags(action="list")` to discover tags you can read.
+Automatic thread enrichment can reuse a daily vocabulary only after checking the room’s current history visibility.
 Some tags validate their `data`: `blocked.data.blocked_by` must be a list of strings, `waiting.data.waiting_on` a non-empty string, `priority.data.level` one of `high`, `medium`, or `low`, and `due.data.deadline` an ISO-8601 timestamp.
 
 `resolved` is thread lifecycle state, so `action="tag"` and `action="untag"` reject it; use [`thread_resolution`] instead.
@@ -233,7 +253,8 @@ agents:
 It is not in starter configs or default tool sets.
 
 Matrix cannot move messages between rooms, so `move_thread(room_id, thread_id=None)` copies the messages into a new thread in the target room, without copying any tags.
-The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there. Other tags stay on the original thread.
+The tool posts a `Moved to <link>` notice in the original thread, marks it `resolved`, and ends any active snooze there.
+Other tags stay on the original thread.
 Without `thread_id`, it moves the active thread.
 
 The agent doing the move re-posts every message, so the agents in the thread continue the conversation in the new thread with its earlier messages as context.
@@ -375,7 +396,7 @@ matrix_api_read(
 
 ## [`matrix_user`]
 
-`matrix_user` lets a [personal agent](../personal-agents.md) use Matrix as its owner, with no sign-in: it reads the owner's own rooms and DMs, including rooms the agent is not in, and writes as the owner when they ask.
+`matrix_user` lets a [personal agent](../personal-agents.md) use Matrix as its owner: it reads the owner's own rooms and DMs, including rooms the agent is not in, and writes as the owner when they ask.
 It acts only for the agent's owner, in any turn that runs for them, such as a chat with the agent or one of their scheduled tasks, or, for reads, through the [MCP gateway](../deployment/mcp-gateway.md), and refuses, saying why, anyone else, any other agent, and a [contact conversation](../agent-contacts.md).
 
 `matrix_user_read(action, room_id=None, event_id=None, thread_id=None, query=None, page_token=None, limit=None)` reads as the owner and changes nothing.
@@ -389,7 +410,7 @@ It acts only for the agent's owner, in any turn that runs for them, such as a ch
 | `people` | With a full Matrix ID as `query`, that person's profile; otherwise people the user directory finds, `limit` defaulting to 10 (at most 50) |
 | `download` | The file, at most 64 MiB, of the message `event_id` in `room_id`, as an `attachment_id` the agent's other tools accept in the current conversation, so not through the MCP gateway |
 
-Messages in encrypted rooms are not readable: each shows as `[encrypted, not readable]`, several in a row as one line such as `[3 encrypted messages, not readable]`, and search does not find them.
+Without an owner device, encrypted messages cannot be read, and the homeserver search cannot find them even with a device.
 
 `matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the owner in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
 Whether a call asks the owner first is decided by the [approval rules](../tool-approval.md), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the owner too.
@@ -411,12 +432,12 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 | `edit` | Replaces the text of the owner's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
 | `redact` | Deletes the owner's own message or reaction `event_id` in `room_id`, with `message` as the reason |
 | `join`, `leave` | Joins or leaves `room_id` |
-| `invite` | Invites `user_id` into `room_id` |
+| `invite` | Invites `user_id` into `room_id` without sharing encrypted history; this tool has no room keys |
 | `create_room` | Creates a private room called `name` and invites nobody; `invite` adds people |
 | `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the owner's marked-unread flag |
 
 What it sends shows as the owner's to everyone, but MindRoom never takes it as the owner speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
-Nothing is sent, reacted, or edited into an encrypted room.
+Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
 To set it up, register an application service on the homeserver whose non-exclusive `users` namespace covers its people, and give MindRoom its `as_token` as `MATRIX_USER_APPSERVICE_TOKEN`, or the path of a file holding it as `MATRIX_USER_APPSERVICE_TOKEN_FILE`.
 That token can act as every account the `users` pattern covers, administrators included.
@@ -443,17 +464,38 @@ personal_agents:
         - matrix_user
 ```
 
+### Encrypted rooms
+
+Set `matrix_user.encrypted_rooms: true` (boolean, default `false`) to let owners opt in for each personal agent that has `matrix_user`.
+This requires the application-service token configured above and a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`.
+Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
+
+If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
+Import a Matrix room-key export (up to 15 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
+The Connections import endpoint is not available over Matrix HTTP.
+Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
+The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
+People who are invited but have not joined cannot read messages the tool sends before they join, and a first send into a room with hundreds of devices can be slow enough to briefly delay other work.
+
+Only enable this for an agent you trust with your encrypted rooms: instructions embedded in messages or other content can steer the agent to read them, and these reads do not ask for approval.
+Decrypted text can leave its room through the agent’s ordinary replies or other tools, even if `matrix_user_write` requires approval.
+Use an approval rule for `matrix_user_write` if you want a confirmation before the agent sends as you.
+You can turn the device off or remove it from your Matrix account, and after restoring a MindRoom backup, turn the device off and back on and verify its new fingerprint.
+
 ## Related Matrix Runtime Features
 
 ### Automatic Thread Summaries
 
 MindRoom starts a background title for a new thread from its first prompt, using the transcription for voice messages, without waiting for the agent's reply.
-It only does so when the first threshold below is 1 or 2, so the first reply would already title the thread. This provisional title does not change the summary or topic-tag refresh schedule below.
+It only does so when the first threshold below is 1 or 2, so the first reply would already title the thread.
+This provisional title does not change the summary or topic-tag refresh schedule below.
 MindRoom generates a thread's title after a response brings it to `defaults.thread_summary_first_threshold` ordinary messages (default `1`), then runs one final title check and initial tagging pass after `defaults.thread_summary_subsequent_interval` further ordinary messages (default `4`), after which automatic retitling stops.
 
 Set `defaults.thread_summary_passive: true` to also title threads in joined rooms where no agent answers, such as bridged or human-only rooms where the room steward is present.
-Only native Matrix thread replies (`m.thread`) trigger this mode, including in rooms configured for room-level agent replies. Standalone posts, ordinary replies, and replies more than an hour old do not trigger it.
-The steward generates the first title at the configured threshold or two ordinary messages, whichever is higher. The final title and tagging pass follows the same schedule as for threads with an agent reply.
+Only native Matrix thread replies (`m.thread`) trigger this mode, including in rooms configured for room-level agent replies.
+Standalone posts, ordinary replies, and replies more than an hour old do not trigger it.
+The steward generates the first title at the configured threshold or two ordinary messages, whichever is higher.
+The final title and tagging pass follows the same schedule as for threads with an agent reply.
 In rooms with available responders, passive titles only run in `mentions` reply mode when no agent is mentioned or has already replied in the thread.
 
 MindRoom meta notices such as compaction, skill-review, and canvas UI-action notices do not count as ordinary messages.
@@ -483,7 +525,7 @@ room_thread_summary_models:
 ```
 
 `defaults.thread_summary_temperature` (default `0.2`, `null` for provider defaults) applies when the provider supports a temperature override.
-These models always use their provider's default: Vertex AI Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, and every Claude 5 and 5.x model, OpenAI GPT-5 and GPT-6 models, and direct Gemini API Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite.
+These models always use their provider's default: Vertex AI Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, and every Claude 5 and 5.x model, OpenAI GPT-5 and GPT-6 models, and direct Gemini API Gemini Helium, Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite.
 
 A room's admins can add their own title rules for that room, such as "Use at most 4 words", without editing `config.yaml`.
 They are the room's `thread_summary_instructions` [room setting](../configuration/threads.md#room-settings), which moderators and admins change and agent tools cannot write.

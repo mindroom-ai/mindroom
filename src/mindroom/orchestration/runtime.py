@@ -1,4 +1,4 @@
-"""Pure runtime helpers for the multi-agent orchestrator."""
+"""Matrix sync supervisor, startup retries and homeserver wait, and detached-task and shutdown-step helpers."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ import httpx
 from mindroom import constants
 from mindroom.background_tasks import retry_delay_seconds
 from mindroom.cancellation import (
-    CancelSource,
     classify_cancel_source,
     current_task_is_process_shutdown,
     request_task_cancel,
@@ -38,7 +37,6 @@ from mindroom.runtime_shutdown import (
     GENERIC_SHUTDOWN,
     SYNC_RESTART_SHUTDOWN,
     RestartReasonCategory,
-    RuntimeLifecycleAction,
     RuntimeShutdownIntent,
 )
 from mindroom.runtime_state import set_runtime_starting
@@ -47,7 +45,6 @@ from mindroom.startup_errors import PermanentStartupError
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
     from contextvars import Context
-    from types import TracebackType
 
     import structlog
 
@@ -117,37 +114,17 @@ def log_cancelled_response(
         process_shutdown = current_task_is_process_shutdown()
     except RuntimeError:
         process_shutdown = False
-    _log_cancelled_response_source(
-        logger,
-        cancel_source=classify_cancel_source(exc),
-        message_id=message_id,
-        restart_message=restart_message,
-        user_stop_message=user_stop_message,
-        interrupted_message=interrupted_message,
-        exc_info=False if process_shutdown else (type(exc), exc, exc.__traceback__),
-    )
-
-
-def _log_cancelled_response_source(
-    logger: structlog.stdlib.BoundLogger,
-    *,
-    cancel_source: CancelSource,
-    message_id: str | None,
-    restart_message: str,
-    user_stop_message: str,
-    interrupted_message: str,
-    exc_info: tuple[type[BaseException], BaseException, TracebackType | None] | bool | None = None,
-) -> None:
-    """Log one resolved cancellation source with caller-specific text."""
+    cancel_source = classify_cancel_source(exc)
     if cancel_source == "sync_restart":
         logger.info(restart_message, message_id=message_id)
     elif cancel_source == "user_stop":
         logger.info(user_stop_message, message_id=message_id)
     else:
-        kwargs: dict[str, Any] = {"message_id": message_id}
-        if exc_info is not None:
-            kwargs["exc_info"] = exc_info
-        logger.warning(interrupted_message, **kwargs)
+        logger.warning(
+            interrupted_message,
+            message_id=message_id,
+            exc_info=False if process_shutdown else (type(exc), exc, exc.__traceback__),
+        )
 
 
 def matrix_sync_startup_timeout_seconds(runtime_paths: RuntimePaths) -> float:
@@ -562,7 +539,6 @@ async def wait_for_matrix_homeserver(
     *,
     runtime_paths: RuntimePaths,
     timeout_seconds: float | None = None,
-    request_timeout_seconds: float = _MATRIX_HOMESERVER_REQUEST_TIMEOUT_SECONDS,
     retry_interval_seconds: float = _MATRIX_HOMESERVER_RETRY_INTERVAL_SECONDS,
 ) -> None:
     """Wait for the configured Matrix homeserver to answer `/versions`."""
@@ -583,7 +559,7 @@ async def wait_for_matrix_homeserver(
     # Probe with the TLS trust Matrix logins use, so the probe cannot reject a server logins would accept.
     # httpcore sets ALPN on the context it gets, so the probe takes its own.
     async with httpx.AsyncClient(
-        timeout=request_timeout_seconds,
+        timeout=_MATRIX_HOMESERVER_REQUEST_TIMEOUT_SECONDS,
         verify=maybe_ssl_context(homeserver, runtime_paths, shared=False) or True,
     ) as client:
         while deadline is None or loop.time() < deadline:
@@ -654,6 +630,7 @@ def _handle_poisoned_session(
     task = asyncio.current_task()
     if task is not None and task.cancelling():
         return True
+    bot.begin_call_shutdown()
     bot.invalidate_agent_reply_memberships(reason="session_poisoned")
     logger.warning(
         "matrix_sync_transport_restart",
@@ -671,13 +648,12 @@ def _handle_poisoned_session(
 
 async def sync_forever_with_restart(
     bot: AgentBot,
-    max_retries: int = -1,
     *,
     on_session_poisoned: Callable[[AgentBot], None] | None = None,
 ) -> None:
     """Restart recoverable receive failures in place; report irreversible poisoning to the bot's owner."""
     retry_count = 0
-    while _matrix_sync_receive_loop_active(bot) and (max_retries < 0 or retry_count < max_retries):
+    while _matrix_sync_receive_loop_active(bot):
         if _handle_poisoned_session(bot, retry_count=retry_count, on_session_poisoned=on_session_poisoned):
             break
         outcome = await _run_sync_iteration(bot, attempt=retry_count + 1)
@@ -687,29 +663,15 @@ async def sync_forever_with_restart(
             break
         bot.invalidate_agent_reply_memberships(reason=outcome.restart_reason_category)
         retry_count += 1
-        will_retry = max_retries < 0 or retry_count < max_retries
-        resulting_action: RuntimeLifecycleAction = "restart_receive_loop" if will_retry else "preserve_response_runtime"
         logger.warning(
             "matrix_sync_transport_restart",
             agent=bot.agent_name,
             active_response_count=bot.in_flight_response_count,
             restart_reason_category=outcome.restart_reason_category,
-            resulting_action=resulting_action,
+            resulting_action="restart_receive_loop",
             retry_count=retry_count,
-            will_retry=will_retry,
+            will_retry=True,
         )
-        if not will_retry:
-            # The entity keeps its live responses but has no receive loop left, so
-            # its stale sync clock surfaces it through the Matrix sync health snapshot.
-            logger.error(
-                "sync_loop_retries_exhausted",
-                agent=bot.agent_name,
-                retry_count=retry_count,
-                max_retries=max_retries,
-                restart_reason_category=outcome.restart_reason_category,
-            )
-            break
-
         wait_time = retry_delay_seconds(
             retry_count,
             initial_delay_seconds=5.0,

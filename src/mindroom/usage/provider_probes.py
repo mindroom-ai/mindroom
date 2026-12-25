@@ -11,11 +11,13 @@ import tempfile
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.llm.errors import AuthenticationFailed
 from mindroom.model_defaults import OPENROUTER_BASE_URL_DEFAULT
 from mindroom.providers.claude_code import launcher as claude_launcher
@@ -52,7 +54,7 @@ UnavailableReason = Literal["unsupported", "not_signed_in", "probe_failed"]
 _CLAUDE_PROBE_TIMEOUT_SECONDS = 10.0
 _OPENROUTER_KEY_URL = f"{OPENROUTER_BASE_URL_DEFAULT}/key"
 
-_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|Max( \d+x)?)")
+_CLAUDE_PLAN_RE = re.compile(r"Claude (Pro|Team|Enterprise|(?:Max|Ultra)( \d+x)?)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _CLAUDE_ISOLATION_ENV = {
     "DISABLE_AUTOUPDATER": "1",
@@ -131,31 +133,39 @@ async def probe_codex(
     *,
     credentials_manager: CredentialsManager | None = None,
     expected_scope: str | None = None,
+    expected_owner: str | None = None,
+    user_scoped: bool = False,
 ) -> ProbeResult:
     """Probe Codex usage for CLI or managed credentials, never for a replacement login."""
     try:
-        if credentials_manager is None:
+        if credentials_manager is None and not user_scoped and expected_owner is None and expected_scope is None:
             token, account_id = await asyncio.to_thread(borrow_codex_key, codex_home=codex_home)
         else:
             assert codex_home is not None
-            login = await asyncio.to_thread(
-                borrow_managed_codex_login,
-                codex_home,
-                credentials_manager=credentials_manager,
+            # Cancellation must join the worker: it can still hold auth.lock and change auth.json.
+            login = await run_blocking_until_complete(
+                partial(
+                    borrow_managed_codex_login,
+                    codex_home,
+                    credentials_manager=credentials_manager,
+                    expected_owner=expected_owner,
+                    user_scoped=user_scoped,
+                ),
             )
             if expected_scope is not None and normalize_codex_scope_key(codex_home, login.owner) != expected_scope:
                 return ProbeResult(unavailable_reason="not_signed_in")
             token, account_id = login.access_token, login.account_id
-    except AuthenticationFailed:
-        return ProbeResult(unavailable_reason="not_signed_in")
-    except CodexAuthError as exc:
-        reason: UnavailableReason = "probe_failed" if _is_transient_codex_auth_error(exc) else "not_signed_in"
+    except (AuthenticationFailed, CodexAuthError) as exc:
+        transient = isinstance(exc, CodexAuthError) and _is_transient_codex_auth_error(exc)
+        reason: UnavailableReason = "probe_failed" if transient else "not_signed_in"
         return ProbeResult(unavailable_reason=reason)
     except Exception:
         return ProbeResult(unavailable_reason="probe_failed")
     fetched = await fetch_codex_usage(token, account_id)
     if isinstance(fetched, str):
         return ProbeResult(unavailable_reason=fetched)
+    if account_id and (reported_id := fetched.get("account_id")) and reported_id != account_id:
+        return ProbeResult(unavailable_reason="probe_failed")
     return _parse_codex_payload(fetched, now)
 
 

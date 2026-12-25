@@ -42,21 +42,62 @@ When that requester is an agent and the trigger is visible, the responder the ro
 The Matrix read tools filter timeline content and thread tags by the requester’s room history visibility, not the agent’s own history.
 For an unattended read, they use the strictest cutoff of the currently joined humans, or the agent’s cutoff if no humans are joined.
 Events older than the current `m.room.history_visibility` state event use the conservative `joined` cutoff instead of reconstructing past room policy.
+The legacy thread tag upgrade republishes old tag content only when the room’s shared history covers the original state event and the verified publisher can preserve attribution for the room’s current audience.
 The membership walk looks back at most 20 earlier membership events per identity; when the walk stops, earlier unverified membership cannot extend what the tool reads.
 These checks control event visibility, not the text a sender included: user-authored reply fallback text in a post-join event is preserved.
-Restricted search checks up to 10 homeserver pages per call. If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed. Counts report only the visible results returned.
+Restricted search checks up to 10 homeserver pages per call.
+If the scan cap is reached before the requested number of visible results is found, the response omits the continuation cursor unless a visible page must be replayed.
+Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
-It does not copy thread tags to the destination. Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms and both rooms verified as unencrypted.
-The bot’s membership and ability to decrypt an event do not establish that the requester or the output audience has the historical keys.
-Cross-room links require proof of audience access to the roots and markers. Mirrored unlinks do not disclose markers to people who could not read them.
-Cross-room markers contain local event IDs and an opaque pairing ID, never a foreign room ID, message ID, or copy of a conversation.
+It does not copy thread tags to the destination.
+Tags stay on the source thread, where resolving it ends any active snooze.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
+Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
+V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
+Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
+
+## Encrypted history sharing
+
+An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.
+The received keys are the inviter's word: they never mark a message as verified.
+Messages from before the join never start work.
+Personal rooms and the rooms of agents people create use `invited` history visibility.
+Ordinary managed rooms inherit the homeserver's default, `shared` on Synapse and Tuwunel.
+[Email invites](../email-invites.md) follow the same history visibility rules as other invitations.
+Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before MindRoom supported this have no mark and are not shared.
 
 ## Protecting the primary from worker code
 
 Hardening that protects the primary runtime and other tenants from untrusted worker code is always in scope.
 Examples are symlinks or files planted in shared workspaces that the primary later follows, worker-writable metadata the primary trusts, Git config the primary executes, and secrets mounted or passed into workers.
+
+### Off-cluster scratch placement
+
+[Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
+An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
+Docker's auxiliary scratch shell lane binds a top-level interactive reply to one direct human Matrix author and rechecks that the author still resolves to the same requester.
+It uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
+Dispatch requires a live tool grant at admission and again after worker startup.
+An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
+Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
+Both scratch modes expose opaque worker identities for resource naming, runner admission, and expiry, while authorization and the true requester, agent, and worker scope stay on the primary.
+Cluster metadata can correlate activity for an opaque worker and named-worker scope without containing the underlying identities.
+Runner diagnostics do not persist command content in Kubernetes annotations or container logs, and scratch files go to memory-backed volumes; see [Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) for operator limits.
+The Kubernetes machine identity provisions workers but never authenticates runner requests; each runner has its own token and is reached over private certificate-verified HTTPS without redirects.
+The cluster operator owns admission, namespace and network isolation, and independent expiry, including resources left by a failed launch.
+
+`run_worker_command` is separately authorized from everyday `run_shell_command`; stale placement arguments never change an ordinary shell's route.
+When policy requires worker-command approval, only an exact card can authorize the call; timed grants and thread auto-approve windows cannot substitute for it.
+The fleet checks the approved image reference and isolation before admitting each approved worker command, including commands resumed from a single approval batch.
+Approval policy and previews see the effective environment alias, including on follow-up calls, not the image reference.
+Exact approvals bind the effective alias and image, so changing to another alias or rotating the configured image for the pending call requires a new approval.
+The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
+For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
+The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the live shell route and the direct-human requirement for auxiliary scratch.
+It validates the entire returned file set before creating each output atomically without replacing an existing entry.
+Transfers carry at most eight files, at most 10 MiB each and 20 MiB total per direction, on the authenticated worker connection, not through tool history or command streams.
 
 ### Config and state kept out of workers
 
@@ -65,6 +106,11 @@ Neither Docker nor Kubernetes backend settings reach a dedicated worker's startu
 Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, credential seeds) are read only by the primary, under the credentials saved in its store, and never stored; every runner establishes runner mode at startup and never reads them, and a worker receives one only as a granted mirror copy or in a per-call credential lease.
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the owner of the personal agent making the call.
+Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
+Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
+Turning it off waits for an active call or import, deletes the device and its local keys, then tries to sign out once.
+If sign-out fails, remove the device in your Matrix client. Older backups may still hold keys.
+The tool returns decrypted content to the owner's turn, so ordinary model, history, and attachment handling can retain that content even after the device is removed.
 OAuth app client configurations (`*_oauth_client`) live in the primary's own store for every worker scope, so a worker's store never supplies one.
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.
@@ -73,19 +119,26 @@ The `memory` tool runs in the primary even if listed under `worker_tools`; worke
 
 Primary-owned agent and private-instance state lives in `agent_state/`: sessions and their recovery files, Mem0 history and Chroma databases, primary-routed browser profiles and artifacts, private-instance call transcripts stored outside workspaces, and retained legacy state.
 For shared agents without file memory, voice call transcripts still live under `calls/<agent>/`, outside worker mounts.
-[Live call vision](../voice-calls.md#showing-the-agent-a-screen) additionally requires an encrypted call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
-A pinned Olm opt-in must match the LiveKit participant, fresh share ID and exact encrypted screen publication; the agent acknowledges the first fresh sample over Olm, not via room state.
-The receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
-A roster gap, key failure or publication loss revokes the screen without the voice roster's grace period.
-A delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
-Stopping revokes pending reads, not bytes already sent to a provider.
-The image-bearing request disables Responses storage; this does not disable all provider-side retention or prefix caching.
-The active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
-After the first admitted image only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
-Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the screen.
-The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, shared-directory membership, and contacts live in primary-only `tracking/`.
+[Live call vision](../voice-calls.md#showing-the-agent-a-screen) additionally requires an invite-only call room with exactly the intended agent and authorized caller joined, a caller-authored agent-call marker, and one active MatrixRTC device each.
+A pinned Olm opt-in must match the LiveKit participant, fresh share ID, exact publication, selected screen or camera source, approved viewing mode and call media encryption mode; the agent acknowledges the first fresh sample over Olm, not via room state.
+Native viewing requires separate consent from stills, and its readiness message releases capture without acknowledging that a sample was admitted or seen by GPT-Live.
+In an end-to-end encrypted call the receiver checks the installed key and enabled receiver cryptor; the SDK reports decryption state per participant, not an independent proof for each frame.
+A roster gap, key failure or publication loss revokes the view without the voice roster's grace period.
+In stills mode a delegated response may use one volatile JPEG up to five seconds old, never as a tool grant, saved attachment, retry input, or request-log field.
+Native viewing sends frames to the Live speech session, not as stills in delegated requests, and neither stores nor replays those frames.
+Stopping revokes pending reads, not bytes already sent to a provider or historical context in the same Live session.
+Image-bearing Responses requests and native Live sessions set `store: false`; this is not a guarantee against provider retention.
+Without media E2EE the caller trusts the media server not to read or alter speech and shared video.
+Only window sharing can grant paired control, for which the helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
+In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
+After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
+Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
+The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
+Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
-Dedicated Docker and Kubernetes workers mount only workspaces and shared directories. The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+Dedicated Docker and Kubernetes workers mount only workspaces and shared directories.
+The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instances/`, and `shared_directories/` read-write, but neither `agent_state/` nor `tracking/` is on those mounts.
+The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
@@ -165,6 +218,8 @@ A human penetration test of the proxy core is recommended before the broker is e
 
 [Worker scopes](../deployment/sandbox-proxy.md#worker-scopes) lists the workspaces each dedicated worker mounts.
 A `user` worker mounts several agents' workspaces, so code working in one of them can read and write the others.
+For a recorded requester scope, the primary prepares the authorized workspace mounts together so an agent's first use does not replace a worker already serving its sibling.
+A mount reservation alone does not make the instance discoverable or eligible for background work.
 
 A shared directory lives at `shared_directories/<owner>/<name>/` and mounts read-write into its owner's dedicated workers and read-only into each member's.
 No dedicated worker mounts `shared_directories/` or an owner directory below it, so worker code cannot replace a directory another worker mounts; the primary creates and empties these directories through no-follow descriptors, reads and writes files there only through the path tools' no-follow confinement and atomic writes, and indexes a knowledge base configured inside one without following links.
@@ -292,12 +347,24 @@ This is language-level isolation, not a worker-container boundary.
 A worker isolates the unconfined tools that support worker routing (`shell`, `docker`, `csv`, `postgres`, `redshift`).
 The rest require the primary runtime and cannot run in a worker (`claude_agent`, `duckdb`, `pandas`, `sql`, `composio`, `browserbase`, and `stdio` MCP servers), so enable them only for agents trusted with everything the primary runtime can reach.
 `script` also runs in the primary process, but there it only reads the one source file it launches, from the agent workspace through no-follow descriptors whatever the agent's `file_access`, so it declares no file access; its scripts run on the worker backend.
-`workflow` runs in the primary process in the same way: it reads only the one source file a run starts from, and declares no file access.
+`workflow` runs in the primary process in the same way: for a start, edit, or live amendment by path it reads the one workspace source file using the authorized script source reader, and declares no file access.
+Live steering, amendment, and skip require the initiating requester and agent, matching the saved Matrix recipient, room, resolved thread, and session, with current tool access under normal policy and approvals.
+The saved recipient must be the agent itself, and callers in a team history scope cannot intervene even if that agent is the team's Matrix responder.
+An ad hoc team using the agent's own bot can leave the same saved owner as a direct start, because the team scope is available on the live call but not on the saved run.
+Detached, delegated, indirect, unattended, and restricted callers cannot borrow the run's grants.
+An amendment replays in the existing worker, with recorded SDK operations read-only until the server accepts the prefix and fences the old continuation.
+This fence does not confine arbitrary Python or undo effects outside the SDK; the worker remains the security boundary.
+Room workflow progress and tool trace previews do not include proposed source, amendment or skip reasons, or owner mail.
+The automatic workflow control notice injected into the original conversation contains only fixed outcome text and internal correlation IDs, never proposed source, reasons, or child output.
+Access is checked before handoff and before starting or replaying the tool-free agent turn that receives the notice.
+Once the Matrix answer is committed, ordinary membership and Stop rules govern delivery.
+Standard interactive approval sends a separate card to the conversation and may include the submitted source, reason or message for review.
+A shared-room approval card is not a private channel.
 Its scripts run in a dedicated worker when a worker backend is configured, and never fall back to the host when that backend is down.
 Without a worker backend they run as a child process of the primary, as the primary's operating-system user, only on Linux and only when `defaults.allow_shell_without_worker` is `true` or the sandbox mode is local; that is the operator's existing statement that code may run there ([Workflows](../tools/workflows.md#where-the-script-runs)).
 Scheduled `script_check` triggers (`triggers_write(action="watch_script", ...)`) keep `triggers` at `executes_code=False` so `triggers`-only agents never gain code execution or workspace write authority.
 Authoring a `script_check` trigger requires `triggers.enabled`, `reactive_enabled`, and `script_check_enabled`, an agent configured with `triggers` plus `script` or `workflow`, a direct-agent Matrix turn (refusing team-transport authoring, unattended automation including router-relayed scheduled turns tracked via `com.mindroom.automation_origin`, event-source watch turns, tool-filtered turns, tool-restricted personas, detached or background-script/workflow contexts, and non-Matrix turns), and a supported runtime.
-Only CPython checks require the same process placement as `workflow`; `auto` preserves a dedicated worker when configured, while Monty does not need CPython placement and exposes no direct host file, network, or process access to guest code.
+Only CPython checks require the same process placement as `workflow`; Monty exposes no direct host file, network, or process access to guest code.
 An `update` with `source` or `path` replaces a script check's code only from a human turn with its executing agent in its source room.
 `watch_script` and code-bearing `update` calls are judged under `script_write` approval rules and cannot receive timed approval grants; metadata-only updates do not inherit those rules.
 Each tick uses the runtime saved at authoring, without mid-tick fallback, and rechecks policy, applicable process placement, executing-agent capability, live owner membership in the source room, and owner reply authority.
@@ -404,6 +471,7 @@ Secret submission and `PUT`/`DELETE /api/github/token` are direct HTTPS only; th
 `GET /api/github/status` and `POST /api/github/request` also accept the verified Olm identity over Matrix HTTP and use only that user's stored GitHub connection or token.
 The Matrix HTTP carrier dispatches decrypted Olm requests in memory after the crypto commit, without journaling the clear envelope, so dictation and call-speech audio and sidecar keys are not written to disk by MindRoom.
 The homeserver may retain encrypted audio sidecars.
+After a restart with `MINDROOM_MATRIX_HTTP_ENABLED=false`, the runtime omits `matrix_http` from new `io.mindroom.server` updates and stops answering Matrix HTTP requests or hellos, so clients must use the direct HTTP(S) API.
 The change stream rechecks `agent()` every 15 seconds under the config served then, closing once the workspace is no longer open to the caller or its `root` moved; it registers no watch by path, but scans the workspace by opening every folder from the root without following a link, as the file routes do, and reports only what those scans saw, so a link planted or swapped in the workspace never makes the primary look at or report anything outside it.
 `require_room_messenger` makes the same check, and its `RoomMessenger` posts only as a MindRoom account, never from a person's account: `notice()` is an `m.notice` naming no requester, and `relay()` names the session's own user, never one a request names, as original sender, so each agent it wakes authorizes that user, after checking again just before sending that the session is live and the user is joined and may send `m.room.message`.
 A relay mentions only agents and teams joined to the room, and both refuse content keys under `com.mindroom.`, `io.mindroom.`, MindRoom Chat's `chat.mindroom.`, or a namespace another loaded plugin reserves and the posting plugin does not, at any depth, and Matrix's own top-level keys, such as `body`, `m.relates_to`, and `m.new_content`, so neither a route nor its client can claim a requester, hide whom a relay is for, edit another message, or forge another plugin's card through content.
@@ -414,7 +482,7 @@ A browser cannot set a websocket's headers, so a plugin websocket route signs it
 Browsers apply no CORS to websockets, so `client_stream` itself refuses an `Origin` missing from `MINDROOM_COMPUTER_ALLOWED_ORIGINS`, and given a room it checks membership as `require_room_member` does before accepting and every 60 seconds after, closing the websocket when the user has left or membership is unavailable.
 It refuses a user's 17th open stream before accepting, across every route that uses it, MindRoom's terminal and workspace change streams included, so one session cannot hold unbounded terminal attachments or workspace watchers.
 A plugin websocket route without `client_stream` is public and accepts any origin.
-`worker_relay` from `mindroom.plugin_http` reaches only the running dedicated worker of the `worker_target` a route or tool passes, never starting one, and checks no caller, so a route passes only the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` admitted for its caller, or one a tool of the plugin recorded, once the route checked that the record belongs to the route's room and agent and that its caller may use that agent there, and a tool only its own agent's; `load_worker_target` refuses a stored target whose worker key or private-agent visibility is not what its own scope, agent, and identity resolve, while its subagent placement only picks one of that worker's own subagent workers, which serve its workspaces and credentials, and a plugin loads only targets it stored in its state directory, which no worker mounts, never one a client sends; by name it reaches only services of the plugin whose route calls it, which it takes from the route's own scope, never from an argument, or of the plugin the context a tool passes names, and by port only what the worker's runner relays; it adds the runner token and drops any copy the route sends, and the runner adds the service's secret and drops any copy that arrives.
+`worker_relay` from `mindroom.plugin_http` reaches only the running dedicated worker of the `worker_target` a route or tool passes, never starting one, and checks no caller, so a route passes only the `worker_target` of an `AgentWorkspace` that `agent()` or `agents()` admitted for its caller, or one a tool of the plugin recorded, once the route checked that the record belongs to the route's room and agent and that its caller may use that agent there, and a tool only its own agent's; `load_worker_target` refuses a stored target whose worker key or private-agent visibility is not what its own scope, agent, and identity resolve, while a stored thread placement derives the compute key from that normal key and the resolved Matrix room and thread, and a stored subagent placement can only choose a subagent worker that serves the same normal key, and a plugin loads only targets it stored in its state directory, which no worker mounts, never one a client sends; by name it reaches only services of the plugin whose route calls it, which it takes from the route's own scope, never from an argument, or of the plugin the context a tool passes names, and by port only what the worker's runner relays; it adds the runner token and drops any copy the route sends, and the runner adds the service's secret and drops any copy that arrives.
 `client_user_oauth_access_token` from `mindroom.plugin_http` gives a route the access token of one person's own OAuth connection, the one an agent whose worker scope is `user` or `user_agent` keeps for them, refreshed as the agent's tools refresh it, only while that person may converse with the agent under its access rules, as the Connections portal requires, and may connect its accounts, as a connect link's completion requires, and never for one of MindRoom's own accounts, nor for a provider none of the agent's tools uses or whose tools act as a service account; like the portal it decides on the room grants as the runtime holds them and reads no room itself, so a caller admitted only by room membership is refused until MindRoom has read that room; it refuses any other caller or agent before opening a credential store or minting a link, because a `shared` or unscoped agent's connection, like a service account, serves everyone who uses that agent, and a caller removed from an agent keeps their stored connection but no longer reaches it through the agent; it trusts the `ClientUser` its route passes, so a route passes only the one a session dependency resolved, never one a request names, and the plugin, which already runs with the primary's full trust, decides where the token goes.
 `POST /api/github/request` takes the same sessions and sends one GitHub API call as the session user: with the personal access token they saved through `PUT /api/github/token`, else with their own GitHub App connection, the one the `github` tool uses for them with any agent, refreshed as the tool refreshes it, and never another user's, a shared `access_token`, or an environment token; it answers 409 while that user has neither.
 A saved token lives as `github_user_token` in the user's own primary-only store, beside their GitHub App connection, which no worker reads and no shared or global document fills; only its absence lets a call fall back to the App connection, so a saved token that can no longer be read answers 503 rather than acting as the App account.
@@ -518,6 +586,7 @@ Do not report or "fix" these; they are deliberate.
 - An agent's 🛑 reaction, its Stop button included, stops nothing unless it comes from [`stop_reply`](../tools/matrix-and-attachments.md#stop_reply), which counts as the Stop of the user the agent acts for and needs that user's access to the stopped agent.
 - The agent or team that answers in a conversation lists, reads, and cancels the background jobs its team members started there for the same requester, because the team already receives its members' output.
 - `!auto_approve` lets a person approve every gated tool call they request in one thread, or in the whole room when it has no threads, for up to 24 hours, including tools that ask for their own confirmation but not tool calls scheduled to run later; only that person can send it, never an agent acting for them.
+- A personal status is not secret: every agent that answers the person reads it and may repeat it in a shared room, but no contact's counterparty, scheduled run, or other agent's message brings it into a turn.
 - Each room's steward publishes the room's open `!auto_approve` windows as unencrypted room state keyed by its own user ID: thread, requester ID, and end time, so the homeserver and every room member can read them even in an encrypted room.
 - Each room's steward also publishes which joined members of the room are its installation's owner, agent, and team accounts, as unencrypted room state keyed by its own user ID, so the homeserver and every room member can read them even in an encrypted room.
   Other members cannot write under the publisher's user ID but can publish lists under their own, so a client must trust the publisher itself before it uses a list; see [Room Accounts List](matrix.md#room-accounts-list).

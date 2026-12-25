@@ -48,6 +48,7 @@ from mindroom.thread_utils import (
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
 )
+from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.turn_origin import original_sender_for_router_relay
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
@@ -146,7 +147,10 @@ async def _select_responder(
             )
         return planning_history
 
-    with bound_log_context(room_id=room.room_id, thread_id=thread_id):
+    with (
+        bound_log_context(room_id=room.room_id, thread_id=thread_id),
+        live_config_context(lambda: deps.runtime.config),
+    ):
         config, paths = deps.runtime.config, deps.runtime_paths
         if thread_id is not None and not has_multiple_non_agent_users_in_thread(
             planning_history,
@@ -163,6 +167,7 @@ async def _select_responder(
                 responder_candidates = thread_candidates
                 if len(thread_candidates) >= 2 and not fixed_reply:
                     ai_history = await history_for_ai()
+                    config = deps.runtime.config
                     registry = entity_identity_registry(config, paths)
                     names = [registry.entity_name_or_username(agent) for agent in thread_candidates]
                     last_responder = get_last_thread_responder(
@@ -184,12 +189,13 @@ async def _select_responder(
                     )
         if not fixed_reply and len(responder_candidates) > 1:
             deps.logger.info("Handling AI routing", event_id=event.event_id)
+            ai_history = await history_for_ai()
             selection = await suggest_responder_for_message(
                 message or event.body,
                 responder_candidates,
                 deps.runtime.config,
                 deps.runtime_paths,
-                await history_for_ai(),
+                ai_history,
                 room_id=room.room_id,
                 thread_id=thread_id,
             )

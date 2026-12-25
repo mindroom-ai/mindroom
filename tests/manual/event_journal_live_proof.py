@@ -41,7 +41,8 @@ import nio
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
@@ -601,7 +602,7 @@ async def _admit_from_server(
     kind = EventKind.REDACTION if isinstance(event, nio.RedactionEvent) else EventKind.MESSAGE
     await store.admit(
         _inbound_event(room_id, event, kind, EventClass.ACTIONABLE),
-        _projected_event(room_id, event, kind, self_sender=client.user_id),
+        projected_event(room_id, event),
     )
     await store.settle(event_id)
 

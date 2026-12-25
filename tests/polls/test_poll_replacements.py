@@ -58,7 +58,7 @@ async def test_live_projection_requires_exact_replacement_type(
     root, matching, mismatched = replacements
     sources = {"live": [root, mismatched], "held": [mismatched, root], "held-with-match": [matching, mismatched, root]}
     store = journal_store.principal("live")
-    await admit_live(store, *sources[order], room_id=ROOM, self_sender=BOT)
+    await admit_live(store, *sources[order], room_id=ROOM)
     [message] = (await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)).messages
     assert message.logical_event_id == "$root"
     assert message.revision_event_id == ("$match" if order == "held-with-match" else "$root")
@@ -91,7 +91,7 @@ async def test_refetch_requires_exact_event_type(journal_store: EventJournalStor
     root = wire_event("$poll", content)
     edit = wire_event("$edit", build_poll_edit_content("$poll", replace(draft, question="Dinner?")), ts=12)
     store = journal_store.principal("refresh")
-    await admit_live(store, root, edit, redaction("$redaction", "$edit", ts=14), room_id=ROOM, self_sender=BOT)
+    await admit_live(store, root, edit, redaction("$redaction", "$edit", ts=14), room_id=ROOM)
     [request] = (await store.read_conversation(room_id=ROOM, thread_id=None, limit=10)).refresh_pending
     assert (
         await store.install_refetched_revision(

@@ -34,12 +34,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SUBAGENT_BUSY",
-    "SUBAGENT_PREFIX_PATTERN",
+    "SUBAGENT_STORAGE_CHANGED",
     "PausedChildTools",
     "SubagentSessionError",
     "load_paused_child_tools",
     "load_retained_subagent_turn",
     "load_subagent",
+    "owned_subagent_ids",
     "reserve_subagent_turn",
     "resolve_subagent_id",
     "subagent_liveness",
@@ -48,9 +49,9 @@ __all__ = [
 ]
 
 _UNAVAILABLE = "Subagent ID is not available in this conversation."
+SUBAGENT_STORAGE_CHANGED = "Subagent storage scope changed; start a new subagent."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")
-SUBAGENT_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,31}")
 _LOOKUP_PATTERN = re.compile(r"[a-f0-9]{8}[a-f0-9-]{0,28}")
 
 
@@ -128,6 +129,18 @@ def _owned_prefix_matches(
             ):
                 matches.append(candidate)
     return matches
+
+
+async def owned_subagent_ids(owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> list[str]:
+    """Find the direct children the detached turn can continue."""
+    return await asyncio.to_thread(
+        _owned_prefix_matches,
+        "",
+        owner=owner,
+        runtime_paths=runtime_paths,
+        depth=0,
+        exclude_workflow=True,
+    )
 
 
 def _unavailable_error(prefix: str, owned: list[str]) -> SubagentSessionError:
@@ -208,28 +221,21 @@ async def load_subagent(
         msg = "Subagent target or caller is no longer configured."
         raise SubagentSessionError(msg, unavailable=False)
     if child.storage_bindings != freeze_delegation_storage(config, child.storage_bindings):
-        msg = "Subagent storage scope changed; start a new subagent."
-        raise SubagentSessionError(msg, unavailable=False)
+        raise SubagentSessionError(SUBAGENT_STORAGE_CHANGED, unavailable=False)
     return child
 
 
 async def load_retained_subagent_turn(
     child: DelegationChild,
     runtime_paths: RuntimePaths,
-    *,
-    owner: ToolExecutionIdentity | None = None,
 ) -> DelegationChild | None:
-    """Read the latest attempt for this turn, verifying ownership for untrusted waits."""
+    """Read the latest attempt for an already-authorized child turn."""
     path = _path(child.subagent_id, runtime_paths)
 
     def read() -> DelegationChild | None:
         if not path.exists():
             return None
-        retained = (
-            _read(path, owner)
-            if owner is not None
-            else DelegationChild.from_dict(json.loads(path.read_text())["child"])
-        )
+        retained = DelegationChild.from_dict(json.loads(path.read_text())["child"])
         return retained if retained.delegation_id == child.delegation_id else None
 
     return await asyncio.to_thread(read)
@@ -302,6 +308,12 @@ async def reserve_subagent_turn(
         with advisory_file_lock(path.with_suffix(".lock")):
             if path.exists():
                 previous = _read(path, owner)
+                if (
+                    child.workflow_fork_policy != previous.workflow_fork_policy
+                    or previous.fork_follow_up_refusal(child.workflow_run_id) is not None
+                ):
+                    msg = "Workflow fork ownership or policy no longer matches its retained session"
+                    raise SubagentSessionError(msg, unavailable=False)
                 expected_worker = (
                     previous.dedicated_worker,
                     previous.worker_resource_profile,

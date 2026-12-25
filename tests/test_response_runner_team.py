@@ -1355,12 +1355,12 @@ class TestAgentBot(AgentBotTestBase):
         assert send_kwargs["adopt_existing_placeholder"] is True
 
     @pytest.mark.asyncio
-    async def test_silent_schedule_team_response_is_blocking_and_allows_no_report(
+    async def test_silent_schedule_team_response_can_stream_and_allows_no_report(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
     ) -> None:
-        """Silent scheduled team turns bypass an enabled stream and accept empty completion."""
+        """Silent scheduled team turns can stream while still accepting empty completion."""
         typing_events: list[str] = []
 
         @asynccontextmanager
@@ -1374,7 +1374,6 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = _make_matrix_client_mock()
         unique_room_send_responses(bot.client, prefix="$response")
         team_stream = scripted_team_stream("Finding")
-        send_streaming_response = AsyncMock()
 
         with (
             patch_response_runner_module(
@@ -1382,7 +1381,6 @@ class TestAgentBot(AgentBotTestBase):
                 typing_indicator=record_typing,
                 team_response_stream=team_stream,
             ),
-            patch("mindroom.delivery_gateway.send_streaming_response", new=send_streaming_response),
         ):
             await bot._response_runner.generate_team_response_helper(
                 ResponseRequest(
@@ -1407,17 +1405,17 @@ class TestAgentBot(AgentBotTestBase):
                 team_mode="coordinate",
             )
 
-        # The turn's stream is collected and delivered whole, never streamed into the room.
-        send_streaming_response.assert_not_awaited()
         team_stream.assert_called_once()
         _spec, ctx = team_stream.call_args.args
         assert ctx.allow_no_report_response is True
         assert typing_events == []
-        # One message, the final answer: no placeholder to edit or redact, and no stop button.
-        [send] = bot.client.room_send.await_args_list
-        assert send.kwargs["message_type"] == "m.room.message"
-        assert send.kwargs["content"]["body"] == "Finding"
-        bot.client.room_redact.assert_not_awaited()
+        messages = [
+            send.kwargs["content"]
+            for send in bot.client.room_send.await_args_list
+            if send.kwargs["message_type"] == "m.room.message"
+        ]
+        assert messages[0]["io.mindroom.start_collapsed"] is True
+        assert messages[-1]["m.new_content"]["body"] == "Finding"
 
     @pytest.mark.asyncio
     async def test_silent_schedule_ad_hoc_team_writes_receipt_to_each_member(
@@ -1430,6 +1428,7 @@ class TestAgentBot(AgentBotTestBase):
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
 
         async def team_response_with_started_receipt_check(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
             for agent_name in ("calculator", "general"):
@@ -1444,10 +1443,6 @@ class TestAgentBot(AgentBotTestBase):
         with (
             patch_response_runner_module(
                 team_response_stream=team_response_with_started_receipt_check,
-            ),
-            patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$response"),
             ),
         ):
             await bot._response_runner.generate_team_response_helper(

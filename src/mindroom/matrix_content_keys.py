@@ -24,6 +24,7 @@ __all__ = [
     "NON_TURN_META_NOTICE_CONTENT_KEYS",
     "REACTIVE_TRIGGER_ID_KEY",
     "REASONING_CONTENT_KEY",
+    "REPLY_ID_CONTENT_KEY",
     "RESOLVED_IN_TURN_KEY",
     "ROOM_THREAD_MODE_EVENT_TYPE",
     "ROUTE_DISPOSITION_KEY",
@@ -69,6 +70,7 @@ __all__ = [
     "UNFINISHED_REPLY_STATUSES",
     "UNREADABLE_EDIT_NOTICE",
     "UNREADABLE_SIDECAR_NOTICE",
+    "collapsed_reply_content",
     "is_member_notification",
     "is_no_reply_prefix",
     "is_silent_schedule_no_report_response",
@@ -139,8 +141,20 @@ def is_silent_schedule_no_report_response(response_text: str) -> bool:
 
 
 def without_no_report_lines(text: str) -> str:
-    """Return ``text`` without the lines that hold only the no-report token, which a reply never shows."""
+    """Return ``text`` without lines holding only the no-report token."""
     return "\n".join(line for line in text.splitlines() if not is_standalone_no_reply(line)).rstrip()
+
+
+def collapsed_reply_content(silent: bool) -> dict[str, bool | str]:
+    """Mark a live silent reply as a conversational notice without sending push notifications."""
+    if not silent:
+        return {}
+    return {
+        "msgtype": "m.notice",
+        "io.mindroom.start_collapsed": True,
+        SUPPRESS_PUSH_KEY: True,
+        CONVERSATION_CONTENT_KEY: True,
+    }
 
 
 STREAM_STATUS_KEY = "io.mindroom.stream_status"
@@ -176,6 +190,8 @@ COMPACTION_NOTICE_CONTENT_KEY = "io.mindroom.compaction"
 COMPACTIONS_CONTENT_KEY = "io.mindroom.compactions"
 SKILL_REVIEW_NOTICE_CONTENT_KEY = "io.mindroom.skill_review"
 TODO_POKE_CONTENT_KEY = "io.mindroom.todo_poke"
+# Opaque correlation for an original primary reply, not an authorization token.
+REPLY_ID_CONTENT_KEY = "io.mindroom.reply_id"
 UI_ACTION_CONTENT_KEY = "io.mindroom.ui_action"
 MEMBER_NOTIFICATION_CONTENT_KEY = "io.mindroom.member_notification"
 # MindRoom runtime meta notices that are never conversation turns (excludes thread summaries).

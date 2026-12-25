@@ -35,7 +35,7 @@ def _limit(name: str, label: str, default: float | None, minimum: float = 1) -> 
 @register_tool_with_metadata(
     name="workflow",
     display_name="Workflows",
-    description="Run durable background Python workflows that fan out agents and tools in parallel, loop with checks, cap cost, and resume after failures",
+    description="Run durable Python workflows that fan out agents and tools, cap cost, resume, and support live steering, amendments, and reviewer skips",
     docs_url="https://docs.mindroom.chat/tools/workflows/",
     category=ToolCategory.DEVELOPMENT,
     file_access=ToolFileAccess.NONE,

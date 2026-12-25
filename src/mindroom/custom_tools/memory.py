@@ -14,12 +14,9 @@ from mindroom.ai_policy import (
     AIPolicyError,
     agent_ai_policy_scope,
     refresh_active_ai_policy_scope,
-    require_embedder_allowed,
-    require_mem0_llm_allowed,
     restricted_ai_policy_scope,
     retained_destination,
 )
-from mindroom.config.resolution import memory_backend
 from mindroom.embeddings.errors import classified_embedder_error, is_embedder_auth_failure_detail
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
@@ -30,8 +27,10 @@ from mindroom.memory.functions import (
     get_agent_memory,
     list_all_agent_memories,
     memory_capabilities,
+    prepare_tool_memory_add,
     search_agent_memories,
     update_agent_memory,
+    uses_core_embedder_degradation,
 )
 from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import redact_sensitive_text
@@ -295,13 +294,7 @@ class MemoryTools(Toolkit):
             config = self._live_policy_config()
             if self._unsupported_scope(scope, config):
                 return _UNSUPPORTED_SCOPE
-            backend = memory_backend(config, self._agent_name)
-            if backend == "mem0":
-                # A rejected add must not send its content in the similar-memory lookup either.
-                require_embedder_allowed(config)
-                require_mem0_llm_allowed(config)
-            # A plugin's duplicate check belongs inside its write, never in a broader search.
-            lookup = backend in {"file", "mem0"}
+            lookup = prepare_tool_memory_add(config, self._agent_name)
             related = await self._similar_memories(content, config) if lookup else []
             with self._live_scope():
                 if lookup:
@@ -369,7 +362,7 @@ class MemoryTools(Toolkit):
                 scope=scope,
             )
             if outcome.degraded_reason is not None:
-                if memory_backend(config, self._agent_name).startswith("plugin:"):
+                if not uses_core_embedder_degradation(config, self._agent_name):
                     return _with_matches(outcome.degraded_reason, outcome.results)
                 return _degraded_search_text(outcome, config)
             if not outcome.results:

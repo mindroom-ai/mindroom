@@ -1093,6 +1093,11 @@ class TurnPolicy:
             )
             if should_continue_active_thread or single_visible_self:
                 return ResponseAction(kind="individual")
+            self.deps.logger.info(
+                "Skipping individual response: thread history unavailable, needs a mention",
+                room_id=room.room_id,
+                thread_id=context.thread_id,
+            )
             return ResponseAction(kind="skip")
         if (
             participation_action := self._adaptive_response_action(

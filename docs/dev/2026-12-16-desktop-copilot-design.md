@@ -1,4 +1,4 @@
-# Desktop and encrypted screen assistance: authority and integration decisions
+# Desktop and private screen assistance: authority and integration decisions
 
 The goals are to see the right display, act on exactly what was observed, let the person take over, point without stealing focus, and give a live voice agent temporary visual context.
 The Mac, not the call, remains the authority for every effect.
@@ -40,8 +40,11 @@ Timeout, Escape, lost host, changed grant, changed destination or unavailable pr
 
 Ordinary calls already support screen sharing, including unencrypted calls.
 Publishing that unfiltered capture to an agent, or subscribing to every existing screen share, would silently expand consent.
-Use an explicitly selected, protected macOS source in an encrypted one-to-one agent call, without system audio or automatic resumption.
-Require the correct current device identities and positive media encryption, not just an encrypted origin room.
+Use an explicitly selected, protected macOS source in an invite-only one-to-one agent call, without system audio or automatic resumption.
+The Olm `io.mindroom.screen_share.v1` Start and Stop have exactly `v`, `room_id`, `device_id`, `share_id`, `track_sid` and `active` for E2EE, or exactly those fields plus `media_e2ee: false` for media without E2EE.
+Require agreement with the call room, original session and LiveKit publications; missing keys never select the latter mode.
+Keep this choice out of the acknowledgement and paired helper handshake because neither negotiates media.
+Without media E2EE the SFU can read or change sound and pixels, but it must never gain the ability to forge a desktop command, reply or cancellation.
 Only verified content may reach the encoder; a periodic frontmost-app poll alone is insufficient.
 Blank or stop if lock, visible protected windows, source identity, permission or capture filtering cannot be verified.
 Keep the local Stop control independent of desktop control and voice hangup.

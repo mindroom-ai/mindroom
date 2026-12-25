@@ -19,13 +19,16 @@ Agent workers and sandbox runners do not receive the control state path.
 ## Silent Wakes
 
 Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
-A silent wake posts no chat message and shows no typing or streaming progress.
-As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
-The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
-Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
-A visible reactive or direct trigger (including a callback) posts its wake in the conversation. See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
+The wake itself is hidden and sends no typing indicator.
+Outside contact rooms, the reply follows [silent delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), including collapsed progress, Stop, and settlement on the same event when it has a finding.
+Open the reply to see ordinary progress, including tool calls only when they are configured to be shown.
+A visible reactive or direct trigger (including a callback) posts its wake in the conversation.
+See [Automation Replies](https://docs.mindroom.chat/streaming/#automation-replies) for when progress is shown and what happens if the run has nothing to report.
 
-`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default.
+Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread.
+The wake itself does not reopen an existing thread; a visible report or approval can reopen it.
+A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
 ## Draft-only delivery
 
@@ -220,14 +223,15 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/#choose-the-right-pyt
 
 Set `triggers.script_check_runtime` to choose how new or replaced checks run.
 
-- `auto`: keeps CPython on dedicated Docker or Kubernetes workers; otherwise tries Monty and uses CPython only if the source cannot load in Monty and existing placement permits CPython.
+- `auto`: tries Monty first on every deployment and uses CPython only if Monty is unavailable or cannot load the source, and placement permits CPython.
+  Bare uses of `state` (such as `if not state` or `len(state)`) and imports that Monty cannot load, even inside `check()`, also send a check to CPython when placement permits it.
 - `monty`: uses the Python subset from the `python-sandbox` extra on Linux and macOS, without a dedicated worker for the check itself.
 - `worker`: uses CPython on a supported dedicated worker, or in Linux local mode when `defaults.allow_shell_without_worker: true` or explicit local mode permits it.
 
 Monty checks cannot access the host filesystem or network directly; use permitted `tool()` calls instead.
 The runtime is saved when the watch is created or its code is replaced and never changed during a tick; existing watches without a saved runtime keep using CPython.
 
-`watch_script` reports the second consecutive poll failure; [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) posts a passive notice on the first.
+`watch_script` and [`watch_pr`](#watching-github-pull-requests-actionwatch_pr) report the second consecutive poll failure.
 For a deterministic script failure, MindRoom can wake the executing agent if it is also the target, the rooms match, and the target is not draft-only.
 The agent may diagnose the redacted error and propose a fix or disablement, but cannot edit the trigger; confirm the proposal in a human reply.
 After two such wakes without a successful tick (including across edits and re-enables), further failures produce passive notices.
@@ -639,7 +643,8 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
   Webhook-backed watches schedule follow-up checks while an otherwise passing result is waiting for mergeability to resolve, a new head to settle, or an active suite to finish.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
 - **Auth modes (`auth_mode`):** Uses the watch owner's connected GitHub credentials (`"app"` or `"token"`), falling back to `"anonymous"` only when no owner credentials exist. Unreadable owner credential stores fail closed and never downgrade to anonymous requests.
-- **Health notices:** Both delivery modes post passive failure and recovery notices for GitHub poll errors, even when the successful poll closes the watch.
+- **Health notices:** Both delivery modes post a passive notice on the second consecutive GitHub poll failure and a recovery notice on the next successful poll, even if it closes the watch.
+  An isolated failure and its recovery are silent.
 - **Auto-disable (`pr_closed`):** When `auto_disable_on_close=True` (default), closing or merging the PR disables the watch with `disabled_reason="pr_closed"` once any terminal firing settles (or immediately if close/merge is not subscribed). Retired `pr_closed` watches do not consume `max_reactive_triggers_per_owner` or `max_github_pr_watches_per_owner`, and re-enabling enforces both quotas and silently re-seeds the checkpoint.
 
 External event-source watch turns cannot change triggers, create or change schedules, run pre-approved calls, or mint callbacks. They can still use granted read tools, including listing schedules. Slack watch turns also cannot write to Slack.

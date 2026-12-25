@@ -56,13 +56,13 @@ from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.contacts.turns import contact_admission
-from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
     SendTextRequest,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_continuations import (
     ApprovalAdvance,
     ApprovalContinuation,
@@ -84,6 +84,7 @@ from mindroom.final_delivery import (
     approval_failure,
     model_call_limit_notice,
 )
+from mindroom.history.redacted_messages import blank_redacted_messages
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
@@ -95,7 +96,7 @@ from mindroom.hooks.types import (
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata
-from mindroom.llm.runs import RunRecord, TeamRunRecord
+from mindroom.llm.runs import RunRecord, TeamRunRecord, denial_note_for
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
@@ -106,6 +107,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
+    collapsed_reply_content,
 )
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.post_response_effects import ResponseOutcome
@@ -130,7 +132,6 @@ from mindroom.reply_scope import (
     pause_decision,
     pause_write,
 )
-from mindroom.reply_turn.enrichment import with_silent_schedule_delivery
 from mindroom.reply_turn.request import (
     ResponseRequest,
     correlation_id_for_request,
@@ -143,7 +144,7 @@ from mindroom.run_telemetry import TurnTelemetry, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
-from mindroom.tool_system.events import body_without_tool_markers
+from mindroom.tool_system.events import body_without_tool_markers, tool_markers_match_trace, without_terminal_no_report
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.usage.turn_storage import prior_approval_provider_calls
@@ -253,28 +254,44 @@ def _pause_display(
     paused: PausedAttempt,
     *,
     waiting_text: str | None,
-    hold_no_reply: Literal["prefix", "marker"] | None,
+    hold_no_reply: Literal["prefix"] | None,
+    silent: bool,
 ) -> _PauseDisplay:
     """Render the whole pause once, preserving an acknowledged wire body verbatim."""
-    # The resume restores this answer and trace even when the pause's Matrix payload hides them.
+    text = paused.response_text or ""
+    shown_text = text
+    if silent and not paused.response_presentation_state:
+        shown_text = without_terminal_no_report(
+            text,
+            verified_tool_markers=tool_markers_match_trace(text, paused.tool_trace),
+        )
     canonical = handle.presentation(
-        paused.response_text or "",
+        shown_text,
         tuple(paused.tool_trace),
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
     )
-    shown = project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
+    shown = (
+        project_active_answer(canonical, handle.span_id, hold_no_reply=hold_no_reply)
+        if silent or hold_no_reply is not None
+        else canonical
+    )
     raw_body, trace = render_body(shown)
-    body = paused.acknowledged_response_text
+    body = paused.acknowledged_response_text if shown_text == text else None
     if body is None:
         text = "" if raw_body == shown.placeholder else raw_body
         formatted = interactive.parse_and_format_interactive(text, warn_unparsed=False).formatted_text
         body = interactive.hide_unfinished_interactive(formatted) or waiting_text or AGENT_PLACEHOLDER
+    if body == raw_body:
+        # Projection alone already renders this display; keep its segments and their span identities.
+        frozen_display = None if shown is canonical else shown
+    else:
+        frozen_display = with_display_body(shown, body, trace)
     return _PauseDisplay(
         canonical=canonical,
         body=body,
         trace=trace if shown.show_tool_calls else (),
-        frozen_display=None if body == raw_body and shown is canonical else with_display_body(shown, body, trace),
+        frozen_display=frozen_display,
     )
 
 
@@ -467,11 +484,12 @@ class ApprovalContinuationRunner:
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
-                hold_no_reply=("marker" if request.response_envelope.origin.silent else "prefix")
-                if request.silent_schedule is not None
+                hold_no_reply="prefix"
+                if request.silent_schedule is not None and not request.response_envelope.origin.silent
                 else None,
                 target=target,
                 stream_status=stream_status,
+                silent=request.response_envelope.origin.silent,
             )
             response_event_id = shown.response_event_id
             if response_event_id is None:
@@ -496,7 +514,6 @@ class ApprovalContinuationRunner:
                 final_delivery_id=shown.handle.span.delivery_id,
                 calls=plan.calls,
                 state=continuation_state,
-                delegation_storage_bindings=paused.delegation_storage_bindings,
                 show_tool_calls=show_tool_calls,
                 execution_identity=execution_identity,
                 runtime_model_name=paused.runtime_model_name,
@@ -582,9 +599,11 @@ class ApprovalContinuationRunner:
         *,
         runtime_model_name: str | None,
         handle: SpanHandle,
+        silent: bool,
     ) -> dict[str, Any]:
         """Build pause write metadata with stream status, provisional run progress, and compaction entries."""
         extra_content: dict[str, Any] = {STREAM_STATUS_KEY: stream_status}
+        extra_content.update(collapsed_reply_content(silent and stream_status == STREAM_STATUS_PENDING))
         if runtime_model_name is not None:
             model = model_payload(self.deps.runtime.config, runtime_model_name)
             handle.reply_model = model
@@ -602,16 +621,17 @@ class ApprovalContinuationRunner:
         paused: PausedAttempt,
         *,
         waiting_text: str | None,
-        hold_no_reply: Literal["prefix", "marker"] | None,
+        hold_no_reply: Literal["prefix"] | None,
         target: MessageTarget,
         stream_status: str,
+        silent: bool,
     ) -> _ShownPause:
         """Show a pause before its continuation exists, or prepare the reply row that shows it."""
         handle = current_span()
         assert handle is not None, "a pause runs in its reply's span"
         shows_text = waiting_text is not None or bool(paused.response_text)
         # The reply's records show the pause; its row is written with the continuation.
-        display = _pause_display(handle, paused, waiting_text=waiting_text, hold_no_reply=hold_no_reply)
+        display = _pause_display(handle, paused, waiting_text=waiting_text, hold_no_reply=hold_no_reply, silent=silent)
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None, "a span's reply exists while it pauses"
         if reply.event_id is None:
@@ -625,6 +645,7 @@ class ApprovalContinuationRunner:
                         stream_status,
                         runtime_model_name=paused.runtime_model_name,
                         handle=handle,
+                        silent=silent,
                     ),
                     tool_trace=list(display.trace) or None,
                     reply_write=initial_write(
@@ -650,6 +671,7 @@ class ApprovalContinuationRunner:
         display: _PauseDisplay,
         stream_status: str,
         in_place: bool,
+        silent: bool,
     ) -> tuple[ApprovalContinuation | None, bool]:
         """Advance the continuation and pause the span's reply with the pause row, in one transaction.
 
@@ -669,6 +691,7 @@ class ApprovalContinuationRunner:
                 display=display,
                 in_place=in_place,
                 stream_status=stream_status,
+                silent=silent,
             )
         except ReplyWriteRefusedError:
             # A Stop committed while the pause was prepared; neither was written.
@@ -760,6 +783,7 @@ class ApprovalContinuationRunner:
             display=display,
             in_place=in_place,
             stream_status=stream_status,
+            silent=continuation.origin.silent,
         )
         return shown_now or await self.deps.approval_store.approval_continuation(continuation.approval_id) is not None
 
@@ -773,6 +797,7 @@ class ApprovalContinuationRunner:
         display: _PauseDisplay,
         in_place: bool,
         stream_status: str,
+        silent: bool,
     ) -> bool:
         """Edit the paused reply with its pause row, recorded with the continuation ``hold`` creates or advances.
 
@@ -782,6 +807,7 @@ class ApprovalContinuationRunner:
             stream_status,
             runtime_model_name=hold.runtime_model_name,
             handle=handle,
+            silent=silent,
         )
         shown = handle.with_live_ai_run(display.canonical)
         frozen_display = None if display.frozen_display is None else handle.with_live_ai_run(display.frozen_display)
@@ -850,9 +876,8 @@ class ApprovalContinuationRunner:
             handle,
             paused,
             waiting_text=plan.waiting_text,
-            hold_no_reply=("marker" if current.origin.silent else "prefix")
-            if current.silent_schedule is not None
-            else None,
+            hold_no_reply="prefix" if current.silent_schedule is not None and not current.origin.silent else None,
+            silent=current.origin.silent,
         )
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
@@ -863,7 +888,6 @@ class ApprovalContinuationRunner:
             calls=plan.calls,
             runtime_model_name=paused.runtime_model_name,
             continuation_count=max(current.continuation_count, paused.continuation_count),
-            delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
             runtime_attachment_ids=paused.runtime_attachment_ids,
             memory_exposures=_exposure_pairs(paused.memory_exposures),
@@ -874,6 +898,7 @@ class ApprovalContinuationRunner:
             display=display,
             stream_status=stream_status,
             in_place=in_place,
+            silent=current.origin.silent,
         )
         if publishing is None:
             msg = "Could not persist the chained approval pause"
@@ -996,7 +1021,6 @@ class ApprovalContinuationRunner:
     ) -> tuple[FinalDeliveryOutcome, ApprovalContinuation]:
         """Deliver execution output against the latest native continuation generation."""
         resume_memory = resume_memory or _ResumeMemory()
-        tool_trace: list[ToolTraceEntry] = []
         provisional_ai_run: dict[str, Any] | None = None
         if claimed.runtime_model_name is not None:
             model = model_payload(self.deps.runtime.config, claimed.runtime_model_name)
@@ -1015,7 +1039,7 @@ class ApprovalContinuationRunner:
                 visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(target),
                 pending_mid_turn_callback=self.lifecycle_coordinator.pending_mid_turn_callback(target),
             )
-            if not request.quiet
+            if self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin)
             and await should_use_streaming(
                 self.locked.client(),
                 claimed.room_id,
@@ -1029,7 +1053,6 @@ class ApprovalContinuationRunner:
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=tool_trace,
                 memory_exposures=identity._memory_exposures,
                 on_tool_context=resume_memory.capture,
                 recorder=recorder,
@@ -1050,13 +1073,11 @@ class ApprovalContinuationRunner:
                     existing_event_id=claimed.response_event_id,
                     response_text=result.response_text,
                     identity=identity,
-                    tool_trace=tool_trace if claimed.show_tool_calls else None,
-                    hidden_tool_trace=(
-                        tuple(tool_trace) if claimed.origin.silent and not claimed.show_tool_calls else ()
-                    ),
+                    tool_trace=list(result.tool_trace) if claimed.show_tool_calls else None,
                     extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
-                    live_checkpoint=progress.live_checkpoint if progress is not None else None,
-                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
+                    progress=progress,
+                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.allows_no_report)
+                    or ("" if request.allows_no_report else "Tool approval continuation completed"),
                     run_succeeded=True,
                 ),
             )
@@ -1097,7 +1118,7 @@ class ApprovalContinuationRunner:
         request = self.approval_response_request(claimed, target=target)
         lease_cm = (
             self.active_runs.track(request.room_id, request.thread_id)
-            if self.active_runs is not None and not request.quiet
+            if self.active_runs is not None
             else nullcontext()
         )
         async with lease_cm:
@@ -1241,6 +1262,7 @@ class ApprovalContinuationRunner:
             delivery_kind="edited" if delivery.edits_event_id is not None else "sent",
             extra_content=visible,
             interactive_metadata=interactive_metadata,
+            revision_event_id=acknowledged_event_id,
         )
 
     @with_ai_policy_scope(
@@ -1518,12 +1540,22 @@ class ApprovalContinuationRunner:
         *,
         request: ResponseRequest,
         target: MessageTarget,
-        tool_trace_collector: list[ToolTraceEntry],
         memory_exposures: list[MemoryExposure] | None = None,
         on_tool_context: Callable[[ToolRuntimeContext], None] | None = None,
         recorder: TurnRecorder | None = None,
         progress: ProgressPublisher | None,
     ) -> CompletedApprovalRun | PausedAttempt:
+        if deleted := await blank_redacted_messages(
+            self._continuation_storage(continuation),
+            continuation.session_id,
+            partial(self.deps.redacted_history_events, target),
+            waiting_run_id=continuation.run_id,
+        ):
+            self.deps.logger.info(
+                "approval_resume_found_deleted_messages",
+                approval_id=continuation.approval_id,
+                event_ids=deleted,
+            )
         execution_identity = continuation.execution_identity
         (
             resumed_attachment_ids,
@@ -1547,25 +1579,20 @@ class ApprovalContinuationRunner:
         if tool_context.execution_identity != execution_identity:
             msg = "Approval continuation execution identity no longer matches its target"
             raise RuntimeError(msg)
-        # The resumed run's calls read as its turn's did: shown only where its reply shows them and the turn is not quiet.
         tool_context = replace(
             tool_context,
             runtime_attachment_ids=list(runtime_attachment_ids),
             _memory_exposures=memory_exposures,
-            tool_calls_shown=continuation.show_tool_calls and not request.quiet,
-            _matrix_reply_available=request.contact is None and not request.quiet,
+            tool_calls_shown=continuation.show_tool_calls
+            and self.deps.delivery_gateway.allows_live_answer(request.response_envelope.origin),
+            _matrix_reply_available=not request.allows_no_report,
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
-        # The agent's or team's new runs get the hook's instructions and, after them, a silent schedule's quiet-delivery
-        # guidance, as its turn did; a run that paused keeps the system prompt it stored.
+        # New runs get the current stable instructions; the paused run keeps its stored prompt and turn context.
         request = await self.deps.request_preparer.with_system_enrichment(
             request,
             target_member_names=continuation.team_member_names or None,
-        )
-        system_enrichment_items = with_silent_schedule_delivery(
-            request.system_enrichment_items,
-            request.response_envelope,
         )
         paused_answer = _paused_answer()
         with approval_receipt_context((*continuation.earlier_calls, *continuation.calls), run_id=continuation.run_id):
@@ -1583,7 +1610,7 @@ class ApprovalContinuationRunner:
                     ).model_name
                     # A continuation stored without its model learns it here, before the resume shows any progress.
                     note_reply_model(self.deps.runtime.config, team_model_name)
-                    with tool_runtime_context(tool_context):
+                    with tool_runtime_context(replace(tool_context, _resumed_team_reply=True)):
                         result = await continue_paused_team_run(
                             member_names=continuation.team_member_names,
                             mode=TeamMode(continuation.team_mode or "coordinate"),
@@ -1603,11 +1630,11 @@ class ApprovalContinuationRunner:
                             prior_tool_trace=paused_answer.tool_trace,
                             prior_presentation_state=paused_answer.team_state,
                             show_tool_calls=continuation.show_tool_calls,
-                            tool_trace_collector=tool_trace_collector,
                             turn_recorder=recorder,
                             progress=progress,
-                            system_enrichment_items=system_enrichment_items,
-                            quiet=request.quiet,
+                            system_enrichment_items=request.system_enrichment_items,
+                            member_enrichment_items=request.member_enrichment_items,
+                            quiet=request.allows_no_report,
                             allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(
                                 span_handle.ai_run_progress if (span_handle := current_span()) is not None else None
@@ -1618,11 +1645,11 @@ class ApprovalContinuationRunner:
                         continuation,
                         paused_answer=paused_answer,
                         tool_context=tool_context,
-                        tool_trace_collector=tool_trace_collector,
                         turn_recorder=recorder,
                         progress=progress,
-                        system_enrichment_items=system_enrichment_items,
-                        quiet=request.quiet,
+                        system_enrichment_items=request.system_enrichment_items,
+                        transient_enrichment_items=request.transient_enrichment_items,
+                        quiet=request.allows_no_report,
                         cli_approval_scope=self._cli_approval_handler_scope(
                             request=request,
                             progress=TurnProgress(),
@@ -1812,30 +1839,33 @@ class ApprovalContinuationRunner:
         slot.handle = handle
         return claimed
 
+    def _continuation_storage(self, continuation: ApprovalContinuation) -> Callable[[], ConversationStore]:
+        """Return an opener for the conversation store that holds the continuation's run."""
+        config = self.deps.runtime.config
+        scope = continuation.history_scope or (
+            HistoryScope(kind="agent", scope_id=continuation.entity_name)
+            if continuation.entity_kind == "agent"
+            else resolve_bound_team_scope(
+                member_names=continuation.team_member_names,
+                config=config,
+                team_name=continuation.entity_name,
+                requester_user_id=continuation.execution_identity.requester_id,
+            )
+        )
+        return partial(
+            create_scope_session_storage,
+            scope=scope,
+            config=config,
+            runtime_paths=self.deps.runtime_paths,
+            execution_identity=continuation.execution_identity,
+        )
+
     async def _persisted_run_telemetry(self, continuation: ApprovalContinuation) -> RunTelemetry | None:
         """Read the continuation's run and spent attempts in its own session."""
         config = self.deps.runtime.config
-        scope = continuation.history_scope
         try:
-            if scope is None:
-                scope = (
-                    HistoryScope(kind="agent", scope_id=continuation.entity_name)
-                    if continuation.entity_kind == "agent"
-                    else resolve_bound_team_scope(
-                        member_names=continuation.team_member_names,
-                        config=config,
-                        team_name=continuation.entity_name,
-                        requester_user_id=continuation.execution_identity.requester_id,
-                    )
-                )
             store, record = await run_session_storage_operation(
-                partial(
-                    create_scope_session_storage,
-                    scope=scope,
-                    config=config,
-                    runtime_paths=self.deps.runtime_paths,
-                    execution_identity=continuation.execution_identity,
-                ),
+                self._continuation_storage(continuation),
                 lambda opened: (opened, _read_continuation_run(continuation, opened)),
                 session_id=continuation.session_id,
             )
@@ -1984,11 +2014,10 @@ class ApprovalContinuationRunner:
         return failing
 
     async def _settle(self, observed: ApprovalContinuation, failure: ApprovalFailure) -> bool:
-        """Settle a failed paused reply: fence it, expire its cards, cancel its delegations, and end its reply.
+        """Settle a failed paused reply: fence it, expire its cards and end its reply.
 
-        The fence names the state the step was decided from, unless the paused reply
-        already fails. The reply ends without a note when it is gone or its
-        final answer settled, and shows the failure's note otherwise.
+        Fence the observed state unless the reply is already failing. Write the failure note only if the reply
+        still exists and has no settled final answer.
         """
         current = await self.deps.approval_store.approval_continuation(observed.approval_id)
         if current is None:
@@ -2006,6 +2035,14 @@ class ApprovalContinuationRunner:
             note=_FAILURE_NOTES.get(failure.kind, NoteKind.ERROR),
             text=failure.reason,
             target=continuation_target(current),
+            unapproved={
+                (call.tool_call_id, call.tool_name): (
+                    call.reason
+                    or (denial_note_for(None) if call.decision is ApprovalDecision.DENIED else failure.reason)
+                )
+                for call in current.calls
+                if not call.approved
+            },
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,
@@ -2025,20 +2062,11 @@ class ApprovalContinuationRunner:
         continuation: ApprovalContinuation,
         failure: ApprovalFailure,
     ) -> ApprovalContinuation | None:
-        """Fence a continuation for failure, expire its cards, and cancel its delegations; ``None`` when that failed."""
+        """Fence the continuation and expire its cards, or return ``None`` if either step cannot finish."""
         manager = approval_manager.get_approval_store()
-        current = await prepare_approval_failure(
+        return await prepare_approval_failure(
             continuation,
             failure,
             request_failure=partial(self._request_failure, continuation),
             expire_cards=None if manager is None else manager.expire_continuation_cards,
         )
-        if current is None:
-            return None
-        await cancel_approval_delegations(
-            current,
-            config=self.deps.runtime.config,
-            runtime_paths=self.deps.runtime_paths,
-            reason=failure.reason,
-        )
-        return current

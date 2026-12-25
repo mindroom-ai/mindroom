@@ -419,6 +419,23 @@ class ReactiveTriggerStore:
             rows = conn.execute(query, params).fetchall()
         return [record for row in rows if (record := _try_record_from_row(row)) is not None]
 
+    def watched_thread_tags(self, room_id: str, *, now: float) -> set[tuple[str, str]]:
+        """Read this room's enabled thread watches, raising if any candidate is unreadable."""
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM reactive_triggers WHERE source_type = 'thread_tag' AND source_room_id = ? "
+                "AND enabled = 1 AND (expires_at IS NULL OR expires_at > ?)",
+                (room_id, now),
+            ).fetchall()
+        pairs = set()
+        for row in rows:
+            source = _record_from_row(row).source
+            if not isinstance(source, ThreadTagSourceSpec) or source.room_id != room_id:
+                msg = "Thread watch does not match its stored room and source type."
+                raise ValueError(msg)
+            pairs.add((source.thread_id, source.tag.lower()))
+        return pairs
+
     def list_active_external_rules(
         self,
         source_id: str,
@@ -810,6 +827,7 @@ class ReactiveTriggerStore:
         error_message: str | None,
         expected_rule_uid: str,
         poll_started_at: float | None = None,
+        open_streak: bool = True,
     ) -> bool:
         """Save a PR poll error and return whether it opened a new notice streak."""
         ts = checkpoint.updated_at
@@ -826,18 +844,13 @@ class ReactiveTriggerStore:
                 and next_poll_at is not None
             ):
                 next_poll_at = min(next_poll_at, live_next_poll_at)
-            live_streak_id = live.active_error_streak_id if live is not None else None
-            streak_id = live_streak_id or _queue_health_notice(
-                conn,
-                trigger_id,
-                expected_rule_uid,
-                error_code,
-                error_message,
-                ts,
-            )
+            streak_id = live.active_error_streak_id if live is not None else None
+            opened_streak = streak_id is None and open_streak
+            if opened_streak:
+                streak_id = _queue_health_notice(conn, trigger_id, expected_rule_uid, error_code, error_message, ts)
             cp = checkpoint.model_copy(update={"active_error_streak_id": streak_id, "next_poll_at": next_poll_at})
             _upsert_github_pr_checkpoint(conn, trigger_id, cp)
-            return live_streak_id is None
+            return opened_streak
 
     def update_github_pr_checkpoint_and_enqueue(
         self,

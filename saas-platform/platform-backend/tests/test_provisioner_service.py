@@ -177,8 +177,12 @@ class TestOpenRouterMetadataRoundTrip:
         sb.table.assert_called_with("instances")
         sb.table.return_value.update.return_value.eq.assert_called_with("instance_id", "123")
 
-        assert provisioner_service._matching_openrouter_metadata(persisted_row, 15) is True
-        assert provisioner_service._matching_openrouter_metadata(persisted_row, 150) is False
+        assert provisioner_service.openrouter_key_matches_plan(
+            persisted_row, provisioner_service.OpenRouterKeyPolicy(15, 15, "monthly")
+        )
+        assert not provisioner_service.openrouter_key_matches_plan(
+            persisted_row, provisioner_service.OpenRouterKeyPolicy(150, 150, "monthly")
+        )
         assert provisioner_service._stored_openrouter_key_hash(persisted_row) == "key_hash_123"
 
     def test_stored_hash_ignores_blank_and_missing_values(self):

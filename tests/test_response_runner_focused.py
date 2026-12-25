@@ -134,7 +134,7 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
-from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt, prepare_memory_and_model_context
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest, response_typing_indicator
@@ -253,7 +253,6 @@ from tests.support.turn_mocks import install_model_providers, make_visible_messa
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
-    _continuation,
     _ctx,
     _model_switch_execution,
     _streaming_adapter,
@@ -657,7 +656,6 @@ async def _admit_approval_source(store: PrincipalStore, *, event_id: str = "$sou
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "run it"},
-            replaces_event_id=None,
             redacts_event_id=None,
         ),
     )
@@ -2002,6 +2000,63 @@ async def test_claimed_approval_non_interruption_uses_ordinary_settlement(
     settle_failure.assert_awaited_once_with(continuation, failure)
 
 
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        "interrupted",
+        "failed",
+        "failed interrupted",
+        "succeeded",
+        "succeeded failed",
+        "succeeded interrupted",
+        "succeeded failed interrupted",
+    ],
+)
+def test_replay_instructions_distinguish_recorded_tool_outcomes(outcomes: str) -> None:
+    """Tell a replay to trust known successes, inspect failures, and verify unconfirmed calls before claiming success."""
+    calls = {
+        "succeeded": ToolTraceEntry(type="tool_call_completed", tool_name="noop"),
+        "failed": ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="fetch",
+            result_preview="Offline",
+            is_error=True,
+        ),
+        "interrupted": ToolTraceEntry(type="tool_call_started", tool_name="save_file"),
+    }
+    prompt = interrupted_attempt_model_prompt(
+        "Do the work",
+        span_kind=rl.SpanKind.REPLAY,
+        stopped_work=(),
+        recorded=tuple(calls[outcome] for outcome in outcomes.split()),
+    )
+    assert prompt is not None
+    instruction = prompt.split('<item key="interrupted_attempt" cache_policy="volatile">\n', 1)[1].split("\n\n", 1)[0]
+    assert ("their effects stand" in instruction) is (outcomes == "succeeded")
+    assert ("finished tool calls that succeeded stand" in instruction.lower()) is (
+        "succeeded" in outcomes and outcomes != "succeeded"
+    )
+    for clause in (
+        "do not call a finished tool with side effects again",
+        "a read-only call whose shortened result is not enough may run again",
+    ):
+        assert (clause in instruction) is ("succeeded" in outcomes)
+    assert ("Failed calls did not complete successfully and may have had partial side effects" in instruction) is (
+        "failed" in outcomes
+    )
+    if outcomes == "failed":
+        assert "inspect the error and verify state before retrying a side-effecting action" in instruction
+        assert "unless the retry is known to be safe" in instruction
+    for clause in (
+        "its outcome is unknown",
+        "check whether it already took effect before repeating it",
+        "do not report it as succeeded unless verified",
+    ):
+        assert (clause in instruction) is ("interrupted" in outcomes)
+    if outcomes == "interrupted":
+        assert "started the tool calls below" in instruction
+
+
 def test_a_replay_account_lists_finished_and_running_tools_without_team_chrome(tmp_path: Path) -> None:
     """The replayed turn learns which tools of the stopped attempt finished and which may still have been running."""
     runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
@@ -2025,7 +2080,8 @@ def test_a_replay_account_lists_finished_and_running_tools_without_team_chrome(t
     assert 'The `report` tool was still running with input preview "{\\"pages\\": 3}"' in account
     assert "Team Response" not in account
     assert "No team consensus" not in account
-    assert "their effects stand: do not call a finished tool with side effects again" in account
+    assert "finished tool calls that succeeded stand: do not call a finished tool with side effects again" in account
+    assert "do not report it as succeeded unless verified" in account
 
 
 @pytest.mark.asyncio
@@ -3279,14 +3335,13 @@ async def test_approval_collaborators_read_live_config_after_hot_reload(tmp_path
         raise RuntimeError(msg)
 
     with (
-        patch("mindroom.approval.execution.create_agent", side_effect=create_from_live_config),
+        patch("mindroom.ai.create_agent", side_effect=create_from_live_config),
         pytest.raises(RuntimeError, match="live config observed"),
     ):
         await runner.approvals._approval_execution.continue_run(
             continuation,
             paused_answer=PausedAnswer(),
             tool_context=turn_tool_context(runner.deps.runtime.config, runner.deps.runtime_paths, identity),
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -4081,11 +4136,9 @@ async def test_completed_approval_continuation_delivers_canonical_ordered_body_u
 
     async def continue_call(
         *_args: object,
-        tool_trace_collector: list[ToolTraceEntry],
         **_kwargs: object,
     ) -> CompletedApprovalRun:
-        tool_trace_collector.extend(trace)
-        return CompletedApprovalRun(response_text=ordered_body, metadata_content={})
+        return CompletedApprovalRun(response_text=ordered_body, metadata_content={}, tool_trace=tuple(trace))
 
     deliver_final = AsyncMock(
         return_value=FinalDeliveryOutcome(
@@ -4178,15 +4231,13 @@ async def test_approval_continuation_streams_into_its_reply_only_for_streaming_r
     async def continue_call(
         _continuation: ApprovalContinuation,
         *,
-        tool_trace_collector: list[ToolTraceEntry],
         progress: ProgressPublisher | None,
         **_kwargs: object,
     ) -> CompletedApprovalRun:
         assert (progress is not None) is requester_online
         if progress is not None:
             await progress(StructuredStreamChunk(content=body, tool_trace=[completed]))
-        tool_trace_collector.append(completed)
-        return CompletedApprovalRun(response_text=body, metadata_content={})
+        return CompletedApprovalRun(response_text=body, metadata_content={}, tool_trace=(completed,))
 
     with patch.object(runner.approvals, "_continue_entity_call", new=continue_call):
         async with _resumed_streamable_approval(bot, requester_online=requester_online) as claimed:
@@ -5405,7 +5456,6 @@ async def test_team_approval_resume_reuses_persisted_member_models(tmp_path: Pat
                 claimed,
                 request=_plain_request(target, source_event_id="$source"),
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -5531,8 +5581,8 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
         receipt = approval_receipt._context.get()
         assert receipt is not None
         # The paused run the continuation names reads the receipt.
-        assert set(receipt.readers) == {continuation.run_id}
-        receipts.append(_build_approval_receipt(receipt.readers[continuation.run_id]))
+        assert receipt.readers == {continuation.run_id}
+        receipts.append(_build_approval_receipt(receipt.calls))
         return CompletedApprovalRun(response_text="done", metadata_content={})
 
     with (
@@ -5547,7 +5597,6 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
                 claimed,
                 request=request,
                 target=request.response_envelope.target,
-                tool_trace_collector=[],
                 progress=progress,
             )
 
@@ -5647,7 +5696,6 @@ async def test_a_chained_approval_s_receipt_records_every_call_the_run_s_approva
                 resumed,
                 request=request,
                 target=request.response_envelope.target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -6279,7 +6327,6 @@ async def test_agent_turn_finds_its_rooms_redactions_in_the_journal(tmp_path: Pa
             sender="@user:localhost",
             origin_server_ts=2,
             content={},
-            replaces_event_id=None,
             redacts_event_id="$older",
         ),
     )
@@ -8899,7 +8946,6 @@ async def test_cli_pause_after_control_rebuild_persists_spent_continuation_budge
             _ctx(),
             _streaming_adapter(streamed_attempt),
             TurnSinks(),
-            continuation=_continuation(),
         ):
             pass
 
@@ -9961,7 +10007,6 @@ async def test_approval_resume_restores_vetted_cross_room_fork_parent_scopes_for
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 
@@ -10121,7 +10166,6 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
                 claimed,
                 request=request,
                 target=target,
-                tool_trace_collector=[],
                 progress=None,
             )
 

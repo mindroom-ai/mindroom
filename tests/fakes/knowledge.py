@@ -1,4 +1,4 @@
-"""Knowledge fakes: a refresh scheduler that records refreshes instead of running them, and published-index lookups."""
+"""Knowledge fakes: a recording refresh scheduler, indexing settings, published-index lookups, and requesters."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from mindroom.knowledge.index_metadata import RefreshStatus, new_publication
 from mindroom.knowledge.indexing_config import IndexingSettings
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.registry import PublishedIndexKey, PublishedIndexResolution
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 if TYPE_CHECKING:
     import asyncio
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.index_reader import PublishedIndexReader
     from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,25 @@ def install_recording_refresh_scheduler(monkeypatch: pytest.MonkeyPatch) -> Reco
     return scheduler
 
 
-def fake_indexing_settings(base_id: str, *, storage_root: str, knowledge_path: str) -> IndexingSettings:
+def requester_identity(requester_id: str, *, agent_name: str = "helper") -> ToolExecutionIdentity:
+    """Return the execution identity of one requester talking to an agent in a Matrix room."""
+    return ToolExecutionIdentity(
+        channel="matrix",
+        agent_name=agent_name,
+        requester_id=requester_id,
+        room_id="!room:localhost",
+        thread_id=None,
+        resolved_thread_id=None,
+        session_id="session",
+    )
+
+
+def fake_indexing_settings(
+    base_id: str = "docs",
+    *,
+    storage_root: str = "storage",
+    knowledge_path: str = "knowledge/docs",
+) -> IndexingSettings:
     """Return semantic indexing settings for one base, as a publication records them."""
     return IndexingSettings(
         base_id=base_id,
@@ -90,10 +108,11 @@ def fake_indexing_settings(base_id: str, *, storage_root: str, knowledge_path: s
         git_skip_hidden="",
         git_include_patterns="",
         git_exclude_patterns="",
-        include_patterns="",
-        exclude_patterns="",
+        include_patterns="()",
+        exclude_patterns="()",
         include_extensions="",
         exclude_extensions="()",
+        extra_extensions="()",
     )
 
 

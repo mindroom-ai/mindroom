@@ -180,7 +180,12 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
         owner = _Owner(detached, store)
         scripts = ScriptRunStore(paths)
         broker = ScriptToolBroker(store=scripts, runtime_resolver=owner)
-        engine = WorkflowEngine(store, ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""), broker)
+        engine = WorkflowEngine(
+            store,
+            ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""),
+            broker,
+            runtime_paths=paths,
+        )
         engine.owner_access = owner.authorize
         root = await reserve_workflow(WorkflowLimits(), engine, detached, "inline:root", {"source": "pass"})
         attempt = scripts.create_run(
@@ -1105,12 +1110,18 @@ def main(args):
             'from mindroom.workflow import agent\ndef main(args): return agent("do it", agent_name="stranger")',
             "allowed target",
         ),
+        (
+            "from mindroom.workflow import tool\ndef main(args): "
+            'return tool("delegate", "continue_subagent", subagent_id="deadbeef", message="More", max_cost_usd=1)',
+            "cannot call delegate.continue_subagent",
+        ),
     ],
 )
 async def test_unavailable_capabilities_are_refused(tmp_path: Path, source: str, refusal: str) -> None:
     """Room and worker capabilities cannot create a durable human wait or escape the local placement."""
     config = _config("workflow", "shell")
     config["agents"]["stranger"] = {"display_name": "Stranger"}
+    config["agents"]["coder"]["delegate_to"] = ["coder"]
     config["tool_approval"] = {"rules": [{"match": "run_shell_command", "action": "require_approval"}]}
     result = await run_workflow(
         config,

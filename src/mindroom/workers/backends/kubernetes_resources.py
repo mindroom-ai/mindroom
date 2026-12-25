@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import httpx
 
 from mindroom import constants
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.constants import RuntimePaths, config_relative_path, runtime_paths_with_storage_root
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
@@ -46,10 +47,12 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.tool_system.worker_routing import (
     WORKER_SHARED_CREDENTIALS_DIRNAME,
+    private_instance_scope_root_path,
+    resolved_worker_key_scope,
     worker_log_id,
     written_by_other_workers,
 )
-from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
+from mindroom.workers.backend import WorkerStartTimeoutError
 from mindroom.workers.backends._dedicated_worker_common import (
     ScopedWorkspaceMount,
     SharedDirectoryMount,
@@ -60,6 +63,7 @@ from mindroom.workers.backends._dedicated_worker_common import (
     stable_json_digest,
     tailnet_ssh_marked,
     validate_unique_worker_visible_paths,
+    workspace_source_inodes,
 )
 from mindroom.workers.backends._lifecycle import WorkerLifecycleState
 from mindroom.workers.backends.dedicated_launch import (
@@ -70,6 +74,8 @@ from mindroom.workers.backends.dedicated_launch import (
     write_dedicated_worker_startup_manifest,
 )
 from mindroom.workers.backends.kubernetes_config import (
+    SCRATCH_WORKER_LABEL,
+    KubernetesWorkerBackendConfig,
     resolve_kubeconfig_paths,
     validated_kubernetes_object,
 )
@@ -90,21 +96,23 @@ from mindroom.workers.sandbox_mounts import sandbox_mount_dir_runtime_class_refu
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from kubernetes.client import V1PodTemplateSpec
+
     from mindroom.agent_policy import ResolvedAgentPolicy
     from mindroom.config.main import Config
     from mindroom.workers.models import WorkerLaunchConfig, WorkerStatus
-
-    from .kubernetes_config import KubernetesWorkerBackendConfig
 
 __all__ = [
     "ANNOTATION_SANDBOX_AGENT_NAME",
     "ANNOTATION_STATE_SUBPATH",
     "ANNOTATION_TEMPLATE_HASH",
+    "ANNOTATION_WORKER_IMAGE",
     "ANNOTATION_WORKER_KEY",
     "ANNOTATION_WORKSPACE_TEMPLATE_HASH",
     "LABEL_WORKER_ID",
     "KubernetesDeployment",
     "KubernetesResourceManager",
+    "KubernetesRunnerDeployment",
     "lifecycle_from_annotations",
     "metadata_annotations",
     "parse_private_agent_names_annotation",
@@ -112,7 +120,7 @@ __all__ = [
     "parse_sandbox_annotation",
     "parse_state_scope_worker_key_annotation",
     "service_dns_name",
-    "service_host",
+    "standalone_resource_manager",
     "usage_annotations",
     "with_lifecycle_transition",
     "worker_auth_token",
@@ -144,7 +152,9 @@ _ANNOTATION_PRIVATE_AGENT_NAMES = "mindroom.ai/private-agent-names"
 _ANNOTATION_STATE_SCOPE_WORKER_KEY = "mindroom.ai/state-scope-worker-key"
 _ANNOTATION_RESOURCE_PROFILE = "mindroom.ai/resource-profile"
 _ANNOTATION_SANDBOX = "mindroom.ai/worker-sandbox"
+ANNOTATION_WORKER_IMAGE = "mindroom.ai/worker-image"
 ANNOTATION_SANDBOX_AGENT_NAME = "mindroom.ai/sandbox-agent-name"
+_ANNOTATION_WORKSPACE_SOURCES_HASH = "mindroom.ai/workspace-sources-hash"
 # The template hash this release wrote, so a template an older release rewrote after a downgrade reads as old.
 ANNOTATION_WORKSPACE_TEMPLATE_HASH = "mindroom.ai/workspace-template-hash"
 
@@ -156,11 +166,17 @@ _LABEL_NAME = "app.kubernetes.io/name"
 _LABEL_NAME_VALUE = "mindroom-worker"
 # Every release's Kubernetes backend writes this label on its worker Deployments and their pods.
 LABEL_WORKER_ID = "mindroom.ai/worker-id"
-# /tmp is the only writable path outside the volumes on the read-only root filesystem.
-# It stays disk-backed, so its size limit is not a hard write limit like the Docker worker
-# tmpfs: kubelet measures usage periodically and evicts only this pod once it exceeds the
-# limit, instead of the node running out of ephemeral storage.
+# On ordinary workers /tmp is disk-backed, so kubelet evicts the pod after it exceeds this limit.
+# Scratch workers use memory-backed /tmp, whose writes count toward the container's memory limit.
 _WORKER_TMP_SIZE_LIMIT = "1Gi"
+_SCRATCH_TTL_ANNOTATION = "mindroom.ai/scratch-ttl-seconds"
+_SCRATCH_MANIFEST_ANNOTATION = "mindroom.ai/scratch-startup-manifest"
+_SCRATCH_MANIFEST_VOLUME = "scratch-startup"
+_SCRATCH_CONFIG_PATH = "/app/scratch-config.yaml"
+_SCRATCH_ROOT = "/app/scratch"
+# Redirect the runner's file descriptors before startup, including framework logs, native writes and descendants.
+# Keep a fixed startup line, process exit status, probes and the authenticated runner channel for diagnosis.
+_SCRATCH_RUNNER_LAUNCH = r"printf 'Starting scratch runner\n'; exec /app/run-sandbox-runner.sh >/dev/null 2>&1"
 _CONTAINER_NAME = SANDBOX_RUNNER_CONTAINER_NAME
 # Container resource limits exposed via the downward API under Kubernetes-only names
 # (already excluded from startup manifests, isolated env, and extra_env); without a
@@ -247,6 +263,16 @@ class KubernetesDeployment(Protocol):
     def status(self) -> _KubernetesDeploymentStatus | None: ...  # noqa: D102
 
 
+class _KubernetesLiveDeploymentSpec(_KubernetesDeploymentSpec, Protocol):
+    @property
+    def template(self) -> V1PodTemplateSpec: ...
+
+
+class _KubernetesLiveDeployment(KubernetesDeployment, Protocol):
+    @property
+    def spec(self) -> _KubernetesLiveDeploymentSpec: ...
+
+
 @dataclass(slots=True)
 class _DeploymentMetadataSnapshot:
     name: str
@@ -274,6 +300,10 @@ class _DeploymentSnapshot:
     metadata: _DeploymentMetadataSnapshot
     spec: _DeploymentSpecSnapshot
     status: _DeploymentStatusSnapshot
+    runner_token_hash: str | None
+
+
+type KubernetesRunnerDeployment = _DeploymentSnapshot | _KubernetesLiveDeployment
 
 
 class _KubernetesPodSpec(Protocol):
@@ -291,7 +321,7 @@ class _KubernetesRawResponse(Protocol):
 
 
 class _AppsApiProtocol(Protocol):
-    def read_namespaced_deployment(self, name: str, namespace: str, **kwargs: object) -> KubernetesDeployment: ...
+    def read_namespaced_deployment(self, name: str, namespace: str, **kwargs: object) -> _KubernetesLiveDeployment: ...
 
     def create_namespaced_deployment(self, namespace: str, body: dict[str, object]) -> KubernetesDeployment: ...
 
@@ -307,7 +337,7 @@ class _AppsApiProtocol(Protocol):
         self,
         name: str,
         namespace: str,
-        **kwargs: str,
+        **kwargs: object,
     ) -> None: ...
 
     def list_namespaced_deployment(
@@ -368,11 +398,6 @@ def _validate_manifest(manifest: dict[str, object]) -> None:
 def service_dns_name(service_name: str, namespace: str) -> str:
     """Return the cluster-local DNS name of one worker Service."""
     return f"{service_name}.{namespace}.svc.cluster.local"
-
-
-def service_host(service_name: str, namespace: str, port: int) -> str:
-    """Return the cluster-local HTTP root for one worker Service."""
-    return f"http://{service_dns_name(service_name, namespace)}:{port}"
 
 
 def worker_auth_token(shared_token: str | None, worker_key: str) -> str | None:
@@ -491,6 +516,12 @@ def lifecycle_from_annotations(annotations: Mapping[str, str], *, now: float) ->
 def _template_hash(template: dict[str, object]) -> str:
     """Return a stable hash for one Deployment pod template."""
     return stable_json_digest(template)
+
+
+def _launch_drifted(annotations: Mapping[str, str], template_hash: str, sources_hash: str | None) -> bool:
+    return annotations.get(ANNOTATION_TEMPLATE_HASH) != template_hash or (
+        sources_hash is not None and annotations.get(_ANNOTATION_WORKSPACE_SOURCES_HASH) not in (None, sources_hash)
+    )
 
 
 def parse_private_agent_names_annotation(annotations: dict[str, str]) -> frozenset[str] | None:
@@ -614,7 +645,7 @@ def _string_mapping(value: object, *, field_name: str) -> dict[str, str]:
     return dict(cast("Mapping[str, str]", value))
 
 
-def _deployment_snapshot(payload: object) -> KubernetesDeployment:
+def _deployment_snapshot(payload: object) -> _DeploymentSnapshot:
     """Project one raw Deployment payload onto fields used by maintenance."""
     if not isinstance(payload, Mapping):
         msg = "Kubernetes Deployment list returned a non-object item."
@@ -635,11 +666,16 @@ def _deployment_snapshot(payload: object) -> KubernetesDeployment:
         msg = "Kubernetes Deployment list returned invalid metadata.uid."
         raise WorkerBackendError(msg)
     annotations = _string_mapping(metadata.get("annotations"), field_name="metadata.annotations")
+    labels = _string_mapping(metadata.get("labels"), field_name="metadata.labels")
+    token_hash = None
+    if labels.get(SCRATCH_WORKER_LABEL) == "true":
+        pod_metadata = _optional_mapping(_optional_mapping(spec, "template"), "metadata")
+        token_hash = _optional_mapping(pod_metadata, "annotations").get(_ANNOTATION_RUNNER_TOKEN_HASH)
     return _DeploymentSnapshot(
         metadata=_DeploymentMetadataSnapshot(
             name=name,
             annotations=annotations,
-            labels=_string_mapping(metadata.get("labels"), field_name="metadata.labels"),
+            labels=labels,
             generation=_optional_int(metadata.get("generation"), field_name="metadata.generation"),
             uid=uid,
             deletion_timestamp=metadata.get("deletionTimestamp"),
@@ -654,6 +690,7 @@ def _deployment_snapshot(payload: object) -> KubernetesDeployment:
                 field_name="status.observedGeneration",
             ),
         ),
+        runner_token_hash=token_hash if isinstance(token_hash, str) else None,
     )
 
 
@@ -723,6 +760,16 @@ def _plan_knowledge_storage_mounts(
     return tuple(plans)
 
 
+def standalone_resource_manager(runtime_paths: RuntimePaths) -> KubernetesResourceManager:
+    """Build a resource manager for startup maintenance without constructing a worker backend."""
+    return KubernetesResourceManager(
+        runtime_paths=runtime_paths,
+        config=KubernetesWorkerBackendConfig.from_runtime(runtime_paths),
+        auth_token=None,
+        storage_root=runtime_paths.storage_root,
+    )
+
+
 class KubernetesResourceManager:
     """Own Kubernetes API access, manifest construction, and cached cluster metadata."""
 
@@ -770,17 +817,45 @@ class KubernetesResourceManager:
         """Return the loaded apps and core API clients."""
         return self._apps, self._core
 
+    @property
+    def _worker_labels(self) -> dict[str, str]:
+        if self.config.scratch_only:
+            return {**self.config.extra_labels, SCRATCH_WORKER_LABEL: "true"}
+        return self.config.extra_labels
+
+    def worker_origin(self, worker_id: str) -> str:
+        """Return the shared URL prefix for health and every runner operation."""
+        if (template := self.config.scratch_url_template) is not None:
+            return template.replace("{worker}", worker_id).rstrip("/")
+        return f"http://{service_dns_name(worker_id, self.config.namespace)}:{self.config.worker_port}"
+
     def matches_discovery_labels(self, deployment: KubernetesDeployment) -> bool:
         """Check whether a named Deployment matches the fleet's label selector."""
         labels = deployment.metadata.labels or {}
-        required = _discovery_labels(extra_labels=self.config.extra_labels)
+        required = _discovery_labels(extra_labels=self._worker_labels)
         return all(labels.get(key) == value for key, value in required.items())
 
-    def list_deployments(self, *, request_timeout: float | None = None) -> list[KubernetesDeployment]:
-        """List lightweight worker snapshots without Kubernetes model deserialization."""
+    def list_deployments(self, *, request_timeout: float | None = None) -> list[_DeploymentSnapshot]:
+        """List lightweight worker snapshots for this backend's current mode."""
+        deployments = self._list_deployment_snapshots(_list_selector(extra_labels=self._worker_labels), request_timeout)
+        return [
+            deployment
+            for deployment in deployments
+            if ((deployment.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) == "true") == (self.config.scratch_only)
+        ]
+
+    def list_legacy_mount_candidates(self, *, request_timeout: float) -> list[_DeploymentSnapshot]:
+        """List Deployments in the startup retirement scope, regardless of the current worker mode."""
+        return self._list_deployment_snapshots(_list_selector(extra_labels=self.config.extra_labels), request_timeout)
+
+    def _list_deployment_snapshots(
+        self,
+        label_selector: str,
+        request_timeout: float | None,
+    ) -> list[_DeploymentSnapshot]:
         response = self._apps.list_namespaced_deployment(
             self.config.namespace,
-            label_selector=_list_selector(extra_labels=self.config.extra_labels),
+            label_selector=label_selector,
             _preload_content=False,
             _request_timeout=request_timeout,
         )
@@ -796,7 +871,7 @@ class KubernetesResourceManager:
             raise WorkerBackendError(msg)
         return [_deployment_snapshot(item) for item in payload["items"]]
 
-    def read_deployment(self, name: str, *, request_timeout: float | None = None) -> KubernetesDeployment | None:
+    def read_deployment(self, name: str, *, request_timeout: float | None = None) -> _KubernetesLiveDeployment | None:
         """Read one Deployment, returning ``None`` for 404s."""
         try:
             return self._apps.read_namespaced_deployment(name, self.config.namespace, _request_timeout=request_timeout)
@@ -804,6 +879,70 @@ class KubernetesResourceManager:
             if exc.status == 404:
                 return None
             raise
+
+    def has_stale_runner_auth(
+        self,
+        deployment: KubernetesRunnerDeployment,
+        worker_key: str,
+    ) -> bool:
+        """Check the token hash already stamped on the pod template, without reading the runner's Secret."""
+        if isinstance(deployment, _DeploymentSnapshot):
+            recorded = deployment.runner_token_hash
+        else:
+            metadata = deployment.spec.template.metadata
+            recorded = (metadata.annotations or {}).get(_ANNOTATION_RUNNER_TOKEN_HASH) if metadata is not None else None
+        current = _worker_auth_token_hash(self.auth_token, worker_key)
+        return recorded is not None and current is not None and recorded != current
+
+    def baseline_legacy_workspace_sources(self, snapshot: KubernetesDeployment, *, request_timeout: float) -> None:
+        """Record the applied workspace sources of a running, unstamped user Deployment."""
+        annotations = snapshot.metadata.annotations or {}
+        if (
+            not snapshot.spec.replicas
+            or snapshot.metadata.deletion_timestamp is not None
+            or (snapshot.metadata.labels or {}).get(SCRATCH_WORKER_LABEL) == "true"
+            or _ANNOTATION_WORKSPACE_SOURCES_HASH in annotations
+            or _ANNOTATION_SANDBOX in annotations
+        ):
+            return
+        scope_key = parse_state_scope_worker_key_annotation(annotations) or annotations.get(ANNOTATION_WORKER_KEY, "")
+        if resolved_worker_key_scope(scope_key) != "user":
+            return
+        deployment = self.read_deployment(snapshot.metadata.name, request_timeout=request_timeout)
+        if (
+            deployment is None
+            or deployment.metadata.uid != snapshot.metadata.uid
+            or not deployment.spec.replicas
+            or deployment.metadata.deletion_timestamp is not None
+            or _ANNOTATION_WORKSPACE_SOURCES_HASH in (deployment.metadata.annotations or {})
+        ):
+            return
+        pod_spec = deployment.spec.template.spec
+        if pod_spec is None:
+            return
+        runner = next((container for container in pod_spec.containers if container.name == _CONTAINER_NAME), None)
+        if runner is None:
+            return
+
+        scope = private_instance_scope_root_path(self.storage_root, scope_key).relative_to(self.storage_root)
+        sources: dict[str, int] = {}
+        for mount in runner.volume_mounts or ():
+            if mount.name != WORKER_STORAGE_VOLUME_NAME or not mount.sub_path:
+                continue
+            relative = Path(mount.sub_path)
+            if not relative.is_relative_to(scope) or len(relative.relative_to(scope).parts) < 2:
+                continue
+            try:
+                with open_directory_within_root(self.storage_root, relative) as directory:
+                    sources[mount.mount_path] = os.fstat(directory).st_ino
+            except OSError:
+                # Leave missing sources out so even a retry after preparation sees that the bind changed.
+                continue
+        self.patch_deployment_annotations(
+            deployment.metadata.name,
+            annotations={_ANNOTATION_WORKSPACE_SOURCES_HASH: stable_json_digest(sources)},
+            request_timeout=request_timeout,
+        )
 
     def apply_service(self, worker_id: str, *, ssh: bool) -> None:
         """Create or patch a worker Service, with sshd's port only if marked."""
@@ -853,9 +992,11 @@ class KubernetesResourceManager:
         private_agent_names: frozenset[str] | None = None,
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
         recreate: bool = False,
+        resource_scope_worker_key: str | None = None,
     ) -> tuple[bool, bool]:
         """Create-or-patch one worker Deployment, recreating it for pod-template drift or when asked.
 
@@ -872,8 +1013,10 @@ class KubernetesResourceManager:
             private_agent_names=private_agent_names,
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
+            image=image,
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
+            resource_scope_worker_key=resource_scope_worker_key,
         )
         desired_metadata = cast("dict[str, object]", manifest.get("metadata", {}))
         ssh = cast("dict[str, str]", desired_metadata["labels"]).get(LABEL_TAILNET_SSH) == "true"
@@ -881,9 +1024,21 @@ class KubernetesResourceManager:
         if existing is not None:
             existing_annotations = existing.metadata.annotations or {}
             desired_annotations = cast("dict[str, str]", desired_metadata.get("annotations", {}))
+            sources_hash = desired_annotations.get(_ANNOTATION_WORKSPACE_SOURCES_HASH) if sandbox is None else None
+            # Startup stamps eligible live Deployments. Do not adopt an unknown live bind during provisioning.
+            unstamped_live = (
+                sources_hash is not None
+                and bool(existing.spec.replicas)
+                and _ANNOTATION_WORKSPACE_SOURCES_HASH not in existing_annotations
+            )
             if (
                 recreate
-                or existing_annotations.get(ANNOTATION_TEMPLATE_HASH) != desired_annotations[ANNOTATION_TEMPLATE_HASH]
+                or unstamped_live
+                or _launch_drifted(
+                    existing_annotations,
+                    desired_annotations[ANNOTATION_TEMPLATE_HASH],
+                    sources_hash,
+                )
             ):
                 self._recreate_deployment(worker_id, manifest, timeout_seconds=self.config.ready_timeout_seconds)
                 return True, ssh
@@ -914,13 +1069,21 @@ class KubernetesResourceManager:
             body["spec"] = {"replicas": replicas}
         self._apps.patch_namespaced_deployment(deployment_name, self.config.namespace, body)
 
-    def patch_deployment_annotations(self, deployment_name: str, *, annotations: dict[str, str]) -> bool:
-        """Merge selected Deployment annotations, returning false when it disappeared."""
+    def patch_deployment_annotations(
+        self,
+        deployment_name: str,
+        *,
+        annotations: dict[str, str],
+        request_timeout: float | None = None,
+        uid: str | None = None,
+    ) -> bool:
+        """Merge annotations with an optional immutable UID check, returning false when the Deployment is gone."""
         try:
             self._apps.patch_namespaced_deployment(
                 deployment_name,
                 self.config.namespace,
-                {"metadata": {"annotations": annotations}},
+                {"metadata": {"annotations": annotations, **({"uid": uid} if uid is not None else {})}},
+                _request_timeout=request_timeout,
             )
         except self.api_exception as exc:
             if exc.status == 404:
@@ -928,14 +1091,16 @@ class KubernetesResourceManager:
             raise
         return True
 
-    def delete_deployment(self, deployment_name: str, *, timeout_seconds: float) -> None:
+    def delete_deployment(self, deployment_name: str, *, timeout_seconds: float, uid: str | None = None) -> None:
         """Delete one worker Deployment, ignoring 404s, and wait until its dependent pods terminate."""
+        # Kubernetes accepts delete options in the query or the body, not both.
+        options: dict[str, object] = (
+            {"propagation_policy": "Foreground"}
+            if uid is None
+            else {"body": {"propagationPolicy": "Foreground", "preconditions": {"uid": uid}}}
+        )
         try:
-            self._apps.delete_namespaced_deployment(
-                deployment_name,
-                self.config.namespace,
-                propagation_policy="Foreground",
-            )
+            self._apps.delete_namespaced_deployment(deployment_name, self.config.namespace, **options)
         except self.api_exception as exc:
             if exc.status != 404:
                 raise
@@ -1128,7 +1293,7 @@ class KubernetesResourceManager:
 
     def read_worker_health(self, worker_id: str, *, timeout_seconds: float) -> httpx.Response:
         """Return the first successful ``/healthz`` answer from one worker through its Service."""
-        healthz_url = f"{service_host(worker_id, self.config.namespace, self.config.worker_port)}/healthz"
+        healthz_url = f"{self.worker_origin(worker_id)}/healthz"
         deadline = time.time() + timeout_seconds
         # A Service drops connections until its Endpoints propagate, so the first try gives up on connecting fast,
         # and each later one allows a slower handshake, up to the time a whole answer may take.
@@ -1142,8 +1307,12 @@ class KubernetesResourceManager:
                     response = client.get(healthz_url, timeout=timeout)
                 except httpx.HTTPError:
                     response = None
-                if response is not None and response.is_success:
-                    return response
+                if response is not None:
+                    if response.is_success:
+                        return response
+                    if self.config.scratch_only and response.is_redirect:
+                        msg = "Off-cluster scratch worker health endpoint must not redirect."
+                        raise WorkerBackendError(msg)
                 connect_timeout = min(connect_timeout * 2, _HEALTHZ_TIMEOUT_SECONDS)
                 time.sleep(max(min(_HEALTHZ_RETRY_INTERVAL_SECONDS, deadline - time.time()), 0.0))
         msg = f"Kubernetes worker '{worker_id}' did not answer its health check within {timeout_seconds:.0f}s."
@@ -1203,25 +1372,39 @@ class KubernetesResourceManager:
         self.core_api = cast("_CoreApiProtocol", kubernetes_client.CoreV1Api())
         self.api_exception_cls = cast("type[_ApiStatusError]", kubernetes_exceptions.ApiException)
 
+    def _worker_object_metadata(
+        self,
+        labels: dict[str, str],
+        *,
+        name: str | None = None,
+        annotations: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        metadata: dict[str, object] = {}
+        if name is not None:
+            metadata.update(name=name, namespace=self.config.namespace)
+        metadata["labels"] = labels
+        if self.config.scratch_only:
+            annotations = {
+                **(annotations or {}),
+                _SCRATCH_TTL_ANNOTATION: str(math.ceil(self.config.named_worker_max_age_seconds)),
+            }
+        if (owner_reference := self._owner_reference_or_none()) is not None:
+            metadata["ownerReferences"] = [owner_reference]
+        if annotations is not None:
+            metadata["annotations"] = annotations
+        return metadata
+
     def _service_manifest(self, worker_id: str, *, ssh: bool) -> dict[str, object]:
-        worker_labels = _labels(extra_labels=self.config.extra_labels, worker_id=worker_id)
+        worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
         ports: list[dict[str, object]] = [
             {"name": "api", "port": self.config.worker_port, "targetPort": self.config.worker_port},
         ]
         if ssh:
             ports.append({"name": "ssh", "port": WORKER_SSH_PORT, "targetPort": WORKER_SSH_PORT})
-        metadata: dict[str, object] = {
-            "name": worker_id,
-            "namespace": self.config.namespace,
-            "labels": worker_labels,
-        }
-        owner_reference = self._owner_reference_or_none()
-        if owner_reference is not None:
-            metadata["ownerReferences"] = [owner_reference]
         return {
             "apiVersion": "v1",
             "kind": "Service",
-            "metadata": metadata,
+            "metadata": self._worker_object_metadata(worker_labels, name=worker_id),
             "spec": {
                 "selector": worker_labels,
                 "ports": ports,
@@ -1230,32 +1413,20 @@ class KubernetesResourceManager:
 
     def _auth_secret_manifest(self, *, worker_key: str, worker_id: str) -> dict[str, object]:
         worker_token = self._worker_auth_token(worker_key)
-        worker_labels = _labels(extra_labels=self.config.extra_labels, worker_id=worker_id)
-        metadata: dict[str, object] = {
-            "name": worker_id,
-            "namespace": self.config.namespace,
-            "labels": worker_labels,
-        }
-        owner_reference = self._owner_reference_or_none()
-        if owner_reference is not None:
-            metadata["ownerReferences"] = [owner_reference]
+        worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
         return {
             "apiVersion": "v1",
             "kind": "Secret",
-            "metadata": metadata,
+            "metadata": self._worker_object_metadata(worker_labels, name=worker_id),
             "type": "Opaque",
             "stringData": {SANDBOX_RUNTIME_ENV_BY_KEY["proxy_token"]: worker_token},
         }
 
     def _auth_secret_patch(self, *, worker_key: str, worker_id: str) -> dict[str, object]:
         worker_token = self._worker_auth_token(worker_key)
-        worker_labels = _labels(extra_labels=self.config.extra_labels, worker_id=worker_id)
-        metadata: dict[str, object] = {"labels": worker_labels}
-        owner_reference = self._owner_reference_or_none()
-        if owner_reference is not None:
-            metadata["ownerReferences"] = [owner_reference]
+        worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
         return {
-            "metadata": metadata,
+            "metadata": self._worker_object_metadata(worker_labels),
             "type": "Opaque",
             "data": self._worker_auth_secret_data(worker_token=worker_token),
         }
@@ -1294,11 +1465,12 @@ class KubernetesResourceManager:
         private_agent_names: frozenset[str] | None,
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
     ) -> bool:
         """Return whether one Deployment's recorded pod template differs from the one ``launch`` renders."""
-        workspace_mounts = self._plan_workspace_mounts_for_template(
+        workspace_mounts = self.plan_workspace_mounts(
             worker_key,
             private_agent_names=private_agent_names,
             agent_policies=launch.agent_policies,
@@ -1317,16 +1489,29 @@ class KubernetesResourceManager:
             worker_key=worker_key,
             worker_id=worker_id,
             state_subpath=state_subpath,
-            startup_manifest_hash=startup_manifest_hash,
+            startup_annotations={_ANNOTATION_STARTUP_MANIFEST_HASH: startup_manifest_hash},
             launch=launch,
-            private_agent_names=private_agent_names,
+            workspace_mounts=workspace_mounts,
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
+            image=image,
             sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
         )
-        recorded_hash = dict(deployment.metadata.annotations or {}).get(ANNOTATION_TEMPLATE_HASH)
-        return recorded_hash != _template_hash(template)
+        return _launch_drifted(
+            deployment.metadata.annotations or {},
+            _template_hash(template),
+            stable_json_digest(workspace_source_inodes(workspace_mounts)) if sandbox is None else None,
+        )
+
+    def _apply_ephemeral_storage_resources(self, requests: dict[str, str], limits: dict[str, str]) -> None:
+        scratch = self.config.scratch_only
+        # Preserve the pod's ephemeral-storage budget; disk-backed /tmp also counts against it.
+        limit = self.config.tmp_size_limit or ("2Gi" if scratch else None)
+        request = limit if scratch else self.config.ephemeral_storage_request or limit
+        if limit is not None:
+            limits["ephemeral-storage"] = limit
+        if request is not None:
+            requests["ephemeral-storage"] = request
 
     def _pod_template(
         self,
@@ -1334,36 +1519,34 @@ class KubernetesResourceManager:
         worker_key: str,
         worker_id: str,
         state_subpath: str,
-        startup_manifest_hash: str,
+        startup_annotations: Mapping[str, str],
         launch: WorkerLaunchConfig,
-        private_agent_names: frozenset[str] | None,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
+        resource_scope_worker_key: str | None = None,
     ) -> dict[str, object]:
         resolved_state_scope_worker_key = resolve_state_scope_worker_key(worker_key, state_scope_worker_key)
         # Per-user overrides follow the owning scope, so a CLI turn gets its requester's resources.
         resource_requests, resource_limits = self.config.resources_for_profile(
             resource_profile,
-            worker_key=resolved_state_scope_worker_key,
+            worker_key=resource_scope_worker_key or resolved_state_scope_worker_key,
         )
-        if self.config.tmp_size_limit is not None:
-            # kubelet also counts /tmp against the pod's summed container ephemeral-storage
-            # limits, and some clusters (GKE Autopilot) inject a 1 GiB default when unset.
-            resource_requests["ephemeral-storage"] = self.config.tmp_size_limit
-            resource_limits["ephemeral-storage"] = self.config.tmp_size_limit
-        worker_labels = _labels(extra_labels=self.config.extra_labels, worker_id=worker_id)
-        template_annotations = dict(self.config.extra_annotations)
+        scratch = self.config.scratch_only
+        self._apply_ephemeral_storage_resources(resource_requests, resource_limits)
+        worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
+        template_annotations = {} if scratch else dict(self.config.extra_annotations)
         template_annotations[ANNOTATION_WORKER_KEY] = worker_key
-        template_annotations[_ANNOTATION_STARTUP_MANIFEST_HASH] = startup_manifest_hash
+        template_annotations.update(startup_annotations)
         token_hash = _worker_auth_token_hash(self.auth_token, worker_key)
         if token_hash is None:
             msg = "A worker auth token is required for Kubernetes workers."
             raise WorkerBackendError(msg)
         template_annotations[_ANNOTATION_RUNNER_TOKEN_HASH] = token_hash
         container_ports: list[dict[str, object]] = [{"containerPort": self.config.worker_port, "name": "api"}]
-        if tailnet_ssh_marked(worker_key, launch, state_scope_worker_key):
+        if self.tailnet_ssh_marked(worker_key, launch, state_scope_worker_key):
             worker_labels[LABEL_TAILNET_SSH] = "true"
             if self.config.tailnet_ssh_release_id is not None:
                 worker_labels[LABEL_TAILNET_SSH_RELEASE] = self.config.tailnet_ssh_release_id
@@ -1385,11 +1568,13 @@ class KubernetesResourceManager:
             "containers": [
                 {
                     "name": _CONTAINER_NAME,
-                    "image": self.config.image,
+                    "image": image or self.config.image,
                     "imagePullPolicy": self.config.image_pull_policy,
                     # A container command replaces the image's tini entrypoint, so name tini here:
                     # PID 1 must reap the children a killed command's process group leaves behind.
-                    "command": ["tini", "--", "/app/run-sandbox-runner.sh"],
+                    "command": ["tini", "--", "/bin/sh", "-c", _SCRATCH_RUNNER_LAUNCH]
+                    if scratch
+                    else ["tini", "--", "/app/run-sandbox-runner.sh"],
                     "ports": container_ports,
                     "env": self._worker_env(
                         worker_key=worker_key,
@@ -1400,11 +1585,10 @@ class KubernetesResourceManager:
                     "volumeMounts": self._volume_mounts(
                         worker_key,
                         state_subpath,
-                        private_agent_names,
                         launch=launch,
+                        workspace_mounts=workspace_mounts,
                         state_scope_worker_key=state_scope_worker_key,
                         sandbox=sandbox,
-                        workspace_mounts=workspace_mounts,
                     ),
                     "readinessProbe": {
                         "httpGet": {"path": "/healthz", "port": "api"},
@@ -1466,7 +1650,7 @@ class KubernetesResourceManager:
             "spec": template_spec,
         }
 
-    def _deployment_manifest(
+    def _deployment_manifest(  # noqa: PLR0912 - render one Deployment and its placement annotations
         self,
         *,
         worker_key: str,
@@ -1478,10 +1662,12 @@ class KubernetesResourceManager:
         private_agent_names: frozenset[str] | None = None,
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
+        resource_scope_worker_key: str | None = None,
     ) -> dict[str, object]:
-        workspace_mounts = self._plan_workspace_mounts_for_template(
+        workspace_mounts = self.plan_workspace_mounts(
             worker_key,
             private_agent_names=private_agent_names,
             agent_policies=launch.agent_policies,
@@ -1489,37 +1675,49 @@ class KubernetesResourceManager:
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
         )
-        startup_manifest_hash = self.write_startup_manifest(
-            worker_key=worker_key,
-            state_subpath=state_subpath,
-            launch=launch,
-            sandbox=sandbox,
-            sandbox_mount=_sandbox_mount_pin(workspace_mounts, sandbox),
-        )
+        if self.config.scratch_only:
+            payload = constants.startup_manifest_json(
+                self._worker_runtime_paths(worker_key=worker_key, state_subpath=state_subpath, sandbox=sandbox),
+                public_runtime=True,
+                eager_setup_plugins=(),
+            )
+            if len(payload) > 64 * 1024:
+                msg = "Off-cluster scratch startup manifest exceeds the annotation budget."
+                raise WorkerBackendError(msg)
+            startup_annotations = {_SCRATCH_MANIFEST_ANNOTATION: payload}
+        else:
+            manifest_hash = self.write_startup_manifest(
+                worker_key=worker_key,
+                state_subpath=state_subpath,
+                launch=launch,
+                sandbox=sandbox,
+                sandbox_mount=_sandbox_mount_pin(workspace_mounts, sandbox),
+            )
+            startup_annotations = {_ANNOTATION_STARTUP_MANIFEST_HASH: manifest_hash}
         template = self._pod_template(
             worker_key=worker_key,
             worker_id=worker_id,
             state_subpath=state_subpath,
-            startup_manifest_hash=startup_manifest_hash,
+            startup_annotations=startup_annotations,
             launch=launch,
-            private_agent_names=private_agent_names,
+            workspace_mounts=workspace_mounts,
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
+            image=image,
             sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
+            resource_scope_worker_key=resource_scope_worker_key,
         )
         # The Deployment carries its pods' labels, the tailnet SSH mark among them; its selector never has the mark.
         template_labels = cast("dict[str, dict[str, str]]", template["metadata"])["labels"]
-        metadata: dict[str, object] = {
-            "name": worker_id,
-            "namespace": self.config.namespace,
-            "labels": dict(template_labels),
-        }
-        owner_reference = self._owner_reference_or_none()
-        if owner_reference is not None:
-            metadata["ownerReferences"] = [owner_reference]
         desired_annotations = dict(annotations)
         desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(template)
+        if image is not None:
+            desired_annotations[ANNOTATION_WORKER_IMAGE] = image
+        else:
+            desired_annotations.pop(ANNOTATION_WORKER_IMAGE, None)
+        desired_annotations.update(
+            self._workspace_source_annotations(state_scope_worker_key or worker_key, sandbox, workspace_mounts),
+        )
         desired_annotations[ANNOTATION_WORKSPACE_TEMPLATE_HASH] = desired_annotations[ANNOTATION_TEMPLATE_HASH]
         if private_agent_names is not None:
             desired_annotations[_ANNOTATION_PRIVATE_AGENT_NAMES] = json.dumps(
@@ -1546,15 +1744,17 @@ class KubernetesResourceManager:
             desired_annotations[ANNOTATION_SANDBOX_AGENT_NAME] = sandbox_agent_name
         else:
             desired_annotations.pop(ANNOTATION_SANDBOX_AGENT_NAME, None)
-        metadata["annotations"] = desired_annotations
-
         return {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
-            "metadata": metadata,
+            "metadata": self._worker_object_metadata(
+                dict(template_labels),
+                name=worker_id,
+                annotations=desired_annotations,
+            ),
             "spec": {
                 "replicas": replicas,
-                "selector": {"matchLabels": _labels(extra_labels=self.config.extra_labels, worker_id=worker_id)},
+                "selector": {"matchLabels": _labels(extra_labels=self._worker_labels, worker_id=worker_id)},
                 "template": template,
             },
         }
@@ -1575,11 +1775,6 @@ class KubernetesResourceManager:
             {"name": name, "value": value}
             for name, value in dedicated_worker_runner_env(layout, worker_key=worker_key).items()
         ]
-        extra_env = (
-            sandbox_worker_extra_env(self.config.extra_env)
-            if sandbox is not None
-            else worker_extra_env(self.config.extra_env)
-        )
         resource_limit_env: list[dict[str, object]] = [
             {
                 "name": name,
@@ -1599,7 +1794,7 @@ class KubernetesResourceManager:
             self._worker_token_env(worker_id=worker_id),
             *resource_limit_env,
         ]
-        for name, value in sorted(extra_env.items()):
+        for name, value in sorted(self._worker_extra_env(sandbox).items()):
             env.append({"name": name, "value": value})
         for name, value in sorted(VENDOR_TELEMETRY_ENV_VALUES.items()):
             env.append({"name": name, "value": value})
@@ -1668,10 +1863,24 @@ class KubernetesResourceManager:
         from the allowlisted snapshot each request carries.
         """
         return DedicatedWorkerLayout(
-            dedicated_root=f"{self.config.storage_mount_path}/{state_subpath}".rstrip("/"),
-            config_path=str(self.runtime_paths.config_path.expanduser().resolve()),
+            dedicated_root=(
+                _SCRATCH_ROOT
+                if self.config.scratch_only
+                else f"{self.config.storage_mount_path}/{state_subpath}".rstrip("/")
+            ),
+            config_path=(
+                _SCRATCH_CONFIG_PATH
+                if self.config.scratch_only
+                else str(self.runtime_paths.config_path.expanduser().resolve())
+            ),
             worker_port=self.config.worker_port,
         )
+
+    def _worker_extra_env(self, sandbox: WorkerSandboxConfig | None) -> dict[str, str]:
+        if self.config.scratch_only:
+            return {}
+        filter_env = sandbox_worker_extra_env if sandbox is not None else worker_extra_env
+        return filter_env(self.config.extra_env)
 
     def _worker_runtime_paths(
         self,
@@ -1682,18 +1891,16 @@ class KubernetesResourceManager:
     ) -> RuntimePaths:
         # Kubernetes passes on only what isolated workers may inherit, so its manifests keep fewer
         # provider settings than Docker's; the runner recovers the shared storage root from the subpath prefix.
-        extra_env = (
-            sandbox_worker_extra_env(self.config.extra_env)
-            if sandbox is not None
-            else worker_extra_env(self.config.extra_env)
-        )
-        worker_env = {
-            _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV: self.config.storage_subpath_prefix,
-            **extra_env,
-            **VENDOR_TELEMETRY_ENV_VALUES,
-        }
+        worker_env = dict(VENDOR_TELEMETRY_ENV_VALUES)
+        if not self.config.scratch_only:
+            worker_env.update(
+                {
+                    _KUBERNETES_STORAGE_SUBPATH_PREFIX_ENV: self.config.storage_subpath_prefix,
+                    **self._worker_extra_env(sandbox),
+                },
+            )
         worker_runtime_env = isolated_worker_runtime_env(worker_env)
-        if sandbox is not None:
+        if sandbox is not None or self.config.scratch_only:
             process_env = worker_runtime_env
             env_file_values: Mapping[str, str] = {}
         else:
@@ -1711,37 +1918,32 @@ class KubernetesResourceManager:
         self,
         worker_key: str,
         state_subpath: str,
-        private_agent_names: frozenset[str] | None,
         *,
         launch: WorkerLaunchConfig,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
         state_scope_worker_key: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
     ) -> list[dict[str, object]]:
-        agent_policies = launch.agent_policies
-        mounts = self._scoped_storage_mounts(
-            worker_key,
-            state_subpath,
-            private_agent_names=private_agent_names,
-            agent_policies=agent_policies,
-            state_scope_worker_key=state_scope_worker_key,
-            sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
-        )
-        if sandbox is None:
-            mounts.extend(
+        if self.config.scratch_only:
+            root = Path(self._worker_layout(state_subpath).dedicated_root)
+            return [
+                {"name": WORKER_STORAGE_VOLUME_NAME, "mountPath": str(root)},
+                {"name": WORKER_TMP_VOLUME_NAME, "mountPath": "/tmp"},  # noqa: S108
                 {
-                    "name": WORKER_STORAGE_VOLUME_NAME,
-                    "mountPath": str(shared_mount.worker_visible_path),
-                    "subPath": str(shared_mount.local_path.relative_to(self.storage_root)),
-                    **({"readOnly": True} if shared_mount.read_only else {}),
-                }
-                for shared_mount in self.plan_shared_directory_mounts(
-                    worker_key,
-                    state_scope_worker_key=state_scope_worker_key,
-                    agent_policies=agent_policies,
-                )
+                    "name": _SCRATCH_MANIFEST_VOLUME,
+                    "mountPath": str(constants.sandbox_startup_manifest_path(root).parent),
+                    "readOnly": True,
+                },
+            ]
+        agent_policies = launch.agent_policies
+        mounts = self._scoped_storage_mounts(worker_key, state_subpath, workspace_mounts)
+        if sandbox is None:
+            shared_mounts = self.plan_shared_directory_mounts(
+                worker_key,
+                state_scope_worker_key=state_scope_worker_key,
+                agent_policies=agent_policies,
             )
+            mounts.extend(self._storage_volume_mounts(shared_mounts))
         mounts.append({"name": WORKER_TMP_VOLUME_NAME, "mountPath": "/tmp"})  # noqa: S108
         if sandbox is None:
             mounts.extend(
@@ -1760,18 +1962,46 @@ class KubernetesResourceManager:
         )
         return mounts
 
+    def tailnet_ssh_marked(
+        self,
+        worker_key: str,
+        launch: WorkerLaunchConfig,
+        state_scope_worker_key: str | None,
+    ) -> bool:
+        """Match SSH rendering and cached readiness; scratch workers never run the SSH sidecar."""
+        return not self.config.scratch_only and tailnet_ssh_marked(worker_key, launch, state_scope_worker_key)
+
     def _volumes(self, *, sandbox: WorkerSandboxConfig | None = None) -> list[dict[str, object]]:
+        storage = (
+            {"emptyDir": {"medium": "Memory", "sizeLimit": "1Gi"}}
+            if self.config.scratch_only
+            else {"persistentVolumeClaim": {"claimName": self.config.storage_pvc_name}}
+        )
         volumes: list[dict[str, object]] = [
-            {
-                "name": WORKER_STORAGE_VOLUME_NAME,
-                "persistentVolumeClaim": {"claimName": self.config.storage_pvc_name},
-            },
+            {"name": WORKER_STORAGE_VOLUME_NAME, **storage},
             {
                 "name": WORKER_TMP_VOLUME_NAME,
-                "emptyDir": {"sizeLimit": self.config.tmp_size_limit or _WORKER_TMP_SIZE_LIMIT},
+                "emptyDir": {
+                    **({"medium": "Memory"} if self.config.scratch_only else {}),
+                    "sizeLimit": self.config.tmp_size_limit or _WORKER_TMP_SIZE_LIMIT,
+                },
             },
         ]
-        if sandbox is None:
+        if self.config.scratch_only:
+            volumes.append(
+                {
+                    "name": _SCRATCH_MANIFEST_VOLUME,
+                    "downwardAPI": {
+                        "items": [
+                            {
+                                "path": constants.sandbox_startup_manifest_path(Path()).name,
+                                "fieldRef": {"fieldPath": f"metadata.annotations['{_SCRATCH_MANIFEST_ANNOTATION}']"},
+                            },
+                        ],
+                    },
+                },
+            )
+        elif sandbox is None:
             _extend_unique_named_pod_entries(
                 volumes,
                 self.config.extra_volumes,
@@ -1835,21 +2065,9 @@ class KubernetesResourceManager:
         self,
         worker_key: str,
         state_subpath: str,
-        *,
-        private_agent_names: frozenset[str] | None,
-        agent_policies: Mapping[str, ResolvedAgentPolicy],
-        state_scope_worker_key: str | None = None,
-        sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
     ) -> list[dict[str, object]]:
-        mounts = self._workspace_storage_mounts(
-            worker_key,
-            private_agent_names=private_agent_names,
-            agent_policies=agent_policies,
-            state_scope_worker_key=state_scope_worker_key,
-            sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
-        )
+        mounts = self._storage_volume_mounts(workspace_mounts)
         mounts.append(
             {
                 "name": WORKER_STORAGE_VOLUME_NAME,
@@ -1895,7 +2113,17 @@ class KubernetesResourceManager:
             resolved_agent_policies=agent_policies,
         )
 
-    def _plan_workspace_mounts_for_template(
+    def _workspace_source_annotations(
+        self,
+        scope_key: str,
+        sandbox: WorkerSandboxConfig | None,
+        mounts: tuple[ScopedWorkspaceMount, ...],
+    ) -> dict[str, str]:
+        if self.config.scratch_only or sandbox is not None or resolved_worker_key_scope(scope_key) != "user":
+            return {}
+        return {_ANNOTATION_WORKSPACE_SOURCES_HASH: stable_json_digest(workspace_source_inodes(mounts))}
+
+    def plan_workspace_mounts(
         self,
         worker_key: str,
         *,
@@ -1904,7 +2132,12 @@ class KubernetesResourceManager:
         state_scope_worker_key: str | None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
+        create_shared: bool = False,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
+        """Plan the same mounts for launch, reconcile, and cache revalidation."""
+        if self.config.scratch_only:
+            return ()
         if (
             sandbox is not None
             and sandbox.mount_dir is not None
@@ -1917,39 +2150,24 @@ class KubernetesResourceManager:
             worker_visible_shared_storage_root=Path(self.config.storage_mount_path),
             private_agent_names=private_agent_names,
             resolved_agent_policies=agent_policies,
+            create_shared=create_shared,
+            prepare_private=prepare_private,
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
         )
 
-    def _workspace_storage_mounts(
+    def _storage_volume_mounts(
         self,
-        worker_key: str,
-        *,
-        private_agent_names: frozenset[str] | None,
-        agent_policies: Mapping[str, ResolvedAgentPolicy],
-        state_scope_worker_key: str | None,
-        sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
+        mounts: tuple[ScopedWorkspaceMount | SharedDirectoryMount, ...],
     ) -> list[dict[str, object]]:
-        planned_mounts = (
-            self._plan_workspace_mounts_for_template(
-                worker_key,
-                private_agent_names=private_agent_names,
-                agent_policies=agent_policies,
-                state_scope_worker_key=state_scope_worker_key,
-                sandbox=sandbox,
-            )
-            if workspace_mounts is None
-            else workspace_mounts
-        )
         return [
             {
                 "name": WORKER_STORAGE_VOLUME_NAME,
-                "mountPath": str(workspace_mount.worker_visible_path),
-                "subPath": str(workspace_mount.local_path.relative_to(self.storage_root)),
-                **({"readOnly": True} if workspace_mount.read_only else {}),
+                "mountPath": str(mount.worker_visible_path),
+                "subPath": str(mount.local_path.relative_to(self.storage_root)),
+                **({"readOnly": True} if mount.read_only else {}),
             }
-            for workspace_mount in planned_mounts
+            for mount in mounts
         ]
 
     def _knowledge_storage_mounts(

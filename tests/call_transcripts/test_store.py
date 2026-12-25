@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.call_transcripts.segments import SpeechSegment
 from mindroom.call_transcripts.store import CallTranscriptStore, StoredCall, StoredLine, _AppPresence
 
 if TYPE_CHECKING:
@@ -375,6 +376,7 @@ def test_opening_an_old_database_preserves_native_calls(tmp_path: Path) -> None:
             "ALTER TABLE calls DROP COLUMN owner_user_id;"
             "ALTER TABLE calls DROP COLUMN private_assistant_user_id;"
             "ALTER TABLE calls DROP COLUMN privacy_revoked;"
+            "ALTER TABLE lines DROP COLUMN remote_speaker;"
             "ALTER TABLE lines DROP COLUMN speaker_role;",
         )
 
@@ -383,3 +385,49 @@ def test_opening_an_old_database_preserves_native_calls(tmp_path: Path) -> None:
         assert reopened.live_call(ROOM) == call
         assert reopened.presence(call.id) == {ANN: _AppPresence(present_at=101, left=False)}
         assert reopened.lines(call.id) == [line]
+
+
+def test_opening_an_old_database_preserves_external_calls(tmp_path: Path) -> None:
+    """An old external line keeps its role; old inserts still work after eager migration."""
+    store = CallTranscriptStore(tmp_path)
+    call, _ = store.ensure_live_call(ROOM, at=100, source_kind="external")
+    line = store.add_speech(call.id, user_id=ANN, said_at=102, seconds=2, text="Hi", speaker_role="remote")
+    assert line is not None
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("ALTER TABLE lines DROP COLUMN remote_speaker")
+    reopened = CallTranscriptStore(tmp_path)
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO lines (id, call_id, user_id, said_at, seconds, kind, text, speaker_role)"
+            " VALUES ('old-writer', ?, ?, 104, 2, 'speech', 'Hi', 'remote')",
+            (call.id, ANN),
+        )
+    assert reopened.lines(call.id) == [line, replace(line, id="old-writer", said_at=104)]
+    new = reopened.add_remote_segments(call.id, user_id=ANN, said_at=106, segments=(SpeechSegment(0, 500, "New", 1),))
+    assert new is not None
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute(
+            "SELECT user_id, speaker_role, text FROM lines WHERE id = ?",
+            (new.id,),
+        ).fetchone() == (ANN, "remote", "New")
+
+
+@pytest.mark.parametrize("guard_fails", [False, True], ids=["constraint", "pending-guard"])
+def test_remote_batch_rolls_back_if_second_row_cannot_be_added(tmp_path: Path, *, guard_fails: bool) -> None:
+    """A constraint error or a failed pending-call guard cannot commit a prefix of a split."""
+    store = CallTranscriptStore(tmp_path)
+    call, _ = store.ensure_live_call(ROOM, at=100, source_kind="external")
+    if guard_fails:
+        with closing(sqlite3.connect(store.path)) as connection, connection:
+            connection.execute(
+                "CREATE TRIGGER finish_after_first AFTER INSERT ON lines"
+                " BEGIN UPDATE calls SET transcript_done_at = 110 WHERE id = NEW.call_id; END",
+            )
+    segments = (SpeechSegment(0, 500, "First", 1), SpeechSegment(500, 1000, "Second", 2 if guard_fails else 17))
+    if guard_fails:
+        assert store.add_remote_segments(call.id, user_id=ANN, said_at=102, segments=segments) is None
+    else:
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            store.add_remote_segments(call.id, user_id=ANN, said_at=102, segments=segments)
+    assert store.lines(call.id) == []
+    assert store.call(call.id) == call

@@ -25,7 +25,7 @@ from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
-from mindroom.ai import TurnResult
+from mindroom.ai import TurnResult, _matches_goal_start_offer
 from mindroom.ai_policy import AIPolicyError, allowed_tags
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -94,7 +94,7 @@ from tests.runtime_fixture_helpers import (
     test_runtime_paths,
 )
 from tests.support.delivery import delivered_matrix_side_effect
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.tool_job_helpers import tool_job_runtime
 from tests.turn_model_helpers import turn_model
 
@@ -254,6 +254,14 @@ def _build(
     )
 
 
+def test_a_plugin_start_goal_does_not_invalidate_a_voice_build() -> None:
+    """A caller's tool sharing the name of the native goal offer does not change that offer."""
+    plugin_tool = _toolkit(_function(lambda: "Plugin result", name="start_goal"), name="plugin")
+    build = _build(plugin_tool)
+    turn = replace(make_turn_context(AGENT), inline_tools=True, reusable_build=build)
+    assert _matches_goal_start_offer(build, turn)
+
+
 def test_a_call_s_build_leaves_out_the_chat_s_markdown_format() -> None:
     """A call speaks its replies, so its build drops the Markdown block the chat prompt states."""
     build = _build()
@@ -356,6 +364,20 @@ def _chat_build(config: Config, runtime_paths: RuntimePaths, context: ToolRuntim
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_voice_thread_uses_the_same_worker_for_built_and_composed_tools(tmp_path: Path, enabled: bool) -> None:
+    """A voice dispatch has a real Matrix thread even though it does not own a chat reply turn ID."""
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"MINDROOM_WORKER_BACKEND": "kubernetes"})
+    config = _ollama_config(runtime_paths, thread_workers=enabled)
+    target = replace(_room_target(), source_thread_id="$thread", resolved_thread_id="$thread")
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=target)
+    assert context.turn_id is None
+    build = _chat_build(config, runtime_paths, context)
+    route = context.resolve_worker_target().thread_worker_key
+    assert route == build.spec.thread_worker_key
+    assert (route is not None) == enabled
+
+
 def _cached_call_build(config: Config, runtime_paths: RuntimePaths, context: ToolRuntimeContext) -> AgentBuild:
     """Return the build a cascaded or Live call's cache makes for its turns."""
     cache = _CallAgentCache(
@@ -439,8 +461,8 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     assert chat_functions["calculate"].gate is (ToolGate.JOB if jobs else ToolGate.POLICY)
     add = call_functions["calculate"]
     assert add.gate is None
-    # Chat runs a subagent call as its job with jobs on, else pauses for the native driver; a call runs it directly.
-    assert chat_functions["run_subagent"].gate is (None if jobs else ToolGate.DELEGATION)
+    # Chat can run a subagent call as a job; the voice call runs it inline.
+    assert chat_functions["run_subagent"].gate is None
     assert call_functions["run_subagent"].gate is None
 
     started: list[str] = []
@@ -2017,7 +2039,7 @@ async def test_realtime_call_tools_use_the_callers_budget_and_count_helper_usage
     config = Config(
         agents={AGENT: AgentConfig(display_name="Helper", model="large")},
         models={
-            "large": ModelConfig(provider="anthropic", id="claude-opus-5-5", pricing=ModelPricing(input=5, output=25)),
+            "large": ModelConfig(provider="anthropic", id="claude-opus-5-6", pricing=ModelPricing(input=5, output=25)),
             "cheap": ModelConfig(provider="anthropic", id="claude-haiku-5-5"),
         },
         budgets=BudgetsConfig(fallback_model="cheap", monthly_limit_usd=0),

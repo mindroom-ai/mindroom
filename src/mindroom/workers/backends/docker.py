@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import hmac
 import importlib
@@ -18,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
 
+from mindroom.config.worker_backend import WorkerBackendError, WorkerBackendKind
 from mindroom.constants import (
     RuntimePaths,
     runtime_env_values,
@@ -33,6 +33,7 @@ from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.redaction import redact_sensitive_text
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES, SANDBOX_RUNTIME_ENV_BY_KEY
+from mindroom.tls_trust import httpx_ssl_context
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import (
     WORKER_SHARED_CREDENTIALS_DIRNAME,
@@ -43,23 +44,22 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.workers.backend import (
     WorkerBackendDefaults,
-    WorkerBackendError,
     WorkerBackendShuttingDownError,
     WorkerStartTimeoutError,
     filter_and_sort_worker_handles,
     mirrored_credential_services,
 )
-from mindroom.workers.backend_kinds import WorkerBackendKind
 from mindroom.workers.backends._dedicated_worker_common import (
+    idle_pinned_worker_expired,
     plan_scoped_workspace_mounts,
     plan_shared_directory_mounts,
     resolve_state_scope_worker_key,
     retire_pinned_worker,
     stable_json_digest,
-    subagent_worker_expired,
     tailnet_ssh_marked,
     validate_dedicated_worker_extra_env,
     validate_unique_worker_visible_paths,
+    workspace_source_inodes,
 )
 from mindroom.workers.backends._lifecycle import (
     WorkerLifecycleState,
@@ -124,7 +124,6 @@ from mindroom.workers.progress import WorkerStartReporter, WorkerWarmupProgress
 from mindroom.workers.worker_retirement import open_worker_state_root
 
 if TYPE_CHECKING:
-    import ssl
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from mindroom.workers.backends._dedicated_worker_common import ScopedWorkspaceMount, SharedDirectoryMount
@@ -206,33 +205,10 @@ _CONTAINER_LOG_EXCERPT_MAX_CHARS = 4096
 _REAL_HTTPX_CLIENT = httpx.Client
 
 
-@functools.lru_cache(maxsize=4)
-def _cached_default_ssl_context(
-    cache_key: tuple[str, int, int, int, int] | None,
-) -> ssl.SSLContext:
-    del cache_key
-    return httpx.create_ssl_context(verify=True)
-
-
-def _default_ssl_context() -> ssl.SSLContext:
-    if os.environ.get("SSL_CERT_DIR"):
-        return httpx.create_ssl_context(verify=True)
-    ssl_cert_file = os.environ.get("SSL_CERT_FILE")
-    if not ssl_cert_file:
-        return _cached_default_ssl_context(None)
-    try:
-        stat_result = Path(ssl_cert_file).stat()
-    except OSError:
-        return httpx.create_ssl_context(verify=True)
-    return _cached_default_ssl_context(
-        (ssl_cert_file, stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size),
-    )
-
-
 def _open_health_http_client(*, timeout: float) -> httpx.Client:
     client_factory = httpx.Client
     if client_factory is _REAL_HTTPX_CLIENT:
-        return client_factory(timeout=timeout, verify=_default_ssl_context())
+        return client_factory(timeout=timeout, verify=httpx_ssl_context(os.environ))
     return client_factory(timeout=timeout)
 
 
@@ -318,9 +294,16 @@ def _container_name_for_worker(worker_key: str, *, prefix: str, runtime_namespac
     return f"{_container_name_prefix(prefix)}-{digest}"
 
 
-def _launch_hash(image: str, arguments: Mapping[str, object]) -> str:
-    """Return the digest of one ``containers.run`` call, given without its launch-hash label."""
-    return stable_json_digest({"image": image, **arguments})
+def _launch_hash(
+    image: str,
+    arguments: Mapping[str, object],
+    workspace_mounts: tuple[ScopedWorkspaceMount, ...],
+) -> str:
+    """Digest the ``containers.run`` call (before adding its launch-hash label) and any pinned sources."""
+    payload = {"image": image, **arguments}
+    if sources := workspace_source_inodes(workspace_mounts):
+        payload["workspace_sources"] = sources
+    return stable_json_digest(payload)
 
 
 def _ensure_docker_dependencies(runtime_paths: RuntimePaths) -> None:
@@ -523,8 +506,7 @@ def configure_docker_worker_backend(
 class _DockerLaunch:
     """One worker container's ``containers.run`` call: the image ID it passes and exactly its keyword arguments.
 
-    ``launch_hash`` digests the image and every argument but the launch-hash label that carries it, so a
-    container whose label differs from a launch rendered now was run with some other argument.
+    ``launch_hash`` digests the image, every argument but the launch-hash label, and pinned mount sources.
     """
 
     image: str
@@ -849,15 +831,15 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 container = self._read_owned_container(metadata.worker_key)
                 handle = self._to_handle(metadata, container, now=timestamp, paths=paths)
                 idle_timed_out = timestamp - metadata.lifecycle.last_used_at >= self.idle_timeout_seconds
-                expired_subagent_worker = subagent_worker_expired(handle, self.idle_timeout_seconds, now=timestamp)
+                expired_pinned_worker = idle_pinned_worker_expired(handle, self.idle_timeout_seconds, now=timestamp)
                 running = self._container_is_running(container)
                 if not running:
                     self._invalidate_ready_worker(metadata.worker_key)
-                if expired_subagent_worker and not running:
-                    # A subagent's own worker serves no one once it expires: it is stopped first, then removed.
+                if expired_pinned_worker and not running:
+                    # An expired subagent or thread worker is stopped first, then removed with its state.
                     if retire_pinned_worker(self._retire_worker_locked, metadata.worker_key):
                         cleaned.append(handle)
-                elif running and (handle.status == "idle" or expired_subagent_worker):
+                elif running and (handle.status == "idle" or expired_pinned_worker):
                     self._invalidate_ready_worker(metadata.worker_key)
                     self._stop_container(container)
                     metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
@@ -932,8 +914,9 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         now: float | None = None,
         startup_count: int | None = None,
         incarnation: str | None = None,
+        stop: bool = True,
     ) -> WorkerHandle:
-        """Persist a failed worker startup or execution state."""
+        """Record a failed worker startup or execution, optionally leaving the worker running."""
         # A worker's record counts its starts for as long as its key exists, so the count tells them apart.
         del incarnation
         timestamp = time.time() if now is None else now
@@ -946,7 +929,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             if startup_count is not None and metadata.lifecycle.startup_count != startup_count:
                 # The request failed on a container this worker has since replaced.
                 return self._to_handle(metadata, None, now=timestamp, paths=paths)
-            return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp)
+            return self._record_failure_locked(paths, metadata, failure_reason, now=timestamp, stop=stop)
 
     def _worker_paths(self, worker_key: str) -> _DockerWorkerPaths:
         return _docker_worker_paths(self._workers_root, worker_dir_name(worker_key))
@@ -1164,7 +1147,8 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         image_id = self._configured_image_id()
         if container is None:
             return _WorkerContainerState(container=None, current=False, image_id=image_id, mounts=[])
-        mounts = self._worker_mounts(paths, spec=spec, launch=launch, materialize_projection=False)
+        workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=False)
+        mounts = self._worker_mounts(paths, spec, launch, workspace_mounts, materialize_projection=False)
         render_image_id = image_id or self._container_image_id(container)
         current = (
             mounts is not None
@@ -1174,6 +1158,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 spec.worker_key,
                 image_id=render_image_id,
                 mounts=mounts,
+                workspace_mounts=workspace_mounts,
                 startup_manifest_hash=self._startup_manifest_hash(spec, launch),
                 ssh=self._ssh_marked(spec, launch),
             ).launch_hash
@@ -1186,6 +1171,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         *,
         image_id: str,
         mounts: Sequence[tuple[Path, str, bool]],
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
         startup_manifest_hash: str,
         ssh: bool,
     ) -> _DockerLaunch:
@@ -1230,7 +1216,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
                 else docker_worker_default_security_options()
             ),
         }
-        launch_hash = _launch_hash(image_id, arguments)
+        launch_hash = _launch_hash(image_id, arguments, workspace_mounts)
         labels[LABEL_LAUNCH_CONFIG_HASH] = launch_hash
         return _DockerLaunch(image=image_id, arguments=arguments, launch_hash=launch_hash)
 
@@ -1278,13 +1264,15 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             image_id = self._pull_configured_image()
             self._check_not_shutting_down()
         startup_manifest_hash = self._write_startup_manifest(paths, spec=spec, launch=launch)
-        mounts = self._worker_mounts(paths, spec=spec, launch=launch, materialize_projection=True)
+        workspace_mounts = self._plan_workspace_mounts(spec, launch, create_shared=False)
+        mounts = self._worker_mounts(paths, spec, launch, workspace_mounts, materialize_projection=True)
         assert mounts is not None, "a materialized config projection is ready"
         self._prepare_nested_storage_mount_targets(paths, (mount[1] for mount in mounts))
         rendered = self._render_launch(
             spec.worker_key,
             image_id=image_id,
             mounts=mounts,
+            workspace_mounts=workspace_mounts,
             startup_manifest_hash=startup_manifest_hash,
             ssh=self._ssh_marked(spec, launch),
         )
@@ -1406,12 +1394,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         failure_reason: str,
         *,
         now: float,
+        stop: bool = True,
     ) -> WorkerHandle:
         self._invalidate_ready_worker(metadata.worker_key)
         container = self._read_owned_container(metadata.worker_key)
-        self._stop_container(container)
-        metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=now, failure_reason=failure_reason)
-        self._save_metadata(paths, metadata)
+        if stop:
+            self._stop_container(container)
+            metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=now, failure_reason=failure_reason)
+            self._save_metadata(paths, metadata)
         return self._to_handle(metadata, container, now=now, paths=paths)
 
     def _control_token(self, worker_key: str) -> str:
@@ -1519,13 +1509,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
     def _worker_mounts(
         self,
         paths: _DockerWorkerPaths,
-        *,
         spec: WorkerSpec,
         launch: WorkerLaunchConfig,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
+        *,
         materialize_projection: bool,
     ) -> list[tuple[Path, str, bool]] | None:
         """Return a worker's bind mounts in container order, or None while its config projection is not written."""
-        storage_mounts = self._scoped_storage_mount_specs(spec, launch)
+        storage_mounts = self._scoped_storage_mount_specs(spec, launch, workspace_mounts)
         config_mounts, projection = self._projection_manager.config_mount_specs(
             paths.state,
             launch=launch,
@@ -1574,6 +1565,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         launch: WorkerLaunchConfig,
         *,
         create_shared: bool,
+        prepare_private: bool = False,
     ) -> tuple[ScopedWorkspaceMount, ...]:
         return plan_scoped_workspace_mounts(
             worker_key=resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key),
@@ -1582,6 +1574,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             private_agent_names=spec.private_agent_names,
             resolved_agent_policies=launch.agent_policies,
             create_shared=create_shared,
+            prepare_private=prepare_private,
         )
 
     def _plan_shared_directory_mounts(
@@ -1596,10 +1589,14 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             resolved_agent_policies=launch.agent_policies,
         )
 
-    def _scoped_storage_mount_specs(self, spec: WorkerSpec, launch: WorkerLaunchConfig) -> list[tuple[Path, str, bool]]:
+    def _scoped_storage_mount_specs(
+        self,
+        spec: WorkerSpec,
+        launch: WorkerLaunchConfig,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
+    ) -> list[tuple[Path, str, bool]]:
         mount_specs = [
-            (mount.local_path, str(mount.worker_visible_path), mount.read_only)
-            for mount in self._plan_workspace_mounts(spec, launch, create_shared=False)
+            (mount.local_path, str(mount.worker_visible_path), mount.read_only) for mount in workspace_mounts
         ]
         mount_specs.extend(
             (mount.local_path, str(mount.worker_visible_path), mount.read_only)
@@ -1625,13 +1622,13 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
             return None
         try:
             state_scope_worker_key = resolve_state_scope_worker_key(spec.worker_key, spec.state_scope_worker_key)
-            recheck_workspace_mounts = (
-                not entry.workspace_mounts or resolved_worker_key_scope(state_scope_worker_key) == "user"
-            )
+            prepare_private = resolved_worker_key_scope(state_scope_worker_key) == "user"
+            recheck_workspace_mounts = not entry.workspace_mounts or prepare_private
             if recheck_workspace_mounts and entry.workspace_mounts != self._plan_workspace_mounts(
                 spec,
                 launch,
                 create_shared=False,
+                prepare_private=prepare_private,
             ):
                 self._invalidate_ready_worker(spec.worker_key)
                 return None

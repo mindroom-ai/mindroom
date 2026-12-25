@@ -7,6 +7,8 @@ import json
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self
 
@@ -25,7 +27,7 @@ from mindroom.tool_system.worker_proxy_client import (
     _ndjson_lines,
     execute_worker_proxy_request,
 )
-from mindroom.workers.in_flight import touch_workers_in_flight
+from mindroom.workers.in_use import _touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest, ExecuteResponse
 
@@ -41,15 +43,15 @@ class _Manager:
 
     def __init__(self) -> None:
         self.touched: list[str] = []
-        self.failures: list[str] = []
+        self.failures: list[tuple[str, bool]] = []
 
     def touch_worker(self, worker_key: str, *, now: float | None = None) -> None:
         del now
         self.touched.append(worker_key)
 
-    def record_failure(self, worker_key: str, failure_reason: str, **_kwargs: object) -> None:
+    def record_failure(self, worker_key: str, failure_reason: str, *, stop: bool = True, **_kwargs: object) -> None:
         del worker_key
-        self.failures.append(failure_reason)
+        self.failures.append((failure_reason, stop))
 
 
 class _StreamedResponse:
@@ -118,8 +120,9 @@ _HANDLE = WorkerHandle(
 
 
 def _execute(
-    lines: Callable[[dict[str, Any]], Iterator[str]],
+    lines: Callable[[dict[str, Any]], Iterator[str]] | None = None,
     *,
+    worker_handle: WorkerHandle = _HANDLE,
     manager: _Manager | None = None,
     seen: list[dict[str, Any]] | None = None,
     timeout: float = 7.0,
@@ -140,9 +143,9 @@ def _execute(
         request=_REQUEST,
         credentials_manager=None,
         worker_target=None,
-        worker_handle=_HANDLE,
+        worker_handle=worker_handle,
         worker_manager=manager or _Manager(),
-        client_factory=_client(lines, [] if seen is None else seen, posts),
+        client_factory=httpx.Client if lines is None else _client(lines, [] if seen is None else seen, posts),
         cancellation=cancellation,
         stream=stream,
         on_frame=on_frame,
@@ -177,7 +180,38 @@ def test_a_stream_that_ends_without_a_result_is_a_worker_failure() -> None:
 
     with pytest.raises(RuntimeError, match="ended without a result"):
         _execute(lines, manager=manager)
-    assert manager.failures == ["Sandbox proxy stream ended without a result."]
+    assert manager.failures == [("Sandbox proxy stream ended without a result.", True)]
+
+
+def test_a_truncated_http_answer_records_failure_without_stopping_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A chunked response that breaks off still raises, but the next call should recheck the worker."""
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    class _TruncatedAnswer(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b'13\r\n{"keepalive":true}\n\r\n')  # No terminating chunk.
+
+    manager = _Manager()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedAnswer) as server:
+        serving = threading.Thread(target=server.serve_forever)
+        serving.start()
+        endpoint = f"http://127.0.0.1:{server.server_port}/api/sandbox-runner/execute"
+        try:
+            with pytest.raises(httpx.RemoteProtocolError, match="incomplete chunked read") as exc:
+                _execute(manager=manager, worker_handle=replace(_HANDLE, endpoint=endpoint))
+        finally:
+            server.shutdown()
+            serving.join()
+
+    assert manager.failures == [(str(exc.value), False)]
+    assert manager.touched == []
 
 
 def test_only_a_job_call_runs_past_its_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -275,13 +309,13 @@ def test_a_call_keeps_its_worker_from_idle_cleanup_while_it_runs() -> None:
     manager = _Manager()
 
     def lines(_payload: dict[str, Any]) -> Iterator[str]:
-        touch_workers_in_flight(manager)
+        _touch_workers_in_flight(manager)
         during.extend(manager.touched)
         yield _result("done")
 
     _execute(lines, manager=manager)
     manager.touched.clear()
-    touch_workers_in_flight(manager)
+    _touch_workers_in_flight(manager)
 
     assert during == ["agent:test"]
     assert manager.touched == []

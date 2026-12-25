@@ -136,7 +136,7 @@ def test_message_metrics_add_counters_and_duration_and_keep_the_first_time_to_fi
 def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> None:
     reports = [
         (
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "Anthropic",
             MessageMetrics(
                 tokens=TokenCounts(input_tokens=10, output_tokens=2, total_tokens=12),
@@ -146,7 +146,7 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
             ),
         ),
         (
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "Anthropic",
             MessageMetrics(tokens=TokenCounts(input_tokens=5, output_tokens=1, total_tokens=6, cache_read_tokens=4)),
         ),
@@ -175,7 +175,7 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
                     "output_tokens": 3,
                     "total_tokens": 18,
                     "cache_read_tokens": 4,
-                    "id": "claude-opus-5-5",
+                    "id": "claude-opus-5-6",
                     "provider": "Anthropic",
                 },
                 {
@@ -195,7 +195,7 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
 def test_run_metrics_add_their_totals_and_each_model_s_entry_and_keep_the_earliest_first_token() -> None:
     def opus(input_tokens: int, **counters: int) -> ModelMetrics:
         tokens = TokenCounts(input_tokens=input_tokens, **counters)
-        return ModelMetrics(tokens=tokens, id="claude-opus-5-5", provider="Anthropic")
+        return ModelMetrics(tokens=tokens, id="claude-opus-5-6", provider="Anthropic")
 
     luna = ModelMetrics(tokens=TokenCounts(input_tokens=100), id="gpt-6-luna", provider="OpenAI Chat")
     first = RunMetrics(
@@ -490,7 +490,7 @@ def test_message_meta_tri_state_malformed_and_legacy_values_round_trip() -> None
     }
 
 
-@pytest.mark.parametrize("event", ["notice", "handoff", "wake"])
+@pytest.mark.parametrize("event", ["notice", "handoff", "wake", "attempt"])
 def test_runtime_event_round_trips_without_provider_metadata_leak(event: str) -> None:
     raw = {"role": "user", "content": "message", "provider_data": {"mindroom_runtime_event": event}}
     decoded = Message.from_dict(raw)
@@ -745,7 +745,6 @@ def test_a_tool_execution_stores_every_set_field_under_its_stored_key_false_incl
         requires_confirmation=False,
         confirmed=False,
         confirmation_note="No.",
-        external_execution_required=False,
         approval_type="mindroom_policy",
     )
 
@@ -760,7 +759,6 @@ def test_a_tool_execution_stores_every_set_field_under_its_stored_key_false_incl
         "requires_confirmation": False,
         "confirmed": False,
         "confirmation_note": "No.",
-        "external_execution_required": False,
         "approval_type": "mindroom_policy",
     }
     assert ToolExecution.from_dict(owned.to_dict()) == owned
@@ -952,7 +950,7 @@ def test_a_decision_is_recorded_on_the_call(decision: str, note: str | None) -> 
     assert (execution.confirmed, execution.confirmation_note) == (approved, recorded_note)
     # The call still records that it needed confirmation; a resume clears that once it acts on the decision.
     assert execution.requires_confirmation is True
-    assert owned.is_resolved() is True
+    assert owned.needs_confirmation is False
     assert owned.needs_confirmation is False
 
 
@@ -977,17 +975,6 @@ def test_a_requirement_that_was_not_denied_has_no_denial_note(decision: str) -> 
 
     with pytest.raises(ValueError, match="not a recorded denial"):
         _ = owned.denial_note
-
-
-def test_an_external_result_is_recorded_on_the_call() -> None:
-    delegation = ToolExecution(tool_call_id="call_3", tool_name="run_subagent", external_execution_required=True)
-    owned = RunRequirement(delegation)
-    assert owned.needs_external_execution is True
-
-    owned.set_external_execution_result("subagent said hi")
-
-    assert delegation.result == "subagent said hi"
-    assert owned.is_resolved() is True
 
 
 # --- run records -----------------------------------------------------------------------------------------------

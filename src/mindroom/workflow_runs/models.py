@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -26,7 +26,10 @@ __all__ = [
     "SERVED_RUN_STATES",
     "TERMINAL_RUN_STATES",
     "UNSETTLED_NODE_STATES",
+    "Amendment",
+    "ControlDecision",
     "DispatchHandle",
+    "NodeProtection",
     "NodeReceipt",
     "NodeRequest",
     "WorkflowNode",
@@ -87,6 +90,14 @@ class WorkflowNodeState(StrEnum):
     INDETERMINATE = "indeterminate"
 
 
+class NodeProtection(IntEnum):
+    """Replay without redispatch; only a joined cut seals a group's membership of calls."""
+
+    NONE = 0
+    SEALED = 1
+    RECOVERING = 2
+
+
 UNSETTLED_NODE_STATES = frozenset({WorkflowNodeState.QUEUED, WorkflowNodeState.RUNNING})
 LIVE_NODE_STATES = UNSETTLED_NODE_STATES | {WorkflowNodeState.WAITING}
 # Waiting calls without dispatch handles that survive an attempt, but not the run.
@@ -137,6 +148,7 @@ class WorkflowRun:
     """Working time left; `None` is no limit."""
     origin_job_id: str | None
     """The key the run is found again by: the job ID, or the key of an inline start."""
+    scratch_workers: bool = False
     parent_run_id: str | None = None
     parent_node_key: str | None = None
     state: WorkflowRunState = WorkflowRunState.STARTING
@@ -165,6 +177,8 @@ class WorkflowRun:
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     description: str | None = None
     status_text: str | None = None
+    revision: str | None = None
+    """The accepted continuation of this invocation, independent of its attempt epoch."""
     budget_stop: BudgetStatus | None = None
     """Binding decision facts for this managed invocation, never the receiving caller's headroom."""
 
@@ -199,12 +213,16 @@ class WorkflowNode:
     run_id: str
     key: str
     seq: int = 0
-    """Order of first submission within the run, assigned by the store; the public ID is `n<seq>`."""
+    """Order of first submission within the run, assigned by the store; `public_id` is made from it."""
     kind: str
     lane: str
     idx: int
     digest: str
     request: dict[str, object]
+    wire_digest: str | None = None
+    protected: NodeProtection = NodeProtection.NONE
+    abandoned: bool = False
+    """Reconciliation proved this generation never made an observable call; keep its position, not its outcome."""
     generation: int = 1
     state: WorkflowNodeState = WorkflowNodeState.QUEUED
     waiting_on: str | None = None
@@ -229,6 +247,11 @@ class WorkflowNode:
     links: dict[str, str] = field(default_factory=dict)
     """IDs of what the node made (`job_id`, `event_id`, etc.) or a sleep node's UTC `wake_at`."""
 
+    @property
+    def public_id(self) -> str:
+        """The ID the script, its owner and the views name this node by."""
+        return f"n{self.seq}"
+
 
 def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
     """Show live work across restarts, reserving `waiting` for runs that need a person."""
@@ -243,6 +266,31 @@ def display_run_status(run: WorkflowRun, nodes: Iterable[WorkflowNode]) -> str:
         if node.state is WorkflowNodeState.WAITING and node.waiting_on not in ("peer", "timer"):
             status = WorkflowRunState.WAITING
     return status.value
+
+
+@dataclass(frozen=True, slots=True)
+class Amendment:
+    """One proposal and its receipt; only a pending proposal retains candidate bytes."""
+
+    id: str
+    epoch: int
+    author: str
+    reason: str
+    from_digest: str
+    to_digest: str
+    status: str = "queued"
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ControlDecision:
+    """A settled live control awaiting reply-journal admission."""
+
+    run_id: str
+    op_id: str
+    outcome: str
+    node_seq: int | None = None
+    attempt: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,7 +6,6 @@ import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
 from itertools import chain
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any
@@ -23,6 +22,7 @@ from mindroom.delegation.lifecycle import budget_for_child_admission, receiving_
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs.graph import AGENT_KINDS, redacted_title
 from mindroom.workflow_runs.models import LIVE_NODE_STATES, TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.replay import owns_child_group, parse_timestamp
 from mindroom.workflow_runs.store import WorkflowRunStoreError, sum_usage
 
 if TYPE_CHECKING:
@@ -237,18 +237,6 @@ class _PhaseBucket:
         }
 
 
-def _owns_child_group(parent: WorkflowNode, group: WorkflowNode) -> bool:
-    if parent.kind == "group":
-        return False
-    if (parent_gen := group.links.get("parent_generation")) is not None:
-        return parent_gen == str(parent.generation)
-    if parent.generation == 1:
-        return True
-    # An unstamped group that predates the current call belongs to an earlier generation.
-    group_start, parent_start = _utc_timestamp(group.started_at), _utc_timestamp(parent.started_at)
-    return group_start is None or parent_start is None or group_start >= parent_start
-
-
 def _add_child_to_phase(
     group: WorkflowNode,
     child_usage: _ChildUsage,
@@ -258,7 +246,7 @@ def _add_child_to_phase(
     child, inner = child_usage
     key = child.parent_node_key
     parent = nodes_by_key.get(key) if key is not None else None
-    if parent is not None and not _owns_child_group(parent, group):
+    if parent is not None and not owns_child_group(parent, group):
         # Its group can still be visible after a failed edit; leave its usage for earlier attempts.
         return False
     phase = parent.phase if group.phase is None and parent is not None else group.phase
@@ -319,7 +307,7 @@ def _breakdown(
         "by_model": _bounded_rows(models, "model"),
         "top_nodes": [
             {
-                "id": f"n{node.seq}",
+                "id": node.public_id,
                 "label": _display_name(node.label),
                 "phase": _display_name(node.phase),
                 "model": _display_name(node.links.get("model")),
@@ -357,26 +345,13 @@ def _bounded_rows(rows: list[_UsageRow], name: str) -> list[_UsageRow]:
 
 def _phase_time(stamps: Iterable[str | None], *, latest: bool = False) -> str | None:
     # Keep the original timestamp text on the wire.
-    dates = ((date, text) for text in stamps if (date := _utc_timestamp(text)) is not None)
+    dates = ((date, text) for text in stamps if (date := parse_timestamp(text, utc=True)) is not None)
     return (max if latest else min)(dates, key=itemgetter(0), default=(None, None))[1]
-
-
-def _utc_timestamp(text: str | None) -> datetime | None:
-    """Treat offset-free timestamps as UTC when ordering events."""
-    date = _timestamp(text)
-    return date.replace(tzinfo=UTC) if date is not None and date.tzinfo is None else date
-
-
-def _timestamp(text: str | None) -> datetime | None:
-    try:
-        return datetime.fromisoformat(text) if text is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 def duration_seconds(started_at: str | None, ended_at: str | None) -> float | None:
     """Return elapsed wall-clock seconds from the stored timestamps, if both are usable."""
-    start, end = _timestamp(started_at), _timestamp(ended_at)
+    start, end = parse_timestamp(started_at), parse_timestamp(ended_at)
     if start is None or end is None or (start.tzinfo is None) != (end.tzinfo is None):
         return None
     return round(max(0.0, (end - start).total_seconds()), 3)
@@ -465,7 +440,7 @@ def workflow_delivery_envelope(
         **outcome,
         "runtime": workflow_runtime_facts(run, run_usage(store, run.run_id, root_summary=used)),
         "nodes": [
-            {"id": f"n{node.seq}", "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
+            {"id": node.public_id, "kind": node.kind, **node_runtime_facts(node, used.by_node.get(node.key, {}))}
             for node in nodes[:_RESULT_NODES]
         ],
         "node_count": len(nodes),

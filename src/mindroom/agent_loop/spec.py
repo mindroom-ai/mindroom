@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import HistoryScope, MidTurnCompactionRequest
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
+    from mindroom.llm.runs import ToolExecution
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 
@@ -37,6 +38,7 @@ class AgentSpec:
     toolkits: tuple[AdaptedToolkit, ...]
     max_tool_calls_per_turn: int | None = None
     max_model_calls_per_turn: int | None = None
+    thread_worker_key: str | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
     model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
 
@@ -105,7 +107,12 @@ class RunContext:
         """Return the state the run's tool calls share, its session's."""
         return self.session.session_state
 
-    def call_context(self, call_id: str, *, human_approved: bool = False) -> ToolCallContext:
+    def call_context(
+        self,
+        call_id: str,
+        *,
+        execution: ToolExecution | None = None,
+    ) -> ToolCallContext:
         """Return the context of the call ``call_id`` this run makes, sharing the run's state and scope."""
         return ToolCallContext(
             run_id=self.run_id,
@@ -118,7 +125,9 @@ class RunContext:
             model_name=self.model_name,
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
-            human_approved=human_approved,
+            human_approved=execution is not None and execution.human_approved,
+            approved_worker_digest=execution.approved_worker_digest if execution is not None else None,
+            worker_approval_options=execution.worker_approval_options if execution is not None else None,
         )
 
 

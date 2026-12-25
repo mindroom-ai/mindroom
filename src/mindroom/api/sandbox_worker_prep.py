@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import HTTPException
 
 from mindroom.api import sandbox_exec
+from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import resolve_path_within_root
 from mindroom.tool_system.placement import sandbox_proxy_config
@@ -21,7 +22,6 @@ from mindroom.tool_system.worker_routing import (
     worker_dir_name,
     worker_log_id,
 )
-from mindroom.workers.backend import WorkerBackendError
 from mindroom.workers.backends.local import (
     LocalWorkerStatePaths,
     ensure_local_script_worker_state_locked,

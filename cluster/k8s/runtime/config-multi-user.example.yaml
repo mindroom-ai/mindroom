@@ -4,7 +4,7 @@
 models:
   default:
     provider: openrouter
-    id: anthropic/claude-sonnet-5.5
+    id: anthropic/claude-sonnet-5.6
     context_window: 1000000
   fast:
     provider: openrouter
@@ -97,6 +97,7 @@ personal_agents:
         - {name: thread_summary, defer: true}
         - {name: thread_resolution, defer: true}
         - {name: thread_snooze, defer: true}
+        - {name: personal_status, defer: true}
         - {name: compact_context, defer: true}
         - {name: callback_manager, defer: true}
         # Optional integrations (defer when adding):

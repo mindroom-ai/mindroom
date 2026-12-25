@@ -14,8 +14,8 @@ import pytest
 
 from mindroom import interactive
 from mindroom import reply_lifecycle as rl
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.failure import read_final
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -36,7 +36,8 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -46,9 +47,20 @@ from mindroom.matrix_content_keys import (
 from mindroom.memory.contracts import MemoryExposure
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body
-from mindroom.reply_scope import current_span
-from mindroom.response_sources import Unclaimed, UnclaimedReason
+from mindroom.reply_presentation import (
+    Presentation,
+    Segment,
+    after_restart,
+    continued_by,
+    decode_presentation,
+    encode_presentation,
+    note_segment,
+    render_body,
+    with_answer,
+    with_trailing_note,
+)
+from mindroom.reply_scope import current_span, recorded_pending_tool_calls
+from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.streaming import _StreamingResponse
@@ -58,6 +70,7 @@ from mindroom.tool_system.events import (
     StructuredStreamChunk,
     ToolTraceEntry,
     message_tool_trace,
+    serialize_tool_trace,
 )
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
@@ -66,7 +79,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
-from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.streaming_metadata_helpers import stream_status, visible_content
@@ -99,7 +112,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.message_target import MessageTarget
-    from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.streaming import ProgressPublisher
     from tests.runtime_fakes import ReadyRuntime
@@ -258,16 +270,31 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_an_empty_model_budget_stop_completes_the_approved_reply(
+@pytest.mark.parametrize(
+    ("limit", "ending"),
+    [
+        pytest.param(1, "Stopped after reaching the model-call limit.", id="resumed-run"),
+        pytest.param(2, "Stopped after reaching the model-call limit.", id="model-switch"),
+        pytest.param(3, "Stopped after reaching the model-call limit.", id="fresh-attempt"),
+        pytest.param(4, "Tool approval continuation completed", id="no-limit-reached"),
+    ],
+)
+async def test_an_approved_reply_that_shows_nothing_completes_with_a_notice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    limit: int,
+    ending: str,
 ) -> None:
-    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice."""
+    """A resumed turn with hidden tool calls and no prose ends the paused reply with the notice that says why.
+
+    The limit ends the resumed run itself, stops the attempt its model switch asks for, or ends that attempt; the
+    last case lets that attempt answer nothing.
+    """
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         agent = bot.config.agents[bot.agent_name]
         agent.tools = ["calculator", "thread_model", "sleep"]
-        agent.max_model_calls_per_turn = 3
+        agent.max_model_calls_per_turn = limit
         bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
         bot.config.background_tool_jobs.enabled = False
         bot.config.tool_approval = ToolApprovalConfig(
@@ -280,19 +307,20 @@ async def test_an_empty_model_budget_stop_completes_the_approved_reply(
                     tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
                 ),
                 calls(tool_call("sleep", "wait", seconds=0)),
+                answer(""),
             ],
         )
         install_model_providers(monkeypatch, {"default": model, "alternate": model})
         with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
             await bot._response_runner.generate_response(_plain_request(_target(thread_id="$thread")))
 
-        assert len(model.requests) == 3
+        assert len(model.requests) == limit
         assert (await _reply(bot)).state is rl.ReplyState.COMPLETED
         assert await _span_kinds(bot) == [
             (rl.SpanKind.TURN, rl.SpanOutcome.PAUSED),
             (rl.SpanKind.APPROVAL_RESUME, rl.SpanOutcome.COMPLETED),
         ]
-        assert _sent_bodies(bot)[-1] == "Stopped after reaching the model-call limit."
+        assert _sent_bodies(bot)[-1] == ending
 
 
 @pytest.mark.parametrize("ending", ["approved", "failed"])
@@ -690,7 +718,7 @@ async def test_deleting_the_message_of_a_paused_reply_cancels_its_approval_and_r
         assert isinstance(redaction, nio.RedactionEvent)
         await bot.journal_principal().admit(
             _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+            projected_event(room.room_id, redaction),
         )
         with _journal_wakes(bot) as wakes:
             await bot._on_redaction(room, redaction)
@@ -972,6 +1000,79 @@ async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answer
         assert _sent_bodies(bot) == ["Thinking...", "Reading document", "Reading the second document", "Both read."]
 
 
+async def test_a_relabelled_approval_segment_reconciles_only_within_its_continuation_group() -> None:
+    """A later label finds earlier records, but a reused ID is ambiguous only inside the same segment."""
+    turn = rl.Span(
+        span_id="turn",
+        reply_id="reply",
+        kind=rl.SpanKind.TURN,
+        delivery_id="$event",
+        sources=ResponseSources(("$event",), ("$event",)),
+        bot_generation="generation",
+        claimed_at_ns=1,
+        base_sequence=0,
+    )
+    first = replace(turn, span_id="first-resume", kind=rl.SpanKind.APPROVAL_RESUME, claimed_at_ns=2)
+    second = replace(first, span_id="second-resume", claimed_at_ns=3)
+    replay = replace(turn, span_id="replay", kind=rl.SpanKind.REPLAY, claimed_at_ns=4)
+    earlier = ToolTraceEntry(type="tool_call_started", tool_name="echo", tool_call_id="earlier")
+    reused = replace(earlier, tool_call_id="reused")
+    initial = Segment(
+        kind="answer",
+        text="🔧 `echo` [1] ⏳\n\n🔧 `echo` [2] ⏳",
+        span_id=turn.span_id,
+        tool_trace=(earlier, reused),
+    )
+    continued = continued_by(continued_by(Presentation(segments=(initial,)), first.span_id), second.span_id)
+    shown = with_answer(
+        continued,
+        Segment(kind="answer", text="🔧 `echo` [1] ⏳", span_id=replay.span_id, tool_trace=(reused,)),
+    )
+
+    def row(entry: ToolTraceEntry) -> tuple[str, ...]:
+        return tuple(map(json.dumps, serialize_tool_trace((entry,), include_internal=True)))
+
+    store = AsyncMock(spec=ReplyStore)
+    store.tool_calls_by_span.return_value = {
+        turn.span_id: row(replace(earlier, type="tool_call_completed", result_preview="from the turn")),
+        first.span_id: row(replace(reused, type="tool_call_completed", result_preview="from the first resume")),
+        second.span_id: row(reused),
+        replay.span_id: row(replace(reused, type="tool_call_completed", result_preview="from the replay")),
+    }
+
+    assert await recorded_pending_tool_calls(store, turn.reply_id, Presentation()) == {}
+    recorded = await recorded_pending_tool_calls(store, turn.reply_id, shown, spans=(turn, first, second, replay))
+    _, trace = render_body(after_restart(shown, recorded_by_span=recorded))
+
+    store.spans.assert_not_awaited()
+    store.tool_calls_by_span.assert_awaited_once_with((turn.span_id, first.span_id, second.span_id, replay.span_id))
+    assert [(entry.tool_call_id, entry.is_error, entry.result_preview) for entry in trace] == [
+        ("earlier", False, "from the turn"),
+        ("reused", True, "Interrupted before returning a result; outcome unknown."),
+        ("reused", False, "from the replay"),
+    ]
+
+
+async def test_a_call_nobody_approved_says_why_also_for_a_tool_with_private_results() -> None:
+    """The reason is no result of the tool, so the rules that hide such a tool's results do not reach it."""
+    pending = ToolTraceEntry(type="tool_call_started", tool_name="workflow_write", tool_call_id="start")
+    waiting = Segment(kind="answer", text="🔧 `workflow_write` [1] ⏳", span_id="turn", tool_trace=(pending,))
+    shown = Presentation(segments=(waiting,))
+    store = AsyncMock(spec=ReplyStore)
+    store.spans.return_value = ()
+    store.tool_calls_by_span.return_value = {}
+
+    recorded = await recorded_pending_tool_calls(
+        store,
+        "reply",
+        shown,
+        unapproved={("start", "workflow_write"): "Too early."},
+    )
+    _, (entry,) = render_body(with_trailing_note(shown, note_segment(NoteKind.CANCELLED), recorded_by_span=recorded))
+
+    assert (entry.type, entry.is_error, entry.result_preview) == ("tool_call_completed", True, "Too early.")
+
+
 async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> None:  # noqa: PLR0915
     """Two edits with the same body keep their own trace and team state, and the earlier span appears once."""
     earlier = Segment(kind="answer", text="Earlier partial", span_id="earlier-span")
@@ -1103,7 +1204,12 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     ("show_tool_calls", "source_kind", "shown"),
-    [(True, "message", True), (False, "message", False), (True, SILENT_SCHEDULE_SOURCE_KIND, False)],
+    [
+        (True, "message", True),
+        (False, "message", False),
+        (True, SILENT_SCHEDULE_SOURCE_KIND, True),
+        (False, SILENT_SCHEDULE_SOURCE_KIND, False),
+    ],
 )
 async def test_a_resumed_run_s_calls_tell_their_hooks_whether_the_reply_it_continues_shows_them(
     tmp_path: Path,

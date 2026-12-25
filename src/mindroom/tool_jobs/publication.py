@@ -92,6 +92,7 @@ def _jobs_state_content(
         job
         for job in jobs
         if job.status not in TERMINAL_STATUSES
+        and job.depth == 0
         and not is_workflow_node_job(job)
         and (
             job.status != "running"

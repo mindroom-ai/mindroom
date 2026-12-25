@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 from mindroom.memory.config import create_memory_instance
@@ -17,7 +19,61 @@ if TYPE_CHECKING:
 
     from .contracts import MemoryProvider
 
-__all__ = ["resolve_memory_backend"]
+__all__ = ["PromptMemoryOverlap", "memory_provider_behavior", "resolve_memory_backend"]
+
+
+class PromptMemoryOverlap(Enum):
+    """When recall can run alongside agent construction."""
+
+    SERIAL = auto()
+    PARALLEL = auto()
+    WHEN_WORKSPACE_READY = auto()
+
+    @property
+    def is_parallel(self) -> bool:
+        """Return whether recall and build can overlap without a workspace check."""
+        return self is PromptMemoryOverlap.PARALLEL
+
+    @property
+    def needs_workspace_check(self) -> bool:
+        """Return whether overlap depends on workspace readiness."""
+        return self is PromptMemoryOverlap.WHEN_WORKSPACE_READY
+
+
+@dataclass(frozen=True)
+class _ProviderBehavior:
+    """Host orchestration and safeguards, not capabilities supplied by plugins."""
+
+    prompt_overlap: PromptMemoryOverlap = PromptMemoryOverlap.SERIAL
+    defers_solo_completed_conversation: bool = False
+    uses_host_similar_lookup: bool = False
+    uses_core_embedder_degradation: bool = False
+    enforces_mem0_extraction_policy: bool = False
+    enforces_mem0_add_policy: bool = False
+
+
+_DEFAULT_BEHAVIOR = _ProviderBehavior()
+_BUILTIN_BEHAVIOR = {
+    "none": _DEFAULT_BEHAVIOR,
+    "file": _ProviderBehavior(
+        prompt_overlap=PromptMemoryOverlap.WHEN_WORKSPACE_READY,
+        defers_solo_completed_conversation=True,
+        uses_host_similar_lookup=True,
+        uses_core_embedder_degradation=True,
+    ),
+    "mem0": _ProviderBehavior(
+        prompt_overlap=PromptMemoryOverlap.PARALLEL,
+        uses_host_similar_lookup=True,
+        uses_core_embedder_degradation=True,
+        enforces_mem0_extraction_policy=True,
+        enforces_mem0_add_policy=True,
+    ),
+}
+
+
+def memory_provider_behavior(selector: MemoryBackend) -> _ProviderBehavior:
+    """Read host behavior without resolving or opening the selected provider."""
+    return _BUILTIN_BEHAVIOR.get(selector, _DEFAULT_BEHAVIOR)
 
 
 def resolve_memory_backend(

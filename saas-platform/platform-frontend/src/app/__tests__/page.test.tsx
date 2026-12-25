@@ -1,10 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import LandingPage from '../page'
 
-jest.mock('@/components/landing/HeroParticleBackground', () => ({
-  HeroParticleBackground: () => <div data-testid="hero-particles" />,
-}))
-
 jest.mock('@/components/DarkModeToggle', () => ({
   DarkModeToggle: () => <button type="button">Toggle dark mode</button>,
 }))
@@ -37,6 +33,15 @@ const hero = () => within(document.querySelector('section') as HTMLElement)
 const selfHost = () => within(document.getElementById('self-host') as HTMLElement)
 
 describe('LandingPage', () => {
+  it('credits All Purpose in the footer', () => {
+    render(<LandingPage />)
+
+    const footer = within(document.querySelector('footer')!)
+    const credit = footer.getByRole('link', { name: 'Supported by All Purpose' })
+    expect(credit).toHaveAttribute('href', 'https://allpurpose.com/')
+    expect(within(credit).getByRole('img', { name: 'All Purpose' })).toHaveAttribute('src', '/res/branding/all-purpose-light.svg')
+  })
+
   it('links to the public documentation', () => {
     render(<LandingPage />)
 
@@ -45,42 +50,32 @@ describe('LandingPage', () => {
     expect(docsLinks[0]).toHaveAttribute('href', 'https://docs.mindroom.chat/')
   })
 
-  it('shows the hosted own-keys, Hobby, and Pro plans', () => {
+  it('keeps sign-in at the old hosted anchor without advertising plans', () => {
     render(<LandingPage />)
 
-    expect(screen.getByRole('heading', { name: 'Your own keys' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Hobby' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Pro' })).toBeInTheDocument()
-    expect(screen.getByText('$10')).toBeInTheDocument()
-    expect(screen.getByText('$20')).toBeInTheDocument()
-    expect(screen.getByText('$200')).toBeInTheDocument()
-    expect(screen.getByText('Single user')).toBeInTheDocument()
-    expect(screen.getByText('Up to 5 members')).toBeInTheDocument()
-    expect(screen.getByText('Up to 20 members')).toBeInTheDocument()
-    expect(screen.getByText('$15 of AI credit every month')).toBeInTheDocument()
-    expect(screen.getByText('$150 of AI credit every month')).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: 'Free' })).not.toBeInTheDocument()
-    expect(screen.getAllByRole('link', { name: 'Create account' })).toHaveLength(3)
+    const hosted = within(document.getElementById('hosted') as HTMLElement)
+    expect(hosted.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/auth/login')
+    expect(document.querySelector('a[href="#hosted"], a[href^="/auth/signup"]')).toBeNull()
+    expect(screen.queryByText(/^\$\d+$/)).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Email sales@mindroom.chat' })).toHaveAttribute('href', 'mailto:sales@mindroom.chat')
-    expect(screen.queryByRole('heading', { name: 'Teams' })).not.toBeInTheDocument()
   })
 
-  it('leads with self-hosting and keeps hosted plans one click away', () => {
+  it('leads with self-hosting', () => {
     render(<LandingPage />)
 
     const getStarted = screen.getAllByRole('link', { name: /Get started/ })
     expect(getStarted[0]).toHaveAttribute('href', 'https://docs.mindroom.chat/getting-started/')
-    expect(screen.getByRole('link', { name: 'Try hosted MindRoom' })).toHaveAttribute('href', '#hosted')
     expect(screen.getByRole('heading', { name: 'Everything on your servers' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Prefer us to host it?' })).toBeInTheDocument()
   })
 
-  it('shows the product film with the use cases', () => {
+  it('shows the house film in the hero and the product film with the use cases', () => {
     render(<LandingPage />)
 
-    expect(screen.getByRole('heading', { name: "Your assistant at home, your team's memory at work." })).toBeInTheDocument()
-    expect(screen.getByLabelText('MindRoom product film').tagName).toBe('VIDEO')
-    expect(screen.getByRole('button', { name: 'Play the MindRoom film' })).toBeInTheDocument()
+    expect(hero().getByRole('button', { name: 'Watch the film' })).toBeInTheDocument()
+    const useCases = within(document.getElementById('use-cases') as HTMLElement)
+    expect(useCases.getByRole('heading', { name: "Your assistant at home, your team's memory at work." })).toBeInTheDocument()
+    expect(useCases.getByRole('img', { name: /MindRoom Chat/ })).toBeInTheDocument()
+    expect(useCases.getByRole('button', { name: 'See the app in action' })).toBeInTheDocument()
   })
 
   it('copies the install command from the hero', async () => {
@@ -143,7 +138,6 @@ describe('LandingPage', () => {
       ['Open MindRoom Chat', 'https://chat.mindroom.chat'],
       ['Why MindRoom', '#why'],
       ['Self-host', '#self-host'],
-      ['Hosted', '#hosted'],
       ['Showcase', 'https://docs.mindroom.chat/showcase/'],
       ['Docs', 'https://docs.mindroom.chat/'],
       ['GitHub', 'https://github.com/mindroom-ai/mindroom'],
@@ -161,7 +155,7 @@ describe('LandingPage', () => {
     render(<LandingPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
 
-    fireEvent.focusIn(screen.getByRole('link', { name: 'Try hosted MindRoom' }))
+    fireEvent.focusIn(hero().getByRole('link', { name: 'Open MindRoom Chat' }))
 
     expect(document.getElementById('mobile-menu')).toBeNull()
   })
@@ -183,38 +177,49 @@ describe('LandingPage', () => {
     render(<LandingPage />)
     fireEvent.click(screen.getByRole('button', { name: 'Menu' }))
 
-    fireEvent.click(within(document.getElementById('mobile-menu') as HTMLElement).getByRole('link', { name: 'Hosted' }))
+    fireEvent.click(within(document.getElementById('mobile-menu') as HTMLElement).getByRole('link', { name: 'Self-host' }))
 
     expect(document.getElementById('mobile-menu')).toBeNull()
   })
 
-  it('shows the product preview in the hero', () => {
+  it('shows the painted house in the hero', () => {
     render(<LandingPage />)
 
-    expect(hero().getByRole('img', { name: /MindRoom Chat/ })).toBeInTheDocument()
+    expect(hero().getByRole('img', { name: /A painted house .* in the shape of the M in MindRoom’s logo/ })).toBeInTheDocument()
   })
 
   it('gives every use case a painted agent avatar', () => {
     render(<LandingPage />)
 
-    expect(document.querySelectorAll('#use-cases img[src^="/avatars/"]')).toHaveLength(12)
+    for (const name of ['Personal', 'Work']) {
+      const items = within(screen.getByRole('list', { name })).getAllByRole('listitem')
+      expect(items).toHaveLength(6)
+      for (const item of items) {
+        expect(item.querySelector('img[src^="/avatars/"]')).toBeInTheDocument()
+      }
+    }
   })
 
-  it('gives every reason a painted agent avatar and a docs link', () => {
+  it('gives every reason its room painting and a docs link, in floor order', () => {
     render(<LandingPage />)
 
-    const why = document.getElementById('why') as HTMLElement
-    expect(why.querySelectorAll('img[src^="/avatars/"]')).toHaveLength(6)
-    const links = within(why).getAllByRole('link')
-    expect(links).toHaveLength(6)
-    links.forEach((link) => expect(link.getAttribute('href')).toMatch(/^https:\/\/docs\.mindroom\.chat\/#/))
-  })
-
-  it('uses a light focus ring on the violet sections', () => {
-    render(<LandingPage />)
-
-    expect(document.getElementById('why')).toHaveClass('[--focus-ring:var(--color-brand-200)]')
-    expect(screen.getByRole('heading', { name: 'Run MindRoom today.' }).closest('section')).toHaveClass('[--focus-ring:#ffffff]')
+    const why = within(document.getElementById('why') as HTMLElement)
+    const rooms = why.getAllByRole('article')
+    expect(rooms).toHaveLength(6)
+    const destinations = rooms.map((room) => {
+      const painting = room.querySelector('img')
+      expect(painting).toHaveAttribute('alt', '')
+      expect(painting).toHaveAttribute('loading', 'lazy')
+      return [painting?.getAttribute('src'), within(room).getByRole('link').getAttribute('href')]
+    })
+    expect(destinations).toEqual([
+      ['/house/attic.avif', 'https://docs.mindroom.chat/#they-remember-and-keep-improving'],
+      ['/house/workshop.avif', 'https://docs.mindroom.chat/#agents-that-know-you-and-your-work'],
+      ['/house/hall.avif', 'https://docs.mindroom.chat/#works-where-you-already-are'],
+      ['/house/living-room.avif', 'https://docs.mindroom.chat/#a-chat-app-built-for-agents'],
+      ['/house/front-door.avif', 'https://docs.mindroom.chat/#safe-to-give-real-access'],
+      ['/house/bedroom.avif', 'https://docs.mindroom.chat/#private-where-it-matters'],
+    ])
   })
 
   it('loads Plausible analytics', () => {
@@ -248,6 +253,6 @@ describe('LandingPage', () => {
     expect(apps.getByRole('link', { name: 'Web' })).toHaveAttribute('href', 'https://chat.mindroom.chat')
     expect(apps.getByRole('link', { name: 'Mac' })).toHaveAttribute('href', 'https://docs.mindroom.chat/installation/macos-app/')
     expect(apps.getByRole('link', { name: 'iPhone & iPad' })).toHaveAttribute('href', 'https://apps.apple.com/us/app/mindroom-ai/id6760272172')
-    expect(apps.getByText('Android')).toHaveTextContent('AndroidBeta')
+    expect(apps.getByRole('link', { name: 'Android' })).toHaveAttribute('href', 'https://play.google.com/store/apps/details?id=com.mindroom_ai.app')
   })
 })

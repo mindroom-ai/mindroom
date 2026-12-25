@@ -1506,6 +1506,7 @@ async def test_audio_frame_stream_logs_first_frame_once_with_participant_identit
     stream = _AudioFrameStream(
         cast("rtc.AudioStream", FakeAudioStream()),
         "@alice:example.org:ALICEDEV",
+        MagicMock(),
     )
 
     with capture_logs() as logs:
@@ -1934,39 +1935,38 @@ async def test_remote_key_never_leaves_data_sender_on_remote_index(monkeypatch: 
 
 
 @pytest.mark.asyncio
-async def test_only_recent_encrypted_unmuted_single_microphone_can_attribute_screen_speech() -> None:
+async def test_only_recent_unmuted_single_microphone_can_attribute_screen_speech() -> None:
     """A matched screen must not be attached based on a silent, stale, or second microphone."""
     room = MagicMock()
     room.remote_participants = {}
     identity = "@alice:example.org:ALICEDEV"
     audio = _AuthorizedParticipantAudioInput(room, rtc, frozenset({identity}))
-    stream = _AudioFrameStream(MagicMock(aclose=AsyncMock()), identity)
+    track = SimpleNamespace(sid="TR_mic", muted=False, kind=rtc.TrackKind.KIND_AUDIO)
+    stream = _AudioFrameStream(MagicMock(aclose=AsyncMock()), identity, track)
     publication = SimpleNamespace(
-        kind=rtc.TrackKind.KIND_AUDIO,
+        sid=track.sid,
+        kind=track.kind,
         source=rtc.TrackSource.SOURCE_MICROPHONE,
         subscribed=True,
         muted=False,
-        track=SimpleNamespace(muted=False),
-        encryption_type=rtc.EncryptionType.GCM,
+        track=track,
     )
     room.remote_participants[identity] = SimpleNamespace(track_publications={"TR_mic": publication})
-    cryptor = rtc.FrameCryptor(0, identity, "TR_mic", 0, enabled=True)
-    room.e2ee_manager.frame_cryptors.return_value = [cryptor]
     audio._streams["TR_mic"] = identity, stream
     try:
-        assert not audio.sole_encrypted_microphone(identity)
+        assert audio.sole_microphone(identity) is None
         stream.last_received = time.monotonic() - 6
-        assert not audio.sole_encrypted_microphone(identity)
+        assert audio.sole_microphone(identity) is None
         stream.last_received = time.monotonic()
-        assert audio.sole_encrypted_microphone(identity)
+        assert audio.sole_microphone(identity) is publication
         publication.muted = True
-        assert not audio.sole_encrypted_microphone(identity)
+        assert audio.sole_microphone(identity) is None
         publication.muted = False
         audio._streams["TR_other"] = identity, stream
-        assert not audio.sole_encrypted_microphone(identity)
+        assert audio.sole_microphone(identity) is None
         del audio._streams["TR_other"]
-        room.e2ee_manager.frame_cryptors.return_value = []
-        assert not audio.sole_encrypted_microphone(identity)
+        room.remote_participants[identity].track_publications["other"] = SimpleNamespace(**vars(publication))
+        assert audio.sole_microphone(identity) is None
     finally:
         audio._streams.clear()
         await audio.aclose()

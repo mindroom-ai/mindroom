@@ -48,6 +48,7 @@ None of the actions touches the user's own computer or browser:
 The Computer, Canvas, and Members panels share one place on the screen, so opening one replaces whichever is open.
 Requests made in a thread are posted in that thread; requests made at room level stay at room level.
 A sent request returns `UI action request sent.`
+A new inline canvas bound to the current reply also returns a [placement link](../canvases.md#update-a-canvas).
 
 ## Show the worker browser
 

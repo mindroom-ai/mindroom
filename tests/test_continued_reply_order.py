@@ -12,19 +12,23 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.config.agent import RoomConfig
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks.context import ResponseDraft
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES
+from mindroom.matrix.projected_events import projected_event
+from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE
 from mindroom.response_runner import ResponseRunner
-from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN
+from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.control import current_pending_human_messages
+from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.voice import handler as voice_handler
 from tests.access_schema_support import with_responder_access
@@ -34,6 +38,7 @@ from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_mocks import patch_response_runner_module
 from tests.test_live_message_coalescing import _image_event, _make_bot, _text_event, _wait_for
+from tests.test_reply_compactions import _start as _compaction_started
 from tests.test_reply_records_approvals import (
     _configure_approval_test_transport,
     _paused,
@@ -41,10 +46,11 @@ from tests.test_reply_records_approvals import (
     _resume_until_cancelled,
 )
 from tests.test_reply_records_turns import _model_stream, _sent_bodies
+from tests.test_tool_job_follow_ups import _ended, _runner_owner, _runner_runtime
 from tests.threading_helpers import seed_hydrated_conversation
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable
     from pathlib import Path
     from typing import Literal
 
@@ -113,7 +119,7 @@ async def _admit(bot: AgentBot, *events: nio.Event, actionable: bool = True) -> 
         kind = EventKind.MEDIA if isinstance(event, MATRIX_MEDIA_EVENT_TYPES) else EventKind.MESSAGE
         await bot.journal_principal().admit(
             _inbound_event(_ROOM, event, kind, event_class),
-            _projected_event(_ROOM, event, kind, self_sender=_BOT),
+            projected_event(_ROOM, event),
         )
     bot._journal_dispatcher.wake()
 
@@ -131,9 +137,13 @@ async def _interrupt(
     *companions: nio.Event,
     visible: bool = True,
     quoted_parent: str | None = None,
+    compacting: bool = False,
 ) -> rl.Reply:
     async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
         assert ctx.reply_to_event_id == event.event_id
+        if compacting:
+            assert ctx.compaction_lifecycle is not None
+            await ctx.compaction_lifecycle.start(_compaction_started())
         yield _PARTIAL
         await asyncio.Event().wait()
 
@@ -167,6 +177,12 @@ async def _interrupt(
                         break
                     await asyncio.sleep(0.01)
             assert await store.is_pending(event.event_id)
+            if compacting:
+                assert any(
+                    entry["status"] == "running"
+                    for call in bot.client.room_send.await_args_list
+                    for entry in call.kwargs["content"].get(COMPACTIONS_CONTENT_KEY, [])
+                )
     return reply
 
 
@@ -228,6 +244,19 @@ def _observe_thread_wait(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> asyn
         await lifecycle.wait_for_thread_idle(room_id, thread_id)
 
     monkeypatch.setattr(bot._coalescing_gate, "_wait_for_thread_response_idle", wait_for_idle)
+    return waiting
+
+
+def _observe_admission_prerequisite(bot: AgentBot, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    waiting = asyncio.Event()
+    wait = bot._runtime_view.wait_for_admission_or_shutdown
+
+    async def observe_wait(ready: Awaitable[object] | None = None) -> bool:
+        if ready is not None:
+            waiting.set()
+        return await wait(ready)
+
+    monkeypatch.setattr(bot._runtime_view, "wait_for_admission_or_shutdown", observe_wait)
     return waiting
 
 
@@ -307,6 +336,89 @@ async def test_interrupted_reply_completes_in_place_before_queued_prompt(
             assert order == [older, _NEXT]
             assert await bot._turn_store.is_handled(_ROOM, _NEXT)
             await _assert_idle(bot, _ROOT, older, _NEXT, _OTHER)
+
+
+async def _assert_reclaimed_compacting_reply(bot: AgentBot, shown: rl.Reply) -> None:
+    recovered = await bot.journal_principal().replies.load(shown.reply_id)
+    assert recovered is not None
+    assert recovered.state is rl.ReplyState.COMPLETED
+    assert recovered.event_id == shown.event_id
+    edits = [
+        call.kwargs["content"]["m.new_content"]
+        for call in bot.client.room_send.await_args_list
+        if call.kwargs["content"].get("m.relates_to") == {"rel_type": "m.replace", "event_id": shown.event_id}
+    ]
+    assert edits[-1][STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
+    assert all(COMPACTIONS_CONTENT_KEY not in edit for edit in edits)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["still-due", "already-reported", "replacement"])
+async def test_later_job_follow_up_waits_for_preparing_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """Ordered journal dispatch leaves a later job source pending until the earlier reply can resume in place."""
+    older, follow_up_id = "$interrupted", "job-follow-up:example:1"
+    source = _text_event(event_id=older, body="Count the crates", server_timestamp=_AT + 1, thread_id=_ROOT)
+    shown = await _interrupt(tmp_path, source, compacting=True)
+    order: list[str | None] = []
+    collect_on_replay = outcome == "already-reported"
+
+    async with _bot(
+        tmp_path,
+        "$after-",
+        shutdown_intent=CONFIG_RELOAD_SHUTDOWN if outcome == "replacement" else SYNC_RESTART_SHUTDOWN,
+    ) as bot:
+        key = ConversationKey(bot.agent_name, _ROOM, _ROOT, _USER, silent=False)
+        owner = _runner_owner(key)
+        runtime = await _runner_runtime(bot, tmp_path)
+        store = bot.journal_principal()
+        waiting = _observe_admission_prerequisite(bot, monkeypatch)
+
+        async def stream(ctx: ResponseTurnContext, *_args: object, **_kwargs: object) -> AsyncIterator[str]:
+            order.append(ctx.reply_to_event_id)
+            if ctx.reply_to_event_id is None or collect_on_replay:
+                collected = await runtime.wait("work", owner=owner, depth=0, timeout=0)
+                assert collected.job.result == "All crates counted."
+                await runtime.acknowledge_wait("work", collected.claim)
+            yield "An answer."
+
+        try:
+            # This unheld job can wake a new reply even though the interrupted reply is still open.
+            await _ended(runtime, "work", BackgroundOutcome("completed", "All crates counted."), owner=owner)
+            await bot.admit_job_follow_up(key, follow_up_id)
+            with patch_response_runner_module(stream_agent_response=stream, typing_indicator=_noop_typing):
+                async with _pause_preparation(bot, monkeypatch, older):
+                    await _wait_for(lambda: waiting.is_set() or bool(order))
+                    assert not order
+                    gate = bot._runtime_view.response_admission_gate
+                    assert gate.in_flight_response_count == 0
+                    if outcome == "replacement":
+                        # A reload can start while preparation is held, and draining wakes its deferred follow-up.
+                        assert gate.close_if_idle()
+                        bot._runtime_view.begin_draining()
+                        inbox = bot._response_runner.inbox
+                        await _wait_for(lambda: not inbox.has_live_inbox_response(follow_up_id))
+                        assert await store.is_pending(follow_up_id)
+                        assert not order
+                        return
+                    assert await store.is_pending(follow_up_id)
+                await _settled(bot, older, follow_up_id)
+                await _assert_idle(bot, _ROOT, older, follow_up_id)
+
+            await _assert_reclaimed_compacting_reply(bot, shown)
+            assert order == ([older] if collect_on_replay else [older, None])
+            follow_up = await store.replies.for_sources((follow_up_id,))
+            if collect_on_replay:
+                assert follow_up is None
+            else:
+                assert follow_up is not None
+                assert follow_up.state is rl.ReplyState.COMPLETED
+            assert not await runtime.ended_jobs(key)
+        finally:
+            await runtime.shutdown()
 
 
 @pytest.mark.asyncio

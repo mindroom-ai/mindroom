@@ -535,28 +535,29 @@ async def test_restarted_approval_needs_no_current_usage_snapshot(
 
 @pytest.mark.parametrize(
     "case",
-    ["workflow", "node", "earlier-write", "unstarted-only", "within-budget", "corrupt-own"],
+    ["workflow", "node", "earlier-write", "unstarted-only", "within-budget", "live-within-budget", "corrupt-own"],
 )
 @pytest.mark.asyncio
-async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: PLR0915 - assert both sides of restart
+async def test_approval_accounts_for_own_and_received_spend(  # noqa: PLR0915 - assert both sides of restart
     gated: WorkflowStack,
     case: str,
 ) -> None:
-    """Before reopening an approval, check cumulative own and descendant spend, without rebilling receipts."""
+    """Across an approval (with or without restart), check cumulative spend without rebilling receipts."""
     run = gated.store.get_run(gated.run_id)
     if case != "node":
         gated.store.update_run(run.run_id, run.epoch, max_cost_usd=1.0)
     args = _PROMPT | ({"max_cost_usd": 1.0} if case == "node" else {})
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     earlier = case == "earlier-write"
-    received = case in ("workflow", "node", "within-budget", "corrupt-own")
+    within_budget = case in ("within-budget", "live-within-budget")
+    received = within_budget or case in ("workflow", "node", "corrupt-own")
     prior = [calls(tool_call("append", "first", line="earlier"))] if earlier else []
     if received:
         gated.child_script(answer("helped", usage(350_000, 0)), agent="helper")
         prior.append(
             calls(tool_call("run_subagent", "help", task="Help", agent_name="helper"), metrics=usage(100_000, 0)),
         )
-    spent = 150_000 if case == "within-budget" else 600_000 if received else 1_050_000
+    spent = 150_000 if within_budget else 600_000 if received else 1_050_000
     gated.child_script(*prior, calls(tool_call("append", "last", line="new"), metrics=usage(spent, 0)))
     await gated.submit("@0", "agent", args)
     if earlier:
@@ -575,6 +576,17 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
                 "WHERE run_id = ?",
                 (child.run_id,),
             )
+    if case == "live-within-budget":
+        binding = lookup_workflow_budget_binding(gated.run_id)
+        assert binding is not None
+        assert binding.budget.total_spend_usd == pytest.approx(0.60)
+        gated.child_script(answer("sent", usage(50_000, 0)))
+        await cards.decide("last")
+        assert await gated.result("@0", "agent", args) == "sent"
+        assert gated.counting_tool.lines == ["new"]
+        assert binding.budget.total_spend_usd == pytest.approx(0.65)
+        assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65)
+        return
     await gated.restart()
     assert await cards.decision("last") is None  # Shutdown itself must preserve the pause.
     before = cards.asked.copy()
@@ -616,7 +628,7 @@ async def test_restarted_approval_accounts_for_own_and_received_spend(  # noqa: 
             assert await gated.recover() == [gated.run_id]
             gated.child_script(answer("healthy sibling"))
             assert await gated.result("@1", "agent", _PROMPT) == "healthy sibling"
-    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if case == "within-budget" else 1.05)
+    assert run_usage(gated.store, gated.run_id)["cost_usd"] == pytest.approx(0.65 if within_budget else 1.05)
     if case == "corrupt-own":
         own, descendants = sorted(gated.tree_usage_entries(), key=lambda entry: -entry["cost_usd"])
         assert (own["cost_usd"], descendants["cost_usd"]) == pytest.approx((0.70, 0.35))
@@ -878,9 +890,9 @@ async def test_sibling_can_exhaust_workflow_during_approval_setup(
         assert budget.total_spend_usd == pytest.approx(0.45)
         release.set()
         assert (await gated.settled(sibling)).state == "completed"
-        return Mock(knowledge=None)
+        return Mock(knowledge=None, unavailable=())
 
-    monkeypatch.setattr(execution, "resolve_agent_knowledge_access_async", resolve_after_sibling)
+    monkeypatch.setattr("mindroom.ai.resolve_agent_knowledge_access_async", resolve_after_sibling)
     await cards.decide("held")
     await gated.until(lambda: _node(gated).state not in LIVE_NODE_STATES)
 
