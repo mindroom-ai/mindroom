@@ -50,7 +50,6 @@ from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.config.runtime import validate_tool_registry
 from mindroom.constants import ROUTER_AGENT_NAME, tracking_dir
-from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.desktop.share_publication import run_desktop_pairing_share_publication
 from mindroom.egress_broker.env import egress_broker_enabled
@@ -79,6 +78,7 @@ from mindroom.listening.service import ListeningService
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.health import reset_matrix_sync_health
 from mindroom.matrix.http_receiver import MatrixHttpTarget
+from mindroom.matrix.owner_devices import OwnerDevices
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.provisioning_heartbeat import run_provisioning_heartbeat
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
@@ -440,8 +440,11 @@ class _MultiAgentOrchestrator:
     )
     agent_reply_membership_sync: AgentReplyMembershipSync = field(init=False, repr=False)
 
+    _owner_devices: OwnerDevices = field(init=False, repr=False)
+
     def __post_init__(self) -> None:
         """Build the runtime's collaborators around its paths and published config."""
+        self._owner_devices = OwnerDevices(self.runtime_paths)
         self.hook_registry_state.room_hook_owner = partial(runs_room_hooks, self)
         self._hook_lifetime = self.hook_registry_state.lifetime()
         self.fleet = EntityFleet(
@@ -675,12 +678,6 @@ class _MultiAgentOrchestrator:
             owner_absent=lambda: not self.config.needs_owner_account(),
             entity_permanently_unavailable=self.fleet.is_disabled,
             recover_unavailable_final=self._recover_unavailable_final,
-            cancel_delegations=lambda continuation, reason: cancel_approval_delegations(
-                continuation,
-                config=self.config,
-                runtime_paths=self.runtime_paths,
-                reason=reason,
-            ),
         )
         self._startup_maintenance = StartupMaintenanceController(
             setup_rooms_and_memberships=self._setup_startup_rooms_and_memberships,
@@ -846,6 +843,7 @@ class _MultiAgentOrchestrator:
 
     async def _start_runtime_support(self) -> None:
         """Bind live-callback support, then start the job and script runtimes that deliver through the started bots."""
+        await self._owner_devices.sync(self.config)
         self._bind_started_runtime_support_services()
         await self._tool_job_runtime.sync()
         await self._script_runtime.start()
@@ -1845,7 +1843,7 @@ class _MultiAgentOrchestrator:
         await self._emit_config_reloaded(replace(plan, start=added, remove=removed), edited | added)
         return current_config.agents.keys() != plan.new_config.agents.keys()
 
-    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:
+    async def _apply_config_update_plan(self, current_config: Config, plan: ConfigUpdatePlan) -> bool:  # noqa: PLR0915
         """Apply one computed config update plan: stop what changes, publish the new config, then start."""
         # Accounts are ready, and their names checked, before anything stops or the config publishes.
         if plan.start or plan.restart or plan.mindroom_user_changed:
@@ -1867,6 +1865,7 @@ class _MultiAgentOrchestrator:
                             unsettled_removals = await self.fleet.remove(plan.remove)
                             await self.fleet.stop(plan.restart | plan.stop, intent=CONFIG_RELOAD_SHUTDOWN)
                     self._publish_config(plan, staged)
+                    await self._owner_devices.sync(self.config)
                 await self._skill_reviews.on_config_reload(current_config, plan.new_config)
                 await self._plugin_lifespans.apply_published()
                 # Now that the removal is published, recovery can judge the removed owners as gone.
@@ -2212,6 +2211,7 @@ class _MultiAgentOrchestrator:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False
                 await release("event_journal", journal.close())
+        await run_shutdown_step("matrix_owner_devices", self._owner_devices.close())
         if failures:
             raise failures[0]
         self.agent_reply_membership_sync.invalidate(self.config, reason="shutdown")

@@ -1,9 +1,8 @@
-"""Own detached inbox responses until they finish, or until a shutdown drain proves their recovery."""
+"""Own detached inbox responses until they finish, or until a shutdown drain has seen them end."""
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +19,7 @@ from mindroom.runtime_shutdown import GENERIC_SHUTDOWN, ORDERLY_SHUTDOWN, Respon
 from mindroom.turn_record import RevisionSnapshotChangedError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Callable, Coroutine
 
     import structlog
 
@@ -63,21 +62,20 @@ async def _cancel_pending_responses(
 
 @dataclass
 class _InboxResponseOwnership:
-    """Own a response through terminal cleanup and consumption of its recovery proof."""
+    """Own a response through terminal cleanup."""
 
-    recovery_proof_ready: Callable[[], bool | Awaitable[bool]]
     shutdown_phase_trace: ResponseShutdownPhaseTrace
     source_event_ids: frozenset[str]
     room_id: str
     # Released when the task ends, before its sources go back to the journal.
     claim: TurnClaim | None = None
+    # Set once a shutdown cancels the task, which stays owned until a drain has seen it end.
     drain_intent: RuntimeShutdownIntent | None = None
-    proof_task: asyncio.Task[bool] | None = None
 
 
 @dataclass
 class InboxResponses:
-    """Own one entity's detached inbox responses through terminal cleanup and their shutdown recovery proofs."""
+    """Own one entity's detached inbox responses through terminal cleanup."""
 
     logger: structlog.stdlib.BoundLogger
     # This bot instance's owner of durable reply records.
@@ -86,7 +84,6 @@ class InboxResponses:
     # Whose run phase decides whether orderly process shutdown closed task ownership.
     runtime: BotRuntimeView
     _inbox_response_tasks: dict[asyncio.Task[None], _InboxResponseOwnership] = field(default_factory=dict, init=False)
-    _incomplete_inbox_responses_recoverable: bool = field(default=True, init=False)
 
     def track_inbox_response(
         self,
@@ -94,7 +91,6 @@ class InboxResponses:
         *,
         name: str,
         room_id: str,
-        recovery_proof_ready: Callable[[], bool | Awaitable[bool]],
         claim: TurnClaim | None = None,
         source_event_ids: tuple[str, ...] = (),
     ) -> asyncio.Task[None]:
@@ -115,7 +111,6 @@ class InboxResponses:
             context=context_with_response_shutdown_trace(shutdown_phase_trace),
         )
         self._inbox_response_tasks[task] = _InboxResponseOwnership(
-            recovery_proof_ready=recovery_proof_ready,
             shutdown_phase_trace=shutdown_phase_trace,
             source_event_ids=frozenset(source_event_ids),
             room_id=room_id,
@@ -140,19 +135,14 @@ class InboxResponses:
 
     @property
     def pending_response_phase_counts(self) -> dict[str, int]:
-        """Aggregate one phase per response and its retained proof."""
+        """Count the unsettled responses this inbox owns in each phase."""
         counts: dict[str, int] = {}
         for task, ownership in self._inbox_response_tasks.items():
             phase = ownership.shutdown_phase_trace.phase
             if task.done() and ownership.drain_intent is not None:
-                phase = ResponseShutdownPhase.RECOVERY_PROOF.value
+                phase = ResponseShutdownPhase.ENDED.value
             counts[phase] = counts.get(phase, 0) + 1
         return dict(sorted(counts.items()))
-
-    @property
-    def incomplete_inbox_responses_recoverable(self) -> bool:
-        """Return whether every timed-out response has finished cleanup with recovery proof."""
-        return self._incomplete_inbox_responses_recoverable
 
     def _finish_inbox_response_task(self, task: asyncio.Task[None]) -> None:
         ownership = self._inbox_response_tasks.get(task)
@@ -196,136 +186,19 @@ class InboxResponses:
             if ownership.drain_intent == ORDERLY_SHUTDOWN:
                 continue
             if task.done() and ownership.drain_intent is None:
-                # Normal completion still has a cleanup callback, not a shutdown proof.
+                # Its cleanup callback, already queued, releases a response that ended by itself.
                 continue
             ownership.drain_intent = ORDERLY_SHUTDOWN
-            if task.done():
-                self._start_terminal_process_recovery_proof(task)
-            else:
-                task.add_done_callback(self._start_terminal_process_recovery_proof)
+            if not task.done():
                 request_task_cancel(task, process_shutdown=True)
 
-    async def _evaluate_recovery_proof(
-        self,
-        ownership: _InboxResponseOwnership,
-    ) -> bool:
-        """Evaluate one exact durable handoff, following a pending commit."""
-        while True:
-            ready = ownership.recovery_proof_ready()
-            if inspect.isawaitable(ready):
-                ready = await ready
-            if ready or ownership.drain_intent != ORDERLY_SHUTDOWN:
-                return bool(ready)
-            await asyncio.sleep(_PROCESS_SHUTDOWN_CANCEL_RETRY_SECONDS)
-
-    def _ensure_recovery_proof_task(
-        self,
-        response_task: asyncio.Task[None],
-        ownership: _InboxResponseOwnership,
-    ) -> asyncio.Task[bool]:
-        """Return the single proof owner for one terminal response."""
-        proof_task = ownership.proof_task
-        retry_failed_check = (
-            proof_task is not None
-            and proof_task.done()
-            and not proof_task.cancelled()
-            and proof_task.exception() is None
-            and not proof_task.result()
-            and ownership.drain_intent == ORDERLY_SHUTDOWN
-        )
-        if proof_task is None or proof_task.cancelled() or retry_failed_check:
-            proof_task = asyncio.create_task(
-                self._evaluate_recovery_proof(ownership),
-                name=f"response_recovery_proof:{response_task.get_name()}",
-            )
-            ownership.proof_task = proof_task
-            proof_task.add_done_callback(
-                lambda finished: self._finish_recovery_proof_task(
-                    ownership,
-                    finished,
-                ),
-            )
-        return proof_task
-
-    def _start_terminal_process_recovery_proof(
-        self,
-        response_task: asyncio.Task[None],
-    ) -> None:
-        """Use the remaining cleanup window once one response is terminal."""
-        ownership = self._inbox_response_tasks.get(response_task)
-        if ownership is None or ownership.drain_intent != ORDERLY_SHUTDOWN:
-            return
-        if not response_task.cancelled() and response_task.exception() is None:
-            return
-        self._ensure_recovery_proof_task(
-            response_task,
-            ownership,
-        )
-
-    async def _recovery_proofs_are_ready(
-        self,
-        ownerships: dict[asyncio.Task[None], _InboxResponseOwnership],
-        *,
-        deadline: float | None = None,
-    ) -> bool:
-        """Prove terminal tasks transferred ownership within the drain deadline."""
-        if any(not task.done() for task in ownerships):
-            return False
-        proof_targets = {task for task in ownerships if task.cancelled() or task.exception() is not None}
-        if not proof_targets:
-            return True
-
-        while True:
-            proof_tasks = {
-                self._ensure_recovery_proof_task(
-                    response_task,
-                    ownerships[response_task],
-                )
-                for response_task in proof_targets
-            }
-            try:
-                remaining_seconds = None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
-                _done, pending = await asyncio.wait(proof_tasks, timeout=remaining_seconds)
-                if pending:
-                    msg = "response recovery proof exceeded bounded cleanup"
-                    raise ResponseShutdownTimeoutError(msg)
-                # The preceding bounded phase may have cancelled a proof while
-                # its journal read was already committed to an offload worker.
-                # Reusing that still-running task is required for ownership,
-                # but its eventual CancelledError is not a new proof result.
-                # Only after it is terminal may this phase launch a replacement.
-                if any(task.cancelled() for task in proof_tasks):
-                    continue
-                return all(task.result() for task in proof_tasks)
-            finally:
-                pending = {task for task in proof_tasks if not task.done()}
-                for task in pending:
-                    task.cancel()
-
-    def _finish_recovery_proof_task(
-        self,
-        ownership: _InboxResponseOwnership,
-        proof_task: asyncio.Task[bool],
-    ) -> None:
-        """Retain a proof result for cleanup retry, or forget a cancelled read."""
-        if proof_task.cancelled():
-            if ownership.proof_task is proof_task:
-                ownership.proof_task = None
-            return
-        proof_task.exception()
-
-    def _release_response_ownership(self, tasks: set[asyncio.Task[None]]) -> None:
-        """Release terminal response records after their proof results are consumed."""
-        for task in tasks:
-            self._inbox_response_tasks.pop(task, None)
-
-    async def finish_process_shutdown_recovery(
+    async def finish_process_shutdown(
         self,
         *,
         timeout_seconds: float,
-    ) -> bool:
+    ) -> None:
         """Finish retained response ownership inside an explicit final budget."""
-        return await self.drain_inbox_responses(
+        await self.drain_inbox_responses(
             cancel_after_seconds=max(0.0, timeout_seconds) / 2,
             shutdown_intent=ORDERLY_SHUTDOWN,
         )
@@ -340,8 +213,8 @@ class InboxResponses:
 
         Generic bounded cancellation returns False because the interrupted work
         has no durable restart contract. Orderly process cancellation returns
-        True only when every task is terminal and its recovery callback proves
-        journal or outbox ownership. The grace period uses two
+        True once every task is terminal, because the next process replays the
+        sources they leave pending. The grace period uses two
         ``cancel_after_seconds`` windows: one waiting for completion and one
         letting cancelled tasks run cleanup. Orderly process shutdown repeats
         its cancellation signal inside the same second window so finite
@@ -371,23 +244,16 @@ class InboxResponses:
                 timeout_seconds=max(0.0, deadline - loop.time()),
                 shutdown_intent=shutdown_intent,
             )
-        if not pending:
-            # Both gather and a timed wait can observe done tasks before their cleanup callbacks run.
-            await asyncio.sleep(0)
-        proof_targets = {
-            task: ownership for task, ownership in ownerships.items() if ownership.drain_intent is not None
-        }
-        process_shutdown = any(ownership.drain_intent == ORDERLY_SHUTDOWN for ownership in ownerships.values())
-        recoverable = await self._recovery_proofs_are_ready(
-            proof_targets,
-            deadline=deadline,
-        )
-        self._incomplete_inbox_responses_recoverable &= recoverable
         if pending:
             msg = f"{len(pending)} response tasks did not stop within bounded cleanup"
             raise ResponseShutdownTimeoutError(msg)
-        self._release_response_ownership(set(proof_targets))
-        return recoverable if process_shutdown else not cancelled
+        # Both gather and a timed wait can observe done tasks before their cleanup callbacks run.
+        await asyncio.sleep(0)
+        for task, ownership in ownerships.items():
+            if ownership.drain_intent is not None:
+                self._inbox_response_tasks.pop(task, None)
+        process_shutdown = any(ownership.drain_intent == ORDERLY_SHUTDOWN for ownership in ownerships.values())
+        return process_shutdown or not cancelled
 
     async def wait_for_source_owned_inbox_responses(self) -> None:
         """Wait for detached responses that still own durable journal sources."""

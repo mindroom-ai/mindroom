@@ -632,13 +632,9 @@ class ConfigManagerTools(Toolkit):
         if dry_run:
             return "Error: dry_run is only valid with operation='patch'."
 
-        config, load_error = self._load_config_or_error()
-        if load_error:
-            return load_error
-        assert config is not None
-        authorization_error = platform_administrator_error(config, _PLATFORM_ADMIN_REQUIRED_MESSAGE)
-        if authorization_error is not None:
-            return authorization_error
+        config = self._load_config_as_administrator()
+        if isinstance(config, str):
+            return config
 
         template_note = ""
         try:
@@ -689,15 +685,9 @@ class ConfigManagerTools(Toolkit):
         expected_config_sha256: str | None,
     ) -> str:
         """Validate and optionally persist one authored config patch."""
-        config, load_error = self._load_config_or_error(
-            footer=_CONFIG_CHANGE_REJECTED_MESSAGE,
-        )
-        if load_error:
-            return load_error
-        assert config is not None
-        authorization_error = platform_administrator_error(config, _PLATFORM_ADMIN_REQUIRED_MESSAGE)
-        if authorization_error is not None:
-            return f"{authorization_error}\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
+        config = self._load_config_as_administrator(footer=_CONFIG_CHANGE_REJECTED_MESSAGE)
+        if isinstance(config, str):
+            return config
         if config.uses_includes:
             return (
                 "Error: configuration is composed from multiple files via !include; "
@@ -917,13 +907,9 @@ class ConfigManagerTools(Toolkit):
             Success message or error details
 
         """
-        config, load_error = self._load_config_or_error(footer=_CONFIG_CHANGE_REJECTED_MESSAGE)
-        if load_error is not None:
-            return load_error
-        assert config is not None
-        authorization_error = platform_administrator_error(config, _PLATFORM_ADMIN_REQUIRED_MESSAGE)
-        if authorization_error is not None:
-            return f"{authorization_error}\n\n{_CONFIG_CHANGE_REJECTED_MESSAGE}"
+        config = self._load_config_as_administrator(footer=_CONFIG_CHANGE_REJECTED_MESSAGE)
+        if isinstance(config, str):
+            return config
         return self._create_team_config(team_name, display_name, role, agents, mode, config=config)
 
     # ===== Internal helper methods (not exposed as tools) =====
@@ -939,6 +925,17 @@ class ConfigManagerTools(Toolkit):
             footer=footer,
             tolerate_plugin_load_errors=True,
         )
+
+    def _load_config_as_administrator(self, *, footer: str | None = None) -> Config | str:
+        """Return the config, or the answer when it is invalid or the requester is not a platform administrator."""
+        config, load_error = self._load_config_or_error(footer=footer)
+        if load_error is not None:
+            return load_error
+        assert config is not None
+        authorization_error = platform_administrator_error(config, _PLATFORM_ADMIN_REQUIRED_MESSAGE)
+        if authorization_error is not None:
+            return f"{authorization_error}\n\n{footer}" if footer else authorization_error
+        return config
 
     def _load_config_and_tool_metadata_or_error(
         self,
@@ -1478,13 +1475,9 @@ class ConfigManagerTools(Toolkit):
 
     def _get_agent_config(self, agent_name: str) -> str:
         """Get the redacted authored configuration for a specific agent."""
-        config, load_error = self._load_config_or_error()
-        if load_error:
-            return load_error
-        assert config is not None
-        authorization_error = platform_administrator_error(config, _PLATFORM_ADMIN_REQUIRED_MESSAGE)
-        if authorization_error is not None:
-            return authorization_error
+        config = self._load_config_as_administrator()
+        if isinstance(config, str):
+            return config
 
         authored = config.redacted_authored_model_dump()
         heading = f"## Configuration for '{agent_name}':"

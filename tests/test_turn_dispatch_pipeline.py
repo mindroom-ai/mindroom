@@ -422,7 +422,7 @@ class TestAgentBot(AgentBotTestBase):
             await cast("Any", response_function)(None)
             return None
 
-        def prepare_memory_and_model_context(
+        def prepare_model_context(
             prompt: str,
             thread_history: Sequence[ResolvedVisibleMessage],
             *,
@@ -430,9 +430,9 @@ class TestAgentBot(AgentBotTestBase):
             runtime_paths: RuntimePaths,
             timezone: str,
             model_prompt: str | None = None,
-        ) -> tuple[str, Sequence[ResolvedVisibleMessage], str | None, Sequence[ResolvedVisibleMessage]]:
+        ) -> tuple[str, list[ResolvedVisibleMessage]]:
             del config, runtime_paths, timezone
-            return prompt, thread_history, model_prompt, thread_history
+            return model_prompt or prompt, list(thread_history)
 
         with (
             patch.object(
@@ -471,7 +471,7 @@ class TestAgentBot(AgentBotTestBase):
             patch.object(ResponsePayloadPreparer, "_log_dispatch_latency"),
             patch_response_runner_module(
                 should_use_streaming=AsyncMock(return_value=False),
-                prepare_memory_and_model_context=prepare_memory_and_model_context,
+                prepare_model_context=prepare_model_context,
                 apply_post_response_effects=AsyncMock(),
             ),
         ):
@@ -2816,7 +2816,7 @@ class TestAgentBot(AgentBotTestBase):
         failure_message = "setup failed"
 
         with patch(
-            "mindroom.response_runner.prepare_memory_and_model_context",
+            "mindroom.response_runner.prepare_model_context",
             side_effect=RuntimeError(failure_message),
         ):
             await bot._turn_dispatcher._execute_response_action(

@@ -1,4 +1,4 @@
-"""Native subagent results obey the same output-file policy as direct tools."""
+"""Subagent results obey the output-file policy."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.hooks import after_delegation
-from mindroom.delegation.state import DelegationState
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunStatus
@@ -37,7 +36,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_wor
 from tests.delegation_helpers import (
     ScriptedAgents,
     _runtime_paths,
-    _saved_approval_calls,
+    approval_calls_for,
     approval_executor,
     respond,
     resume,
@@ -67,13 +66,13 @@ if TYPE_CHECKING:
     ("mode", "execution"),
     [
         (mode, execution)
-        for mode in ("explicit", "automatic", "invalid", "resumed", "resumed_invalid")
+        for mode in ("explicit", "automatic", "invalid", "resumed")
         for execution in ("inline", "foreground", "detached", "excluded")
         # A managed child asks for its own approvals through job cards, so only unmanaged children resume a parent.
         if not (mode.startswith("resumed") and execution in {"foreground", "detached"})
     ],
 )
-async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR0912, PLR0915
+async def test_delegation_obeys_output_file_policy(  # noqa: C901, PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
@@ -109,7 +108,7 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             tool_output_auto_save_threshold_bytes=16 if mode == "automatic" else 100_000,
         ),
         memory={"backend": "none"},
-        tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]}
+        tool_approval={"rules": [{"match": "run_subagent", "action": "require_approval"}]}
         if mode.startswith("resumed")
         else {},
     )
@@ -192,16 +191,14 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
                 run_id = "retrieve-run"
                 reply = await respond("leader", "Retrieve", **options, run_id=run_id)
                 result_tool_name = "job"
-            if mode.startswith("resumed"):
+            if mode == "resumed":
                 assert isinstance(reply, PausedAttempt)
-                assert stored_run("leader", run_id, **options).status is RunStatus.paused
-                assert not (workspace / "report.txt").exists()
-                state = DelegationState.from_metadata(stored_run("leader", run_id, **options).metadata)
-                if mode == "resumed_invalid":
-                    (workspace / "report.txt").symlink_to(tmp_path / "escape.txt")
-                if execution == "excluded" and mode == "resumed":
-                    config.background_tool_jobs.exclude_toolkits.remove("delegate")
-                approvals = _saved_approval_calls(state)
+                approvals = approval_calls_for(
+                    reply,
+                    default_agent="leader",
+                    toolkit_names={"run_subagent": "delegate"},
+                )
+                assert not child.requests
                 resumed = await resume(
                     approval_executor(config, paths),
                     reply,
@@ -225,12 +222,14 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
             assert saved_again["auto_saved"] is True
             assert saved_again["path"].startswith("mindroom_tool_outputs/job-")
             recorded = (workspace / saved_again["path"]).read_text()
-        receipt = json.loads(recorded)["mindroom_tool_output"]
-        if mode in {"invalid", "resumed_invalid"}:
+        receipt = (literal_eval(recorded) if execution in {"inline", "excluded"} else json.loads(recorded))[
+            "mindroom_tool_output"
+        ]
+        if mode == "invalid":
             assert receipt["status"] == "error"
             assert not (tmp_path / "escape.txt").exists()
-            # An invalid path never starts the child; a resumed one is refused before the child continues.
-            assert len(child.requests) == (0 if mode == "invalid" else 1)
+            # An invalid path never starts the child.
+            assert child.requests == []
         else:
             assert receipt["status"] == "saved_to_file"
             assert (relocated_output or workspace / receipt["path"]).read_bytes() == report_bytes
@@ -246,13 +245,13 @@ async def test_native_delegation_obeys_output_file_policy(  # noqa: C901, PLR091
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("managed", [False, True], ids=["native-inline", "managed"])
+@pytest.mark.parametrize("managed", [False, True], ids=["inline", "managed"])
 async def test_delegation_delivers_raw_json_beside_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: bool,
 ) -> None:
-    """Native and managed results use the same envelope without decorating the authored JSON."""
+    """Inline and job results use the same envelope without decorating the authored JSON."""
     paths, identity = _runtime_paths(tmp_path), _identity()
     config = delegating_config(jobs=managed)
     raw = '{"ok": true}'
@@ -352,7 +351,8 @@ async def test_failed_subagent_skips_explicit_output_path(
         [delegation] = result.tools or []
         assert delegation.is_error is True
         model_result = str(answer_of(result, "report").content)
-        assert model_result == after.await_args.kwargs["result"]
+        if execution != "inline":
+            assert model_result == after.await_args.kwargs["result"]
         _assert_failure_result(model_result, report.parent, message, oversized=oversized)
         assert (report.read_text() if report.exists() else None) == initial_report
     finally:
@@ -459,7 +459,7 @@ async def test_handoff_is_saved_without_corrupting_the_output_receipt(  # noqa: 
                 )
             # Collection wraps the original receipt in a section headed by job ID and status.
             result = str(answer_of(read, "read").content).partition(":\n")[2]
-        receipt = json.loads(result)["mindroom_tool_output"]
+        receipt = (json.loads(result) if managed else literal_eval(result))["mindroom_tool_output"]
         assert receipt["status"] == "saved_to_file"
         report = (agent_workspace_root_path(tmp_path, "leader") / receipt["path"]).read_text()
         assert report == "Child report"

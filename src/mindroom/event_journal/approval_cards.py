@@ -3,7 +3,7 @@
 A card is one Matrix event showing one call: a ``request`` that asks for its
 decision, or a receipt that shows a call a timed grant or a scheduled approval
 already decided. Transaction IDs, frozen payloads, membership tenure, attempts,
-devices, and acknowledgements live in ``matrix_delivery_outbox``; a card's
+and acknowledgements live in ``matrix_delivery_outbox``; a card's
 decision is its call's, in ``approval_calls``. Every Matrix event known to show
 a card has a row in ``approval_card_events``, which is how a click finds its
 card, even after the card retired.

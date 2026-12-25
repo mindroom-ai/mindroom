@@ -28,7 +28,6 @@ from mindroom.event_journal.history_recovery import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
-from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 from . import (
@@ -65,17 +64,14 @@ from .models import (
     IngestionRecordDisposition,
     JournalEvent,
     PendingPage,
-    ResponseRecoveryState,
     RoomMembershipPosition,
     SemanticConsumer,
 )
-from .projection import ProjectedEvent, is_redacted, project, scrub_redacted_projection
+from .projection import ProjectedEvent, project, scrub_redacted_projection
 from .schema import PENDING_STATE, SETTLED_STATE
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from mindroom.turn_record import TurnRecord
 
     from .backend import Row, Transaction
 
@@ -98,7 +94,6 @@ __all__ = [
     "read_generation",
     "record_follow_up_turn_restrictions",
     "redact_for_agent",
-    "response_recovery_state",
     "revise_pending",
     "room_history_recovery",
     "settle_many",
@@ -161,8 +156,9 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     p = item.projected
     if effect is not IngestionRecordDisposition.SEMANTIC_EVENT:
         require(e is None and p is None)
-        if effect is IngestionRecordDisposition.HISTORY_LOSS:
+        if effect in {IngestionRecordDisposition.HISTORY_LOSS, IngestionRecordDisposition.ROOM_HISTORY}:
             require(storable_matrix_id(room_id) is not None)
+            require(effect is not IngestionRecordDisposition.ROOM_HISTORY or item.membership is None)
         elif effect is IngestionRecordDisposition.ROOM_LIFECYCLE:
             require(item.membership is not None)
         elif item.membership is None:
@@ -378,6 +374,21 @@ def _apply_ingestion_disposition(
 
     if disposition is IngestionRecordDisposition.HISTORY_LOSS:
         _record_room_history_recovery(transaction, principal_id, cast("str", admission.room_id))
+        return False
+
+    if disposition is IngestionRecordDisposition.ROOM_HISTORY:
+        room_id = cast("str", admission.room_id)
+        # Claim the same row as a walk so it cannot republish a stale marker after this delete.
+        transaction.execute(
+            """
+            INSERT INTO room_membership (principal_id, room_id, membership_epoch, history_generation)
+            VALUES (?, ?, 0, 1)
+            ON CONFLICT (principal_id, room_id) DO UPDATE
+            SET history_generation = room_membership.history_generation + 1
+            """,
+            (principal_id, room_id),
+        )
+        reads.revoke_room_hydration(transaction, principal_id, room_id=room_id)
         return False
 
     return _apply_semantic_ingestion_disposition(
@@ -783,11 +794,8 @@ def _advance_membership_epoch(
     # it already. Dropping the row frees the turn to run again and post a second
     # answer, and re-deriving a fresh transaction for that answer guarantees the
     # duplicate rather than preventing it. Keeping the row preserves the exact
-    # payload, transaction, and sending-device facts needed for recovery:
-    # same-device attempts reuse the transaction; changed-device attempts
-    # reconcile exact room history before their delivery-specific replay or
-    # retain decision. That durable identity is the property this table exists
-    # for.
+    # payload and transaction needed for recovery. That durable identity is the
+    # property this table exists for.
     # A terminal acknowledgement may have committed just before a crash that
     # prevented its card from being retired. Retire it before either side of
     # the cross-principal relationship is fenced or deleted below.
@@ -1549,84 +1557,6 @@ def pending_among(transaction: Transaction, principal_id: str, event_ids: tuple[
         event_ids,
     )
     return frozenset(str(row["event_id"]) for row in rows)
-
-
-def _source_has_redaction_handoff(
-    transaction: Transaction,
-    principal_id: str,
-    event_id: str,
-    captured: TurnRecord,
-) -> bool:
-    """Prove the settled source was redacted in its own room, which is the turn's redaction authority.
-
-    Session history needs no handoff: each response removes history derived from redacted events.
-    """
-    source = transaction.fetchone(
-        "SELECT room_id FROM journal_events WHERE principal_id = ? AND event_id = ? AND state = 'settled'",
-        (principal_id, event_id),
-    )
-    if source is None or not is_redacted(transaction, principal_id, source["room_id"], event_id):
-        return False
-    return captured.conversation_target is None or captured.conversation_target.room_id == source["room_id"]
-
-
-def _sources_settled_by_departure(
-    transaction: Transaction,
-    principal_id: str,
-    event_ids: tuple[str, ...],
-) -> bool:
-    """Prove every exact retained source is settled under an ended membership."""
-    return bool(event_ids) and all(
-        transaction.fetchone(
-            """
-            SELECT 1 AS present FROM journal_events AS event
-            JOIN room_membership AS membership
-              ON membership.principal_id = event.principal_id AND membership.room_id = event.room_id
-            WHERE event.principal_id = ? AND event.event_id = ? AND event.state = 'settled'
-              AND event.membership_epoch < membership.membership_epoch
-            """,
-            (principal_id, event_id),
-        )
-        is not None
-        for event_id in event_ids
-    )
-
-
-def response_recovery_state(
-    transaction: Transaction,
-    principal_id: str,
-    turn_record: TurnRecord,
-) -> ResponseRecoveryState:
-    """Return one response's durable handoff: its sources, turn records, FINAL delivery, and reply."""
-    source_event_ids = turn_record.source_event_ids
-    turn_id = turn_record.anchor_event_id
-    pending = tuple(is_pending(transaction, principal_id, event_id) for event_id in source_event_ids)
-    delivery = (
-        None
-        if turn_id is None
-        else outbox.load(
-            transaction,
-            principal_id,
-            delivery_id=turn_id,
-            stage=DeliveryStage.FINAL,
-        )
-    )
-    agent_name = agent_of_principal(principal_id)
-    return ResponseRecoveryState(
-        pending_sources=pending,
-        redacted_sources=tuple(
-            not source_pending and _source_has_redaction_handoff(transaction, principal_id, event_id, turn_record)
-            for event_id, source_pending in zip(source_event_ids, pending, strict=True)
-        ),
-        turn_records=tuple(
-            turn_rows.get_turn_record(transaction, agent_name, event_id) for event_id in turn_record.indexed_event_ids
-        ),
-        final_delivery=delivery,
-        sources_settled_by_departure=(
-            not any(pending) and _sources_settled_by_departure(transaction, principal_id, source_event_ids)
-        ),
-        reply=reply_messages.for_sources(transaction, principal_id, source_event_ids),
-    )
 
 
 def _settle(transaction: Transaction, principal_id: str, event_id: str) -> None:

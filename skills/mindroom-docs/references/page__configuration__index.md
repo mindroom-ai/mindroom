@@ -63,6 +63,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](https://docs.mindroom.chat/configuration/agents/#defaults) |
 | `memory` | Memory backends and embedder | [Memory](https://docs.mindroom.chat/memory/) |
+| `recall` | Opt-in embedding service for Chat history search | [Find Anything Embeddings](https://docs.mindroom.chat/memory/#find-anything-embeddings) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
 | `reranker` | Optional reranker for knowledge search results and, with `memory.search.rerank`, memory searches | [Reranking](https://docs.mindroom.chat/knowledge/#reranking) |
 | `knowledge_graph` | Graph of facts built from agents' conversations | [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) |
@@ -88,6 +89,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `personal_agents` | Templates that give each onboarded user their own agent | [Personal Agents](https://docs.mindroom.chat/personal-agents/#personal-agents) |
 | `budgets` | Default monthly spending cap per user and the fallback model | [Budgets](https://docs.mindroom.chat/budgets/) |
 | `prompts` | Built-in prompt overrides | [Built-In Prompt Overrides](#built-in-prompt-overrides) |
+| `matrix_user` | Encrypted rooms for personal agents acting as their owners | [Matrix user tools](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) |
 | `matrix_sync` | Matrix sync transport and limits | [Matrix Sync](https://docs.mindroom.chat/matrix/#matrix-sync) |
 | `event_journal` | Storage for the Matrix event journal | [Event Journal](https://docs.mindroom.chat/deployment/storage/#event-journal) |
 | `database` | Shared PostgreSQL defaults for session history and workflow runs | [PostgreSQL for sessions and workflows](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows) |

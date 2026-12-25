@@ -32,6 +32,7 @@ __all__ = [
     "WorkerHandle",
     "WorkerLaunchConfig",
     "WorkerMaintenanceResult",
+    "WorkerOperation",
     "WorkerReadyPhase",
     "WorkerReadyProgress",
     "WorkerSandboxConfig",
@@ -40,12 +41,23 @@ __all__ = [
     "WorkerStatus",
     "normalize_sandbox_runner_api_root",
     "process_worker_key",
+    "runner_operation_url",
     "worker_api_endpoint",
     "worker_api_root",
 ]
 
 WorkerStatus = Literal["starting", "ready", "idle", "failed"]
 WorkerReadyPhase = Literal["cold_start", "waiting", "preparing", "ready", "failed"]
+WorkerOperation = Literal[
+    "execute",
+    "leases",
+    "save-attachment",
+    "view-file",
+    "script-run",
+    "scripts",
+    "execute-cancel",
+    "shell-scope-kill",
+]
 ScriptResourceProfileName = Literal["small", "standard", "large"]
 SCRIPT_RESOURCE_PROFILE_NAMES: frozenset[ScriptResourceProfileName] = frozenset(get_args(ScriptResourceProfileName))
 # The port a worker's sshd listens on, and the label on a container whose launch passed the tailnet SSH rule.
@@ -257,23 +269,16 @@ def normalize_sandbox_runner_api_root(url: str) -> str:
     return f"{normalized}{SANDBOX_RUNNER_API_ROOT}"
 
 
-def worker_api_endpoint(
-    handle: WorkerHandle,
-    operation: Literal[
-        "execute",
-        "leases",
-        "save-attachment",
-        "view-file",
-        "script-run",
-        "scripts",
-        "execute-cancel",
-        "shell-scope-kill",
-    ],
-) -> str:
+def runner_operation_url(api_root: str, operation: WorkerOperation) -> str:
+    """Return the URL of one operation under a sandbox runner's API root."""
+    return f"{api_root}/{_API_ROUTES.get(operation, operation)}"
+
+
+def worker_api_endpoint(handle: WorkerHandle, operation: WorkerOperation) -> str:
     """Return the API endpoint for one worker operation."""
     if operation == "execute":
         return handle.endpoint
-    return f"{worker_api_root(handle)}/{_API_ROUTES.get(operation, operation)}"
+    return runner_operation_url(worker_api_root(handle), operation)
 
 
 def worker_api_root(handle: WorkerHandle) -> str:

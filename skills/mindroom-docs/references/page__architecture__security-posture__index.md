@@ -47,12 +47,27 @@ Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination.
 Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
-Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
-V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require both the agent and the original human requester to be currently joined to both rooms and stay within the tool’s room policy scope.
+The requester must be able to see both roots and the markers used as evidence under Matrix history visibility; the audiences of the rooms do not have to match.
+Members who can read a link marker can see the other room’s ID and thread root ID even if they aren’t in that room; the marker contains no message text or room name.
+An authorized agent can list those IDs, but a link grants no access to the other room or its messages.
 A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
-Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
+Unlink markers carry no peer selectors.
 Contact rooms are excluded.
+
+[Find anything](https://docs.mindroom.chat/memory/#find-anything-embeddings) separately requires operator enablement, a client session for a human requester, composer eligibility, and embedding policy approval.
+The API checks a room ID only for eligibility and does not fetch events, store submitted text or vectors, or log submitted text.
+It only dispatches to the configured destination for the signature supplied by the client, and does not follow provider redirects or substitute a different provider or its credentials.
+
+## Encrypted history sharing
+
+An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.
+The received keys are the inviter's word: they never mark a message as verified.
+Messages from before the join never start work.
+Personal rooms and the rooms of agents people create use `invited` history visibility.
+Ordinary managed rooms inherit the homeserver's default, `shared` on Synapse and Tuwunel.
+[Email invites](https://docs.mindroom.chat/email-invites/) follow the same history visibility rules as other invitations.
+Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before MindRoom supported this have no mark and are not shared.
 
 ## Protecting the primary from worker code
 
@@ -92,6 +107,11 @@ Neither Docker nor Kubernetes backend settings reach a dedicated worker's startu
 Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, credential seeds) are read only by the primary, under the credentials saved in its store, and never stored; every runner establishes runner mode at startup and never reads them, and a worker receives one only as a granted mirror copy or in a per-call credential lease.
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the owner of the personal agent making the call.
+Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
+Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
+Turning it off waits for an active call or import, deletes the device and its local keys, then tries to sign out once.
+If sign-out fails, remove the device in your Matrix client. Older backups may still hold keys.
+The tool returns decrypted content to the owner's turn, so ordinary model, history, and attachment handling can retain that content even after the device is removed.
 OAuth app client configurations (`*_oauth_client`) live in the primary's own store for every worker scope, so a worker's store never supplies one.
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.
@@ -386,17 +406,6 @@ The exception is deployments that all leave `MINDROOM_PUBLIC_URL` unset and so s
 MindRoom verifies the token a second time after reading `/versions`, because `/versions` shows only the setting after the first verification: if binding came on in between, the second verification refuses the unbound token, and if it went off, the first one already proved the token bound to this deployment.
 The record is fixed at sign-in, because a session started before binding was never proven bound, while `administrators` is read again on every dashboard request.
 Such a session authenticates dashboard routes as the administrator's Matrix ID, except in hosted platform mode and on OAuth callbacks, which keep finishing each flow as the identity that started it.
-An iOS client that implements the native Connections handoff opens agents' connect and reset links in the system browser, where it cannot post from a page, so it starts that browser's session through `/api/connections/session/native/` instead and then continues to the link.
-The app posts its token to `start`, which checks it like a Chat sign-in, except that it always requires a homeserver that binds tokens, whatever `MINDROOM_CONNECTIONS_ALLOWED_ORIGINS` lists, because no browser `Origin` vouches for the call.
-That list stays the operator's off switch: `start` and `confirm` refuse with 403 while it is `[]` or invalid, before they issue or consume any state, but its web origins never apply to the app.
-The browser that opens the returned `redeem` URL gets a pending cookie, `__Host-mindroom_connections_session_native` or, on a plain HTTP local portal, `mindroom_connections_session_native`, and the app gets a nonce through `mindroom://connections/confirm`, whose `origin` parameter names the origin of the deployment that issued it.
-The app confirms the nonce with its own token, which must name the user who started, and the browser that opens the returned `continue` URL gets the session only if it holds the pending cookie that nonce was issued for.
-So a forwarded `redeem` URL sends the nonce to the victim's device, where the app cannot confirm it as another user, and a forwarded `continue` URL finds no matching pending cookie.
-The app confirms only a nonce whose `origin` is the backend it started with.
-Otherwise a malicious backend the app talks to, such as one an agent published in a shared room, could redirect the first sheet to an honest backend's `redeem` URL holding its own `start` state: the honest backend's page would set the attacker's pending cookie in the victim's browser and hand the app a nonce, which the app would then post to the malicious backend, whose operator confirms it with their own token and redirects the second sheet to the resulting `continue` URL, leaving the victim's browser signed in as the attacker.
-The `redeem` step answers a page that opens the app's URL, rather than a redirect to it, because iOS may drop a cookie set on a redirect to a custom scheme.
-Every step's state is single use and expires after 120 seconds, and a session started this way never opens the dashboard.
-Only `capacitor://localhost`, the app's own origin, may call these routes from a page, without credentials, whatever the dashboard's CORS settings say; the handlers do not check `Origin`, since the app's own bound token is the proof.
 
 ### In-app Connections authority
 

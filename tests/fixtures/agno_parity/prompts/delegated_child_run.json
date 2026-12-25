@@ -199,7 +199,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "New child; allowed: assistant, researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Matrix approvals pause the child.",
+          "description": "New child; allowed: assistant, researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Tools needing approval are unavailable to the child.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -458,7 +458,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "New child; allowed: assistant, researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Matrix approvals pause the child.",
+          "description": "New child; allowed: assistant, researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Tools needing approval are unavailable to the child.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -747,7 +747,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "New child; allowed: assistant, researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Matrix approvals pause the child.",
+          "description": "New child; allowed: assistant, researcher. Keeps configured tools/workspace/memory, not this conversation. Waits inline; no new Matrix thread. Returns answer, stable subagent ID and audit ref. Continue with continue_subagent. Tools needing approval are unavailable to the child.",
           "parameters": {
             "type": "object",
             "properties": {

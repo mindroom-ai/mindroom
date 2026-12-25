@@ -1092,6 +1092,25 @@ def test_strict_memory_respects_effective_backend_and_private_knowledge(
     assert {row["site"] for row in entries if row["verdict"] == "BLOCK"} == blocked
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["recall-off", "recall-on"])
+@pytest.mark.parametrize("backend", ["none", "file"], ids=["memory-off", "semantic-memory"])
+def test_strict_counts_recall_embedder_once(tmp_path: Path, enabled: bool, backend: str) -> None:
+    """Recall can use the embedder independently of semantic memory without duplicating its audit row."""
+    source = _audit_source()
+    source["recall"] = {"enabled": enabled}
+    source["memory"] = {
+        "backend": backend,
+        "search": {"mode": "semantic"},
+        "embedder": {"provider": "openai", "config": {"model": "fixture", "host": "https://embed.example/v1"}},
+    }
+    source["ai_policy"]["purposes"] = {"embedding": []}
+    blocked = enabled or backend == "file"
+    report = _strict_report(_write_config(tmp_path, source), exit_code=int(blocked))
+    rows = [(row["purpose"], row["verdict"]) for row in report["entries"] if row["site"] == "memory.embedder"]
+    assert rows == ([("embedding", "BLOCK")] if blocked else [])
+    assert report["blocked_primary_count"] == int(blocked)
+
+
 @pytest.mark.parametrize("has_plugin", [False, True])
 def test_audit_counts_possible_plugin_and_avatar_tags(has_plugin: bool) -> None:
     """Offline audit cannot rule out a plugin-provided AI toolkit, but an ordinary built-in is not an AI destination."""

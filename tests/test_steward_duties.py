@@ -198,7 +198,8 @@ async def test_owner_invites_configured_human_after_lobby_join_without_blocking_
         )
         return nio.RoomGetStateResponse(events, room_id)
 
-    async def invite(room_id: str, _user_id: str) -> nio.RoomInviteResponse:
+    async def invite(room_id: str, _user_id: str, *, reason: str | None = None) -> nio.RoomInviteResponse:
+        assert reason is None
         if room_id == room_ids["failed"]:
             raise TimeoutError
         return nio.RoomInviteResponse(room_id)
@@ -214,7 +215,7 @@ async def test_owner_invites_configured_human_after_lobby_join_without_blocking_
             assert await wait_for_background_tasks(timeout=2, owner=owner.deps.runtime)
     assert client.room_invite.await_count == 3
     client.room_invite.assert_has_awaits(
-        [call(room_ids["personal"], PERSON), call(room_ids["failed"], PERSON), call(space_id, PERSON)],
+        [call(room_id, PERSON, reason=None) for room_id in (room_ids["personal"], room_ids["failed"], space_id)],
         any_order=True,
     )
     assert any(log["log_level"] == "warning" and log.get("room_id") == room_ids["failed"] for log in logs)

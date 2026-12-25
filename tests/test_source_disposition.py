@@ -317,7 +317,6 @@ async def test_goal_usage_claim_is_replayed_once_and_the_original_is_editable(
         run_response_action(turn.runner, request, action),
         name="fixed-reply",
         room_id=target.room_id,
-        recovery_proof_ready=AsyncMock(return_value=True),
         claim=handle,
     )
     try:

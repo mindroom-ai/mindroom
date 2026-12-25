@@ -27,7 +27,6 @@ from mindroom.llm.messages import render_transient_context
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
-from mindroom.run_metadata_keys import SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
 from mindroom.system_prompt import render_session_context
 from mindroom.teams.formation import (
     not_materializable_team_agents_message,
@@ -157,8 +156,7 @@ async def resolve_exact_team_members(
             inline_tool_approval=inline_tool_approval,
             required_tool_names=(required_tool_names or {}).get(agent_name, ()),
             delegation_executor=DelegationExecutor(
-                run_child=run_delegated_child_response,
-                run_direct_child=partial(run_delegated_child_response, correlation_id=correlation_id),
+                run_child=partial(run_delegated_child_response, correlation_id=correlation_id),
                 build_job=delegation_call_job,
             ),
         )
@@ -412,7 +410,7 @@ def build_team_spec(
     configured_team_name: str | None,
     timezone: str,
     system_enrichment: str = "",
-    transient_enrichment_items: Sequence[EnrichmentItem] = (),
+    member_enrichment_items: Sequence[EnrichmentItem] = (),
     owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
@@ -470,13 +468,12 @@ def build_team_spec(
         tool_instructions=toolkit_instructions(leader.toolkits),
         turn_context=turn_context,
     )
-    quiet_items = [item for item in transient_enrichment_items if item.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY]
     return BuiltTeam(
         spec=TeamSpec(
             leader=replace(leader, system_messages=system_messages),
             mode=mode,
             members=team_members,
-            member_task_context=render_transient_context((render_enrichment_block(quiet_items),)),
+            member_task_context=render_transient_context((render_enrichment_block(list(member_enrichment_items)),)),
         ),
         history_settings=team_scope.history_settings,
         timezone=timezone,

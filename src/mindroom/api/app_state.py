@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.api.config_lifecycle import ApiState
     from mindroom.api.dictation import DictationLimiter
     from mindroom.api.mcp_gateway import GatewayRuntime
+    from mindroom.api.recall import RecallLimiter
     from mindroom.api.run_service import RunService
     from mindroom.api.usage_export import UsageExportRunner
     from mindroom.bot import AgentBot
@@ -152,6 +153,7 @@ class _MindroomAppState:
     dictation_http_client: httpx.AsyncClient | None = None
     dictation_limiter: DictationLimiter | None = None
     composer_limiter: ComposerLimiter | None = None
+    recall_limiter: RecallLimiter | None = None
 
     @property
     def runtime(self) -> EmbeddedRuntime:

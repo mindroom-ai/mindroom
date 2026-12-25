@@ -14,7 +14,7 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.sessions import SubagentSessionError, reserve_subagent_turn
 from mindroom.delegation.state import child_execution_identity
 from mindroom.delegation.storage import open_child_storage
-from mindroom.delegation.targets import resolve_follow_up_target
+from mindroom.delegation.targets import lookup_follow_up_target
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.workers.placements import placement_for_session
 from mindroom.workers.runtime import idle_worker_cleanup_owner
@@ -43,7 +43,7 @@ async def test_only_the_workflow_can_continue_a_fork_session(stack: WorkflowStac
     context = stack.context
     for key in ("@1", "@3"):
         child = delegation_child(stack.node_job(key))
-        target = await resolve_follow_up_target(
+        lookup = await lookup_follow_up_target(
             {"subagent_id": child.subagent_id, "message": "An external follow-up"},
             owner=context.execution_identity,
             config=context.config,
@@ -51,12 +51,13 @@ async def test_only_the_workflow_can_continue_a_fork_session(stack: WorkflowStac
             depth=0,
         )
         if key == "@1":
-            assert not isinstance(target, str)
+            target = lookup.target
+            assert target is not None
             assert target.previous_child is not None
             assert target.previous_child.delegation_id == child.delegation_id
         else:
-            assert isinstance(target, str)
-            assert "workflow" in target
+            assert lookup.refusal is not None
+            assert "workflow" in lookup.refusal
 
     branch = delegation_child(stack.node_job("@3"))
     assert branch.workflow_fork_policy is not None

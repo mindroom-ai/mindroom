@@ -142,7 +142,7 @@ class TurnOrigin:
     @property
     def may_be_superseded_by_newer_requester_turn(self) -> bool:
         """Return whether replay guards may skip this turn when a newer requester prompt exists."""
-        return self.may_answer_interactive_prompt
+        return self.automation_origin is None and self.may_answer_interactive_prompt
 
     @property
     def effective_automation_origin(self) -> str | None:

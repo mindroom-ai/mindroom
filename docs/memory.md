@@ -55,6 +55,24 @@ Conversation history is separate and stays in the session; see [History & Compac
 Memories retrieved for a reply [stay in that conversation's history](configuration/history.md#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Find Anything Embeddings
+
+Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
+The setting is a boolean and defaults to `false`; you can enable it with `memory.backend: none`.
+This service supports the `openai` embedder with either a local or hosted OpenAI-compatible endpoint and requires an explicit model and base URL.
+Set the base URL in `memory.embedder.config.host` or `OPENAI_BASE_URL`; for a keyed endpoint set an explicit `api_key` or `credentials_service` on that embedder.
+Find anything uses only the explicitly configured key or credential service and does not fall back to another key.
+The MindRoom backend must be able to reach the provider directly, without HTTP proxies configured through environment variables.
+Keep `query_prefix` and `document_prefix` exactly as your model expects, including any trailing spaces.
+
+Keep the raw API listener private behind a trusted HTTPS endpoint and list the Chat origin in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`.
+Both operations require a human requester who meets the client-session and composer eligibility rules, and the [embedding policy and tags](ai-policy.md#tagging-destinations) apply.
+The per-minute limits of 60 queries and 600 document texts are shared across each person's account and configured aliases.
+If a Chat user opts in, the configured provider receives their search text and eligible passages supplied by Chat; a hosted provider may charge or retain text.
+MindRoom does not fetch or store the client's history or search index for this feature, and it does not offer the service over Matrix HTTP.
+Set `recall.enabled: false` to stop new embedding requests without affecting text search or agent memory.
+An invalid config reload leaves the last valid setting in effect.
+
 ## Memory Scopes
 
 The built-in backends use these scopes:
@@ -233,7 +251,7 @@ For a single agent, the file backend writes memory only when the agent uses the 
 A team whose members all use `file` appends each message it answers to the team's `MEMORY.md`, even without auto-flush.
 Before each standard-mode reply, MindRoom inlines `MEMORY.md` into the prompt under a header with its path, so the agent does not need to re-read it, and adds memories that match the message (in minimal mode, agents read `MEMORY.md` and `memory/` or call the `memory` tool on demand instead).
 An ongoing conversation's inlined copy can miss lines added to `MEMORY.md` since it last loaded the file, for example from another conversation: lines added anywhere while the file fits the preload limit below, and lines added at the end of a file the limit cuts, until the model route's cache or live session expires from inactivity, or the conversation's history is compacted; edited or deleted lines apply from its next reply, new conversations load the current file (its first lines that fit, when the limit cuts it), and the agent can read the file directly.
-On a route that keeps the system prompt unchanged while its cache is warm and sends changes as a system prompt update, such as Claude Opus through OpenRouter with the hour-long prompt cache, an edited or deleted line that an update can state exactly reaches the conversation as such an update, and the old line can stay quoted in that conversation's later requests until its held prompt starts over: when it idles past the cache lifetime, its history is compacted or its updates alone would need that, the route or model changes, or a change comes that an update cannot state, such as one too long or one whose lines appear more than once in the prompt.
+On a route that keeps the system prompt unchanged while its cache is warm and sends changes as a system prompt update, such as Claude Opus 5.5/5.6 on Anthropic's direct API, or supported Claude Opus models through OpenRouter, with the hour-long prompt cache, an edited or deleted line that an update can state exactly reaches the conversation as such an update, and the old line can stay quoted in that conversation's later requests until its held prompt starts over: when it idles past the cache lifetime, its history is compacted or its updates alone would need that, the route or model changes, or a change comes that an update cannot state, such as one too long or one whose lines appear more than once in the prompt.
 Such a change, and the first request after the hold starts over, sends the current prompt without the old line.
 `MEMORY.md` is cut by the rule that cuts every [context file](configuration/agents.md#file-based-context-loading): `defaults.max_preload_file_chars` (default `30000`, minimum `1`) characters per file.
 A longer file inlines its first whole lines that fit the limit, counted as they are in the file (only a line feed ends a line), and withholds the rest; only a first line longer than the limit inlines its first characters.

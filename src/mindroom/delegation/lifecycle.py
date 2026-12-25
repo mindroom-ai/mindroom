@@ -235,7 +235,7 @@ class ChildRunObservation:
     ``response`` is the terminal record of the child's latest run: the record its stream ended with when it ran in
     this context, completed, paused, or failed, else the outcome the envelope returned without running it. A child
     that is cancelled leaves no record here: the loop stores its terminal row, which the interruption reads, and the
-    cancellation propagates to the driver.
+    cancellation propagates to the caller.
     """
 
     child: DelegationChild
@@ -266,6 +266,7 @@ class ChildRunObservation:
     started_monotonic: float = field(default_factory=monotonic)
     job_control: JobControl | None = field(default_factory=current_job_control)
     work_paused_baseline: float = field(init=False, default=0.0)
+    release_start_slot: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
@@ -821,19 +822,17 @@ def _record_child_spend(
 def budget_for_child_admission(
     config: Config,
     *,
-    record: AnyRunRecord | None = None,
     parent_workflow_id: str | None = None,
 ) -> tuple[RunCostBudget | None, float, str | None]:
     """Charge the caller's completed request before checking whether it may start more child work.
 
-    Tool batches dispatch before the next request hook runs. The native driver passes the paused record it is
-    answering; inline tools use the live record, whose usage the loop already updated before dispatch.
+    Tools dispatch after the loop updates usage in the live run record and before the next request hook runs.
     A workflow script's RPC uses its workflow's binding when there is no running child in context.
     """
     budget = current_run_cost_budget()
     observation = running_child_run()
     if budget is not None and observation is not None:
-        caller = observation.running if record is None else record
+        caller = observation.running
         if observation.owns(caller):
             _record_child_spend(budget, observation, caller, config)
         key = observation.child.delegation_id
@@ -989,6 +988,7 @@ async def remind_lead_about_jobs(state: LoopState) -> TextContinuation:
                 'Use job(action="wait") or job(action="collect") if you need them, '
                 "or answer again to stop any remaining jobs."
             ),
+            meta=MessageMeta(parent_steering=True),
         ),
     )
 
@@ -1003,7 +1003,21 @@ def child_steering_continue_hook() -> ContinueAfterTextHook:
         if not state.can_request:
             observation.steering.seal()
             return StopText()
-        return StopText() if observation.steering.try_close_if_empty() else ContinueText()
+        notes = observation.steering.pending_or_close()
+        if not notes:
+            return StopText()
+        if any(note.sender_id for note in notes):
+            return ContinueText(
+                Message(
+                    role="user",
+                    content=(
+                        "A message from another subagent arrived. Read it, then give the complete final answer again. "
+                        "Only your last answer is returned."
+                    ),
+                    meta=MessageMeta(parent_steering=True),
+                ),
+            )
+        return ContinueText()
 
     return continue_after_text
 
@@ -1120,6 +1134,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     resume: bool = False,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
+    release_start_slot: Callable[[], None] | None = None,
 ) -> AsyncIterator[ChildRunObservation]:
     """Observe and audit one child attempt, then settle it even when its last buffered output fails to record.
 
@@ -1161,6 +1176,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
         started_monotonic=started,
+        release_start_slot=release_start_slot,
     )
     _open_feed(observation, context)
     budget = _register_child_budget(observation)
@@ -1210,7 +1226,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
                         response,
                         config=config,
                         runtime_paths=runtime_paths,
-                        undelivered_steers=len(undelivered),
+                        undelivered_steers=sum(not note.sender_id for note in undelivered),
                         paused_tools=_paused_child_tools(observation, context)
                         if response.status == RunStatus.paused
                         else None,
@@ -1596,7 +1612,6 @@ def prepare_child_turn(
     worker_resource_profile: ScriptResourceProfileName | None = None,
     worker_sandbox: WorkerSandboxConfig | None = None,
     parent_tool_call_id: str = "",
-    parent_requirement_id: str = "",
     title: str = "",
     max_cost_usd: float | None = None,
     fork: SubagentForkCut | None = None,
@@ -1656,7 +1671,6 @@ def prepare_child_turn(
         execution_identity=serialize_tool_execution_identity(identity),
         subagent_id=subagent_id,
         previous_delegation_id=previous_delegation_id,
-        parent_requirement_id=parent_requirement_id,
         storage_bindings=bindings or freeze_delegation_storage(config, (caller_name, agent_name)),
         agent_mode=agent_mode,
         persona=persona,

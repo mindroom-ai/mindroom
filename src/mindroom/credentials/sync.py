@@ -126,7 +126,8 @@ def get_embedder_api_key(
     *,
     explicit_api_key: str | None = None,
     credentials_service: str | None = None,
-) -> str:
+    explicit_only: bool = False,
+) -> str | None:
     """Resolve the API key for the OpenAI-compatible semantic-search embedder.
 
     Resolution order:
@@ -143,17 +144,17 @@ def get_embedder_api_key(
        non-secret placeholder they ignore, while a keyed endpoint rejects it
        with a loud classified auth failure instead of a construction crash.
 
+    With ``explicit_only``, only steps 1 and 2 apply and a missing named key stays missing.
+
     Blank values are treated as absent so they never shadow a real key, and
     resolved keys are stripped so stray whitespace never reaches the
     ``Authorization`` header.
     """
     if explicit_api_key and explicit_api_key.strip():
         return explicit_api_key.strip()
-    if credentials_service is not None:
-        service_api_key = get_api_key_for_service(credentials_service, runtime_paths)
-        if service_api_key and service_api_key.strip():
-            return service_api_key.strip()
-        return _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY
+    if credentials_service is not None or explicit_only:
+        key = get_api_key_for_service(credentials_service, runtime_paths) if credentials_service is not None else None
+        return (key or "").strip() or (None if explicit_only else _EMBEDDER_KEYLESS_PLACEHOLDER_API_KEY)
     embedder_api_key = get_runtime_shared_credentials_manager(runtime_paths).get_api_key(EMBEDDER_CREDENTIAL_SERVICE)
     if embedder_api_key and embedder_api_key.strip():
         return embedder_api_key.strip()

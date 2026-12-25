@@ -45,7 +45,7 @@ def child_snapshot(child: DelegationChild) -> dict[str, Any]:
 def delegation_child(job: BackgroundJob) -> DelegationChild:
     """Reconstruct the child a subagent job saved in its adapter."""
     if job.kind != "delegation":
-        msg = "Job does not represent a native delegation."
+        msg = "Job does not represent a subagent call."
         raise SubagentSessionError(msg)
     return DelegationChild.from_dict(job.adapter["child"])
 

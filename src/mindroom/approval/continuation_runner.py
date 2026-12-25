@@ -56,8 +56,6 @@ from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.contacts.turns import contact_admission
-from mindroom.delegation.recovery import cancel_approval_delegations
-from mindroom.delegation.state import member_call_id
 from mindroom.delivery_gateway import (
     EditTextRequest,
     FinalDeliveryRequest,
@@ -134,7 +132,6 @@ from mindroom.reply_scope import (
     pause_decision,
     pause_write,
 )
-from mindroom.reply_turn.enrichment import with_silent_schedule_delivery
 from mindroom.reply_turn.request import (
     ResponseRequest,
     correlation_id_for_request,
@@ -517,7 +514,6 @@ class ApprovalContinuationRunner:
                 final_delivery_id=shown.handle.span.delivery_id,
                 calls=plan.calls,
                 state=continuation_state,
-                delegation_storage_bindings=paused.delegation_storage_bindings,
                 show_tool_calls=show_tool_calls,
                 execution_identity=execution_identity,
                 runtime_model_name=paused.runtime_model_name,
@@ -892,7 +888,6 @@ class ApprovalContinuationRunner:
             calls=plan.calls,
             runtime_model_name=paused.runtime_model_name,
             continuation_count=max(current.continuation_count, paused.continuation_count),
-            delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
             runtime_attachment_ids=paused.runtime_attachment_ids,
             memory_exposures=_exposure_pairs(paused.memory_exposures),
@@ -1594,7 +1589,7 @@ class ApprovalContinuationRunner:
         )
         if on_tool_context is not None:
             on_tool_context(tool_context)
-        # New runs get the hook's system instructions; the paused run keeps its stored prompt and turn context.
+        # New runs get the current stable instructions; the paused run keeps its stored prompt and turn context.
         request = await self.deps.request_preparer.with_system_enrichment(
             request,
             target_member_names=continuation.team_member_names or None,
@@ -1638,7 +1633,7 @@ class ApprovalContinuationRunner:
                             turn_recorder=recorder,
                             progress=progress,
                             system_enrichment_items=request.system_enrichment_items,
-                            transient_enrichment_items=with_silent_schedule_delivery((), request.response_envelope),
+                            member_enrichment_items=request.member_enrichment_items,
                             quiet=request.allows_no_report,
                             allow_standalone_no_report=request.silent_schedule is not None,
                             live_ai_run=(
@@ -1653,6 +1648,7 @@ class ApprovalContinuationRunner:
                         turn_recorder=recorder,
                         progress=progress,
                         system_enrichment_items=request.system_enrichment_items,
+                        transient_enrichment_items=request.transient_enrichment_items,
                         quiet=request.allows_no_report,
                         cli_approval_scope=self._cli_approval_handler_scope(
                             request=request,
@@ -2018,11 +2014,10 @@ class ApprovalContinuationRunner:
         return failing
 
     async def _settle(self, observed: ApprovalContinuation, failure: ApprovalFailure) -> bool:
-        """Settle a failed paused reply: fence it, expire its cards, cancel its delegations, and end its reply.
+        """Settle a failed paused reply: fence it, expire its cards and end its reply.
 
-        The fence names the state the step was decided from, unless the paused reply
-        already fails. The reply ends without a note when it is gone or its
-        final answer settled, and shows the failure's note otherwise.
+        Fence the observed state unless the reply is already failing. Write the failure note only if the reply
+        still exists and has no settled final answer.
         """
         current = await self.deps.approval_store.approval_continuation(observed.approval_id)
         if current is None:
@@ -2041,7 +2036,7 @@ class ApprovalContinuationRunner:
             text=failure.reason,
             target=continuation_target(current),
             unapproved={
-                (member_call_id(call.invoking_agent, call.tool_call_id), call.tool_name): (
+                (call.tool_call_id, call.tool_name): (
                     call.reason
                     or (denial_note_for(None) if call.decision is ApprovalDecision.DENIED else failure.reason)
                 )
@@ -2067,20 +2062,11 @@ class ApprovalContinuationRunner:
         continuation: ApprovalContinuation,
         failure: ApprovalFailure,
     ) -> ApprovalContinuation | None:
-        """Fence a continuation for failure, expire its cards, and cancel its delegations; ``None`` when that failed."""
+        """Fence the continuation and expire its cards, or return ``None`` if either step cannot finish."""
         manager = approval_manager.get_approval_store()
-        current = await prepare_approval_failure(
+        return await prepare_approval_failure(
             continuation,
             failure,
             request_failure=partial(self._request_failure, continuation),
             expire_cards=None if manager is None else manager.expire_continuation_cards,
         )
-        if current is None:
-            return None
-        await cancel_approval_delegations(
-            current,
-            config=self.deps.runtime.config,
-            runtime_paths=self.deps.runtime_paths,
-            reason=failure.reason,
-        )
-        return current

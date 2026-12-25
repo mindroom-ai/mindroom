@@ -396,7 +396,7 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
         thread_id=None,
         payload={"body": "old"},
     )
-    assert await principal.claim_matrix_delivery(**identity, sending_device_id="DEVICE")
+    assert await principal.claim_matrix_delivery(**identity)
     legacy = await principal.load_matrix_delivery(**identity)
     await store.close()
 
@@ -423,7 +423,6 @@ async def test_outbox_response_intent_upgrade(legacy_database: _LegacyDatabase) 
             assert row.payload == legacy.payload
             assert row.response_intent is None
             assert row.attempted
-            assert row.sending_device_id == "DEVICE"
             assert (row.reply_id, row.span_id, row.reply_sequence) == ("reply-1", "span-1", 5)
             if not reopening:
                 await principal.enqueue_matrix_delivery(
@@ -479,6 +478,20 @@ async def test_unversioned_hydration_markers_no_longer_stand(legacy_database: _L
             assert not await principal.conversation_is_hydrated(room_id=room_id, thread_id=None)
         finally:
             await store.close()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_adds_room_history_generation(legacy_database: _LegacyDatabase) -> None:
+    """Existing room tenures start with no history imports on either backend."""
+    await legacy_database.open().close()
+    legacy_database.execute("""
+        ALTER TABLE room_membership DROP COLUMN history_generation;
+        INSERT INTO room_membership (principal_id, room_id, membership_epoch)
+        VALUES ('@bot:example.org', '!room:example.org', 7);
+    """)
+    for _ in range(2):
+        await legacy_database.open().close()
+        assert legacy_database.query("SELECT membership_epoch, history_generation FROM room_membership") == [(7, 0)]
 
 
 @pytest.mark.asyncio

@@ -3931,7 +3931,6 @@ async def test_replaced_runtime_refuses_deferred_response_without_matrix_io(
             _reply_request(bot.agent_name),
         ),
         name="test_reload_admission_race",
-        recovery_proof_ready=lambda: False,
         room_id="!room:example.org",
     )
     try:

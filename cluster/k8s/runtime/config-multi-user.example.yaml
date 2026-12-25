@@ -97,6 +97,7 @@ personal_agents:
         - {name: thread_summary, defer: true}
         - {name: thread_resolution, defer: true}
         - {name: thread_snooze, defer: true}
+        - {name: personal_status, defer: true}
         - {name: compact_context, defer: true}
         - {name: callback_manager, defer: true}
         # Optional integrations (defer when adding):

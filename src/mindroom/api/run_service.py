@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from fastapi.responses import JSONResponse
 
+from mindroom import detached_run
 from mindroom import run_metadata_keys as keys
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import reply_cost_usd
@@ -29,16 +30,10 @@ from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.budgets.pricing import model_prices
 from mindroom.cancellation import request_task_cancel
-from mindroom.delegation.continuation import continuation_prompt
-from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
-from mindroom.delegation.recovery import settle_detached_subagents
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
 from mindroom.event_journal.api_runs import recorded_calls, storable_run_text
 from mindroom.failure_text import failure_text
-from mindroom.history.interrupted_replay import render_stopped_attempt
-from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
-from mindroom.history.session_context import create_scope_session_storage
-from mindroom.history.types import HistoryScope
+from mindroom.history.run_checkpoint import is_recovered_run
 from mindroom.llm.events import ReportedCall, RunFinished, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, joined_texts
@@ -47,15 +42,12 @@ from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_activity import ActiveResponseIdentity
 from mindroom.response_turn import ResponsePausedForApproval, TurnResume, TurnSinks
-from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
-from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.call_record import format_recorded_tool_call, recording_tool_calls
 from mindroom.tool_system.context_scope import detached_requester_context
-from mindroom.tool_system.events import ToolTraceEntry, format_tool_combined
+from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.usage.settlement import price_run_usage
-from mindroom.usage.turn import with_prior_usage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -65,10 +57,9 @@ if TYPE_CHECKING:
     from mindroom.ai import AIStreamChunk, TurnResult
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths, ToolTracePreviewLimits
+    from mindroom.delegation.cost import SubagentCost
     from mindroom.event_journal.api_runs import ApiRun, ApiRunStore, ApprovalAnswer, EndState
     from mindroom.event_journal.approval_calls import DecisionStatus
-    from mindroom.history.run_checkpoint import InterruptedTurn
-    from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import DetachedRequesterContext
 
 __all__ = ["LiveRun", "RunService"]
@@ -107,18 +98,17 @@ async def _wait_for_agent_access(
         return "Room membership did not resolve for this requester"
 
 
-def _call_account(calls: list[tuple[dict, dict | None]]) -> str:
-    completed, interrupted = [], []
-    for info, result in calls:
-        entry = ToolTraceEntry(
+def _recorded_trace(calls: list[tuple[dict, dict | None]]) -> list[ToolTraceEntry]:
+    return [
+        ToolTraceEntry(
             "tool_call_started" if result is None else "tool_call_completed",
             info["tool"],
             args_preview=info["arguments"],
             result_preview=result["result"] if result else None,
             is_error=bool(result and result["failed"]),
         )
-        (interrupted if result is None else completed).append(entry)
-    return render_stopped_attempt(partial_text="", completed_tools=completed, interrupted_tools=interrupted)
+        for info, result in calls
+    ]
 
 
 @dataclass(slots=True)
@@ -182,20 +172,15 @@ class _Calls:
 
     async def started(self, tool_name: str, args: Mapping[str, object]) -> str:
         call_id = uuid4().hex
-        _, trace = format_tool_combined(tool_name, dict(args), None, preview_limits=self.limits)
+        trace = format_recorded_tool_call(tool_name, args, None, self.limits)
         arguments, _ = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
         await self.live.emit("tool_started", {"call_id": call_id, "tool": tool_name, "arguments": arguments})
         return call_id
 
     async def finished(self, call_id: str, tool_name: str, args: Mapping[str, object], result: object) -> None:
-        failed = isinstance(result, BaseException) or (isinstance(result, ToolOutcome) and result.is_error)
-        if isinstance(result, BaseException):
-            result = f"{type(result).__name__}: {result}"
-        elif isinstance(result, ToolValue):
-            result = result.content
-        _, trace = format_tool_combined(tool_name, dict(args), result, is_error=failed, preview_limits=self.limits)
+        trace = format_recorded_tool_call(tool_name, args, result, self.limits)
         _, preview = replace(trace, call=ReportedCall(call_id, tool_name, dict(args))).public_previews()
-        data = {"call_id": call_id, "tool": tool_name, "failed": failed, "result": preview}
+        data = {"call_id": call_id, "tool": tool_name, "failed": trace.is_error, "result": preview}
         try:
             await self.live.emit("tool_finished", data)
         except Exception:
@@ -211,8 +196,7 @@ class _Ending:
 
 
 class _Recovered(NamedTuple):
-    attempt: InterruptedTurn
-    receipts: SubagentCost
+    run: detached_run.Recovered
     model_cost: float | None
     cost: float | None
     unknown: bool
@@ -245,32 +229,21 @@ def _ending(result: TurnResult, attempt: _Resumed) -> _Ending:
 
 
 async def _recover(row: ApiRun, config: Config, paths: RuntimePaths, paused: RunRecord | None = None) -> _Recovered:
-    scope = HistoryScope("agent", row.agent)
-
-    def read(store: ConversationStore) -> _Recovered:
-        if paused and (session := store.load_session(row.session_id)) is not None:
-            store.save_interrupted_record(session, replace(paused, status=RunStatus.cancelled))
-        attempt = recover_interrupted_turn(store, row.session_id, scope, {row.id}, natively=True)
-        records = [record for record in store.list_runs(row.session_id) if record.run_id in attempt.attempts]
-        calls = {call.provider_attempt_id: call for record in records for call in record.provider_calls}
-        metrics, prices = sum(attempt.usage.values(), RunMetrics()), model_prices(config)
-        cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
-        answer = None
-        for record in reversed(records):
-            if record.status is RunStatus.completed and record.content is not None:
-                answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
-                break
-        receipts = carried_subagent_cost(attempt.ran, {}, SubagentCost.from_metadata(*attempt.ran.values()))
-        latest = records[-1] if records else None
-        pending = latest if isinstance(latest, RunRecord) and latest.status is RunStatus.paused else None
-        total = _total_cost(None if unknown else cost, receipts)
-        return _Recovered(attempt, receipts, cost, total, unknown, answer, pending)
-
-    def open_store() -> ConversationStore:
-        owner = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
-        return create_scope_session_storage(scope=scope, config=config, runtime_paths=paths, execution_identity=owner)
-
-    return await run_session_storage_operation(open_store, read, session_id=row.session_id)
+    identity = api_execution_identity(row.agent, row.requester_id, row.session_id, paths)
+    read = partial(detached_run.recover, run_id=row.id, identity=identity, paused=paused)
+    run = await detached_run.with_agent_store(identity, config, paths, read)
+    calls = {call.provider_attempt_id: call for record in run.records for call in record.provider_calls}
+    metrics, prices = sum(run.attempt.usage.values(), RunMetrics()), model_prices(config)
+    cost, unknown, _ = price_run_usage(metrics, calls.values(), model_provider=None, model_id=None, prices=prices)
+    answer = None
+    for record in reversed(run.records):
+        if record.status is RunStatus.completed and record.content is not None:
+            answer = record.content, (record.metadata or {}).get(_PROSE_CURSOR, 0), not is_recovered_run(record)
+            break
+    latest = run.records[-1] if run.records else None
+    pending = latest if latest is not None and latest.status is RunStatus.paused else None
+    total = _total_cost(None if unknown else cost, run.receipts)
+    return _Recovered(run, cost, total, unknown, answer, pending)
 
 
 def _total_cost(model_cost: float | None, receipts: SubagentCost) -> float | None:
@@ -522,14 +495,14 @@ class RunService:
             return _Ending("failed", error="Stopped after 5 restarts in which no call finished", cost=recovered.cost)
         if paused:
             return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, paused=paused)
-        attempt = recovered.attempt
-        account = _call_account(calls)
         identity = api_execution_identity(row.agent, row.requester_id, row.session_id, self.paths)
-        if unknown and (handles := await settle_detached_subagents(identity, config, self.paths)):
-            account = f"{account}\n\n{handles}"
-        if account:
-            base = "Continue from the compacted history." if attempt.prompt_folded else prompt
-            prompt = continuation_prompt(base, account, config)
-        metadata.update({keys.CONTINUED_RUNS_METADATA_KEY: attempt.attempts, **recovered.receipts.to_metadata()})
-        metadata = with_prior_usage(metadata, attempt.usage) or metadata
-        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, attempt.model_calls)
+        prompt, carry = await detached_run.continuation(
+            recovered.run,
+            prompt,
+            _recorded_trace(calls),
+            identity,
+            config,
+            self.paths,
+        )
+        metadata.update(carry)
+        return _Resumed(prompt, metadata, recovered.cost, recovered.unknown, recovered.run.attempt.model_calls)

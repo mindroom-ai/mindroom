@@ -287,7 +287,7 @@ async def test_a_gated_tool_call_shows_one_card_from_the_agent_whose_turn_asks(
     )
     assert card is not None
     transport = _transport(bots, card.sender_principal_id)
-    send, _resolve, _device_id = await transport.pinned_delivery("card-1")
+    send, _resolve = await transport.pinned_delivery("card-1")
     await send(_delivery(edits_event_id=edits_event_id))
 
     assert sending_clients == [bots[envelope.agent_name].client]

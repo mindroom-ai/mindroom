@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.cli_approval_recovery import ApprovalTurn, continue_cli_approval
-from mindroom.ai import build_turn_agent, run_delegated_child_response, stream_agent_response
+from mindroom.ai import build_turn_agent, stream_agent_response
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import ai_run_error_from_metadata, model_payload
 from mindroom.approval.receipt_readers import add_approval_receipt_reader
@@ -49,7 +49,6 @@ from mindroom.response_turn import (
     TurnResume,
     TurnSinks,
     collect_streamed_response_content,
-    own_approved_calls,
     turn_with_stored_prompt,
 )
 from mindroom.run_metadata_keys import GOAL_START_INVOCATION_METADATA_KEY
@@ -156,7 +155,6 @@ def _approved_goal_start(
     tool = requirement.tool_execution
     if (
         not requirement.needs_confirmation
-        or requirement.needs_external_execution
         or tool.approval_type != EXPLICIT_CONFIRMATION_APPROVAL_TYPE
         or tool.is_error is not None
         or tool.tool_call_id != call.tool_call_id
@@ -365,6 +363,7 @@ class AgentApprovalExecution:
         progress: ProgressPublisher | None,
         system_enrichment_items: tuple[EnrichmentItem, ...],
         quiet: bool,
+        transient_enrichment_items: tuple[EnrichmentItem, ...] = (),
         cli_approval_scope: AbstractAsyncContextManager[
             Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]]
         ]
@@ -387,7 +386,7 @@ class AgentApprovalExecution:
                 execution_identity=execution_identity,
             )
         ).knowledge
-        approved_calls = own_approved_calls(persisted, continuation.calls)
+        approved_calls = tuple(call for call in continuation.calls if call.approved)
         delegation_depth = cli_call.delegation_depth if cli_call is not None else 0
         minimal = cli_call is not None or (
             persisted.parent_run_id is None and (persisted.metadata or {}).get("agent_mode") == "minimal"
@@ -458,6 +457,9 @@ class AgentApprovalExecution:
             show_tool_calls=continuation.show_tool_calls,
             supports_native_tool_approval=True,
             system_enrichment_items=system_enrichment_items,
+            transient_enrichment_items=(
+                tuple(item for item in transient_enrichment_items if not item.minimal_required) if minimal else ()
+            ),
             allow_no_report_response=quiet,
             refresh_scheduler=self.refresh_scheduler(),
             knowledge=knowledge,
@@ -605,7 +607,6 @@ class AgentApprovalExecution:
                 scope_run_storage(scope, telemetry=telemetry),
                 paused_answer=paused_answer,
                 runtime_context=tool_context,
-                run_child=run_delegated_child_response,
                 turn=ctx,
                 authorize=lambda binding: authorize_prepared_tool_call(
                     binding,

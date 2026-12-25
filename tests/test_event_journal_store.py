@@ -136,7 +136,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.backend import Backend, Operation, Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
-    from mindroom.event_journal.models import ConversationPage, MatrixDelivery, RefreshRequest
+    from mindroom.event_journal.models import ConversationPage, RefreshRequest
     from mindroom.event_journal.postgres_backend import PostgresBackend
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.write_queue import WriteOutcome
@@ -149,16 +149,6 @@ CARD_SENDER = "code@shared"
 OTHER_ROOM = "!other:example.org"
 ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
-# The device an approval card is sent from. Recorded on the row before the send
-# because a Matrix transaction ID only deduplicates against the device that used it.
-DEVICE = "SENDINGDEVICE"
-
-
-# How long a claimer that is already inside its transaction waits for a second
-# claimer to reach its own first statement. Generous next to the sub-millisecond
-# round trip it covers, and only ever paid when the second claimer is blocked --
-# which is the fix working.
-_CONTENDED_CLAIM_WAIT_SECONDS = 0.5
 
 # How long an await that must not finish yet is given to finish anyway before
 # the test concludes it cannot. Paid in full only when the backend is correct,
@@ -6136,65 +6126,6 @@ class TestOutbox:
         assert answered.completed
         assert answered.response_event_id == "$first", "the losing caller rewrote the answer beside the row"
 
-    async def test_only_one_of_two_concurrent_claims_may_see_an_unattempted_row(
-        self,
-        journal_database: Callable[[], EventJournalStore],
-    ) -> None:
-        """Being told a row is unattempted is permission to send without asking.
-
-        Delivery reads ``attempted`` off what the claim reports and treats a
-        blank row as proof the homeserver has never seen this transaction ID, so
-        it sends straight away instead of reading the room first. Tell two
-        callers that and both send; if they are logged in as different devices
-        the shared transaction ID deduplicates neither, and one message gets two
-        visible answers.
-
-        Reading the row and then marking it allowed exactly that. Against one
-        PostgreSQL database both claims came back unattempted, every time.
-        SQLite never showed it, because ``BEGIN IMMEDIATE`` holds a write lock
-        across the whole transaction there -- which is why this runs on both.
-        The guarantee has to come from the statement, not from one backend
-        happening to serialize.
-
-        The claimer that gets inside first waits for the other to reach its own
-        first statement, which under a correct claim never happens: the other is
-        blocked on the winner's row lock. So the wait is bounded and expiring is
-        the fix working. A machine slow enough to expire it early could only make
-        this test pass when it should have failed, never the reverse, because a
-        claim that reports ownership from its own write has one winner at every
-        interleaving.
-        """
-        principal = "agent@alice"
-        first = journal_database()
-        second = journal_database()
-        await first.principal(principal).enqueue_matrix_delivery(
-            delivery_id="turn-1",
-            stage=DeliveryStage.FINAL,
-            room_id=ROOM,
-            thread_id=None,
-            payload=text("answer"),
-        )
-        reached_first_statement = threading.Event()
-
-        def contend(store: EventJournalStore, hook: Callable[[], object]) -> Awaitable[MatrixDelivery | None]:
-            paused = EventJournalStore(
-                backend=_PausingBackend(store.backend, hook),
-                approval_signals=store.approval_signals,
-            )
-            return paused.principal(principal).claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-
-        claims = await asyncio.gather(
-            contend(first, lambda: reached_first_statement.wait(_CONTENDED_CLAIM_WAIT_SECONDS)),
-            contend(second, reached_first_statement.set),
-        )
-
-        assert all(claimed is not None for claimed in claims)
-        unattempted = [claimed for claimed in claims if claimed is not None and not claimed.attempted]
-        assert len(unattempted) == 1, (
-            f"{len(unattempted)} of two concurrent claims were told the row was unattempted, "
-            "and every one of them would have sent without reading the room first"
-        )
-
     async def test_two_connections_that_both_find_the_row_unbound_produce_one_winner(
         self,
         rival_stores: RivalStores,
@@ -6338,10 +6269,7 @@ class TestOutbox:
         assert claimed.payload["body"] == "final preview"
         assert claimed.result == {"body": "final full result"}
 
-    async def test_claiming_freezes_the_payload_and_rejects_a_late_preflight_failure(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
+    async def test_claiming_freezes_the_payload(self, alice: PrincipalStore) -> None:
         """Claiming freezes the payload and its live delivery state.
 
         The case this closes: Matrix accepted the old text, and the regenerated
@@ -6362,7 +6290,6 @@ class TestOutbox:
             room_id=ROOM,
             thread_id=None,
             payload=text("regenerated"),
-            permanent_failure_reason="regenerated payload cannot fit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
@@ -6397,14 +6324,7 @@ class TestOutbox:
         assert stored.result == {"body": "sent full result"}
 
     async def test_reclaiming_sends_the_identical_delivery(self, alice: PrincipalStore) -> None:
-        """Everything that goes on the wire is frozen; the claim state is not.
-
-        The payload and the transaction ID are the reason claiming exists, and
-        a second claim must reproduce them exactly. The attempt and the device
-        are the opposite: they describe who took the row and from where, so the
-        second claim reports the first one's work rather than repeating the
-        blank state it started from.
-        """
+        """The payload and the transaction ID are the reason claiming exists, so a second claim reproduces them exactly."""
         await alice.enqueue_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
@@ -6415,24 +6335,16 @@ class TestOutbox:
         first = await alice.claim_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="DEVICE1",
         )
         second = await alice.claim_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="DEVICE2",
         )
         assert first is not None
         assert second is not None
 
-        assert replace(first, attempted=True) == second
-        assert first.payload == second.payload
-        assert first.transaction_id == second.transaction_id
-
-        assert not first.attempted
-        assert first.sending_device_id == "DEVICE1"
-        assert second.attempted
-        assert second.sending_device_id == "DEVICE1"
+        assert first == second
+        assert first.attempted
 
     async def test_unacknowledged_matrix_deliveries_are_replayable(self, alice: PrincipalStore) -> None:
         """Unacknowledged deliveries are replayable."""
@@ -6480,11 +6392,11 @@ class TestOutbox:
         assert await alice.unacknowledged_matrix_deliveries() == ()
         assert await alice.claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL) is None
 
-    async def test_preflight_failure_atomically_hands_sources_to_terminal_state(
+    async def test_refusing_an_unattempted_final_answer_keeps_its_sources_settled(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """A locally impossible payload and its source ownership commit together."""
+        """A final answer refused before any attempt stays refused, and its turn is not replayed."""
         await admit(alice, "$turn")
 
         enqueued = await alice.enqueue_final_answer(
@@ -6493,12 +6405,18 @@ class TestOutbox:
             thread_id=None,
             payload=text("unrepresentable"),
             turn_key=None,
-            permanent_failure_reason="matrix event exceeds the hard size limit",
+        )
+        assert enqueued is not None
+        assert enqueued.settled_event_ids == ("$turn",)
+        assert not await alice.is_pending("$turn")
+
+        await alice.record_permanent_matrix_delivery_failure(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            reason="matrix event exceeds the hard size limit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
-        assert enqueued is not None
-        assert enqueued.settled_event_ids == ("$turn",)
         assert stored is not None
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
         assert not stored.attempted
@@ -6627,7 +6545,6 @@ class TestApprovalContinuations:
             entity_kind="team",
             show_tool_calls=False,
             origin=replace(base.origin, _human_authored=True, restrictions=TurnRestrictions(no_tools=True)),
-            delegation_storage_bindings={"helper": {"route": ["local"]}},
             runtime_model_name="large",
             budget_fallback_from="small",
             routing_metadata={"route": ["large"]},
@@ -6706,7 +6623,6 @@ class TestApprovalContinuations:
             "cli_call": {"arguments": {"items": ["notes"]}},
             "continuation_count": 2,
             "correlation_id": "correlation",
-            "delegation_storage_bindings": {"helper": {"route": ["local"]}},
             "dispatch_policy_source_kind": "message",
             "entity_kind": "team",
             "execution_identity": {
@@ -6893,6 +6809,17 @@ class TestApprovalContinuations:
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
 
+    async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
+        """Old approval context keys must not change how ordinary continuations load."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        expected = await alice.approvals.approval_continuation("approval-1")
+        assert expected is not None
+        context = await self.stored_context(alice)
+        context["delegation_storage_bindings"] = {"helper": {"route": ["local"]}}
+        await self.store_context(alice, context)
+        assert await alice.approvals.approval_continuation("approval-1") == expected
+
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:
         """Return the context continuation ``approval-1`` stores beside its routing facts."""
@@ -7015,11 +6942,6 @@ class TestApprovalContinuations:
             )
             is not None
         )
-        await store.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
 
     async def test_background_call_uses_shared_card_dispatch_and_retirement(
         self,
@@ -7054,11 +6976,6 @@ class TestApprovalContinuations:
             delivery_id="background-card-1",
             stage=DeliveryStage.INITIAL,
         )
-        await router.record_matrix_delivery_device(
-            delivery_id="background-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
         await router.acknowledge_matrix_delivery(
             delivery_id="background-card-1",
             stage=DeliveryStage.INITIAL,
@@ -7085,11 +7002,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="background-card-1",
             stage=DeliveryStage.FINAL,
-        )
-        await router.record_matrix_delivery_device(
-            delivery_id="background-card-1",
-            stage=DeliveryStage.FINAL,
-            device_id=DEVICE,
         )
         await router.acknowledge_matrix_delivery(
             delivery_id="background-card-1",
@@ -8447,7 +8359,7 @@ class TestApprovalContinuations:
         journal_store: EventJournalStore,
         alice: PrincipalStore,
     ) -> None:
-        """An old-device history miss cannot strand the call or authorize a duplicate card."""
+        """A card whose send has an unknown outcome cannot strand the call or lose its terminal edit."""
         router = journal_store.principal("router@shared")
         await self.admit_sources(alice)
         expired = replace(
@@ -8481,7 +8393,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
-            sending_device_id="OLDDEVICE",
         )
 
         recorded = await router.approvals.resolve_approval_call(
@@ -8503,13 +8414,11 @@ class TestApprovalContinuations:
         )
         assert initial is not None
         assert initial.attempted is True
-        assert initial.sending_device_id == "OLDDEVICE"
         assert initial.acknowledged_event_id is None
         assert (
             await router.claim_matrix_delivery(
                 delivery_id="approval-card-1",
                 stage=DeliveryStage.FINAL,
-                sending_device_id="NEWDEVICE",
             )
             is None
         )
@@ -8523,7 +8432,6 @@ class TestApprovalContinuations:
         terminal = await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="NEWDEVICE",
         )
         assert terminal is not None
         assert terminal.edits_event_id == "$approval"
@@ -9417,11 +9325,6 @@ class TestApprovalContinuations:
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
         )
-        await router.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
         await router.record_permanent_matrix_delivery_failure(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
@@ -9684,7 +9587,6 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         try:
             assert await backend.write(settings) == (-65536, 2, "wal", 1, 10_000)
             assert await backend.read(settings) == (-16384, 1, "wal", 1, 10_000)
-            assert await backend.recovery_read(settings) == (-16384, 1, "wal", 1, 10_000)
         finally:
             await backend.close()
 
@@ -9821,35 +9723,11 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         assert not closed_early, "close() returned while a read was still executing on the connection"
         assert await reading == "read"
 
-    async def test_closing_the_store_waits_for_a_recovery_read_already_on_a_worker_thread(
-        self,
-        journal_store: EventJournalStore,
-    ) -> None:
-        """Close cannot release a connection still proving a shutdown handoff."""
-        running = threading.Event()
-        release = threading.Event()
-
-        def busy(transaction: Transaction) -> str:
-            _hold_the_connection(transaction, running, release)
-            return "recovery read"
-
-        reading = asyncio.create_task(journal_store.backend.recovery_read(busy))
-        await asyncio.to_thread(running.wait, SETTLE_TIMEOUT_SECONDS)
-        closing = asyncio.create_task(journal_store.close())
-        closed_early = await _finished_within_grace(closing)
-        release.set()
-        await closing
-
-        assert not closed_early, "close() returned while a recovery read still owned a connection"
-        assert await reading == "recovery read"
-
-    @pytest.mark.parametrize("method", ["read", "recovery_read"])
     async def test_reads_keep_one_snapshot_across_a_concurrent_commit(
         self,
         journal_store: EventJournalStore,
-        method: str,
     ) -> None:
-        """One handoff proof cannot combine source and outbox facts from different commits."""
+        """One read cannot combine facts from different commits."""
         await journal_store.backend.write(
             lambda transaction: transaction.execute(
                 _INSERT_MEMBERSHIP,
@@ -9873,11 +9751,9 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
             assert writer_committed.wait(SETTLE_TIMEOUT_SECONDS), "concurrent journal write did not commit"
             return before, read_epoch(transaction)
 
-        backend = journal_store.backend
-        read = backend.read if method == "read" else backend.recovery_read
-        reading = asyncio.create_task(read(interleaved_snapshot))
+        reading = asyncio.create_task(journal_store.backend.read(interleaved_snapshot))
         try:
-            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), f"{method} did not start"
+            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), "the read did not start"
             await journal_store.backend.write(
                 lambda transaction: transaction.execute(
                     "UPDATE room_membership SET membership_epoch = ? WHERE principal_id = ? AND room_id = ?",
@@ -10346,13 +10222,11 @@ async def test_postgres_single_write_fails_if_callback_swallows_sql_error(postgr
         await backend.close()
 
 
-@pytest.mark.parametrize("recovery", [False, True], ids=["pooled", "recovery"])
 async def test_postgres_read_modes_are_in_every_begin(
     tmp_path: Path,
     postgres_journal_url: str,
-    recovery: bool,
 ) -> None:
-    """Both readers send the isolation and access modes in each BEGIN, not in a separate statement."""
+    """A pooled reader sends the isolation and access modes in each BEGIN, not in a separate statement."""
     from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: PLC0415 - optional postgres extra
     from psycopg.errors import ReadOnlySqlTransaction  # noqa: PLC0415
 
@@ -10368,14 +10242,12 @@ async def test_postgres_read_modes_are_in_every_begin(
     try:
         backend = store.backend
         assert isinstance(backend, PostgresBackend)
-        read = backend.recovery_read if recovery else backend.read
-        raw = backend._recovery_reader if recovery else backend._pool[0]
         path = tmp_path / "reader-wire"
-        with trace_protocol(raw, path):
+        with trace_protocol(backend._pool[0], path):
             # The pooled reader rotates; trace two transactions on the same connection.
-            for _ in range(2 if recovery else len(backend._pool) + 1):
+            for _ in range(len(backend._pool) + 1):
                 with pytest.raises(ReadOnlySqlTransaction):
-                    await read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
+                    await backend.read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
         wire = path.read_bytes()
         assert wire.count(b'"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"') == 2
         assert b"SET TRANSACTION" not in wire
@@ -10879,7 +10751,7 @@ async def test_every_postgres_journal_connection_detects_a_silent_drop(postgres_
         backend = store.backend
         assert isinstance(backend, PostgresBackend)
         assert backend._hold is not None
-        for connection in (backend._hold, backend._writer, backend._recovery_reader, *backend._pool):
+        for connection in (backend._hold, backend._writer, *backend._pool):
             parameters = connection.info.get_parameters()
             assert {key: parameters.get(key) for key in ("keepalives_idle", "tcp_user_timeout")} == {
                 "keepalives_idle": "30",
@@ -10897,16 +10769,7 @@ def _lose_the_readers(backend: PostgresBackend, principal: PrincipalStore) -> tu
     return [connection.info.backend_pid for connection in backend._pool], principal.is_pending("$before")
 
 
-def _lose_the_recovery_reader(
-    backend: PostgresBackend,
-    _principal: PrincipalStore,
-) -> tuple[list[int], Awaitable[object]]:
-    return [backend._recovery_reader.info.backend_pid], backend.recovery_read(
-        lambda transaction: transaction.fetchone("SELECT 1"),
-    )
-
-
-@pytest.mark.parametrize("lose", [_lose_the_writer, _lose_the_readers, _lose_the_recovery_reader])
+@pytest.mark.parametrize("lose", [_lose_the_writer, _lose_the_readers])
 async def test_a_postgres_journal_that_lost_a_connection_is_no_longer_usable(
     postgres_journal_url: str,
     lose: Callable[[PostgresBackend, PrincipalStore], tuple[list[int], Awaitable[object]]],

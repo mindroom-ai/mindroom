@@ -16,9 +16,10 @@ from typing import TYPE_CHECKING
 
 from mindroom.llm.message_meta import EMPTY_META
 from mindroom.llm.messages import is_queued_notice_message, media_items, stable_serialize
+from mindroom.llm.prompt_cache import carried_answered_audio
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from mindroom.llm.media import Audio, File, Image, Video
     from mindroom.llm.messages import Message
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "is_v2_stamp",
+    "matching_answer_indices",
     "message_digest",
     "plain_context_key",
     "request_prefixes",
@@ -102,6 +104,31 @@ def request_prefixes(
         digest.update(piece)
         identities.append(_STAMP_VERSION + digest.hexdigest())
     return identities
+
+
+def matching_answer_indices(
+    model: ModelProvider,
+    request: ModelRequest,
+    prefixes: Sequence[str | None],
+    boundary: int,
+) -> Iterator[int]:
+    """Yield newest first the replayed answers whose recorded requests match this request's prefix."""
+    messages = request.messages
+    sends_audio = "audio" not in model.capabilities.omitted_media
+    for index in range(len(messages) - 1, boundary, -1):
+        message = messages[index]
+        recorded = message.meta.request_identity
+        if (
+            message.role != "assistant"
+            or recorded is None
+            or recorded != prefixes[index]
+            or (sends_audio and carried_answered_audio(messages, index))
+        ):
+            continue
+        routing = message.meta.cache_routing
+        if is_v2_stamp(routing) and routing != model.cache_route_key:
+            continue
+        yield index
 
 
 def message_digest(message: Message, *, count_queued_notices: bool = False) -> bytes | None:

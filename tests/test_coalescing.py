@@ -172,6 +172,21 @@ def _voice_pending(
     )
 
 
+def _recording_gate(debounce_seconds: float) -> tuple[CoalescingGate, list[PreparedTurn]]:
+    """Return a gate that records every dispatched turn."""
+    batches: list[PreparedTurn] = []
+
+    async def dispatch_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: debounce_seconds,
+        is_shutting_down=lambda: False,
+    )
+    return gate, batches
+
+
 @pytest.mark.parametrize(
     ("picks", "expected"),
     [("first", "large"), ("both", "small"), ("malformed-last", None)],
@@ -670,16 +685,7 @@ async def test_submit_rejects_released_lane_slot() -> None:
 @pytest.mark.asyncio
 async def test_late_lane_delivery_combines_queued_text_backlog_in_receipt_order() -> None:
     """Text queued behind late lane delivery dispatches as one combined turn in receipt order."""
-    turns: list[PreparedTurn] = []
-
-    async def dispatch_turn(turn: PreparedTurn) -> None:
-        turns.append(turn)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_turn,
-        debounce_seconds=lambda: 0.3,
-        is_shutting_down=lambda: False,
-    )
+    gate, turns = _recording_gate(0.3)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     first_slot = gate.enter_lane(
         ReceiptLaneKey(room_id=key.room_id, sender_id=key.owner.requester_user_id),
@@ -769,16 +775,7 @@ def test_single_prepared_turn_owns_final_dispatch_event_and_turn_record() -> Non
 @pytest.mark.asyncio
 async def test_room_level_messages_do_not_coalesce() -> None:
     """Independent room-level messages must stay as separate model turns."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 1.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(1.0)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$gmail:localhost", "gmail setup", 1_000_000)))
@@ -796,16 +793,7 @@ async def test_room_level_messages_do_not_coalesce() -> None:
 @pytest.mark.asyncio
 async def test_room_level_text_dispatches_before_late_media() -> None:
     """A room-level text root dispatches immediately; late media becomes its own turn."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 1.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(1.0)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "describe this", 1_000_000)))
@@ -818,21 +806,6 @@ async def test_room_level_text_dispatches_before_late_media() -> None:
         ["$text:localhost"],
         ["$image:localhost"],
     ]
-
-
-def _recording_gate(debounce_seconds: float) -> tuple[CoalescingGate, list[PreparedTurn]]:
-    """Return a gate that records every dispatched turn."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: debounce_seconds,
-        is_shutting_down=lambda: False,
-    )
-    return gate, batches
 
 
 def _dispatched_source_count(batches: list[PreparedTurn]) -> int:
@@ -996,16 +969,7 @@ async def test_room_level_message_without_send_time_keeps_its_own_turn() -> None
 @pytest.mark.asyncio
 async def test_thread_caption_promotes_only_the_pending_room_media_burst() -> None:
     """Later room traffic must stay outside a media turn promoted into a thread."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(60.0)
     owner = RequesterCoalescingOwner("@user:localhost")
     room_key = CoalescingKey("!room:localhost", None, owner)
     thread_key = CoalescingKey("!room:localhost", "$image:localhost", owner)
@@ -1183,16 +1147,7 @@ async def test_thread_caption_promotes_only_unclaimed_media_during_room_dispatch
 @pytest.mark.parametrize("completion_kind", ["text", "voice"])
 async def test_thread_reply_does_not_promote_a_completed_room_media_turn(completion_kind: str) -> None:
     """A room turn closed by text-like content must keep its conversation scope."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(60.0)
     owner = RequesterCoalescingOwner("@user:localhost")
     room_key = CoalescingKey("!room:localhost", None, owner)
     thread_key = CoalescingKey("!room:localhost", "$image:localhost", owner)
@@ -1305,16 +1260,7 @@ async def test_media_promotion_promptly_releases_the_empty_room_gate() -> None:
 @pytest.mark.asyncio
 async def test_text_dispatch_waits_for_same_window_unready_media_lane_slot() -> None:
     """An immediate text flush must not run before an in-window unready media slot delivers."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 1.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(1.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "describe this", 1_000_000)))
@@ -1337,16 +1283,7 @@ async def test_text_dispatch_waits_for_same_window_unready_media_lane_slot() -> 
 @pytest.mark.asyncio
 async def test_voice_transcript_dispatches_without_debounce_wait() -> None:
     """Voice transcripts are complete utterances and skip the media debounce wait."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(
@@ -1367,16 +1304,7 @@ async def test_voice_transcript_dispatches_without_debounce_wait() -> None:
 @pytest.mark.asyncio
 async def test_thread_messages_inside_debounce_window_still_coalesce() -> None:
     """Thread-scoped follow-ups close in time should remain one coalesced turn."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 1.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(1.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$first:localhost", "first", 1_000_000)))
@@ -1436,16 +1364,7 @@ async def test_one_agents_messages_for_different_requesters_dispatch_as_separate
 @pytest.mark.asyncio
 async def test_threaded_media_debounce_uses_trailing_quiet_time() -> None:
     """A later media upload inside the debounce window should extend the quiet deadline."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.05,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(0.05)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _image_pending("$first:localhost", 1_000_000))
@@ -1466,16 +1385,7 @@ async def test_threaded_media_debounce_uses_trailing_quiet_time() -> None:
 @pytest.mark.asyncio
 async def test_lone_text_dispatches_without_debounce_wait() -> None:
     """A lone text message is a complete utterance and never waits for the debounce window."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "instant", 1_000_000)))
@@ -1487,16 +1397,7 @@ async def test_lone_text_dispatches_without_debounce_wait() -> None:
 @pytest.mark.asyncio
 async def test_trailing_caption_closes_media_batch_immediately() -> None:
     """A trailing text caption completes a media batch and flushes before the window expires."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _image_pending("$one:localhost", 1_000_000))
@@ -3307,16 +3208,7 @@ async def test_unready_lane_slot_backlog_combines_into_one_turn() -> None:
 @pytest.mark.asyncio
 async def test_voice_readiness_delay_combines_backlog_in_receipt_order() -> None:
     """A slow STT result holds later text in the lane window, then both flush as one turn."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.03,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(0.03)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     voice_ready = asyncio.Event()
 
@@ -3385,16 +3277,7 @@ async def test_failed_lane_ready_task_does_not_block_later_lane_work() -> None:
 @pytest.mark.asyncio
 async def test_lane_admission_does_not_wait_for_its_own_unsettled_slot() -> None:
     """A lane-admitted event is already ready and must not wait for its own slot to settle."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(0.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     slot = gate.enter_lane(ReceiptLaneKey(room_id=key.room_id, sender_id=key.owner.requester_user_id))
     ready = ReadyPendingEvent(
@@ -3676,16 +3559,7 @@ async def test_drain_all_waits_for_lane_slot_to_admit() -> None:
 @pytest.mark.asyncio
 async def test_debounce_does_not_wait_for_later_lane_slot_outside_window() -> None:
     """A slot entered after the quiet window should not delay the already-ready prompt."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 0.01,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(0.01)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
     await _admit_ready(gate, key, _pending(_text_event("$text:localhost", "typed first", 1_000_000)))
@@ -3990,16 +3864,7 @@ async def test_batch_order_follows_lane_receipt_order_not_readiness_order() -> N
 @pytest.mark.asyncio
 async def test_messages_in_different_rooms_do_not_coalesce() -> None:
     """Same-user messages in different rooms stay independent batches."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 1.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(1.0)
     first_key = CoalescingKey("!room-a:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     second_key = CoalescingKey("!room-b:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
 
@@ -4017,16 +3882,7 @@ async def test_messages_in_different_rooms_do_not_coalesce() -> None:
 @pytest.mark.asyncio
 async def test_messages_in_different_threads_do_not_coalesce() -> None:
     """Same-room messages in different threads stay independent batches."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 1.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(1.0)
     first_key = CoalescingKey("!room:localhost", "$thread-a:localhost", RequesterCoalescingOwner("@user:localhost"))
     second_key = CoalescingKey("!room:localhost", "$thread-b:localhost", RequesterCoalescingOwner("@user:localhost"))
 
@@ -4044,16 +3900,7 @@ async def test_messages_in_different_threads_do_not_coalesce() -> None:
 @pytest.mark.asyncio
 async def test_drain_all_flushes_pending_debounced_work_and_idles_gate() -> None:
     """Shutdown drain dispatches queued work without waiting out the debounce window."""
-    batches: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        batches.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, batches = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost"))
     await _admit_ready(gate, key, _pending(_text_event("$pending:localhost", "pending", 1_000_000)))
     assert batches == []
@@ -4141,16 +3988,7 @@ async def test_later_adaptive_text_cannot_delay_an_immediate_prefix(
 @pytest.mark.asyncio
 async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> None:
     """An edit that arrives before the message's turn starts replaces the text the turn answers."""
-    dispatched: list[PreparedTurn] = []
-
-    async def dispatch_batch(batch: PreparedTurn) -> None:
-        dispatched.append(batch)
-
-    gate = CoalescingGate(
-        dispatch_turn=dispatch_batch,
-        debounce_seconds=lambda: 60.0,
-        is_shutting_down=lambda: False,
-    )
+    gate, dispatched = _recording_gate(60.0)
     key = CoalescingKey("!room:localhost", None, RequesterCoalescingOwner("@user:localhost"))
     original = _text_event("$queued:localhost", "what is 2+2?", 1_000_000)
     original.source["content"]["m.relates_to"] = {"rel_type": "m.thread", "event_id": "$root:localhost"}

@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -38,6 +38,7 @@ from mindroom.delegation.parent_updates import (
     undelivered_updates,
 )
 from mindroom.delegation.state import PARENT_DELEGATION_ID_KEY
+from mindroom.delegation.steering import find_steering_channel
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
 from mindroom.event_journal.models import FOLLOW_UP_ID_PREFIX, WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
@@ -78,9 +79,11 @@ from mindroom.workflow_constants import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.store import EventJournalStore, ToolJobStore
     from mindroom.event_journal.tool_jobs import SavedToolJob
     from mindroom.tool_jobs.execution_authority import JobTool
@@ -158,6 +161,10 @@ def legacy_call_job_id(owner: ToolExecutionIdentity, run_id: str, call_id: str) 
     identity = {"owner": asdict(owner), "run_id": run_id, "tool_call_id": call_id}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
+
+# Few, because a swarm whose subagents all start at once slows down everyone's replies; more than one, so that a slow
+# start doesn't hold up all others. The exact number matters little: 1 to 8 all did far better than no limit.
+_SUBAGENT_START_SLOTS = 4
 
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
@@ -1016,6 +1023,7 @@ class ToolJobRuntime:
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
         self._cold_legacy_ids: set[str] = set()
+        self._child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
@@ -1023,6 +1031,14 @@ class ToolJobRuntime:
         self._shutdown_task: asyncio.Task[None] | None = None
         self.changed = asyncio.Event()
         self._endings = asyncio.Event()
+
+    @asynccontextmanager
+    async def child_start_slot(self) -> AsyncIterator[Callable[[], None]]:
+        """Limit concurrent child setup until released or the attempt exits."""
+        with ExitStack() as slot:
+            await self._child_start_slots.acquire()
+            slot.callback(self._child_start_slots.release)
+            yield slot.close
 
     def signal_endings(self) -> None:
         """Pulse waiters when a terminal record may have become available to announce."""
@@ -2082,6 +2098,32 @@ class ToolJobRuntime:
                 if (-after_updated_at_us, after_job_id) >= (-cutoff_us, cutoff_job.job_id):
                     break
         return list(cold.values())
+
+    def peer_channels(self, job_id: str, storage_root: Path, prefix: str) -> Iterator[SteeringChannel]:
+        """Yield allowed, live peers in the same conversation, newest first."""
+        sender = self.retained_job(job_id)
+        if sender is None or sender.status not in _RUNNING_STATUSES or self._grant(sender) != "allowed":
+            return
+        root = storage_root.resolve()
+        group = self._by_conversation.get(_conversation_key(sender.owner), {})
+        for entry in reversed(group.values()):
+            job = entry.job
+            if job.job_id == job_id or job.kind != "delegation" or job.silent != sender.silent:
+                continue
+            if job.status not in _RUNNING_STATUSES or entry.cancel_in_flight or is_workflow_node_job(job):
+                continue
+            child = job.adapter["child"]
+            subagent_id = child["subagent_id"]
+            if not subagent_id.startswith(prefix) or child.get("worker_sandbox") is not None:
+                continue
+            channel = find_steering_channel(root, subagent_id)
+            if (
+                channel is not None
+                and channel.job_id == job.job_id
+                and not channel.closed
+                and self._grant(job) == "allowed"
+            ):
+                yield channel
 
     async def list_jobs(
         self,

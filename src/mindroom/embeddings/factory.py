@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import allowed_tags, require_embedder_allowed
@@ -13,6 +13,8 @@ from mindroom.credentials.environment import get_secret_from_env
 from mindroom.credentials.sync import get_embedder_api_key, get_ollama_api_key, get_ollama_host, get_openai_base_url
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
+from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
+from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.providers.google_adc import load_google_application_credentials
 
 if TYPE_CHECKING:
@@ -21,7 +23,13 @@ if TYPE_CHECKING:
     from mindroom.embeddings.base import Embedder
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
-__all__ = ["create_configured_embedder", "embedder_client_signature", "resolve_embedder_settings"]
+__all__ = [
+    "PreparedRecallEmbedder",
+    "create_configured_embedder",
+    "embedder_client_signature",
+    "prepare_recall_embedder",
+    "resolve_embedder_settings",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +46,7 @@ class _ResolvedEmbedderSettings:
 
     @property
     def client_signature(self) -> str:
-        """Return a non-secret cache identity for this concrete client."""
+        """Return the internal cache identity, which includes the credential."""
         payload = json.dumps(
             {
                 "provider": self.provider,
@@ -55,15 +63,27 @@ class _ResolvedEmbedderSettings:
         return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def resolve_embedder_settings(config: Config, runtime_paths: RuntimePaths) -> _ResolvedEmbedderSettings:
+def resolve_embedder_settings(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    explicit_destination: bool = False,
+) -> _ResolvedEmbedderSettings:
     """Resolve provider settings and credentials through one runtime boundary."""
     provider = config.memory.embedder.provider
     embedder_config = config.memory.embedder.config
     if provider == "openai":
+        host = embedder_config.host
+        if host is None:
+            host = (
+                get_secret_from_env("OPENAI_BASE_URL", runtime_paths=runtime_paths)
+                if explicit_destination
+                else get_openai_base_url(runtime_paths)
+            )
         return _ResolvedEmbedderSettings(
             provider=provider,
             model=embedder_config.model,
-            host=embedder_config.host or get_openai_base_url(runtime_paths),
+            host=host,
             dimensions=embedder_config.dimensions,
             query_prefix=embedder_config.query_prefix,
             document_prefix=embedder_config.document_prefix,
@@ -71,6 +91,7 @@ def resolve_embedder_settings(config: Config, runtime_paths: RuntimePaths) -> _R
                 runtime_paths,
                 explicit_api_key=embedder_config.api_key,
                 credentials_service=embedder_config.credentials_service,
+                explicit_only=explicit_destination,
             ),
         )
     if provider == "ollama":
@@ -116,21 +137,10 @@ def create_configured_embedder(
     require_embedder_allowed(config)
     settings = resolve_embedder_settings(config, runtime_paths)
 
-    # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).
     if settings.provider == "openai":
-        from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
+        return _create_openai_embedder(settings, health_recorder=health_recorder, caller_retries=caller_retries)
 
-        return OpenAIEmbedder(
-            model=settings.model,
-            api_key=settings.api_key,
-            base_url=settings.host,
-            dimensions=settings.dimensions,
-            query_prefix=settings.query_prefix,
-            document_prefix=settings.document_prefix,
-            max_retries=0 if caller_retries else None,
-            health_recorder=capture_embedder_health_recorder() if health_recorder is None else health_recorder,
-        )
-
+    # Provider SDK modules are imported at first construction so only the configured provider's SDK loads (#1436).
     if settings.provider == "ollama":
         from mindroom.embeddings.ollama_embedder import OllamaEmbedder  # noqa: PLC0415
 
@@ -168,6 +178,95 @@ def create_configured_embedder(
         "Supported providers: openai, ollama, sentence_transformers, vertex_ai"
     )
     raise ValueError(msg)
+
+
+def _create_openai_embedder(
+    settings: _ResolvedEmbedderSettings,
+    *,
+    health_recorder: EmbedderHealthRecorder | None = None,
+    caller_retries: bool = False,
+    pinned_destination: bool = False,
+) -> Embedder:
+    from mindroom.embeddings.openai_embedder import OpenAIEmbedder  # noqa: PLC0415
+
+    return OpenAIEmbedder(
+        model=settings.model,
+        api_key=settings.api_key,
+        base_url=settings.host,
+        dimensions=settings.dimensions,
+        query_prefix=settings.query_prefix,
+        document_prefix=settings.document_prefix,
+        max_retries=0 if caller_retries else None,
+        health_recorder=capture_embedder_health_recorder() if health_recorder is None else health_recorder,
+        pinned_destination=pinned_destination,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedRecallEmbedder:
+    """Credential-free public identity and a private, deferred client bound to the same resolution."""
+
+    provider: str
+    model: str
+    dimensions: int | None
+    tags: tuple[str, ...]
+    signature: str
+    _settings: _ResolvedEmbedderSettings = field(repr=False)
+
+    def create_embedder(self) -> Embedder:
+        """Construct the embedder without consulting runtime settings again."""
+        return _create_openai_embedder(self._settings, pinned_destination=True)
+
+
+def _recall_base_url(host: str) -> str | None:
+    import httpx2  # noqa: PLC0415 - Keep the HTTP client out of slim CLI imports.
+
+    try:
+        url = httpx2.URL(host)
+    except (httpx2.InvalidURL, ValueError):
+        return None
+    if url.scheme not in {"https", "http"} or not url.host or url.userinfo or "?" in host or "#" in host:
+        return None
+    base = str(url)
+    return base if base.endswith("/") else f"{base}/"
+
+
+def prepare_recall_embedder(config: Config, runtime_paths: RuntimePaths) -> PreparedRecallEmbedder | None:
+    """Inspect the permitted explicit OpenAI-compatible destination without initializing a client."""
+    require_embedder_allowed(config)
+    embedder = config.memory.embedder
+    if embedder.provider != "openai" or "model" not in embedder.config.model_fields_set:
+        return None
+    settings = resolve_embedder_settings(config, runtime_paths, explicit_destination=True)
+    host = _recall_base_url(settings.host) if settings.host else None
+    if host is None or not settings.model.strip() or (embedder.config.credentials_service and not settings.api_key):
+        return None
+
+    settings = replace(settings, host=host)
+    tags = tuple(sorted(embedder.tags))
+    accepted = allowed_tags(config.ai_policy, "embedding")
+    dimensions = settings.dimensions or OPENAI_EMBEDDING_DIMENSIONS.get(settings.model)
+    identity = effective_knowledge_embedder_signature(
+        settings.provider,
+        settings.model,
+        host=host,
+        dimensions=settings.dimensions,
+        query_prefix=settings.query_prefix,
+        document_prefix=settings.document_prefix,
+    )
+    # Keep exact settings as well as the effective vector identity (e.g. explicit versus default dimensions).
+    payload = (
+        "recall-v1",
+        identity,
+        settings.model,
+        settings.dimensions,
+        settings.query_prefix,
+        settings.document_prefix,
+        tags,
+        None if accepted is None else sorted(accepted),
+    )
+    signature = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+    return PreparedRecallEmbedder(settings.provider, settings.model, dimensions, tags, signature, settings)
 
 
 def embedder_client_signature(config: Config, runtime_paths: RuntimePaths) -> str:
