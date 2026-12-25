@@ -1504,30 +1504,7 @@ class ResponseRunner:
             return Unclaimed(UnclaimedReason.REVOKED)
         if request.on_lifecycle_lock_acquired is not None:
             request.on_lifecycle_lock_acquired()
-        prepared = await self._prepare_source_with_history_retry(request, reply_entity_names=reply_entity_names)
-        if not isinstance(prepared, ResponseRequest):
-            return prepared
-        claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
-        if not isinstance(claimed, ResponseRequest):
-            return claimed
-        if claimed.on_reply_claimed is not None:
-            await claimed.on_reply_claimed()
-        await record_silent_schedule_started_if_needed(
-            entity_name=self.deps.agent_name,
-            agent_names=claimed.participating_agent_names or (self.deps.agent_name,),
-            envelope=claimed.response_envelope,
-            config=self.deps.runtime.config,
-            runtime_paths=self.deps.runtime_paths,
-        )
-        return claimed
-
-    async def _prepare_source_with_history_retry(
-        self,
-        request: ResponseRequest,
-        *,
-        reply_entity_names: tuple[str, ...],
-    ) -> ResponseRequest | SourceFate:
-        """Refresh a stale history once without giving up the dispatch decision or prior stop."""
+        # Refresh stale history once without giving up the dispatch decision or prior stop.
         try:
             prepared = await self._prepare_locked_source(request)
         except RevisionSnapshotChangedError:
@@ -1547,8 +1524,22 @@ class ResponseRunner:
             if not await self.locked.request_remains_authorized(refreshed, reply_entity_names=reply_entity_names):
                 return Unclaimed(UnclaimedReason.REVOKED)
             prepared = await self._prepare_locked_source(refreshed)
-        assert not isinstance(prepared, _TerminalClaimedSource)
-        return prepared
+        if not isinstance(prepared, ResponseRequest):
+            assert not isinstance(prepared, _TerminalClaimedSource)
+            return prepared
+        claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
+        if not isinstance(claimed, ResponseRequest):
+            return claimed
+        if claimed.on_reply_claimed is not None:
+            await claimed.on_reply_claimed()
+        await record_silent_schedule_started_if_needed(
+            entity_name=self.deps.agent_name,
+            agent_names=claimed.participating_agent_names or (self.deps.agent_name,),
+            envelope=claimed.response_envelope,
+            config=self.deps.runtime.config,
+            runtime_paths=self.deps.runtime_paths,
+        )
+        return claimed
 
     async def _with_interrupted_attempt(
         self,

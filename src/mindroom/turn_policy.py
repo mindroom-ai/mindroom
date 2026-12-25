@@ -705,25 +705,20 @@ class TurnPolicy:
         *,
         has_explicit_team_request: bool,
     ) -> DispatchPlan:
-        """Let only the steward route a turn it does not answer by its own rules."""
-        if not self.is_room_steward(room.room_id):
-            return DispatchPlan(kind="ignore")
-        route = await self._is_routable(room, dispatch, has_explicit_team_request)
-        return DispatchPlan(kind="route" if route else "ignore")
+        """Plan a turn this entity does not answer by its own rules: the room's steward routes one that names nobody.
 
-    async def _is_routable(
-        self,
-        room: nio.MatrixRoom,
-        dispatch: PreparedDispatch,
-        has_explicit_team_request: bool,
-        *,
-        before_sources: bool = False,
-    ) -> bool:
-        """Use the steward's route criteria without requiring this agent to be the steward."""
+        The steward is the owner account, which answers no message, or a candidate whose own rules skipped the turn.
+        """
         context = dispatch.context
-        requester_user_id = dispatch.requester_user_id
-        if context.mentioned_agents or context.has_non_agent_mentions or has_explicit_team_request:
-            return False
+        addressed = context.mentioned_agents or context.has_non_agent_mentions or has_explicit_team_request
+        if not self.is_room_steward(room.room_id) or addressed:
+            return DispatchPlan(kind="ignore")
+        return DispatchPlan(kind="route" if await self._can_route(room, dispatch) else "ignore")
+
+    async def _can_route(self, room: nio.MatrixRoom, turn: PreparedDispatch, *, before_sources: bool = False) -> bool:
+        """Check whether an unaddressed turn can route, regardless of steward ownership."""
+        context = turn.context
+        requester_user_id = turn.requester_user_id
         if context.planning_thread_history_unavailable:
             self.deps.logger.info("Skipping routing: thread policy history unavailable")
             return False
@@ -732,7 +727,7 @@ class TurnPolicy:
         available_responders = await self.responder_candidates_for_room(room, requester_user_id)
         history = context.planning_thread_history
         if before_sources:
-            history = thread_history_before_sources(history, {*dispatch.source_event_ids, dispatch.correlation_id})
+            history = thread_history_before_sources(history, {*turn.source_event_ids, turn.correlation_id})
         if context.is_thread and thread_requires_explicit_agent_targeting(
             history,
             sender_id=requester_user_id,
@@ -748,7 +743,7 @@ class TurnPolicy:
         if len(available_responders) == 1:
             self.deps.logger.info("Skipping routing: only one responder candidate")
             return False
-        return not await self._is_interactive_text_answer(dispatch, available_responders)
+        return not await self._is_interactive_text_answer(turn, available_responders)
 
     async def _is_interactive_text_answer(
         self,
@@ -784,40 +779,69 @@ class TurnPolicy:
         """Plan by ordinary policy, then let a stopped reply handle a source nobody would route."""
         if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
             return await self._plan_goal_resume(room, dispatch)
-        context, requester = dispatch.context, dispatch.requester_user_id
-        is_agent = self.deps.agent_name != ROUTER_AGENT_NAME
-        may_answer = is_agent and self.can_reply_to_sender_in_room(requester, room.room_id)
-        awaits_mention = await self._reply_mode_awaits_mention(
+        plan = await self._plan_by_reply_rules(room, dispatch, has_active_response_for_target)
+        if plan.kind != "ignore" or not dispatch.stopped_reply:
+            return plan
+        if await self._nobody_else_answers(room, dispatch, has_active_response_for_target):
+            return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
+        return plan
+
+    async def _plan_by_reply_rules(
+        self,
+        room: nio.MatrixRoom,
+        dispatch: PreparedDispatch,
+        has_active_response_for_target: Callable[[MessageTarget], bool],
+    ) -> DispatchPlan:
+        """Apply ordinary reply rules without using the stop mark to decide ownership."""
+        is_router = self.deps.agent_name == ROUTER_AGENT_NAME
+        if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
+        ):
+            if dispatch.context.planning_thread_history_unavailable:
+                # As the routing skip does, say when an unread thread, not the message, decided it.
+                self.deps.logger.info("Skipping response: reply mode needs a mention; thread history unavailable")
+            else:
+                self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
+            return DispatchPlan(kind="ignore")
+        explicit_members = self._context_team_mentions(
+            dispatch.context,
+            dispatch.requester_user_id,
+            room_id=room.room_id,
         )
-        explicit_members = self._context_team_mentions(context, requester, room_id=room.room_id)
-        if not awaits_mention:
-            if may_answer:
-                action = await self._resolve_response_action(
-                    dispatch,
-                    room,
-                    explicit_members=explicit_members,
-                    has_active_response_for_target=has_active_response_for_target,
-                )
-                if action.kind != "skip":
-                    return DispatchPlan(kind="respond", response_action=action)
-            plan = await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
-            if plan.kind != "ignore":
-                return plan
-        disposition = dispatch.source_disposition
-        if (
-            dispatch.stopped_reply
-            and may_answer
+        # A steward that may not answer this requester only routes their message.
+        if not is_router and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id):
+            action = await self._resolve_response_action(
+                dispatch,
+                room,
+                explicit_members=explicit_members,
+                has_active_response_for_target=has_active_response_for_target,
+            )
+            if action.kind != "skip":
+                return DispatchPlan(kind="respond", response_action=action)
+        return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
+
+    async def _nobody_else_answers(
+        self,
+        room: nio.MatrixRoom,
+        dispatch: PreparedDispatch,
+        active: Callable[[MessageTarget], bool],
+    ) -> bool:
+        """A stop must not take the steward's turn or leave the requester without an answer."""
+        context, requester, disposition = dispatch.context, dispatch.requester_user_id, dispatch.source_disposition
+        return (
+            self.deps.agent_name != ROUTER_AGENT_NAME
             and self._is_unmentioned(context)
             and not context.unjoined_mentioned_agents
-            and explicit_members is None
+            and self._context_team_mentions(context, requester, room_id=room.room_id) is None
             and (disposition is None or disposition.fixed_reply is None)
+            and self.can_reply_to_sender_in_room(requester, room.room_id)
             and self.deps.matrix_id in await self.responder_candidates_for_room(room, requester)
-            and (awaits_mention or not await self._is_routable(room, dispatch, False, before_sources=True))
-        ):
-            return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
-        return DispatchPlan(kind="ignore")
+            and (
+                await self._reply_mode_awaits_mention(dispatch, has_active_response_for_target=active)
+                or not await self._can_route(room, dispatch, before_sources=True)
+            )
+        )
 
     async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
         """Address resume to the saved owner, not the model router."""

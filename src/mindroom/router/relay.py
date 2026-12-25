@@ -114,20 +114,6 @@ class _RouterRelaySupport(Protocol):
     def normalizer(self) -> InboundTurnNormalizer: ...
 
 
-def _steered_responder(
-    deps: _RouterRelaySupport,
-    room_id: str,
-    candidates: list[MatrixID],
-    sources: set[str],
-) -> str | None:
-    steered = [
-        name
-        for name, bot in deps.runtime.orchestrator.agent_bots.items()
-        if bot.matrix_id in candidates and bot.has_waiting_stop(room_id, sources)
-    ]
-    return steered[0] if len(steered) == 1 else None
-
-
 async def _select_responder(
     deps: _RouterRelaySupport,
     room: nio.MatrixRoom,
@@ -148,12 +134,15 @@ async def _select_responder(
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
-    if (
-        mid_turn_mode is MidTurnMode.STEER
-        and not fixed_reply
-        and (steered := _steered_responder(deps, room.room_id, responder_candidates, current_source_ids)) is not None
-    ):
-        return ResponderSelection(steered)
+    prefer_steered = mid_turn_mode is MidTurnMode.STEER and not fixed_reply
+    bots = deps.runtime.orchestrator.agent_bots.items() if prefer_steered else ()
+    steered = [
+        name
+        for name, bot in bots
+        if bot.matrix_id in responder_candidates and bot.has_waiting_stop(room.room_id, current_source_ids)
+    ]
+    if len(steered) == 1:
+        return ResponderSelection(steered[0])
 
     planning_history = thread_history_before_sources(thread_history, current_source_ids)
 

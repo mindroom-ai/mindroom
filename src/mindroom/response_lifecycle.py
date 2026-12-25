@@ -318,7 +318,7 @@ class _Conversation:
                 continue
             message = entry.message
             steering = entry.signaling and (
-                self._steers_directly(entry)
+                self._steers_directly(message)
                 or entry.stopped_reply
                 or (gate is not None and gate.is_stopping_message(message))
             )
@@ -342,16 +342,14 @@ class _Conversation:
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot the waiting Steer messages of the person the running reply answers now."""
-        return tuple(entry.message for entry in self._waiting_entries.values() if self._steers_directly(entry))
+        return tuple(message for message in self._signaling_messages() if self._steers_directly(message))
 
     def has_interrupting_messages(self) -> bool:
         return any(message.mode is not MidTurnMode.QUEUE for message in self._signaling_messages())
 
-    def _steers_directly(self, entry: _WaitingEntry) -> bool:
-        message = entry.message
+    def _steers_directly(self, message: QueuedMessage) -> bool:
         return (
-            self._signals(entry)
-            and message.mode is MidTurnMode.STEER
+            message.mode is MidTurnMode.STEER
             and self.active_requester_id is not None
             and message.requester_id == self.active_requester_id
         )
@@ -367,7 +365,7 @@ class _Conversation:
         requester = self.active_requester_id
         if requester is not None and entry.message.requester_id == requester and self._signals(entry):
             entry.admitted_for_active_requester = True
-            entry.previously_stopped_reply |= self._steers_directly(entry)
+            entry.previously_stopped_reply |= entry.message.mode is MidTurnMode.STEER
 
     @property
     def pending_human_messages(self) -> int:
