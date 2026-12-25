@@ -15,7 +15,7 @@ from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.owner_run_options import owner_run_metadata, restore_owner_run, resume_owner_run
+from mindroom.owner_run_options import OwnerRun, owner_run_metadata, restore_owner_run, resume_owner_run
 from mindroom.reply_scope import suppress_decision
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
@@ -211,11 +211,10 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
     wrong_author = replace(author, transport_sender_id="@other:test", requester_id="@other:test")
     restricted = replace(author, restrictions=replace(DENY_ALL, no_tools=True))
     for candidate, reply_id, entity in (
-        (replace(request, response_envelope=replace(envelope, origin=wrong_author)), "other", "general"),
-        (replace(request, response_envelope=replace(envelope, origin=restricted)), "restricted", "general"),
-        (request, "other-owner", "writer"),
+        (replace(request, response_envelope=replace(envelope, origin=wrong_author)), "asked", "general"),
+        (replace(request, response_envelope=replace(envelope, origin=restricted)), "asked", "general"),
+        (request, "asked", "writer"),
         (_request(TurnIntent.SCHEDULED_FIRE), "check", "general"),
-        (request, "asked", "general"),
         (replace(request, rerun_of_event_id="$old-answer"), "rerun", "general"),
         (replace(request, edit_regeneration=True), "edit", "general"),
         (replace(request, disposition=SourceDisposition.GOAL_USAGE), "usage", "general"),
@@ -225,6 +224,19 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
         assert denied.goal_open
         assert notice is None
         assert waiting == await store.get(request.room_id, request.thread_id)
+
+    owner = OwnerRun.project(request.owner_run_invocation, waiting)
+    incompatible = replace(request, recovered_owner_run=replace(owner, goal_id="replaced-goal"))
+    denied, notice = await _admit(journal_store, incompatible, "asked")
+    assert denied.owner_run is None
+    assert notice is not None
+    assert await store.get(request.room_id, request.thread_id) == waiting
+
+    fulfilled = replace(owner, fulfilled=True)
+    replay, notice = await _admit(journal_store, replace(request, recovered_owner_run=fulfilled), "asked")
+    assert replay.owner_run == fulfilled
+    assert notice is None
+    assert await store.get(request.room_id, request.thread_id) == waiting
 
     stale = replace(request, sources=replace(request.sources, logical_source_event_ids=("$stale",)))
     replay, notice = await _admit(journal_store, stale, "old-reply")
@@ -240,6 +252,49 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
     assert saved
     assert (saved.status, saved.bound_reply_id) == ("active", "answer")
     assert (saved.auto_wake_count, saved.last_wake_at) == (1, waiting.last_wake_at)
+
+
+@pytest.mark.parametrize(
+    ("disposition", "prompt"),
+    [
+        pytest.param(SourceDisposition.GOAL, "/goal check deployment", id="start"),
+        pytest.param(SourceDisposition.GOAL_RESUME, "/goal resume", id="resume"),
+        pytest.param(None, "Please check deployment", id="ordinary-reply"),
+    ],
+)
+async def test_replayed_requester_wait_without_owner_checkpoint_pauses(
+    journal_store: EventJournalStore,
+    disposition: SourceDisposition | None,
+    prompt: str,
+) -> None:
+    """A first-batch wait can survive without a saved owner or its native receipt."""
+    request = replace(_request(TurnIntent.USER_MESSAGE), disposition=disposition, prompt=prompt)
+    if disposition is not SourceDisposition.GOAL:
+        await _wait(journal_store, request)
+    admitted, notice = await _admit(journal_store, request, "asking")
+    assert admitted.owner_run is not None
+    assert notice is None
+    store = journal_store.goals
+    active = await store.get(request.room_id, request.thread_id)
+    assert active is not None
+    waiting = await store.change(active, "wait_requester", "Need a region")
+    assert waiting is not None
+    assert request.owner_run is None  # Nothing was saved when the process stopped.
+
+    replay, notice = await _admit(journal_store, request, "asking")
+
+    assert replay.owner_run is None
+    assert notice is not None
+    assert notice.text == "Goal paused after an interruption before its question. Use /goal resume."
+    paused = await store.get(request.room_id, request.thread_id)
+    assert paused is not None
+    assert (paused.status, paused.reason, paused.bound_reply_id) == ("paused", "turn_error", "asking")
+    assert (paused.goal_id, paused.revision, paused.auto_wake_count, paused.last_wake_at) == (
+        waiting.goal_id,
+        waiting.revision + 1,
+        waiting.auto_wake_count,
+        waiting.last_wake_at,
+    )
 
 
 async def test_rerun_without_captured_mentions(journal_store: EventJournalStore) -> None:

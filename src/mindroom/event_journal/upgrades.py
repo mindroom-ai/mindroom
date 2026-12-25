@@ -116,7 +116,8 @@ def _upgrade_history_generation(transaction: Transaction, inspector: SchemaInspe
 
 # LEGACY_COMPAT: persistent goals written before requester-only waits.
 # Legacy format: conversation_goals stored event waits and pauses without a receipt boundary.
-# Last legacy release: all releases before requester-only goal waits.
+# Last legacy release: v2026.12.682 is the latest tagged writer without the column.
+# The replacement is unreleased; recovery is based on the column, not the release tag.
 # Handling: add a nullable boundary; do not reclassify existing waits or alter paused goals.
 # Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_preserves_legacy_goal_states.
 def _upgrade_goal_wait_receipt(transaction: Transaction, inspector: SchemaInspector) -> None:

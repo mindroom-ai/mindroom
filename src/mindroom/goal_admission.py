@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = ["admit_goal", "finish_goal_turn", "goal_start_refusal"]
 
 _CONFLICT = FixedReply("Goal not started. Check the existing goal with /goal.")
+_STALE = FixedReply("Goal no longer active for this reply. Check /goal.")
 
 
 async def goal_start_refusal(
@@ -99,25 +100,25 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     budget = request.scheduled_history_budget
     if not _goal_eligible(origin, thread, budget.limit if budget else None):
         return request, FixedReply("Goal mode is unavailable on this turn.") if start or resume else None
-    if recovered is not None:
-        # Pre-persistence runs, including their native completion receipts, remain reply-local.
-        if recovered.goal_id is None:
-            return replace(request, recovered_owner_run=recovered), None
-        # A native receipt leaves only the final answer to replay, with no goal tools, enrichment or wake.
-        if recovered.fulfilled and (goal is None or goal.goal_id == recovered.goal_id):
-            return replace(request, recovered_owner_run=recovered), None
-        # The wait committed before the native receipt; this reply cannot safely reconstruct its question.
-        if (
-            goal is not None
-            and goal.goal_id == recovered.goal_id
-            and goal.bound_reply_id == reply_id
-            and (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) == owner
-            and goal.waiting_for_requester
-            and await store.change(goal, "pause", "turn_error", reply_id=reply_id) is not None
-        ):
+    # Pre-persistence runs stay reply-local. A native receipt leaves only the final answer to replay.
+    if recovered is not None and (
+        recovered.goal_id is None or (recovered.fulfilled and (goal is None or goal.goal_id == recovered.goal_id))
+    ):
+        return replace(request, recovered_owner_run=recovered), None
+    # The wait belongs to this interrupted reply, even if no model checkpoint survived.
+    if (
+        goal is not None
+        and goal.waiting_for_requester
+        and goal.bound_reply_id == reply_id
+        and (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) == owner
+        and (recovered is None or recovered.goal_id == goal.goal_id)
+    ):
+        if await store.change(goal, "pause", "turn_error", reply_id=reply_id) is not None:
             return request, FixedReply("Goal paused after an interruption before its question. Use /goal resume.")
+        return request, _STALE
+    if recovered is not None:
         if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
-            return request, FixedReply("Goal no longer active for this reply. Check /goal.")
+            return request, _STALE
     elif start:
         # LEGACY_COMPAT: v2026.12.404 reply presentations lacked the original mention names.
         # For an already classified rerun only, the durable owner still identifies its canonical mention.
@@ -149,9 +150,9 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             return request, FixedReply("No paused or waiting goal to resume.")
     if goal.status not in {"active", "waiting"}:
         return request, None
-    if goal.waiting_for_requester and (
-        goal.bound_reply_id == reply_id
-        or not await store.has_requester_reply_after_wait(goal, _requester_reply_sources(request))
+    if goal.waiting_for_requester and not await store.has_requester_reply_after_wait(
+        goal,
+        _requester_reply_sources(request),
     ):
         return request, None
     if goal.bound_reply_id != reply_id:
