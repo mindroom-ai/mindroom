@@ -17750,6 +17750,10 @@ path = "mindroom.judgment.typesafe"
 depends_on = ["mindroom.judgment.client"]
 
 [[modules]]
+path = "mindroom.judgment.gemini_decisions"
+depends_on = ["mindroom.judgment.client", "mindroom.model_defaults"]
+
+[[modules]]
 path = "mindroom.judgment.openai_decisions"
 depends_on = ["mindroom.judgment.client", "mindroom.model_defaults"]
 
@@ -17803,6 +17807,7 @@ depends_on = [
     "mindroom.judgment.client",
     "mindroom.judgment.execution",
     "mindroom.judgment.llm",
+    "mindroom.judgment.gemini_decisions",
     "mindroom.judgment.openai_decisions",
     "mindroom.judgment.typesafe",
     "mindroom.logging_config",
