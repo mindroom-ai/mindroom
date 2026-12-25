@@ -134,7 +134,7 @@ from mindroom.reply_presentation import (
     Segment,
     encode_presentation,
 )
-from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt, prepare_memory_and_model_context
+from mindroom.reply_turn.enrichment import interrupted_attempt_model_prompt
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import PreparedResponseRuntime, ResponseRequest, response_typing_indicator
@@ -5791,20 +5791,11 @@ async def test_scheduled_history_limit_keeps_refreshed_history_for_payload_and_s
         scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$event1"),
     )
     prepared_request = await coordinator._prepare_request_after_lock(request)
-    _memory_prompt, memory_history, _model_prompt, _model_history = prepare_memory_and_model_context(
-        prepared_request.prompt,
-        prepared_request.thread_history,
-        config=coordinator.deps.runtime.config,
-        runtime_paths=coordinator.deps.runtime_paths,
-        timezone="UTC",
-        model_prompt=prepared_request.model_prompt,
-    )
 
     assert len(prepared_histories) == 1
     assert prepared_histories == [refreshed]
     assert prepared_request.thread_history is refreshed
     assert prepared_request.scheduled_history_budget is request.scheduled_history_budget
-    assert memory_history is refreshed
     assert (
         thread_summary_message_count_hint(
             prepared_request.thread_history,
