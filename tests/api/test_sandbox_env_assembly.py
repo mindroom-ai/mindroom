@@ -18,7 +18,6 @@ from mindroom import constants
 from mindroom.api.sandbox_exec import WorkspaceEnvHookError
 from mindroom.api.sandbox_worker_prep import PreparedWorkerRequest
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
-from mindroom.workers.models import WorkerHandle
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -31,18 +30,7 @@ def _write_hook(workspace: Path, body: str) -> None:
 
 
 def _prepared_worker(tmp_path: Path) -> PreparedWorkerRequest:
-    worker_key = "v1:tenant:shared:general"
     return PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=None,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=local_worker_state_paths_for_root(tmp_path / "worker-root"),
         base_dir=tmp_path / "worker-root" / "workspace",
     )

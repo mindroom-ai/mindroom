@@ -19,13 +19,13 @@ class ResponseShutdownPhase(StrEnum):
     AGENT_PREPARATION = "agent_preparation"
     STREAMING_RESPONSE = "streaming_response"
     FINAL_DELIVERY = "final_delivery"
-    RECOVERY_PROOF = "recovery_proof"
+    ENDED = "ended"
 
 
 class DeferredStopPhase(StrEnum):
     """Fixed deferred-release phases safe to aggregate in operational logs."""
 
-    RECOVERY_PROOF = "recovery_proof"
+    WAITING_FOR_REPLIES = "waiting_for_replies"
     JOURNAL_DISPATCHER = "journal_dispatcher"
     INGESTION_SESSION = "ingestion_session"
     MATRIX_CLIENT = "matrix_client"

@@ -212,7 +212,6 @@ async def test_shutdown_answer_settles_automation_through_startup_outbox(
                 _resume_approval(bot, fault) if scenario == "approval-resumed" else runner.generate_response(request),
                 name="automation_reply",
                 room_id=ROOM,
-                recovery_proof_ready=lambda: True,
             )
             delivery_id = await _wait_for_final(recorded, task)
             pending = await bot.journal_principal().load_matrix_delivery(

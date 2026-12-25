@@ -100,13 +100,14 @@ async def _is_unresponded_requester_event(
 ) -> bool:
     """Return whether a normalized candidate is an unanswered turn of the same run identity.
 
-    The filters SQL cannot express. Whose turn an event really is depends on
+    Automation cannot replace a requester turn, even when it runs for the same requester.
+    Whose turn an event really is depends on
     trusted relay metadata inside its content, a voice transcript echo is a
     display artifact rather than a turn, a message that may be for another
     participant -- one mentioning only others, or an upload or untranscribed
     voice message whose addressee is not known yet -- may never become this
     agent's turn, and a command exits dispatch long before a response would be
-    owed -- so none of the four can be decided from a column.
+    owed. None of these filters can be decided from a column.
 
     ``handled`` stays even though a pending row is the journal's own answer
     to "unfinished". The two records settle at different moments: a source is
@@ -119,6 +120,8 @@ async def _is_unresponded_requester_event(
     senders of a contact room, who all run as its agent's owner, never supersede one another.
     """
     facts = classify(event.sender, source)
+    if facts.origin.automation_origin is not None:
+        return False
     content = source.get("content")
     if is_voice_echo(facts, content) or facts.run_identity != run_identity:
         return False

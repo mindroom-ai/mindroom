@@ -13,8 +13,7 @@ if TYPE_CHECKING:
     from typing import Any
     from uuid import UUID
 
-    from mindroom.reply_lifecycle import Reply, WriteStage
-    from mindroom.turn_record import TurnRecord
+    from mindroom.reply_lifecycle import WriteStage
 
     from .projection import ProjectedEvent
     from .replies import PostCommitEffect
@@ -51,7 +50,6 @@ __all__ = [
     "PermanentDeliveryFailure",
     "RefreshRequest",
     "ReplyRowFacts",
-    "ResponseRecoveryState",
     "RoomMembershipPosition",
     "RoomPage",
     "SemanticConsumer",
@@ -541,19 +539,6 @@ class UnreadableMatrixDelivery:
     room_id: str
     created_at_ns: int
     error: str
-
-
-@dataclass(frozen=True, slots=True)
-class ResponseRecoveryState:
-    """One consistent snapshot of a response's durable ownership or termination."""
-
-    pending_sources: tuple[bool, ...]
-    final_delivery: MatrixDelivery | None
-    sources_settled_by_departure: bool
-    redacted_sources: tuple[bool, ...]
-    turn_records: tuple[TurnRecord | None, ...]
-    # The newest reply answering the sources, which owns an AI turn's outcome.
-    reply: Reply | None = None
 
 
 @dataclass(frozen=True, slots=True)

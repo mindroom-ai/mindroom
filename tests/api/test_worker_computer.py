@@ -32,7 +32,6 @@ from mindroom.worker_computer.rfb import RfbClientFilter
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
-from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteResponse
 from tests.support.plugins import replace_test_tool_factory
 from tests.test_worker_computer_runtime import FakeDisplay
@@ -97,7 +96,6 @@ def _dedicated_writer_worker(
     initialize_sandbox_runner_app(app, paths, config=Config(), runner_token=RUNNER_TOKEN)
     app.include_router(sandbox_runner.router)
     prepared = sandbox_worker_prep.PreparedWorkerRequest(
-        handle=WorkerHandle("test", worker_key, "http://worker/execute", "secret", "ready", "docker", 0, 0),
         paths=local_worker_state_paths_for_root(root),
         base_dir=root / "workspace",
     )

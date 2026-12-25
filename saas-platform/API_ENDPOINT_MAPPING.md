@@ -9,8 +9,8 @@ Backend filenames below are relative to `platform-backend/src/backend/routes/`; 
 ## Summary
 
 - **OpenAPI operations**: 50, counting each HTTP method and path template once.
-- **OpenAPI operations called by platform frontend code**: 31, including browser requests and server authentication checks.
-- **OpenAPI operations without a direct platform frontend caller**: 19, comprising six system operations, six Matrix OIDC operations, one Stripe webhook, and six other routes.
+- **OpenAPI operations called by platform frontend code**: 35, including browser requests and server authentication checks.
+- **OpenAPI operations without a direct platform frontend caller**: 15, comprising six system operations, six Matrix OIDC operations, one Stripe webhook, and two other routes.
 
 Ordinary browser requests go directly to the configured platform API through `src/lib/api.ts`.
 The frontend also makes server-side authentication checks in `src/lib/auth/admin.ts` and `src/app/auth/callback/route.ts`.
@@ -36,6 +36,10 @@ An operation without a platform frontend caller can still serve an external inte
 | POST | `/my/instances/{instance_id}/start` | `instances.py` | `src/lib/api.ts` → `src/app/dashboard/instance/page.tsx` |
 | POST | `/my/instances/{instance_id}/stop` | `instances.py` | `src/lib/api.ts` → `src/app/dashboard/instance/page.tsx` |
 | POST | `/my/instances/{instance_id}/restart` | `instances.py` | `src/lib/api.ts` → `src/app/dashboard/instance/page.tsx` and `src/hooks/useInstance.ts` |
+| GET | `/my/instances/{instance_id}/members` | `members.py` | `src/lib/api.ts` → `src/components/dashboard/MembersCard.tsx` |
+| POST | `/my/instances/{instance_id}/members` | `members.py` | `src/lib/api.ts` → `src/components/dashboard/MembersCard.tsx` |
+| DELETE | `/my/instances/{instance_id}/members/{member_id}` | `members.py` | `src/lib/api.ts` → `src/components/dashboard/MembersCard.tsx` |
+| GET | `/my/memberships` | `members.py` | `src/lib/api.ts` → `src/app/dashboard/page.tsx` |
 
 ## Admin Operations
 
@@ -53,14 +57,8 @@ An operation without a platform frontend caller can still serve an external inte
 | PUT | `/admin/accounts/{account_id}/status` | `admin.py` | `src/app/admin/accounts/page.tsx`: status control |
 | DELETE | `/admin/accounts/{account_id}/complete` | `admin.py` | `src/app/admin/accounts/page.tsx`: complete account deletion |
 | GET | `/admin/{resource}` | `admin.py` | `src/app/admin/{accounts,subscriptions,instances,audit-logs}/page.tsx`: list resources |
-| GET | `/admin/{resource}/{resource_id}` | `admin.py` | No current frontend caller; generic record lookup |
-| POST | `/admin/{resource}` | `admin.py` | No current frontend caller; generic record creation |
-| PUT | `/admin/{resource}/{resource_id}` | `admin.py` | No current frontend caller; generic record update |
-| DELETE | `/admin/{resource}/{resource_id}` | `admin.py` | No current frontend caller; generic record deletion |
 
 The generic list callers use `accounts`, `subscriptions`, `instances`, and `audit_logs` as resource values.
-Account detail requests use the specific `/admin/accounts/{account_id}` route, registered before generic record lookup.
-The generic CRUD API retains its React Admin-compatible response shapes; the current UI uses custom React components.
 
 ## System Provisioner
 
@@ -95,7 +93,7 @@ The shared service owns the Kubernetes and Helm lifecycle work.
 
 User routes accept only accounts whose `status` is `active` and whose `deleted_at` is unset, through `verify_user`.
 `GET /my/account`, `GET /my/gdpr/export-data`, and `POST /my/gdpr/cancel-deletion` use `verify_user_allow_deleted` instead, so an account awaiting deletion (`status` `deleted` with `deleted_at` set) can still see, export, and cancel it; every other inactive account stays rejected there too.
-Setting any status other than `active` through either admin update endpoint bans the account's Supabase Auth user and blocks platform API calls and new instance and Matrix sign-ins; reactivation lifts the ban.
+Setting any status other than `active` through `PUT /admin/accounts/{account_id}/status` bans the account's Supabase Auth user and blocks platform API calls and new instance and Matrix sign-ins; reactivation lifts the ban.
 An account awaiting deletion stays unbanned so its owner can still sign in and cancel the deletion.
 Running instances and existing instance-cookie and Matrix sessions continue, so stop instances separately.
 The audit middleware writes one `audit_logs` row for every POST, PUT, PATCH, or DELETE that a route answers with a 2xx status, including system and webhook routes.

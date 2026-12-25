@@ -98,7 +98,7 @@ from mindroom.reply_turn.enrichment import (
     interrupted_attempt_model_prompt,
     matrix_message_target_item,
     merge_fork_parent_display_names,
-    prepare_memory_and_model_context,
+    prepare_model_context,
     thread_fork_item,
     with_matrix_message_target,
     with_silent_schedule_delivery,
@@ -921,7 +921,6 @@ class ResponseRunner:
             self.inbox.track_inbox_response(
                 resume,
                 name=f"approval_resume:{continuation.approval_id}:{continuation.generation}",
-                recovery_proof_ready=lambda: True,
                 room_id=continuation.room_id,
                 source_event_ids=continuation.source_event_ids,
             )
@@ -971,7 +970,6 @@ class ResponseRunner:
             name=f"{event.kind}:{event.event_id}",
             room_id=event.room_id,
             source_event_ids=(event.event_id,),
-            recovery_proof_ready=lambda: True,
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:
@@ -2288,7 +2286,7 @@ class ResponseRunner:
         """Prepare an admitted team turn: its members' context, its leader's dispatch, and the stream that runs it."""
         target = request.response_envelope.target
         agent_names = list(team.member_names)
-        memory_prompt, memory_thread_history, prepared_prompt, model_thread_history = prepare_memory_and_model_context(
+        prepared_prompt, model_thread_history = prepare_model_context(
             request.prompt,
             request.thread_history,
             config=self.deps.runtime.config,
@@ -2357,6 +2355,7 @@ class ResponseRunner:
         )
         team_turn_ctx = replace(
             team_turn_ctx,
+            member_enrichment_items=request.member_enrichment_items,
             transient_enrichment_items=await with_room_tree(
                 team_turn_ctx.transient_enrichment_items,
                 runtime.tool_context,
@@ -2391,8 +2390,8 @@ class ResponseRunner:
                 memory_exposures=runtime.tool_context._memory_exposures,
                 session_id=target.session_id,
                 execution_identity=execution_identity,
-                prompt=memory_prompt,
-                thread_history=memory_thread_history,
+                prompt=request.prompt,
+                thread_history=request.thread_history,
                 user_id=request.user_id,
                 hook_source=request.response_envelope.hook_source,
                 origin=request.response_envelope.origin,
@@ -3063,19 +3062,16 @@ class ResponseRunner:
         kickoff = await contact_kickoff_item(config, self.deps.runtime_paths, request.response_envelope)
         if kickoff is not None:
             request = replace(request, transient_enrichment_items=(*request.transient_enrichment_items, kickoff))
-        memory_prompt, memory_thread_history, model_prompt_text, model_thread_history = (
-            prepare_memory_and_model_context(
-                request.prompt,
-                request.thread_history,
-                config=config,
-                runtime_paths=self.deps.runtime_paths,
-                timezone=entity_timezone(config, self.deps.agent_name),
-                model_prompt=request.model_prompt,
-            )
+        model_prompt_text, model_thread_history = prepare_model_context(
+            request.prompt,
+            request.thread_history,
+            config=config,
+            runtime_paths=self.deps.runtime_paths,
+            timezone=entity_timezone(config, self.deps.agent_name),
+            model_prompt=request.model_prompt,
         )
         normalized_request = replace(
             request,
-            prompt=memory_prompt,
             model_prompt=model_prompt_text,
             thread_history=model_thread_history,
             media=request.media or MediaInputs(),
@@ -3125,8 +3121,8 @@ class ResponseRunner:
                 memory_exposures=runtime.tool_context._memory_exposures,
                 session_id=session_id,
                 execution_identity=execution_identity,
-                prompt=memory_prompt,
-                thread_history=memory_thread_history,
+                prompt=request.prompt,
+                thread_history=request.thread_history,
                 user_id=request.user_id,
                 hook_source=request.response_envelope.hook_source,
                 origin=request.response_envelope.origin,

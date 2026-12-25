@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -53,7 +52,6 @@ from mindroom.event_journal.matrix_delivery import (
 from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
-from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -128,7 +126,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.event_journal.backend import Transaction
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
@@ -147,7 +144,7 @@ _ROOM_ID = "!room:localhost"
 _AGENT_USER_ID = "@agent:localhost"
 _SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
 # The drain timer the orderly shutdown tests set, not a hang bound: it sets both the wait for the response to finish
-# and the cleanup window after the cancel. The terminal publication's journal writes and the recovery proof can take
+# and the cleanup window after the cancel. The terminal publication's journal writes can take
 # over 0.4 s on a loaded host. The drain returns as soon as that work finishes, except in the repeated-cancel test,
 # whose publication waits for the cancel sent after the first window and so spends that whole window on every run.
 _SHUTDOWN_DRAIN_WINDOW_SECONDS = 2.0
@@ -3947,65 +3944,6 @@ class TestARacedAcknowledgementSpeaksForTheRow:
         assert stored.acknowledged_event_id == "$winner"
 
 
-async def test_process_shutdown_recovery_bypasses_saturated_ordinary_journal_reads(
-    journal_store: EventJournalStore,
-    alice: PrincipalStore,
-) -> None:
-    """A saturated ordinary read lane cannot starve an exact shutdown handoff proof."""
-    source_event_id = "$shutdown-owned:localhost"
-    turn = TurnRecord.create([source_event_id])
-    await alice.admit(
-        InboundEvent(
-            event_id=source_event_id,
-            room_id=_ROOM_ID,
-            thread_id=source_event_id,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender="@user:localhost",
-            origin_server_ts=1_000,
-            source={
-                "event_id": source_event_id,
-                "content": {"msgtype": "m.text", "body": "question"},
-            },
-        ),
-    )
-    turn_store = await _store(journal_store)
-
-    backend = journal_store.backend
-    ordinary_capacity = (
-        backend._offload._executor._max_workers if isinstance(backend, SqliteBackend) else len(backend._pool)
-    )
-    ordinary_started = threading.Event()
-    release_ordinary = threading.Event()
-    started_count = 0
-    started_lock = threading.Lock()
-
-    def block_ordinary_read(transaction: Transaction) -> None:
-        nonlocal started_count
-        transaction.fetchone("SELECT 1 AS one")
-        with started_lock:
-            started_count += 1
-            if started_count == ordinary_capacity:
-                ordinary_started.set()
-        release_ordinary.wait()
-
-    ordinary_reads = tuple(asyncio.create_task(backend.read(block_ordinary_read)) for _ in range(ordinary_capacity))
-    proof: asyncio.Task[bool] | None = None
-    try:
-        assert await asyncio.to_thread(ordinary_started.wait, SETTLE_TIMEOUT_SECONDS), (
-            "ordinary journal reads did not saturate"
-        )
-        proof = asyncio.create_task(turn_store.response_recovery_ready(turn))
-        ready = await asyncio.wait_for(asyncio.shield(proof), timeout=SETTLE_TIMEOUT_SECONDS)
-    finally:
-        release_ordinary.set()
-        await asyncio.gather(*ordinary_reads)
-        if proof is not None and not proof.done():
-            await proof
-
-    assert ready is True
-
-
 class TestAttemptedDeliveryRecovery:
     """Recovery resends an attempted row, or looks for what it left in the room when its membership has ended."""
 
@@ -4531,7 +4469,6 @@ class TestTurnDeliverySerialization:
                 turn_key=turn.turn_key,
             ),
             name="test_process_shutdown_completed_final",
-            recovery_proof_ready=lambda: turn_store.response_recovery_ready(turn),
             room_id=_ROOM_ID,
         )
         await send_started.wait()
@@ -4625,7 +4562,6 @@ class TestTurnDeliverySerialization:
                 turn_key=turn.turn_key,
             ),
             name="test_process_shutdown_completed_final_edit",
-            recovery_proof_ready=lambda: turn_store.response_recovery_ready(turn),
             room_id=_ROOM_ID,
         )
         await send_started.wait()

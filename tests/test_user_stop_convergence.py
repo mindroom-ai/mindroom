@@ -46,7 +46,6 @@ async def _store(journal_store: EventJournalStore) -> TurnStore:
             legacy_responses_file=None,
             state_writer=MagicMock(),
             tool_runtime=MagicMock(),
-            response_recovery_state=MagicMock(),
             retry_dispatch_sources=MagicMock(),
         ),
     )

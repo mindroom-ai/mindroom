@@ -46,11 +46,6 @@ from mindroom.api import (
     sandbox_worker_prep,
 )
 from mindroom.api.computer_browser_binding import select_browser_provider
-from mindroom.api.worker_responses import (
-    SandboxWorkerCleanupResponse,
-    SandboxWorkerListResponse,
-    serialize_sandbox_worker_response,
-)
 from mindroom.attachments.ids import normalize_attachment_id
 from mindroom.background_tasks import run_blocking_until_complete, wait_for_future_until_complete
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES, browser_request_budget_seconds
@@ -142,7 +137,6 @@ from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
 from mindroom.workers.backends.local import (
     ensure_local_worker_state_locked,
-    get_local_worker_manager,
     local_worker_state_paths_for_root,
 )
 from mindroom.workers.command_files import (
@@ -189,13 +183,11 @@ __all__ = [
     "app_runtime_paths",
     "app_sandbox_mount",
     "cancel_tool_call",
-    "cleanup_idle_workers",
     "close_inprocess_shell_scopes",
     "create_credential_lease",
     "execute_tool_call",
     "initialize_sandbox_runner_app",
     "kill_shell_scope",
-    "list_workers",
     "load_config_from_startup_runtime",
     "prepare_route",
     "prepare_terminal_launch",
@@ -828,7 +820,6 @@ def prepare_route(app: FastAPI, route: WorkerRoute) -> _PreparedRoute | WorkerFa
         route,
         runtime_paths=context.runtime_paths,
         config=request_runtime_config(app, route.config_snapshot),
-        runner_token=context.runner_token,
         sandbox_mount=context.sandbox_mount,
     )
 
@@ -874,7 +865,6 @@ def _prepare_worker_for_route(
     worker_key: str | None,
     runtime_paths: RuntimePaths,
     config: Config,
-    runner_token: str | None,
     sandbox_mount: _PinnedSandboxMount | None,
 ) -> sandbox_worker_prep.PreparedWorkerRequest | WorkerFailure | None:
     preflight_failure = _verify_sandbox_mount_preflight(
@@ -893,7 +883,6 @@ def _prepare_worker_for_route(
                 runtime_paths=runtime_paths,
                 agent_policies=config.get_agent_policies(),
                 private_agent_names=_freeze_private_agent_names(route.private_agent_names),
-                runner_token=runner_token,
             )
         except sandbox_worker_prep.WorkerRequestPreparationError as exc:
             return WorkerFailure(error=str(exc), failure_kind=exc.failure_kind)
@@ -919,7 +908,6 @@ def _prepare_route_with_config(
     *,
     runtime_paths: RuntimePaths,
     config: Config,
-    runner_token: str | None,
     sandbox_mount: _PinnedSandboxMount | None = None,
 ) -> _PreparedRoute | WorkerFailure:
     worker_key = sandbox_worker_prep.normalize_request_worker_key(route.worker_key, runtime_paths)
@@ -936,7 +924,6 @@ def _prepare_route_with_config(
         worker_key=worker_key,
         runtime_paths=runtime_paths,
         config=config,
-        runner_token=runner_token,
         sandbox_mount=sandbox_mount,
     )
     if isinstance(worker, WorkerFailure):
@@ -1614,7 +1601,7 @@ async def _execute_request_shell_supervised(call: _ExecuteCall) -> ExecuteRespon
     try:
         prepared, execution_identity, toolkit, entrypoint = await asyncio.to_thread(prepare)
     except shell_supervisor.ShellSupervisorStartupError as exc:
-        return _subprocess_failure_response(call.route.worker_key, str(exc), call.route.runtime_paths)
+        return _subprocess_failure_response(str(exc))
 
     if sandbox_request_cancellation.request_cancelled():
         return _cancelled_response()
@@ -1765,23 +1752,14 @@ def _cancelled_response() -> ExecuteResponse:
     return ExecuteResponse(ok=False, error="Tool call was cancelled.", failure_kind="tool")
 
 
-def _subprocess_failure_response(
-    worker_key: str | None,
-    error: str,
-    runtime_paths: RuntimePaths,
-) -> ExecuteResponse:
+def _subprocess_failure_response(error: str) -> ExecuteResponse:
     if sandbox_request_cancellation.request_cancelled():
         # The primary stopped this call, so its killed process says nothing about worker health.
         return _cancelled_response()
-    sandbox_worker_prep.record_worker_failure(worker_key, error, runtime_paths)
     return ExecuteResponse(ok=False, error=error, failure_kind="worker")
 
 
-def _parse_subprocess_response(
-    worker_key: str | None,
-    runtime_paths: RuntimePaths,
-    completed: subprocess.CompletedProcess[str],
-) -> ExecuteResponse:
+def _parse_subprocess_response(completed: subprocess.CompletedProcess[str]) -> ExecuteResponse:
     # The worker writes the JSON response to stderr after a marker line so that
     # tool stdout does not corrupt the protocol.
     stderr = completed.stderr or ""
@@ -1798,13 +1776,12 @@ def _parse_subprocess_response(
         error = (
             stderr.strip() or completed.stdout.strip() or f"Sandbox subprocess exited with code {completed.returncode}."
         )
-        return _subprocess_failure_response(worker_key, error, runtime_paths)
+        return _subprocess_failure_response(error)
 
-    return _subprocess_failure_response(worker_key, "Sandbox subprocess returned an invalid response.", runtime_paths)
+    return _subprocess_failure_response("Sandbox subprocess returned an invalid response.")
 
 
 def _execute_request_forkserver(
-    worker_key: str | None,
     runtime_paths: RuntimePaths,
     config: Config,
     *,
@@ -1847,15 +1824,15 @@ def _execute_request_forkserver(
         if completed is None:
             completed = execute(sandbox_forkserver.get_sandbox_forkserver())
     except sandbox_forkserver.ForkserverTimeoutError:
-        return _subprocess_failure_response(worker_key, "Sandbox subprocess timed out.", runtime_paths)
+        return _subprocess_failure_response("Sandbox subprocess timed out.")
     except sandbox_forkserver.ForkserverStartupError as exc:
         # The warm template could not start; fall back to spawn-per-call so
         # tool calls keep working at the old per-request import cost.
         logger.warning("sandbox_forkserver_fallback_to_spawn", error=str(exc))
         return None
     except sandbox_forkserver.ForkserverError as exc:
-        return _subprocess_failure_response(worker_key, str(exc), runtime_paths)
-    return _parse_subprocess_response(worker_key, runtime_paths, completed)
+        return _subprocess_failure_response(str(exc))
+    return _parse_subprocess_response(completed)
 
 
 def _shell_subprocess_dispatch_context(
@@ -1908,7 +1885,7 @@ def _subprocess_config_yaml(config: Config, tool_name: str) -> str:
 
 
 def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
-    runtime_paths, worker_key = call.route.runtime_paths, call.route.worker_key
+    runtime_paths = call.route.runtime_paths
     prepared_request = _prepare_execute_request(call)
     subprocess_context = _prepare_subprocess_context(prepared_request)
     envelope = sandbox_protocol.serialize_subprocess_envelope(
@@ -1938,14 +1915,13 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
                 timeout_seconds,
             )
         except shell_supervisor.ShellSupervisorStartupError as exc:
-            return _subprocess_failure_response(worker_key, str(exc), runtime_paths)
+            return _subprocess_failure_response(str(exc))
 
     if sandbox_request_cancellation.request_cancelled():
         # Cancelled while the worker was being prepared; never start the tool.
         return _cancelled_response()
     if sandbox_exec.runner_uses_forkserver(runtime_paths) and sandbox_forkserver.forkserver_supported():
         forkserver_response = _execute_request_forkserver(
-            worker_key,
             runtime_paths,
             call.route.config,
             subprocess_context=subprocess_context,
@@ -1955,8 +1931,6 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
         if forkserver_response is not None:
             return forkserver_response
     return _execute_request_spawn(
-        worker_key,
-        runtime_paths,
         subprocess_context=subprocess_context,
         envelope=envelope,
         timeout_seconds=timeout_seconds,
@@ -1964,8 +1938,6 @@ def _execute_request_subprocess_sync(call: _ExecuteCall) -> ExecuteResponse:
 
 
 def _execute_request_spawn(
-    worker_key: str | None,
-    runtime_paths: RuntimePaths,
     *,
     subprocess_context: _PreparedSandboxSubprocessContext,
     envelope: str,
@@ -1984,10 +1956,10 @@ def _execute_request_spawn(
             cwd=subprocess_context.subprocess_cwd,
         )
     except subprocess.TimeoutExpired:
-        return _subprocess_failure_response(worker_key, "Sandbox subprocess timed out.", runtime_paths)
+        return _subprocess_failure_response("Sandbox subprocess timed out.")
     except OSError as exc:
-        return _subprocess_failure_response(worker_key, f"Failed to start sandbox subprocess: {exc}", runtime_paths)
-    return _parse_subprocess_response(worker_key, runtime_paths, completed)
+        return _subprocess_failure_response(f"Failed to start sandbox subprocess: {exc}")
+    return _parse_subprocess_response(completed)
 
 
 def _kill_request_process_group(process: subprocess.Popen[str]) -> None:
@@ -2254,29 +2226,6 @@ async def create_credential_lease(request: LeaseRequest) -> LeaseResponse | Work
         lease_id=lease.lease_id,
         expires_at=lease.expires_at,
         max_uses=lease.uses_remaining,
-    )
-
-
-@router.get("/workers", response_model=SandboxWorkerListResponse)
-async def list_workers(request: Request, include_idle: bool = True) -> SandboxWorkerListResponse:
-    """List known workers and their current lifecycle status."""
-    runtime_paths = app_runtime_paths(request.app)
-    workers = [
-        serialize_sandbox_worker_response(worker)
-        for worker in get_local_worker_manager(runtime_paths).list_workers(include_idle=include_idle)
-    ]
-    return SandboxWorkerListResponse(workers=workers)
-
-
-@router.post("/workers/cleanup", response_model=SandboxWorkerCleanupResponse)
-async def cleanup_idle_workers(request: Request) -> SandboxWorkerCleanupResponse:
-    """Mark idle workers inactive while retaining their persisted state."""
-    runtime_paths = app_runtime_paths(request.app)
-    worker_manager = get_local_worker_manager(runtime_paths)
-    cleaned_workers = [serialize_sandbox_worker_response(worker) for worker in worker_manager.cleanup_idle_workers()]
-    return SandboxWorkerCleanupResponse(
-        idle_timeout_seconds=worker_manager.idle_timeout_seconds,
-        cleaned_workers=cleaned_workers,
     )
 
 

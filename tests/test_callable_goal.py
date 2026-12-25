@@ -41,7 +41,7 @@ from mindroom.history.run_checkpoint import is_recovered_run, link_response_even
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.decorators import hook
-from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
+from mindroom.hooks.types import EVENT_SYSTEM_ENRICH, EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.messages import system_text
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -680,20 +680,24 @@ async def test_minimal_silent_turn_gets_quiet_delivery_context(tmp_path: Path, m
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_denied_minimal_goal_resume_can_read_enrichment(
+@pytest.mark.parametrize("cache_policy", ["stable", "volatile"])
+async def test_denied_minimal_goal_resume_enrichment_document(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    cache_policy: Literal["stable", "volatile"],
 ) -> None:
-    """The resumed Bash can read optional hook context that stays out of the stored system prompt."""
+    """The resumed Bash can read optional hook instructions; required ones are already inline."""
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["shell"])
     marker = "The deployment log is in the workspace."
+    required = "Report from the deployment log."
     command = "mindroom-agent context read enrichment"
 
     @hook(EVENT_SYSTEM_ENRICH)
-    async def add_context(ctx: SystemEnrichContext) -> None:
-        ctx.add_instruction("deployment_log", marker)  # Optional in minimal mode.
+    async def add_context(ctx: SystemEnrichContext) -> EnrichmentItem:
+        ctx.add_instruction("deployment_log", marker, cache_policy=cache_policy)
+        return EnrichmentItem(key="deployment_report", text=required, minimal_required=True)
 
     async def shell(args: str, kill_after: int = 120, tail: int = 100) -> str:  # noqa: ARG001
         assert args == command
@@ -730,8 +734,54 @@ async def test_denied_minimal_goal_resume_can_read_enrichment(
 
     tool_results = "\n".join(m.get_content_string() for m in model.requests[-1].messages if m.role == "tool")
     assert marker in tool_results
+    assert required not in tool_results
+    assert sum(m.get_content_string().count(required) for m in model.requests[-1].messages) == 1
     assert all(marker not in system_text(sent.messages) for sent in model.requests)
     assert isinstance(result.ending, Completed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [False, True], ids=["resumed", "new-goal"])
+async def test_volatile_hook_context_in_resumed_and_new_goal_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    card_publication: Callable[[AgentBot], asyncio.Queue[tuple[int, dict[str, object]]]],
+    *,
+    approved: bool,
+) -> None:
+    """Both an approved goal run and a resumed run keep the turn's original hook note once."""
+    runtime = _helper_runtime(tmp_path, tools=["calculator"])
+    model = ScriptedModel(
+        [
+            calls(tool_call("start_goal", "goal", goal="Check the deployment.")),
+            *([calls(tool_call("complete_goal", "receipt", status="achieved"))] if approved else []),
+            answer("Done."),
+        ],
+    )
+    bot, request, _ctx = _approval_reply(runtime, model, "standard", monkeypatch)
+    notes = iter(("Original hook note.", "Refreshed hook note."))
+
+    @hook(EVENT_SYSTEM_ENRICH)
+    async def add_context(ctx: SystemEnrichContext) -> None:
+        ctx.add_instruction("goal_note", next(notes))
+
+    hooks = bot.orchestrator.hook_registry_state
+    hooks.registry = hooks.registry.with_callbacks((add_context,))
+    cards = card_publication(bot)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    await runner.generate_response(replace(request, correlation_id=runtime.correlation_id))
+    assert cards.get_nowait()[1]["tool_name"] == "start_goal"
+    waiting = await bot.journal_principal().approvals.approval_continuation_for_source("$goal-source")
+    assert waiting is not None
+    ready = await _accept_published_call(bot, waiting, approved=approved)
+    result = await _resume_claimed(bot, ready, runtime)
+
+    assert isinstance(result.ending, Completed)
+    assert len(model.requests) == (3 if approved else 2)
+    for sent in model.requests:
+        [context] = [message for message in sent.messages if 'key="goal_note"' in message.get_content_string()]
+        assert context.is_turn_context
+        assert context.get_content_string().count("Original hook note.") == 1
 
 
 @pytest.mark.asyncio

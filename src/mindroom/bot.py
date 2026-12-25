@@ -41,7 +41,6 @@ from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.presence import build_agent_status_message, set_presence_status
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import resolve_room_aliases
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.sync_loop import (
     bot_ingestion_config,
     has_received_sliding_input,
@@ -315,7 +314,6 @@ class AgentBot:
     _decryption_diagnostics: DecryptionDiagnostics
     _local_membership_lock: asyncio.Lock
     _ingestion_admission_progress: asyncio.Event
-    _sync_continuity_store: SyncContinuityStore
     _active_runs: ActiveRunPublisher
 
     def __init__(
@@ -360,7 +358,6 @@ class AgentBot:
         # This generation's view of the runtime's hook registry; its stop ends it, so hooks it bound turn inactive.
         self._hook_registry_state = orchestrator.hook_registry_state.lifetime(self.agent_name)
         self._runtime_view = BotRuntimeState(orchestrator=orchestrator)
-        self._sync_continuity_store = SyncContinuityStore(self.storage_path, self.agent_name)
         self._calls_shutting_down = False
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
@@ -408,7 +405,6 @@ class AgentBot:
                 agent_user=self.agent_user,
                 runtime=self._runtime_view,
                 runtime_paths=self.runtime_paths,
-                continuity_store=self._sync_continuity_store,
                 get_logger=lambda: self.logger,
                 get_configured_rooms=lambda: self.rooms,
                 get_retained_room_ids=self._personal_room_lifecycle.retained_room_ids,
@@ -598,7 +594,6 @@ class AgentBot:
                 legacy_responses_file=legacy_responses_file_path(self.storage_path, self.agent_name),
                 state_writer=self._conversation_state_writer,
                 tool_runtime=self._tool_runtime_support,
-                response_recovery_state=principal.response_recovery_state,
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
             ),
         )
@@ -707,7 +702,6 @@ class AgentBot:
             runtime_paths=self.runtime_paths,
             read_position=principal.ingestion_membership_position,
             admit_response=self._runtime_view.admission_fence,
-            notice_is_fenced=self._room_lifecycle.decrypt_notice_is_fenced,
             resolve_related_thread=self._conversation_resolver.resolve_related_event_thread_id_dispatch_snapshot_best_effort,
         )
         self._edit_regenerator = EditRegenerator(
@@ -2000,16 +1994,13 @@ class AgentBot:
         self._mark_sync_progress()
         if not self._accepting_work:
             return
-        client = self.client
-        if client is not None:
-            await self._room_lifecycle.observe_trusted_sync_rooms(client.rooms)
         self._first_sync_done = self._first_sync_done or receipt_new
         await self._run_sync_response_side_effects(
             receipt_new=receipt_new,
             first_sync_response=first_sync_response,
         )
         call_manager = self._call_manager
-        # Draining can begin during the awaits above; pending call work then waits for the next accepting frame.
+        # Draining can begin during the await above; pending call work then waits for the next accepting frame.
         if (
             call_manager is None
             or not self._accepting_work
@@ -2104,7 +2095,6 @@ class AgentBot:
             self.orchestrator.validate_managed_entity_identities()
             self._active_runs.reopen()
             self._runtime_view.mark_runtime_started()
-            await self._room_lifecycle.restore_pending_join_decrypt_fences()
             await ensure_entity_avatar(client, self.agent_name, self.config, self.runtime_paths, logger=self.logger)
             # Keep durable tracking-state loading off the event loop at startup.
             await self._turn_store.warm()
@@ -2313,13 +2303,10 @@ class AgentBot:
             if not await self._journal_dispatcher.wait_stopped(timeout_seconds=shutdown_budget.remaining_seconds()):
                 msg = "journal callback cleanup exceeded bounded finalization"
                 raise ResponseShutdownTimeoutError(msg)
-            self._deferred_stop_phase = DeferredStopPhase.RECOVERY_PROOF
-            recoverable = await self._response_runner.inbox.finish_process_shutdown_recovery(
+            self._deferred_stop_phase = DeferredStopPhase.WAITING_FOR_REPLIES
+            await self._response_runner.inbox.finish_process_shutdown(
                 timeout_seconds=shutdown_budget.remaining_seconds(),
             )
-            if not recoverable:
-                msg = "deferred response cleanup lacks durable recovery proof"
-                raise ResponseShutdownTimeoutError(msg)
             failures: list[BaseException] = []
             await self._release_stopped_resources(failures, shutdown_intent=shutdown_intent)
             if failures:
@@ -2471,7 +2458,6 @@ class AgentBot:
                 agent_name=self.agent_name,
                 active_response_count=self.in_flight_response_count,
                 pending_response_count=pending_response_count,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 restart_reason_category=restart_reason_category_for(shutdown_intent),
             )
         post_drain_background_tasks_completed = await wait_for_background_tasks(
@@ -2493,7 +2479,6 @@ class AgentBot:
                 callbacks_drained=callbacks_drained,
                 coalescing_drain_completed=drain_result.completed,
                 responses_drained=responses_drained,
-                response_recovery_complete=self._response_runner.inbox.incomplete_inbox_responses_recoverable,
                 post_drain_background_tasks_completed=post_drain_background_tasks_completed,
                 released_reservation_count=drain_result.released_reservation_count,
                 cancelled_unready_count=drain_result.cancelled_unready_count,

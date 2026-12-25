@@ -9587,7 +9587,6 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         try:
             assert await backend.write(settings) == (-65536, 2, "wal", 1, 10_000)
             assert await backend.read(settings) == (-16384, 1, "wal", 1, 10_000)
-            assert await backend.recovery_read(settings) == (-16384, 1, "wal", 1, 10_000)
         finally:
             await backend.close()
 
@@ -9724,35 +9723,11 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
         assert not closed_early, "close() returned while a read was still executing on the connection"
         assert await reading == "read"
 
-    async def test_closing_the_store_waits_for_a_recovery_read_already_on_a_worker_thread(
-        self,
-        journal_store: EventJournalStore,
-    ) -> None:
-        """Close cannot release a connection still proving a shutdown handoff."""
-        running = threading.Event()
-        release = threading.Event()
-
-        def busy(transaction: Transaction) -> str:
-            _hold_the_connection(transaction, running, release)
-            return "recovery read"
-
-        reading = asyncio.create_task(journal_store.backend.recovery_read(busy))
-        await asyncio.to_thread(running.wait, SETTLE_TIMEOUT_SECONDS)
-        closing = asyncio.create_task(journal_store.close())
-        closed_early = await _finished_within_grace(closing)
-        release.set()
-        await closing
-
-        assert not closed_early, "close() returned while a recovery read still owned a connection"
-        assert await reading == "recovery read"
-
-    @pytest.mark.parametrize("method", ["read", "recovery_read"])
     async def test_reads_keep_one_snapshot_across_a_concurrent_commit(
         self,
         journal_store: EventJournalStore,
-        method: str,
     ) -> None:
-        """One handoff proof cannot combine source and outbox facts from different commits."""
+        """One read cannot combine facts from different commits."""
         await journal_store.backend.write(
             lambda transaction: transaction.execute(
                 _INSERT_MEMBERSHIP,
@@ -9776,11 +9751,9 @@ class TestOffloadedStatementsOutliveTheAwaitThatStartedThem:
             assert writer_committed.wait(SETTLE_TIMEOUT_SECONDS), "concurrent journal write did not commit"
             return before, read_epoch(transaction)
 
-        backend = journal_store.backend
-        read = backend.read if method == "read" else backend.recovery_read
-        reading = asyncio.create_task(read(interleaved_snapshot))
+        reading = asyncio.create_task(journal_store.backend.read(interleaved_snapshot))
         try:
-            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), f"{method} did not start"
+            assert await asyncio.to_thread(first_read.wait, SETTLE_TIMEOUT_SECONDS), "the read did not start"
             await journal_store.backend.write(
                 lambda transaction: transaction.execute(
                     "UPDATE room_membership SET membership_epoch = ? WHERE principal_id = ? AND room_id = ?",
@@ -10249,13 +10222,11 @@ async def test_postgres_single_write_fails_if_callback_swallows_sql_error(postgr
         await backend.close()
 
 
-@pytest.mark.parametrize("recovery", [False, True], ids=["pooled", "recovery"])
 async def test_postgres_read_modes_are_in_every_begin(
     tmp_path: Path,
     postgres_journal_url: str,
-    recovery: bool,
 ) -> None:
-    """Both readers send the isolation and access modes in each BEGIN, not in a separate statement."""
+    """A pooled reader sends the isolation and access modes in each BEGIN, not in a separate statement."""
     from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: PLC0415 - optional postgres extra
     from psycopg.errors import ReadOnlySqlTransaction  # noqa: PLC0415
 
@@ -10271,14 +10242,12 @@ async def test_postgres_read_modes_are_in_every_begin(
     try:
         backend = store.backend
         assert isinstance(backend, PostgresBackend)
-        read = backend.recovery_read if recovery else backend.read
-        raw = backend._recovery_reader if recovery else backend._pool[0]
         path = tmp_path / "reader-wire"
-        with trace_protocol(raw, path):
+        with trace_protocol(backend._pool[0], path):
             # The pooled reader rotates; trace two transactions on the same connection.
-            for _ in range(2 if recovery else len(backend._pool) + 1):
+            for _ in range(len(backend._pool) + 1):
                 with pytest.raises(ReadOnlySqlTransaction):
-                    await read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
+                    await backend.read(lambda tx: tx.execute("CREATE TABLE forbidden (n INTEGER)"))
         wire = path.read_bytes()
         assert wire.count(b'"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"') == 2
         assert b"SET TRANSACTION" not in wire
@@ -10782,7 +10751,7 @@ async def test_every_postgres_journal_connection_detects_a_silent_drop(postgres_
         backend = store.backend
         assert isinstance(backend, PostgresBackend)
         assert backend._hold is not None
-        for connection in (backend._hold, backend._writer, backend._recovery_reader, *backend._pool):
+        for connection in (backend._hold, backend._writer, *backend._pool):
             parameters = connection.info.get_parameters()
             assert {key: parameters.get(key) for key in ("keepalives_idle", "tcp_user_timeout")} == {
                 "keepalives_idle": "30",
@@ -10800,16 +10769,7 @@ def _lose_the_readers(backend: PostgresBackend, principal: PrincipalStore) -> tu
     return [connection.info.backend_pid for connection in backend._pool], principal.is_pending("$before")
 
 
-def _lose_the_recovery_reader(
-    backend: PostgresBackend,
-    _principal: PrincipalStore,
-) -> tuple[list[int], Awaitable[object]]:
-    return [backend._recovery_reader.info.backend_pid], backend.recovery_read(
-        lambda transaction: transaction.fetchone("SELECT 1"),
-    )
-
-
-@pytest.mark.parametrize("lose", [_lose_the_writer, _lose_the_readers, _lose_the_recovery_reader])
+@pytest.mark.parametrize("lose", [_lose_the_writer, _lose_the_readers])
 async def test_a_postgres_journal_that_lost_a_connection_is_no_longer_usable(
     postgres_journal_url: str,
     lose: Callable[[PostgresBackend, PrincipalStore], tuple[list[int], Awaitable[object]]],

@@ -132,13 +132,6 @@ class SqliteBackend:
     _hold: TextIO | None = field(default=None, init=False, repr=False)
     _reader_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _offload: ThreadOffload = field(default_factory=ThreadOffload, init=False, repr=False)
-    _recovery_offload: ThreadOffload = field(
-        default_factory=lambda: ThreadOffload.serial(
-            thread_name_prefix="mindroom-event-journal-recovery",
-        ),
-        init=False,
-        repr=False,
-    )
 
     @classmethod
     def open(cls, database_path: Path, *, publish: PublishSignals) -> SqliteBackend:
@@ -247,16 +240,6 @@ class SqliteBackend:
 
         return await self._offload.run(apply)
 
-    async def recovery_read[T](self, operation: Operation[T]) -> T:
-        """Run a committed-state handoff proof on its reserved WAL reader."""
-        if self._writes.closed:
-            raise RuntimeError(CLOSED_MESSAGE)
-
-        def apply() -> T:
-            return self._apply_read(operation)
-
-        return await self._recovery_offload.run(apply)
-
     def _apply_read[T](self, operation: Operation[T]) -> T:
         """Run one read in a transaction, so all its statements see the snapshot its first one took."""
         connection = self._reader()
@@ -306,10 +289,7 @@ class SqliteBackend:
         """Finish the teardown every close waiter shares; the hold goes last, once nothing can write."""
         await self._writes.stop()
         try:
-            await asyncio.gather(
-                self._offload.drain(),
-                self._recovery_offload.drain(),
-            )
+            await self._offload.drain()
             await self._writes.offload.run(self._writer.close)
             with self._reader_lock:
                 readers = tuple(self._open_readers)
@@ -319,7 +299,6 @@ class SqliteBackend:
         finally:
             self._writes.offload.shutdown()
             self._offload.shutdown()
-            self._recovery_offload.shutdown()
             hold, self._hold = self._hold, None
             if hold is not None:
                 release_file_lock(hold)

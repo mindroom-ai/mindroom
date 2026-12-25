@@ -444,8 +444,6 @@ class EditRegenerator:
             regenerate(),
             name=f"edit_regeneration:{request.correlation_id}",
             room_id=room_id,
-            # The edit stays pending until a span settles it, so a restart regenerates again.
-            recovery_proof_ready=lambda: True,
             source_event_ids=edit_sources,
         )
 

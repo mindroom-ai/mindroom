@@ -42,8 +42,8 @@ from mindroom.api.connections_api_session import (
     router as connections_api_session_router,
 )
 from mindroom.api.connections_contacts import router as connections_contacts_router
+from mindroom.api.connections_matrix_device import router as connections_matrix_device_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
-from mindroom.api.connections_native import router as connections_native_router
 from mindroom.api.connections_session import router as connections_session_router
 
 # Import routers
@@ -95,7 +95,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import get_matrix_sync_health_snapshot
 from mindroom.orchestration.runtime import matrix_ingestion_grace_seconds, matrix_sync_startup_timeout_seconds
-from mindroom.origins import BUNDLED_CONNECTIONS_ORIGIN, allowed_client_origins
+from mindroom.origins import allowed_client_origins
 from mindroom.personal_agents import read_personal_agent_user_ids
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
@@ -140,7 +140,6 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
-_NATIVE_SIGN_IN_PATH = f"{connections_native_router.prefix}/"
 # Paths a Matrix web client calls from its own origin with a bearer token and no cookies, and the paths under them.
 _CALL_TRANSCRIPTS_PATH = "/api/call-transcripts"
 _DICTATION_PATH = "/api/dictation"
@@ -258,24 +257,20 @@ class _RuntimeDashboardCorsMiddleware:
 
     def _middleware_for_current_runtime(self, path: str) -> CORSMiddleware:
         paths = self._current_runtime_paths()
-        if path.startswith(_NATIVE_SIGN_IN_PATH):
-            # Only MindRoom Chat's iOS app calls these routes from a page, and it sends no cookies.
-            settings = _DashboardCorsSettings((BUNDLED_CONNECTIONS_ORIGIN,), allow_credentials=False)
-        else:
-            origins = (
-                allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
-                if _is_client_origin_path(path)
-                else gateway_cors_origins(paths, path)
+        origins = (
+            allowed_client_origins(paths, COMPUTER_ALLOWED_ORIGINS_ENV)
+            if _is_client_origin_path(path)
+            else gateway_cors_origins(paths, path)
+        )
+        settings = (
+            _DashboardCorsSettings(
+                origins,
+                allow_credentials=False,
+                expose_headers=_client_origin_expose_headers(path),
             )
-            settings = (
-                _DashboardCorsSettings(
-                    origins,
-                    allow_credentials=False,
-                    expose_headers=_client_origin_expose_headers(path),
-                )
-                if origins is not None
-                else _dashboard_cors_settings(paths)
-            )
+            if origins is not None
+            else _dashboard_cors_settings(paths)
+        )
         middleware = self._middleware_by_settings.get(settings)
         if middleware is None:
             middleware = CORSMiddleware(
@@ -628,9 +623,9 @@ async def _commit_dashboard_save(
 app.include_router(auth_router)
 app.include_router(connections_session_router)
 app.include_router(connections_api_session_router)
-app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)
+app.include_router(connections_matrix_device_router)
 app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)

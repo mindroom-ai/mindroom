@@ -114,6 +114,14 @@ class ThreadLinksMatrix:
         self.rooms[room_id] = room
         return room
 
+    def add_distinct_members(self) -> None:
+        """Join one different person and one different managed agent to each room."""
+        work, notes = self.rooms.values()
+        work.add_member("@work-reader:example.org", "Work reader", None)
+        work.add_member("@actual_code:localhost", "Code", None)
+        notes.add_member("@notes-reader:example.org", "Notes reader", None)
+        notes.add_member("@actual_blocked:localhost", "Blocked", None)
+
     def encrypt_room(self, room_id: str) -> None:
         """Enable Megolm with a real outbound session ready to send without key-sharing HTTP."""
         client = self.context.client

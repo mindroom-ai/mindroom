@@ -7,6 +7,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -79,7 +80,7 @@ from .types import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
     from contextlib import AbstractContextManager
 
     from mindroom.config.main import Config
@@ -377,8 +378,8 @@ async def _eligible_hooks(
     return tuple(eligible_hooks)
 
 
-def _emit_too_deep(depth: int, event_name: str, context: HookContext) -> bool:
-    if depth < _MAX_EMIT_DEPTH:
+def _emit_too_deep(event_name: str, context: HookContext) -> bool:
+    if _EMIT_DEPTH.get() < _MAX_EMIT_DEPTH:
         return False
     logger.warning(
         "Dropping nested hook emission after recursion limit",
@@ -387,6 +388,16 @@ def _emit_too_deep(depth: int, event_name: str, context: HookContext) -> bool:
         max_depth=_MAX_EMIT_DEPTH,
     )
     return True
+
+
+@contextmanager
+def _nested_emission() -> Iterator[None]:
+    """Count what runs inside as one emission deeper, for the recursion limit."""
+    token = _EMIT_DEPTH.set(_EMIT_DEPTH.get() + 1)
+    try:
+        yield
+    finally:
+        _EMIT_DEPTH.reset(token)
 
 
 async def emit(
@@ -399,12 +410,10 @@ async def emit(
     should_continue: Callable[[], bool] | None = None,
 ) -> None:
     """Run observer hooks serially for one event; ``service`` marks the runtime's own once-per-process ``bot:ready``."""
-    depth = _EMIT_DEPTH.get()
-    if _emit_too_deep(depth, event_name, context):
+    if _emit_too_deep(event_name, context):
         return
 
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context, service=service):
             if should_continue is not None and not should_continue():
                 break
@@ -420,8 +429,6 @@ async def emit(
                 )
                 continue
             _merge_observer_context_changes(context, hook_context)
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 def _json_snapshot(value: object, max_bytes: int) -> dict[str, Any]:
@@ -451,12 +458,10 @@ def _snapshot_workflow(plan: TurnPlan, context: TurnPlanContext) -> WorkflowPlan
 
 async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tuple[TurnPlan, str] | None:
     """Run the ordered planners until one returns a valid, whole proposal."""
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning("Dropping nested turn plan after recursion limit", correlation_id=context.correlation_id)
         return None
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, EVENT_TURN_RESOLVE_PLAN, context):
             hook_context = _bind_hook_context(registry, hook, context)
             proposal = (await _invoke_hook(hook, hook_context)).value
@@ -477,8 +482,6 @@ async def emit_turn_plan(registry: HookRegistry, context: TurnPlanContext) -> tu
                 except Exception:
                     hook_context.logger.debug("Turn plan snapshot failed", exc_info=True)
             hook_context.logger.warning("Ignoring invalid turn plan", correlation_id=context.correlation_id)
-    finally:
-        _EMIT_DEPTH.reset(token)
     return None
 
 
@@ -598,14 +601,12 @@ async def emit_gate(
     context: ToolBeforeCallContext,
 ) -> None:
     """Run gate hooks serially and stop at an explicit decline or a required hook failure."""
-    depth = _EMIT_DEPTH.get()
-    if _emit_too_deep(depth, event_name, context):
+    if _emit_too_deep(event_name, context):
         if any(hook.required for hook in await _eligible_hooks(registry, event_name, context)):
             context.decline("Required tool hook nested too deeply.")
         return
 
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context):
             hook_context = cast(
                 "ToolBeforeCallContext",
@@ -621,8 +622,6 @@ async def emit_gate(
             context.decline_reason = hook_context.decline_reason
             if context.declined:
                 return
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 async def emit_policy(
@@ -636,8 +635,7 @@ async def emit_policy(
     ``send`` stops the chain.
     A hook that fails or times out denies the send, as does a policy run nested too deeply.
     """
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning(
             "Denying contact policy emission after recursion limit",
             event_name=event_name,
@@ -647,8 +645,7 @@ async def emit_policy(
         context.deny("Contact policy hooks nested too deeply.")
         return
 
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context):
             hook_context = cast(
                 "ContactBeforeSendContext",
@@ -663,8 +660,6 @@ async def emit_policy(
             context.feedback = hook_context.feedback
             if context.verdict != "send":
                 return
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 def _valid_batch_decision(call: ToolBatchCall, updated: ToolBatchCall) -> bool:
@@ -682,16 +677,14 @@ def _valid_batch_decision(call: ToolBatchCall, updated: ToolBatchCall) -> bool:
 async def emit_tool_before_batch(registry: HookRegistry, context: ToolBeforeBatchContext) -> bool:
     """Commit each eligible planner's decisions atomically, or decline the remaining calls and return False."""
     event_name = EVENT_TOOL_BEFORE_BATCH
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning(
             "Denying tool batch after recursion limit",
             event_name=event_name,
             correlation_id=context.correlation_id,
         )
     else:
-        token = _EMIT_DEPTH.set(depth + 1)
-        try:
+        with _nested_emission():
             for hook in await _eligible_hooks(registry, event_name, context):
                 hook_context = cast("ToolBeforeBatchContext", _bind_hook_context(registry, hook, context))
                 snapshot = hook_context.calls
@@ -708,8 +701,6 @@ async def emit_tool_before_batch(registry: HookRegistry, context: ToolBeforeBatc
                     call.set_stage(updated.stage)
             else:
                 return True
-        finally:
-            _EMIT_DEPTH.reset(token)
     for call in context.calls:
         call.decline("Tool batch planning failed")
     return False
@@ -732,12 +723,10 @@ async def emit_tool_result_transform(
     if not hooks:
         return context.result, False
     log_kwargs = {"tool_name": context.tool_name, "agent_name": context.agent_name}
-    depth = _EMIT_DEPTH.get()
-    if depth >= _MAX_EMIT_DEPTH:
+    if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning("Withheld tool result", **log_kwargs, reason="hooks nested too deeply")
         return None, False
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         text = context.result
         for hook in hooks:
             hook_context = _bind_hook_context(registry, hook, replace(context, result=text))
@@ -758,8 +747,6 @@ async def emit_tool_result_transform(
             elif value is not None:
                 text = value
         return text, True
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 def _tool_replay_issues(messages: Sequence[RequestMessage]) -> Counter[tuple[str, str | None]]:
@@ -814,11 +801,9 @@ async def emit_before_request(
     context: BeforeRequestContext,
 ) -> tuple[RequestMessage, ...] | None:
     """Pass each valid rewrite to the next hook, or return None if none supplied one."""
-    depth = _EMIT_DEPTH.get()
-    if _emit_too_deep(depth, context.event_name, context):
+    if _emit_too_deep(context.event_name, context):
         return None
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         messages = None
         originals = {message.id: message for message in context.messages}
         for hook in await _eligible_hooks(registry, EVENT_TURN_BEFORE_REQUEST, context):
@@ -832,17 +817,13 @@ async def emit_before_request(
             else:
                 bound.logger.error("Invalid model request rewrite", correlation_id=context.correlation_id)
         return messages
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 async def emit_after_answer(registry: HookRegistry, context: AfterAnswerContext) -> str | Literal[False] | None:
     """Return the first successful continuation or stop decision."""
-    depth = _EMIT_DEPTH.get()
-    if _emit_too_deep(depth, context.event_name, context):
+    if _emit_too_deep(context.event_name, context):
         return None
-    token = _EMIT_DEPTH.set(depth + 1)
-    try:
+    with _nested_emission():
         for hook in await _eligible_hooks(registry, EVENT_TURN_AFTER_ANSWER, context):
             bound = cast("AfterAnswerContext", _bind_hook_context(registry, hook, context))
             invocation = await _invoke_stoppable_hook(hook, bound)
@@ -853,8 +834,6 @@ async def emit_after_answer(registry: HookRegistry, context: AfterAnswerContext)
             elif bound._decision is not None:
                 return bound._decision
         return None
-    finally:
-        _EMIT_DEPTH.reset(token)
 
 
 def _normalize_collector_result(

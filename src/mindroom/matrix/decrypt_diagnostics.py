@@ -33,7 +33,6 @@ class DecryptionDiagnostics:
     runtime_paths: RuntimePaths
     read_position: Callable[[str], Awaitable[RoomMembershipPosition | None]]
     admit_response: Callable[[], AbstractAsyncContextManager[None]]
-    notice_is_fenced: Callable[[str], bool]
     resolve_related_thread: Callable[[str, str], Awaitable[str | None]]
     _pending: set[tuple[str, str, int]] = field(default_factory=set, init=False)
 
@@ -92,18 +91,12 @@ class DecryptionDiagnostics:
         async with self.admit_response():
             if not await self._is_current(client, room_id, membership_epoch, event):
                 return
-
-            async def can_notify() -> bool:
-                return await self._is_current(client, room_id, membership_epoch, event) and not self.notice_is_fenced(
-                    room_id,
-                )
-
             await handle_decrypt_failure(
                 client,
                 nio.MatrixRoom(room_id, client.user_id),
                 event,
                 agent_name=self.agent_name,
                 runtime_paths=self.runtime_paths,
-                can_notify=can_notify,
+                can_notify=lambda: self._is_current(client, room_id, membership_epoch, event),
                 resolve_related_thread=self.resolve_related_thread,
             )

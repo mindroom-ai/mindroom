@@ -323,7 +323,7 @@ def graph_rows(
     one, how many calls of that run are in each state. A call's error is cut to 200 characters.
     """
     current = [node for node in nodes if not node.stale]
-    ids: dict[str | None, str] = {node.key: f"n{node.seq}" for node in current}
+    ids: dict[str | None, str] = {node.key: node.public_id for node in current}
     phases = list(dict.fromkeys(node.phase for node in current if node.phase))
     phase_index: dict[str | None, int] = {phase: i for i, phase in enumerate(phases)}
     group_nodes = {node.key: node for node in current if node.kind == "group"}

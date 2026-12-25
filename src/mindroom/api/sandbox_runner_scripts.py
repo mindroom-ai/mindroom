@@ -15,7 +15,6 @@ from fastapi.routing import APIRoute
 from mindroom.agent_cli_launchers import append_agent_cli_path
 from mindroom.api import sandbox_env_assembly, sandbox_exec, sandbox_worker_prep
 from mindroom.api.sandbox_runner import (
-    app_runner_token,
     app_runtime_paths,
     request_runtime_config,
     resolve_script_state_workspace,
@@ -83,7 +82,6 @@ async def prepare_script_worker_before_serving(app: FastAPI) -> None:
         sandbox_worker_prep.prepare_script_worker,
         worker_key,
         runtime_paths,
-        runner_token=app_runner_token(app),
     )
     await asyncio.to_thread(ensure_shell_supervisor)
 
@@ -163,7 +161,6 @@ def _prepare_worker(
             runtime_paths=app_runtime_paths(request.app),
             agent_policies=config.get_agent_policies(),
             private_agent_names=(frozenset(private_agent_names) if private_agent_names is not None else None),
-            runner_token=app_runner_token(request.app),
         )
     except sandbox_worker_prep.WorkerRequestPreparationError as exc:
         status_code = 503 if exc.failure_kind == "worker" else 400
