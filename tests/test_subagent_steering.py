@@ -576,11 +576,14 @@ async def test_steering_bounds_and_history(tmp_path: Path, monkeypatch: pytest.M
             steering_channel(
                 storage_root=conversation.paths.storage_root,
                 subagent_id=subagent_id,
+                job_id=subagent_id,
                 child_agent_name="code",
                 caller_agent_name="leader",
                 owner=context.execution_identity,
                 caller_depth=0,
                 storage_bindings={},
+                title="Report",
+                peers=lambda _prefix: (),
             ) as channel,
         ):
             assert "must not be empty" in await toolkit.steer_subagent(subagent_id, "  ")

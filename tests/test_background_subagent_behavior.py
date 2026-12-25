@@ -112,7 +112,6 @@ if TYPE_CHECKING:
     from mindroom.delegation.targets import _FollowUpLookup
     from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelRequest
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from tests.tool_job_helpers import ProcessRuntime
@@ -466,12 +465,8 @@ def _declined(logs: list) -> list[tuple[str, str]]:
     return [(log["job_id"], log["reason"]) for log in logs if log["event"] == event]
 
 
-def _sent(request: ModelRequest) -> list[tuple[str, object, str | None]]:
-    return [
-        (m.role, m.content, m.tool_call_id)
-        for m in request.messages
-        if m.role != "system" and not (m.is_turn_context and '<item key="subagent_identity"' in str(m.content))
-    ]
+def _sent(request: object) -> list[tuple[str, object, str | None]]:
+    return [(m.role, m.content, m.tool_call_id) for m in request.messages if m.role != "system"]  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio
@@ -497,7 +492,7 @@ async def test_a_subagent_a_restart_stopped_continues_from_its_own_calls_and_its
             assert job.adapter["child"]["subagent_id"] == handle["subagent_id"]
             assert job.adapter["restart_continuations"] == 1
             _first, cut_short, continued = conversation.agents.models["code"].requests
-            # The continuation extends the last request unchanged, apart from turn enrichment.
+            # The continuation's request extends the cut-short run's last request unchanged, so a prompt cache holds.
             sent, replayed = _sent(cut_short), _sent(continued)
             assert replayed[: len(sent)] == sent
             assert [(role, call_id) for role, _content, call_id in replayed[len(sent) :]] == [
@@ -2177,6 +2172,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
     both_resolved, release, started = asyncio.Barrier(2), asyncio.Event(), asyncio.Event()
+    second_waiting = asyncio.Event()
     resolve = lookup_follow_up_target
     reserve = reserve_child_turn
 
@@ -2197,6 +2193,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 
     async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
         if child.task == "Second continuation":
+            second_waiting.set()
             await started.wait()
         try:
             await reserve(child, owner=owner, runtime_paths=runtime_paths)
@@ -2208,9 +2205,27 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         started.set()
         await release.wait()
 
+    def peer_agents(agent: str) -> list[str]:
+        request = conversation.agents.models[agent].requests[-1]
+        result = next(message for message in request.messages if message.tool_call_id == "list")
+        return [peer["agent"] for peer in json.loads(str(result.content))["peers"]]
+
     conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
-    await conversation.open(answer("First answer"), calls(_spawn("research")), answer("Follow-up answer"))
-    _script(conversation, research=ScriptedModel([[Await(hold_nested), *answer("Kept running")]]))
+    await conversation.open(
+        answer("First answer"),
+        [Await(second_waiting.wait), *calls(tool_call("list_peers", "list"))],
+        calls(_spawn("research")),
+        answer("Follow-up answer"),
+    )
+    _script(
+        conversation,
+        research=ScriptedModel(
+            [
+                calls(tool_call("list_peers", "list")),
+                [Await(hold_nested), *answer("Kept running")],
+            ],
+        ),
+    )
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
         subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
@@ -2226,8 +2241,10 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         answers = [json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("again", "twice")]
         assert answers.count("Follow-up answer") == 1
         assert sum(answer.startswith(f"Delegation to 'code' failed: {SUBAGENT_BUSY}") for answer in answers) == 1
-        assert len(conversation.agents.models["code"].requests) == 3
+        assert len(conversation.agents.models["code"].requests) == 4
         assert _child_job(conversation, "research").status == "completed"
+        assert peer_agents("code") == []
+        assert peer_agents("research") == ["code"]
         assert "Kept running" in _request_text(conversation, "code")
     finally:
         release.set()
@@ -3094,8 +3111,8 @@ async def test_workers_of_different_leads_exchange_messages(tmp_path: Path, monk
     def check_listing(agent: str, other: str, parent: str, call: dict, text: str) -> None:
         request = conversation.agents.models[agent].requests[1]
         result = next(message for message in request.messages if message.role == "tool")
-        peers = json.loads(str(result.content))["peers"]
-        peer = next(peer for peer in peers if peer["agent"] == other)
+        listing = json.loads(str(result.content))
+        peer = next(peer for peer in listing["peers"] if peer["agent"] == other)
         assert peer == {
             "id": delegation_child(_child_job(conversation, other)).subagent_id,
             "agent": other,
@@ -3105,8 +3122,11 @@ async def test_workers_of_different_leads_exchange_messages(tmp_path: Path, monk
         }
         assert {tool.name for tool in request.tools} >= {"list_peers", "send_peer_message", "wait_for_peer_message"}
         own = delegation_child(_child_job(conversation, agent)).subagent_id
-        assert own in _request_text(conversation, agent)
-        assert all(own not in str(message.content) for message in request.messages if message.role == "system")
+        own_parent = delegation_child(_child_job(conversation, "code" if agent == "review" else "research"))
+        assert listing["you"] == {"id": own, "started_by": own_parent.subagent_id}
+        assert all(
+            own not in str(message.content) for message in conversation.agents.models[agent].requests[0].messages
+        )
         call["function"]["arguments"] = json.dumps({"to": peer["id"][:8], "text": text})
 
     async def review_list() -> None:
@@ -3288,11 +3308,8 @@ async def test_peer_lookup_respects_conversation_and_live_grants(
         )
         await conversation.reply(calls(_spawn("review")), answer("Chat done"))
         text = _request_text(conversation, "review")
-        assert '{"peers": []}' in text
-        assert (
-            "No running subagent in this conversation has that ID. If it has ended, the one that started it can continue it."
-            in text
-        )
+        assert '"peers": []' in text
+        assert "No running subagent here has that ID. Use list_peers." in text
         assert '"status": "queued"' not in text
     finally:
         await conversation.close()
@@ -3308,6 +3325,8 @@ async def test_peer_pending_limits_are_per_sender(
     """One full sender cannot stop a second worker from writing to the same receiver."""
     config = _swarm_config()
     config.agents["leader"].delegate_to = ["code", "review", "research"]
+    if not delivered:
+        config.agents["code"].max_tool_calls_per_turn = 1
     conversation = _Conversation(tmp_path, monkeypatch, config)
     ready, release = asyncio.Event(), asyncio.Event()
 
@@ -3315,7 +3334,9 @@ async def test_peer_pending_limits_are_per_sender(
         ready.set()
         await release.wait()
 
-    await conversation.open([Await(hold), *answer("First answer")], answer("Second answer"))
+    draft = answer("First answer")
+    prefix = [] if delivered else [calls(tool_call("unavailable_tool", str(i))) for i in range(2)]
+    await conversation.open(*prefix, [draft[0], Await(hold), *draft[1:]], answer("Second complete answer"))
     try:
         await conversation.reply(calls(_spawn("code", background_after=0)), answer("Chat free"))
         await asyncio.wait_for(ready.wait(), JOB_TEST_TIMEOUT)
@@ -3340,13 +3361,25 @@ async def test_peer_pending_limits_are_per_sender(
         assert _request_text(conversation, "review").count('"status": "queued"') == 5
         assert "already have 5 pending messages" in _request_text(conversation, "review")
         assert '"status": "queued"' in _request_text(conversation, "research")
+        if not delivered:
+            steer = tool_call("steer_subagent", "steer", subagent_id=to, message="Parent note.")
+            receipt = await conversation.reply(calls(steer), answer("Steered"))
+            assert json.loads(str(answer_of(receipt, "steer").content))["status"] == "queued"
+        release.set()
+        await wait_for_status(conversation.runtime, receiver.job_id, "completed")
+        read = await conversation.reply(
+            calls(tool_call("job", "read", action="wait", job_id=receiver.job_id)),
+            answer("Read"),
+        )
+        report = json.loads(str(answer_of(read, "read").content))
         if delivered:
-            release.set()
-            await wait_for_status(conversation.runtime, receiver.job_id, "completed")
+            text = _request_text(conversation, "code")
+            assert "give the complete final answer again" in text
+            assert "Research note." in text
+            assert report["result"] == "Second complete answer"
         else:
-            cancel = tool_call("job", "cancel", action="cancel", job_id=receiver.job_id)
-            await conversation.reply(calls(cancel), answer("Stopped"))
-            await wait_for_status(conversation.runtime, receiver.job_id, "cancelled")
+            assert report["result"] == "First answer"
+            assert report["runtime"]["undelivered_steers"] == 1
         events = [
             json.loads(line)
             for log in tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl")

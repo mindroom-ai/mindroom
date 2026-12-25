@@ -2117,7 +2117,12 @@ class ToolJobRuntime:
             if not subagent_id.startswith(prefix) or child.get("worker_sandbox") is not None:
                 continue
             channel = find_steering_channel(root, subagent_id)
-            if channel is not None and not channel.closed and self._grant(job) == "allowed":
+            if (
+                channel is not None
+                and channel.job_id == job.job_id
+                and not channel.closed
+                and self._grant(job) == "allowed"
+            ):
                 yield channel
 
     async def list_jobs(

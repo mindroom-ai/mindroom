@@ -962,7 +962,6 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
-    "mindroom.hooks.types",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
     "mindroom.providers.login_notices",

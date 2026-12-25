@@ -596,7 +596,9 @@ async def test_minimal_child_messages_and_waits_through_cli(tmp_path: Path, monk
             return str(receipt["outcome"])
 
         await active.wait()
-        [tester] = json.loads(await call("list_peers"))["peers"]
+        listing = json.loads(await call("list_peers"))
+        assert listing["you"] == {"id": minimal.subagent_id, "started_by": "chat"}
+        [tester] = listing["peers"]
         assert tester["id"] == peer.subagent_id
         assert tester["title"] == "Tester"
         assert tester["started_by"] == "chat"
@@ -641,6 +643,8 @@ async def test_minimal_child_messages_and_waits_through_cli(tmp_path: Path, monk
             outcome = await runtime.wait(child.delegation_id, owner=owner, depth=0, timeout=5)
             await runtime.release_wait(child.delegation_id, outcome.claim)
             assert outcome.job.status == "completed", outcome.job.result
+        system = "\n".join(str(message.content) for message in helper.requests[0].messages if message.role == "system")
+        assert "`subagent.list_peers` and `subagent.send_peer_message`" in system
         assert f'[MESSAGE from plain {peer.subagent_id}, "Tester"]\nTests passed' in str(
             helper.requests[-1].messages[-1].content,
         )

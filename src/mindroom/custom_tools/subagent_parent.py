@@ -38,9 +38,8 @@ if TYPE_CHECKING:
 
 __all__ = ["SubagentParentTools"]
 
-_PEER_UNAVAILABLE = (
-    "No running subagent in this conversation has that ID. If it has ended, the one that started it can continue it."
-)
+_PEER_UNAVAILABLE = "No running subagent here has that ID. Use list_peers. If it ended, its starter can continue it."
+_PEER_UNBOUND = "Peer tools are only available to their bound subagent."
 
 
 class SubagentParentTools(Toolkit):
@@ -63,13 +62,14 @@ class SubagentParentTools(Toolkit):
         return running_child_run() is self._observation and self._owner == owner
 
     def _peer_channel(self) -> SteeringChannel | None:
-        return self._observation.steering if self.matches_caller(self._owner) else None
+        return self._observation.steering if running_child_run() is self._observation else None
 
     async def list_peers(self, limit: int = 20, offset: int = 0) -> str:
-        """List other running subagents in this conversation, newest first."""
+        """List your ID and other running subagents here, newest first."""
         validate_job_list_bounds(limit, offset)
-        sender = self._peer_channel()
-        peers = () if sender is None else islice(sender.peers(""), offset, offset + limit)
+        if (sender := self._peer_channel()) is None:
+            return _PEER_UNBOUND
+        peers = islice(sender.peers(""), offset, offset + limit)
         rows = [
             {
                 "id": peer.subagent_id,
@@ -80,10 +80,13 @@ class SubagentParentTools(Toolkit):
             }
             for peer in peers
         ]
-        return json.dumps({"peers": rows})
+        return json.dumps({"you": {"id": sender.subagent_id, "started_by": sender.started_by}, "peers": rows})
 
     async def send_peer_message(self, to: str, text: str) -> str:
-        """Queue text for a peer's next request. Use its ID or a unique prefix of at least 8 hex characters."""
+        """Queue text without waiting; queued does not mean read.
+
+        Use an `id` from `list_peers` or a unique prefix of at least 8 characters.
+        """
         if not 0 < len(text.strip()) <= MAX_STEERING_CHARS:
             return f"Provide 1 to {MAX_STEERING_CHARS} characters of text."
         sender = self._peer_channel()
@@ -102,12 +105,15 @@ class SubagentParentTools(Toolkit):
         }[outcome]
 
     async def wait_for_peer_message(self, wait_seconds: float) -> str:
-        """Wait for a message or a positive, finite timeout. If you have running children, use job(action="wait")."""
+        """Messages arrive before requests. Wait a positive, finite time only when idle.
+
+        The message comes with the next request, not this result. With running children, use `job(action="wait")`.
+        """
         seconds = validate_wait_seconds(wait_seconds, argument="wait_seconds")
         if not seconds:
             return "Pass a positive, finite wait_seconds."
         if (channel := self._peer_channel()) is None:
-            return "Peer tools are only available to their bound subagent."
+            return _PEER_UNBOUND
         try:
             async with asyncio.timeout(seconds):
                 await channel.released.wait()

@@ -551,6 +551,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                     steering_channel(
                         storage_root=runtime_paths.storage_root,
                         subagent_id=child.subagent_id,
+                        job_id=job_id,
                         child_agent_name=child.child_agent_name,
                         caller_agent_name=child.caller_agent_name,
                         owner=owner,

@@ -68,7 +68,6 @@ from mindroom.history.session_context import ScopeSessionContext, load_scope_ses
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
-from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message, is_parent_steering_message, render_transient_context, wake_prompt_event
@@ -1544,11 +1543,6 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     if child_context is not None:
         correlation_id, tool_function_filter = child_context.correlation_id, child_context.tool_function_filter
     observation = running_child_run()
-    enrichment = () if knowledge is None else append_knowledge_availability_enrichment((), knowledge.unavailable)
-    if observation is not None and (channel := observation.steering) is not None and child.worker_sandbox is None:
-        text = f"Subagent ID: {channel.subagent_id}; started by: {channel.started_by}."
-        item = EnrichmentItem("subagent_identity", text, cache_policy="stable", persist=False, minimal_required=True)
-        enrichment = (*enrichment, item)
     turn = ResponseTurnContext(
         agent_mode=child.agent_mode,
         persona=child.persona,
@@ -1563,7 +1557,9 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         requester_id=identity.requester_id,
         matrix_run_metadata=paused.record.metadata if paused is not None else None,
         active_model_name=child.model_name,
-        transient_enrichment_items=enrichment,
+        transient_enrichment_items=(
+            () if knowledge is None else tuple(append_knowledge_availability_enrichment((), knowledge.unavailable))
+        ),
         prompt=prompt,
         show_tool_calls=False,
         execution_identity=identity,

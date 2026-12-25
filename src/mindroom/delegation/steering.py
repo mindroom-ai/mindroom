@@ -134,13 +134,13 @@ class SteeringMailbox[Note]:
         with self._lock:
             return self._closed
 
-    def try_close_if_empty(self) -> bool:
-        """Close only if the turn has no unread steering it can still process."""
+    def pending_or_close(self) -> tuple[Note, ...]:
+        """Snapshot unread notes, or close if there are none."""
         with self._lock:
             if self._pending:
-                return False
+                return tuple(note for _, note in self._pending)
             self._closed = True
-            return True
+            return ()
 
     def seal(self) -> None:
         """Stop accepting steering without discarding pending notes."""
@@ -161,6 +161,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     """A steering mailbox registered to a managed subagent and its owner."""
 
     subagent_id: str
+    job_id: str
     child_agent_name: str
     caller_agent_name: str
     owner: dict[str, object]
@@ -209,13 +210,14 @@ def steering_channel(
     *,
     storage_root: Path,
     subagent_id: str,
+    job_id: str,
     child_agent_name: str,
     caller_agent_name: str,
     owner: ToolExecutionIdentity,
     caller_depth: int,
     storage_bindings: dict[str, dict[str, object]],
-    title: str = "",
-    peers: Callable[[str], Iterable[SteeringChannel]] = lambda _prefix: (),
+    title: str,
+    peers: Callable[[str], Iterable[SteeringChannel]],
     status_provider: Callable[[], _ChildStatus] | None = None,
     model_provider: Callable[[], str | None] | None = None,
 ) -> Iterator[SteeringChannel]:
@@ -223,6 +225,7 @@ def steering_channel(
     key = (storage_root.resolve(), subagent_id)
     channel = SteeringChannel(
         subagent_id,
+        job_id,
         child_agent_name,
         caller_agent_name,
         _canonical_steering_owner(owner),

@@ -1877,6 +1877,7 @@ def _subagent_context(
     *,
     channel: ExecutionChannel,
     minimal: bool = False,
+    peer_messages: bool = False,
     private_shell_scratch: bool = False,
 ) -> str:
     """Describe the immediate caller and the private channel this particular child can use."""
@@ -1896,6 +1897,8 @@ def _subagent_context(
             if minimal
             else ' Use `notify_parent` for updates or blockers and pass IDs from `attachment(action="register")` to hand off files.'
         )
+        if minimal and peer_messages:
+            guidance += " Use `subagent.list_peers` and `subagent.send_peer_message` to reach other running subagents."
     elif "workflow_peers" in toolkit_names:
         guidance += (
             " Use `mindroom-agent tools call workflow_peers.send_peer_message` to message the script or peers."
@@ -2786,6 +2789,10 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 channel=channel,
                 minimal=True,
+                peer_messages=all(
+                    (function := spec.functions.get(name)) is not None and function.toolkit == "subagent"
+                    for name in ("list_peers", "send_peer_message")
+                ),
                 private_shell_scratch=tool_assembly.private_shell_scratch,
             ),
             toolkit_names=tuple(dict.fromkeys(roster)),

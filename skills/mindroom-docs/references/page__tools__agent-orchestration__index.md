@@ -38,7 +38,8 @@ If the child has finished, use `continue_subagent` instead; use `job(action="can
 ### Messages Between Subagents
 
 Running subagents in the same conversation can send private notes to each other, even when different leads started them.
-Use `list_peers()` for their IDs, titles, and who started them; `send_peer_message(to, text)` queues a note for the next model step, not a read receipt.
+`list_peers()` gives you your ID and who started you, plus your peers' IDs, titles, and starters.
+`send_peer_message(to, text)` queues a note for the next model step, not a read receipt.
 For example, a coder can tell a tester the patch is ready, then call `wait_for_peer_message(wait_seconds=30)` to wait for the test result without polling.
 A lead already waiting with `job(action="wait")` wakes when a note arrives.
 If the receiver has ended, ask its starter to continue it.
