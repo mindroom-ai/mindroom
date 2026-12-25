@@ -611,7 +611,7 @@ def _wrapped_export_near_limit() -> str:
 
 
 @pytest.mark.asyncio
-async def test_device_api_refuses_other_users_and_administrators(
+async def test_device_api_refuses_other_users_and_administrators(  # noqa: PLR0915 - exercise the full device lifecycle
     tmp_path: Path,
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
@@ -696,6 +696,15 @@ async def test_device_api_refuses_other_users_and_administrators(
             assert 15 * 1024 * 1024 < len(json.dumps(body).encode()) < 16 * 1024 * 1024
             admitted = await client.post(route + "/keys", headers=headers(OWNER), json=body)
             assert admitted.json() == {"imported": 0}
+            unreadable = await client.post(
+                route + "/keys",
+                headers=headers(OWNER),
+                json={**body, "passphrase": "wrong-passphrase"},
+            )
+            assert unreadable.status_code == 409
+            assert unreadable.json() == {
+                "detail": "Could not read the Matrix key export. Check the file and passphrase.",
+            }
             body["key_file"] += "\n" * (15 * 1024 * 1024 + 1 - len(wrapped))
             assert (await client.post(route + "/keys", headers=headers(OWNER), json=body)).status_code == 422
             server.logout_offline = True
