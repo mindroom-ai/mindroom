@@ -1635,7 +1635,11 @@ async def test_requester_steer_continues_goal_before_question_is_shown(
     model = turn.models["default"]
     model.turns.extend(
         [
-            calls(tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True)),
+            calls(
+                tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True),
+                # Progress text is no question: it must not leave the goal waiting for another message.
+                content="Looking into it. " if show_tool_calls and not fresh else "",
+            ),
             [StreamProgress(), ModelSelected(SYNTHETIC, "default", Capabilities()), Await(stall)],
             calls(tool_call("complete_goal", "done", status="achieved")),
             answer("Checked deployment and printed the date."),

@@ -167,16 +167,17 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
         return
     action, reason = effect.action, effect.reason
     if effect.follow_up_sources is not None:
-        # A clean yield leaves other goals alone. Only prose or a fresh requester can carry an open question.
+        # A clean yield leaves other goals alone.
         sources = tuple(event_id for requester, event_id in effect.follow_up_sources if requester == goal.requester_id)
-        if (
-            not goal.waiting_for_requester
-            or (reply.state is ReplyState.COMPLETED and effect.has_answer)
-            or _has_source_after_wait(tx, goal, sources)
-        ):
+        if not goal.waiting_for_requester or _has_source_after_wait(tx, goal, sources):
             return
-        # The question was never shown, so the requester's earlier message continues the work instead of answering it.
-        action, reason = ("bind", "") if sources else ("pause", "turn_error")
+        if sources:
+            # The requester's message predates the wait, so it cannot answer the question: it continues the work.
+            action, reason = "bind", ""
+        elif reply.state is ReplyState.COMPLETED and effect.has_answer:
+            return  # Only shown prose can carry an open question.
+        else:
+            action, reason = "pause", "turn_error"
     elif goal.waiting_for_requester:
         # Keep the wait only if this turn durably answered, not for a tools-only or budget-ended reply.
         if action != "pause" and effect.has_answer:
