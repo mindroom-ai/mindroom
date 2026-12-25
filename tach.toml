@@ -12321,7 +12321,6 @@ visibility = [
 [[modules]]
 path = "mindroom.voice.ingress"
 depends_on = [
-    "mindroom.mid_turn",
     "mindroom.ai_policy",
     "mindroom.delivery_gateway",
     "mindroom.matrix.guarded_rooms",
@@ -12329,6 +12328,7 @@ depends_on = [
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
     "mindroom.matrix.provenance",
+    "mindroom.mid_turn",
     "mindroom.turns.queued_notice",
     "mindroom.coalescing.batch",
     "mindroom.coalescing.ingress_lanes",
@@ -12340,7 +12340,6 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.ingress"
 depends_on = [
-    "mindroom.mid_turn",
     "mindroom.constants",
     "mindroom.config.judgment_resolution",
     "mindroom.matrix_content_keys",
@@ -12359,6 +12358,7 @@ depends_on = [
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",
+    "mindroom.mid_turn",
     "mindroom.model_selection",
     "mindroom.turn_record",
     "mindroom.turns.queued_notice",
@@ -17818,8 +17818,6 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
-    "mindroom.turns.ingress",
-    "mindroom.voice.ingress",
     "mindroom.ai_runtime",
     "mindroom.mid_turn_judgment",
     "mindroom.reply_turn.request",
@@ -17827,6 +17825,8 @@ visibility = [
     "mindroom.router.relay",
     "mindroom.turn_policy",
     "mindroom.turns.facts",
+    "mindroom.turns.ingress",
+    "mindroom.voice.ingress",
     "mindroom.coalescing.batch",
 ]
 
