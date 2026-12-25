@@ -423,7 +423,7 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             return
         if (report := usage.settle()) is not None:
             yield report
-    # The request's own model is never skipped, so a failure ends the chain.
+    # The request's own model is skipped only after another route failed, so a failure ends the chain.
     assert failure is not None
     if request.requires_optional_tail and excluded_by_size:
         msg = "No model route could serve the continuation with its required input."
