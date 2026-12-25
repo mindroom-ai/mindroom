@@ -43,7 +43,12 @@ from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.visible_body import visible_content_from_content
-from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY, THREAD_SUMMARY_CONTENT_KEY
+from mindroom.matrix_content_keys import (
+    REASONING_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    STREAM_STATUS_KEY,
+    THREAD_SUMMARY_CONTENT_KEY,
+)
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
@@ -58,11 +63,13 @@ from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.usage.storage import run_usage_snapshot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
@@ -424,6 +431,101 @@ async def test_keyless_message_during_a_reply(
         await _assert_settled(turn, _STEER)
     else:
         assert QUEUED_MESSAGE_NOTICE_TEXT not in _contents(model.requests[1])
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("ordering", ["late-route", "early-route", "late-original"])
+async def test_duplicate_route_or_original_does_not_stop_its_own_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+) -> None:
+    """A route and its original can both arrive, but must not stop the one reply that answers them."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    steward, thread = "@mindroom_writer:localhost", "$thread"
+    room = _room(steward)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    turn.bot.config.agents["writer"].rooms = [_ROOM]
+    threaded = {"msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": thread}}
+    request = _first_request(thread_id=thread)
+    history = thread_history_result(
+        [
+            make_visible_message(sender=_REQUESTER, body="Start here", event_id=thread),
+            *request.thread_history,
+            make_visible_message(sender=_AGENT_ID, body="First reply", thread_id=thread),
+            make_visible_message(sender=_REQUESTER, body=_STEER_TEXT, event_id=_STEER, thread_id=thread),
+        ],
+        is_full_history=True,
+    )
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(return_value=history))
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", AsyncMock(return_value=history))
+    pending_before_lock: list[str] = []
+    pending_during_reply: list[tuple[int, int, int]] = []
+
+    async def original() -> None:
+        await _dispatch_room_message(turn, _STEER, 2, threaded | {"body": _STEER_TEXT})
+
+    async def route() -> None:
+        await admit_dispatch_event(
+            turn.bot._journal_dispatcher,
+            room,
+            parsed_route(
+                {
+                    "body": _STEER_TEXT,
+                    ROUTE_EVENT_TYPE: {"entity": _AGENT_ID, "event_ids": [_STEER], "thread_id": thread},
+                    ORIGINAL_SENDER_KEY: _REQUESTER,
+                    SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                    MID_TURN_MODE_KEY: "steer",
+                },
+                sender=steward,
+                origin_server_ts=3,
+            ),
+            EventKind.ROUTE,
+            EventClass.ACTIONABLE,
+        )
+        await turn.bot._journal_dispatcher.drain_once()
+
+    async def while_first_replies() -> None:
+        await original()
+        if ordering == "early-route":
+            await route()
+            queue = turn.runner.lifecycle_coordinator._conversation_for(request.response_envelope.target)
+            pending_before_lock.extend(message.event_id for message in queue.pending_message_snapshot())
+
+    async def while_follow_up_replies() -> None:
+        if ordering == "late-route":
+            await route()
+        elif ordering == "late-original":
+            await original()
+        queue = turn.runner.lifecycle_coordinator._conversation_for(request.response_envelope.target)
+        pending_during_reply.append(
+            (queue.pending_human_messages, len(queue.interrupting_snapshot()), len(queue.pending_mid_turn_snapshot())),
+        )
+
+    delivered = "Here is the follow-up answer."
+    model = turn.models["default"]
+    model.turns.append([Await(while_follow_up_replies), *answer(delivered)])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        if ordering == "late-original":
+            await route()
+        else:
+            model.turns.insert(0, [*_FIRST_BATCH[:-1], Await(while_first_replies), _FIRST_BATCH[-1]])
+            await turn.runner.generate_response(request)
+        await drain_coalescing(turn.bot)
+
+    owner = "$route" if ordering == "late-original" else _STEER
+    assert (await _reply(turn, owner)).state is rl.ReplyState.COMPLETED
+    assert [
+        body
+        for body, status in zip(turn.homeserver.bodies, turn.homeserver.statuses, strict=True)
+        if body == delivered and status == "completed"
+    ] == [delivered]
+    assert (len(model.requests), len(turn.models["judge"].requests)) == (1 if ordering == "late-original" else 2, 0)
+    assert pending_during_reply == [(0, 0, 0)]
+    if ordering == "early-route":
+        assert pending_before_lock == [_STEER, "$route"]
 
 
 @pytest.mark.usefixtures("tools")

@@ -712,6 +712,10 @@ class ResponseRunner:
                             signal_queued_message=signal_queued_message and not request.allows_no_report,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
+                            source_event_ids=(
+                                *request.sources.logical_source_event_ids,
+                                *request.sources.discovery_event_ids,
+                            ),
                             # The journal sorts discovery aliases; only the prompt sources retain route order.
                             visible_event_ids=(
                                 request.prompt_source_event_ids or None
