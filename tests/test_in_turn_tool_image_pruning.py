@@ -151,6 +151,7 @@ def test_viewed_images_exempt_from_transient_cap_and_bounded_by_backstop() -> No
     assert messages[3].images is None
     assert isinstance(messages[3].content, str)
     assert messages[3].content.startswith(f"{PRUNED_MEDIA_FOLLOW_UP_TEXT}\n\n")
+    assert "4-image, 10 MiB limit" in messages[3].content
     assert "view_file" in messages[3].content
     assert is_media_follow_up(messages[3])
 

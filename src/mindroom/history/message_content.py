@@ -33,16 +33,21 @@ def has_in_turn_fallback(messages: Sequence[Message]) -> bool:
     )
 
 
-_VIEWED_IMAGE_TARGET_COUNT = 4
-_VIEWED_IMAGE_TARGET_BYTES = 10 * 1024 * 1024
+# Reserve 12 slots for the current turn: Claude allows at most 20 images when one exceeds 2000 px.
+_HISTORY_VIEWED_IMAGE_TRIGGER_COUNT = 8
+_HISTORY_VIEWED_IMAGE_TRIGGER_BYTES = 10 * 1024 * 1024
+_HISTORY_VIEWED_IMAGE_TARGET_COUNT = 4
+_HISTORY_VIEWED_IMAGE_TARGET_BYTES = 5 * 1024 * 1024
 
 _IN_TURN_TRANSIENT_IMAGE_TRIGGER_COUNT = 10
 _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES = 4 * 1024 * 1024
 _IN_TURN_TRANSIENT_IMAGE_TARGET_COUNT = 2
 _IN_TURN_TRANSIENT_IMAGE_TARGET_BYTES = 1 * 1024 * 1024
 
-_VIEWED_IMAGE_TRIGGER_COUNT = 12
-_VIEWED_IMAGE_TRIGGER_BYTES = 15 * 1024 * 1024
+_IN_TURN_VIEWED_IMAGE_TRIGGER_COUNT = 12
+_IN_TURN_VIEWED_IMAGE_TRIGGER_BYTES = 15 * 1024 * 1024
+_IN_TURN_VIEWED_IMAGE_TARGET_COUNT = 4
+_IN_TURN_VIEWED_IMAGE_TARGET_BYTES = 10 * 1024 * 1024
 
 _VIEWED_IMAGE_REOPEN_HINT = (
     "Reopen the original workspace path with view_file, or an authorized attachment ID "
@@ -73,7 +78,13 @@ def _retained_viewed_images(messages: Sequence[Message]) -> set[tuple[int, int]]
             if not _is_viewed_image(image) or not image.content:
                 continue
             retained.append((message_index, image_index, len(image.content), True))
-            dropped = _select_viewed_images_to_drop(retained)
+            dropped = _select_images_to_drop(
+                retained,
+                trigger_count=_HISTORY_VIEWED_IMAGE_TRIGGER_COUNT,
+                trigger_bytes=_HISTORY_VIEWED_IMAGE_TRIGGER_BYTES,
+                target_count=_HISTORY_VIEWED_IMAGE_TARGET_COUNT,
+                target_bytes=_HISTORY_VIEWED_IMAGE_TARGET_BYTES,
+            )
             if dropped:
                 retained = [entry for entry in retained if entry[:2] not in dropped]
     return {(message_index, image_index) for message_index, image_index, _, _ in retained}
@@ -111,7 +122,7 @@ def _content_with_viewed_image_omission(message: Message, omitted: int) -> str:
     noun = "image" if omitted == 1 else "images"
     notice = (
         f"[{omitted} historical viewed {noun} omitted from replay to keep history within the "
-        f"{_VIEWED_IMAGE_TARGET_COUNT}-image, {_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
+        f"{_HISTORY_VIEWED_IMAGE_TARGET_COUNT}-image, {_HISTORY_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
         f"{_VIEWED_IMAGE_REOPEN_HINT}]"
     )
     content = render_message_content(message)
@@ -123,7 +134,7 @@ def _in_turn_viewed_omission_notice(omitted: int) -> str:
     noun = "image" if omitted == 1 else "images"
     return (
         f"[{omitted} earlier viewed {noun} omitted to keep context within the "
-        f"{_VIEWED_IMAGE_TARGET_COUNT}-image, {_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
+        f"{_IN_TURN_VIEWED_IMAGE_TARGET_COUNT}-image, {_IN_TURN_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
         f"{_VIEWED_IMAGE_REOPEN_HINT}]"
     )
 
@@ -151,16 +162,6 @@ def _select_images_to_drop(
         total_count -= 1
         total_bytes -= size
     return dropped
-
-
-def _select_viewed_images_to_drop(entries: Sequence[tuple[int, int, int, bool]]) -> set[tuple[int, int]]:
-    return _select_images_to_drop(
-        entries,
-        trigger_count=_VIEWED_IMAGE_TRIGGER_COUNT,
-        trigger_bytes=_VIEWED_IMAGE_TRIGGER_BYTES,
-        target_count=_VIEWED_IMAGE_TARGET_COUNT,
-        target_bytes=_VIEWED_IMAGE_TARGET_BYTES,
-    )
 
 
 def _prune_follow_up_message(message: Message, message_index: int, dropped: set[tuple[int, int]]) -> Message:
@@ -211,7 +212,13 @@ def prune_in_turn_tool_images(messages: list[Message]) -> bool:
         trigger_bytes=_IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES,
         target_count=_IN_TURN_TRANSIENT_IMAGE_TARGET_COUNT,
         target_bytes=_IN_TURN_TRANSIENT_IMAGE_TARGET_BYTES,
-    ) | _select_viewed_images_to_drop(viewed)
+    ) | _select_images_to_drop(
+        viewed,
+        trigger_count=_IN_TURN_VIEWED_IMAGE_TRIGGER_COUNT,
+        trigger_bytes=_IN_TURN_VIEWED_IMAGE_TRIGGER_BYTES,
+        target_count=_IN_TURN_VIEWED_IMAGE_TARGET_COUNT,
+        target_bytes=_IN_TURN_VIEWED_IMAGE_TARGET_BYTES,
+    )
     if not dropped:
         return False
     for message_index in sorted({index for index, _ in dropped}):

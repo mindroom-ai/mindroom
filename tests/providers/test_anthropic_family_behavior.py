@@ -3874,7 +3874,7 @@ def _picture_reply(route: str, index: int | None = None) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("route", "pictures"), [("anthropic", 13), ("anthropic", 12), ("openrouter", 13)])
+@pytest.mark.parametrize(("route", "pictures"), [("anthropic", 13), ("anthropic", 8), ("openrouter", 13)])
 async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     tmp_path: Path,
     route: str,

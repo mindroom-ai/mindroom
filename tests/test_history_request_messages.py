@@ -16,7 +16,6 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
     _build_interrupted_replay_run,
     build_interrupted_replay_snapshot,
@@ -473,29 +472,29 @@ def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images
     history = _replay([_agent_run("run", messages=stored)])
 
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(18, 23)
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(15, 23)
     ]
     notice = (
         "The tool call above generated the attached media.\n\n"
-        "[1 historical viewed image omitted from replay to keep history within the 4-image, 10 MiB limit. "
+        "[1 historical viewed image omitted from replay to keep history within the 4-image, 5 MiB limit. "
         'Reopen the original workspace path with view_file, or an authorized attachment ID with attachment(action="get", attachment_id=..., view=True).]'
     )
-    assert _contents(history[:18]) == [notice] * 18
+    assert _contents(history[:15]) == [notice] * 15
     assert all(message.images for message in stored)
 
 
-def test_history_viewed_images_fit_the_aggregate_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(message_content, "_VIEWED_IMAGE_TRIGGER_BYTES", 7)
-    monkeypatch.setattr(message_content, "_VIEWED_IMAGE_TARGET_BYTES", 5)
-    stored = [_media_follow_up(_viewed_image(index, b"x" * size)) for index, size in enumerate((3, 2, 3))]
+def test_history_viewed_images_fit_the_aggregate_byte_cap() -> None:
+    mib = 1024 * 1024
+    stored = [_media_follow_up(_viewed_image(index, b"x" * (size * mib))) for index, size in enumerate((4, 3, 3, 1))]
     # A shortened copy Agno's retired ``compress_tool_results`` stored beside a message still stands for its content.
     stored[0] = replace(stored[0], compressed_content="compressed earlier content")
 
-    history = _replay([_agent_run("run", messages=stored)])
+    at_limit = _replay([_agent_run("run", messages=stored[:3])])
+    assert [message.images for message in at_limit] == [message.images for message in stored[:3]]
 
+    history = _replay([_agent_run("run", messages=stored)])
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}1",
-        f"{VIEWED_IMAGE_ID_PREFIX}2",
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in (2, 3)
     ]
     assert str(history[0].content).startswith("compressed earlier content\n\n[1 historical viewed image omitted")
     # The notice replaces the content, so the copy, which the notice now quotes, goes.

@@ -286,43 +286,59 @@ def _default_answer(provider: str) -> httpx.Response:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("full_turn", [False, True], ids=["batch drop", "combined limit"])
 async def test_viewed_pictures_extend_a_warm_hold_until_one_batch_is_dropped(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    full_turn: bool,
 ) -> None:
     """Keep the prompt update anchored after a viewed picture until the next batch drop."""
     conversation = _Conversation.start(tmp_path, monkeypatch)
     conversation.config.agents["test_agent"].tools = ["attachments"]
     (conversation.workspace / "diagram.png").write_bytes(image_bytes())
 
-    async def view(index: int) -> list[dict[str, Any]]:
+    async def view(index: int, pictures: int = 1) -> list[dict[str, Any]]:
         function = {"name": "view_file", "arguments": json.dumps({"path": "diagram.png"})}
-        call = {"index": 0, "id": f"view-{index}", "type": "function", "function": function}
-        conversation.wire.replies = [_reply({"tool_calls": [call]}, "tool_calls"), _answer()]
+        call = {"index": 0, "type": "function", "function": function}
+        conversation.wire.replies = [
+            *(
+                _reply({"tool_calls": [{**call, "id": f"view-{index}-{slot}"}]}, "tool_calls")
+                for slot in range(pictures)
+            ),
+            _answer(),
+        ]
         return await conversation.turn(f"Look at diagram {index}.")
 
     def count_pictures(body: dict[str, Any]) -> int:
         return json.dumps(body["messages"]).count("data:image/png;base64,")
 
+    if full_turn:
+        # Eighteen earlier views fold to the history limit of eight.
+        await view(1, pictures=9)
+        await view(2, pictures=9)
+        requests = await view(3, pictures=12)
+        assert [count_pictures(body) for body in requests] == list(range(8, 21))
+        return
+
     _, last = await view(1)
     assert count_pictures(last) == 1
     conversation.write_rules(_VIOLET)
-    for index in range(2, 13):
+    for index in range(2, 9):
         first, final = await view(index)
         _extends(first, last, _assistant())
         assert len(_updates(final)) == 1
         assert count_pictures(final) == index
         last = final
 
-    _, thirteenth = await view(13)
-    assert count_pictures(thirteenth) == 13
-    # The 13th view is first included in the fold when the next turn replays it.
-    replayed, fourteenth = await view(14)
+    _, ninth = await view(9)
+    assert count_pictures(ninth) == 9
+    # The ninth view is first included in the fold when the next turn replays it.
+    replayed, tenth = await view(10)
     assert count_pictures(replayed) == 4
-    assert json.dumps(replayed["messages"]).count("omitted from replay") == 9
-    assert count_pictures(fourteenth) == 5
+    assert json.dumps(replayed["messages"]).count("omitted from replay") == 5
+    assert count_pictures(tenth) == 5
     [next_turn] = await conversation.turn("Describe what you can still see.")
-    _extends(next_turn, fourteenth, _assistant())
+    _extends(next_turn, tenth, _assistant())
 
 
 @pytest.mark.asyncio
