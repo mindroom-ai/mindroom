@@ -577,7 +577,7 @@ async def test_process_shutdown_fence_survives_late_sync_start(  # noqa: C901, P
     monkeypatch.setattr(bot, "invalidate_agent_reply_memberships", lambda *, reason: invalidations.append(reason))
     monkeypatch.setattr("mindroom.orchestration.runtime.retry_delay_seconds", lambda *_args, **_kwargs: 17)
     monkeypatch.setattr("mindroom.orchestration.runtime.asyncio.sleep", retry_sleep)
-    supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=2))
+    supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     await asyncio.wait_for(retry_entered.wait(), timeout=2)
     assert receive_starts == [1]
     before_shutdown_invalidations = list(invalidations)
