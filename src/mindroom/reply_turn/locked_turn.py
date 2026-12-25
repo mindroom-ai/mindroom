@@ -527,7 +527,7 @@ class LockedTurns:
         if request.requires_model_history_refresh or is_thread_history_degraded(request.thread_history):
             return False
         participants = get_agents_in_thread(request.thread_history, runtime.config, paths, room_id=request.room_id)
-        return len(set(candidates.allowed).intersection(participants)) < 2
+        return not any(r in participants and r.full_id != self.deps.matrix_full_id for r in candidates.allowed)
 
     def judgment_context(self, request: ResponseRequest) -> tuple[JudgmentMessage, ...] | None:
         """Return the public thread text judges read, or None until the history is refreshed."""

@@ -426,8 +426,11 @@ async def test_explicit_auto_then_keyless_in_one_tool_batch_steers_live_and_coal
     [
         ("room", False),
         ("shared-thread", False),
+        ("other-only-thread", False),
         ("solo-thread", True),
         ("team-thread", True),
+        ("team-owned-by-other", False),
+        ("self-mention", True),
         ("image", False),
         ("edit", False),
     ],
@@ -457,8 +460,10 @@ async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - re
         room = nio.MatrixRoom(_ROOM, responder)
         room.add_member(_REQUESTER, "User", None)
         room.add_member(responder, "Team", None)
-    other = "@mindroom_research:localhost"
-    turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+    # The team owner is chosen by sorted Matrix ID, not the order of the mentions.
+    other_name = "alpha" if case == "team-owned-by-other" else "research"
+    other = f"@mindroom_{other_name}:localhost"
+    turn.bot.config.agents[other_name] = AgentConfig(display_name="Other", rooms=[_ROOM])
     persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
     if case != "image":
         room.add_member(other, "Research", None)
@@ -469,9 +474,13 @@ async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - re
     if team:
         request = replace(request, response_envelope=replace(request.response_envelope, agent_name="check_team"))
     if thread_id is not None:
-        history = [make_visible_message(sender=responder, body="Earlier reply", thread_id=thread_id)]
-        if case == "shared-thread":
-            history.append(make_visible_message(sender=other, body="Another reply", thread_id=thread_id))
+        prior_responders = (
+            (responder, other) if case == "shared-thread" else (other if case == "other-only-thread" else responder,)
+        )
+        history = [
+            make_visible_message(sender=sender, body="Earlier reply", thread_id=thread_id)
+            for sender in prior_responders
+        ]
         history.extend(request.thread_history)
         refreshed = thread_history_result(history, is_full_history=True)
         monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(return_value=refreshed))
@@ -480,8 +489,10 @@ async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - re
         content: dict[str, object] = {"msgtype": "m.text", "body": _STEER_TEXT}
         if thread_id is not None:
             content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
-        if case == "edit":
+        if case in {"edit", "self-mention"}:
             content["m.mentions"] = {"user_ids": [_AGENT_ID]}
+        if case == "team-owned-by-other":
+            content["m.mentions"] = {"user_ids": [_AGENT_ID, other]}
         if case == "image":
             await _dispatch_room_message(
                 turn,

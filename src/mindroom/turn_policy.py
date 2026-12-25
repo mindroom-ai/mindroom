@@ -910,8 +910,6 @@ class TurnPolicy:
             and self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
         ):
             return True
-        if analysis.am_i_mentioned:
-            return False
         explicit_members = self._explicit_team_mentions(
             mentioned_agents=analysis.mentioned_agents,
             mention_groups=(analysis.raw_mentioned_agents,),
@@ -920,7 +918,7 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
-        return bool(analysis.mentioned_agents or analysis.has_non_agent_mentions)
+        return not analysis.am_i_mentioned and bool(analysis.mentioned_agents or analysis.has_non_agent_mentions)
 
     def _surfaces_requested_team(
         self,
