@@ -171,12 +171,19 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
         _save(tx, goal, new)
 
 
-def pause_bound(tx: Transaction, reply: Reply, reason: Literal["stopped_by_user", "turn_error"]) -> None:
+def pause_bound(
+    tx: Transaction,
+    reply: Reply,
+    reason: Literal["stopped_by_user", "turn_error"],
+    *,
+    requester_only: bool = False,
+) -> None:
     """Pause failed work or undeliverable questions; only a Stop interrupts an event wait."""
     tx.execute(
         """UPDATE conversation_goals SET status='paused', reason=?, revision=revision+1, updated_at=?,
             requester_wait_after_receipt=NULL
         WHERE room_id=? AND thread_id=? AND bound_reply_id=?
+          AND (? = 0 OR requester_wait_after_receipt IS NOT NULL)
           AND (status='active' OR (status='waiting' AND (?='stopped_by_user' OR requester_wait_after_receipt IS NOT NULL)))""",
         (
             reason,
@@ -184,6 +191,7 @@ def pause_bound(tx: Transaction, reply: Reply, reason: Literal["stopped_by_user"
             reply.room_id,
             encode_thread_id(reply.thread_id),
             reply.reply_id,
+            int(requester_only),
             reason,
         ),
     )
@@ -329,7 +337,9 @@ class GoalStore:
             return None
 
         def write(tx: Transaction) -> Goal | None:
-            if reply_id is not None and _reply_stopped(tx, reply_id):
+            # Serialize the wait with a terminal reply exit, even when only the existing binding is used.
+            guarded_reply = new.bound_reply_id if action == "wait_requester" else reply_id
+            if guarded_reply is not None and _reply_stopped(tx, guarded_reply):
                 return None
             if action == "wait_requester":
                 row = tx.fetchone("SELECT COALESCE(MAX(receipt_order), 0) AS receipt FROM journal_events")

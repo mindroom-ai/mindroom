@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom import reply_lifecycle as rl
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal.models import EventKind
+from mindroom.event_journal.models import DepartureSource, EventKind
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
@@ -24,11 +26,13 @@ from mindroom.turn_restrictions import DENY_ALL
 from tests import test_event_journal_store as journal_tests
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
+from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import _team_reply, _turn
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore
@@ -252,6 +256,86 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
     assert saved
     assert (saved.status, saved.bound_reply_id) == ("active", "answer")
     assert (saved.auto_wake_count, saved.last_wake_at) == (1, waiting.last_wake_at)
+
+
+@pytest.mark.parametrize("ending", ["redacted", "owner-removed", "replay-dropped", "room-departed"])
+@pytest.mark.parametrize("journal_database", ["sqlite", "postgres"], indirect=True)
+async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
+    journal_database: Callable[[], EventJournalStore],
+    ending: Literal["redacted", "owner-removed", "replay-dropped", "room-departed"],
+) -> None:
+    """The original goal stays, but it cannot wait for an answer after its new question is abandoned."""
+    store = journal_database()
+    principal = store.principal("general@alice")
+    target = _target(thread_id="$thread")
+    room_id, thread_id = target.room_id, target.resolved_thread_id
+    await admit_room_membership(principal, room_id, "join")
+    start = replace(
+        _plain_request(target, source_event_id="$task"),
+        disposition=SourceDisposition.GOAL,
+        prompt="/goal check deployment",
+    )
+    assert (await _admit(store, start, "first-reply"))[0].owner_run is not None
+    original = await store.goals.get(room_id, thread_id)
+    assert original is not None
+    assert await store.goals.change(original, "wait_requester", "Need the region")
+    follow_up = _plain_request(target, source_event_id="$follow-up")
+    envelope = follow_up.response_envelope
+    follow_up = replace(
+        follow_up,
+        response_envelope=replace(envelope, origin=replace(envelope.origin, _human_authored=True)),
+    )
+    async with reply_span(
+        principal,
+        source_event_id="$follow-up",
+        room_id=room_id,
+        thread_id=thread_id,
+        entity_name="general",
+    ) as second:
+        admitted, notice = await _admit(store, follow_up, second.reply_id)
+        assert admitted.owner_run is not None
+        assert notice is None
+        active = await store.goals.get(room_id, thread_id)
+        assert active is not None
+        assert (active.goal_id, active.status, active.bound_reply_id) == (original.goal_id, "active", second.reply_id)
+        waiting = await store.goals.change(active, "wait_requester", "Need the environment")
+        assert waiting is not None
+        assert waiting.waiting_for_requester
+
+    if ending == "redacted":
+        await journal_tests.admit(
+            principal,
+            "$redaction",
+            kind=EventKind.REDACTION,
+            room_id=room_id,
+            redacts="$follow-up",
+            content={},
+        )
+    elif ending == "room-departed":
+        await admit_room_membership(principal, room_id, "leave", source=DepartureSource.LOCAL)
+    else:
+        store = journal_database()
+        principal = store.principal("general@alice")
+        if ending == "owner-removed":
+            assert await store.end_entity_replies(lambda name: name == "general", now_ns=time.time_ns()) == 1
+        else:
+            await principal.replies.write_generation("replacement")
+            await principal.replies.owner_lost("replacement", now_ns=time.time_ns())
+            assert "$follow-up" in await principal.replies.continued_replies()
+            assert await store.goals.get(room_id, thread_id) == waiting
+            assert await principal.settle("$follow-up") == (second.reply_id,)
+
+    ended = await principal.replies.load(second.reply_id)
+    assert ended is not None
+    assert ended.state is (rl.ReplyState.FAILED if ending == "owner-removed" else rl.ReplyState.GONE)
+    assert ended.event_id is None
+    assert ended.owed_write is None
+    assert not await principal.is_pending("$follow-up")
+    assert "$follow-up" not in await principal.replies.continued_replies()
+    paused = await store.goals.get(room_id, thread_id)
+    assert paused is not None
+    assert (paused.goal_id, paused.bound_reply_id) == (waiting.goal_id, second.reply_id)
+    assert (paused.status, paused.reason, paused.requester_wait_after_receipt) == ("paused", "turn_error", None)
 
 
 @pytest.mark.parametrize(

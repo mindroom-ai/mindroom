@@ -15,15 +15,19 @@ from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.goals import GoalStore
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.llm.messages import system_text
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.owner_run_options import restore_owner_run
+from mindroom.reply_presentation import Presentation, Segment
+from mindroom.reply_scope import terminal_write
 from tests import test_event_journal_store as journal_tests
 from tests.bot_helpers import dispatch_reaction_durably
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
+from tests.reply_span_helpers import reply_span
 from tests.scripted_agent_helpers import stored_runs
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import drain_coalescing
@@ -325,7 +329,8 @@ async def test_restart_uses_original_answer_receipt(
 ) -> None:
     """Restart preserves a fresh answer but cannot freshen a pre-wait source."""
     turn, waiting = await _start_requester_wait(tmp_path, monkeypatch, *([answer("Noted.")] if stale else []))
-    goals = turn.bot.journal_principal().goals
+    principal = turn.bot.journal_principal()
+    goals = principal.goals
     reached = asyncio.Event()
 
     async def block_admission(*_args: object, **_kwargs: object) -> None:
@@ -350,8 +355,35 @@ async def test_restart_uses_original_answer_receipt(
         # The reply was interrupted before a later wait and still owes an ordinary answer on replay.
         active = await goals.change(waiting, "resume")
         assert active is not None
-        waiting = await goals.change(active, "wait_requester", "Ask again")
-        assert waiting is not None
+        assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+        assert await goals.change(active, "wait_requester", "Too late") is None
+        paused = await goals.change(active, "pause", "user_paused")
+        assert paused is not None
+        async with reply_span(
+            principal,
+            source_event_id="$ask-again",
+            room_id=_ROOM,
+            thread_id=_SOURCE,
+            runtime=turn.bot._reply_runtime,
+        ) as later:
+            active = await goals.change(paused, "resume", reply_id=later.reply_id)
+            assert active is not None
+            waiting = await goals.change(active, "wait_requester", "Ask again")
+            assert waiting is not None
+            question = "Which environment?"
+            shown = Presentation(segments=(Segment(kind="answer", text=question, span_id=later.span_id),))
+            write = terminal_write(later, shown, state=rl.ReplyState.COMPLETED)
+            assert await principal.enqueue_reply_row(
+                ReplyRowRequest(later.reply_id, later.span_id, write.decide, stage=rl.WriteStage.FINAL),
+                PreparedReplyRow(payload={"msgtype": "m.text", "body": question}),
+            )
+        assert await principal.claim_matrix_delivery(delivery_id="$ask-again", stage=rl.WriteStage.FINAL)
+        await principal.acknowledge_matrix_delivery(
+            delivery_id="$ask-again",
+            stage=rl.WriteStage.FINAL,
+            event_id="$later-question",
+            delivered_projections=(),
+        )
 
     replacement = _new_bot(tmp_path, direct_response_admission=False)
     replacement.client = turn.bot.client

@@ -56,6 +56,7 @@ __all__ = [
     "approval_released",
     "claim",
     "decide_on_span",
+    "depart_room",
     "drop_replays",
     "edit_delivery_id",
     "end_entity_replies",
@@ -169,6 +170,8 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
             and transition.reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
         ):
             goals.pause_bound(transaction, transition.reply, "turn_error")
+        elif transition.applied and transition.abandons_answer:
+            goals.pause_bound(transaction, transition.reply, "turn_error", requester_only=True)
         held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
         if held != transition.reply.approval_id:
             transition = replace(transition, reply=replace(transition.reply, approval_id=held))
@@ -348,6 +351,19 @@ def end_replies_of_deleted_source(
             )
 
 
+def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, now_ns: int) -> None:
+    """End the room's replies and drop their owed writes without touching Matrix."""
+    for reply_id in reply_messages.for_departure(transaction, principal_id, room_id):
+        reply = reply_messages.lock(transaction, principal_id, reply_id)
+        assert reply is not None
+        current = (
+            None
+            if reply.current_span_id is None
+            else reply_spans.load(transaction, principal_id, reply.current_span_id)
+        )
+        apply(transaction, principal_id, rl.departed(reply, current, now_ns=now_ns))
+
+
 def approval_finished(
     transaction: Transaction,
     principal_id: str,
@@ -363,10 +379,11 @@ def approval_finished(
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
     failure_kind = None if continuation.failure is None else continuation.failure.kind
-    if failure_kind is rl.ApprovalFailureKind.USER_STOP:
-        goals.pause_bound(transaction, reply, "stopped_by_user")
-    elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
-        goals.pause_bound(transaction, reply, "turn_error")
+    if reply.state is not rl.ReplyState.COMPLETED:
+        if failure_kind is rl.ApprovalFailureKind.USER_STOP:
+            goals.pause_bound(transaction, reply, "stopped_by_user")
+        elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
+            goals.pause_bound(transaction, reply, "turn_error")
     return apply(
         transaction,
         principal_id,
@@ -582,7 +599,7 @@ def _apply_stop(
     applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
     if not applied.transition.applied:
         return applied
-    if not superseded_by_edit:
+    if not superseded_by_edit and not reply.terminal:
         goals.pause_bound(transaction, reply, "stopped_by_user")
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 

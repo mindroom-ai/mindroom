@@ -818,7 +818,7 @@ def _advance_membership_epoch(
         room_id=room_id,
         reason="Approval transport left the room.",
     )
-    reply_messages.depart_room(transaction, principal_id, room_id, now_ns=time.time_ns())
+    replies.depart_room(transaction, principal_id, room_id, now_ns=time.time_ns())
     transaction.execute(
         """
         UPDATE matrix_delivery_outbox AS delivery SET retired = 1
