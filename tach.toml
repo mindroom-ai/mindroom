@@ -6983,7 +6983,7 @@ expose = [
     "matrix_message_target_item",
     "merge_fork_parent_display_names",
     "personal_status_items",
-    "prepare_memory_and_model_context",
+    "prepare_model_context",
     "thread_fork_item",
     "with_matrix_message_target",
     "with_silent_schedule_delivery",
