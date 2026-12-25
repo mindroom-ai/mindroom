@@ -85,7 +85,7 @@ async def turn_on(request: Request, target: _Owner) -> OwnerDeviceStatus:
 
 @router.delete("")
 async def turn_off(request: Request, target: _Owner) -> OwnerDeviceStatus:
-    """Remove the local encryption keys and retire the device."""
+    """Remove the local encryption keys and sign the device out."""
     require_connections_api_mutation(request)
     try:
         return await target.devices.turn_off(target.agent, target.owner)

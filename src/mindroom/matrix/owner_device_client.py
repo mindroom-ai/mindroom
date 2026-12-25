@@ -119,8 +119,6 @@ class OwnerDeviceClient(MarkedMatrixClient):
         imported = 0
         for batch in batched(sessions, 8, strict=False):
             async with self._crypto_lock:
-                if self.process_shutdown_transport_fenced:
-                    break
                 saved: dict[tuple[str, str, str], InboundGroupSession] = {}
                 with self.store.database.atomic():
                     rows = MegolmInboundSessions.select(

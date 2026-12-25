@@ -6,12 +6,10 @@ client that the application-service token in the primary runtime's environment a
 
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor, MatrixUserRefused, matrix_user_actor
 from mindroom.custom_tools.matrix_user_reads import (
@@ -27,7 +25,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     search_messages,
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
-from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices, get_owner_devices
+from mindroom.matrix.owner_devices import get_owner_devices
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -136,33 +134,12 @@ class MatrixUserTools(Toolkit):
             devices = get_owner_devices(self._runtime_paths)
             # The gateway can still use the HTTP-only reads, but has no conversation to lend a device to.
             if devices is not None and get_tool_runtime_context() is not None:
-                # The device may cancel its own work, never the turn that asked for it.
-                task = asyncio.create_task(self._run_with_device(devices, actor, run))
-
-                def cancel_child() -> None:
-                    if not task.cancelling():
-                        task.cancel()
-
-                fields = await wait_for_future_until_complete(task, on_cancel=cancel_child)
-                if fields is not None:
-                    return self._payload("ok", action=action, **fields)
+                async with devices.client(actor.agent_name, actor.person_user_id) as client:
+                    if client is not None:
+                        return self._payload("ok", action=action, **await run(client, actor))
             return await self._masquerade(action, run, actor)
-        except OwnerDeviceError as refused:
-            message = str(refused)
-            if action == "send":
-                message += " The message may have been sent."
-            return self._payload("error", action=action, message=message)
         except REQUEST_FAILURES as failed:
             return self._payload("error", action=action, message=request_failure(failed))
-
-    async def _run_with_device(
-        self,
-        devices: OwnerDevices,
-        actor: MatrixUserActor,
-        run: _Run,
-    ) -> dict[str, object] | None:
-        async with devices.client(actor.agent_name, actor.person_user_id) as client:
-            return None if client is None else await run(client, actor)
 
     async def _masquerade(self, action: str, run: _Run, actor: MatrixUserActor) -> str:
         """Use the HTTP-only client when the agent has no active owner device."""

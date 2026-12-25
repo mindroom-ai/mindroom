@@ -329,6 +329,12 @@ def _setup(tmp_path: Path, server: _Server) -> tuple[Config, RuntimePaths]:
     return config, paths
 
 
+async def _wait_for_device_removal(directory: Path) -> None:
+    async with asyncio.timeout(3):
+        while directory.exists():  # noqa: ASYNC110 - wait for local cleanup after the server answers logout
+            await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
 async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server) -> None:
     """Restore the same device on restart and erase the store when the owner removes it."""
@@ -363,9 +369,8 @@ async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server)
         assert server.ids == [on.device_id]
         server.removed = True
         server.wake_sync.set()
-        await asyncio.wait_for(server.logged_out.wait(), timeout=3)
+        await _wait_for_device_removal(record.parent)
         assert second.status(AGENT).state == "off"
-        assert not record.parent.exists()
         assert server.logout_attempts == 1
     finally:
         await first.close()
@@ -391,7 +396,7 @@ async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server
         assert set(server.ids) == {on.device_id}
         (record,) = paths.storage_root.rglob("device.json")
         server.logout_offline = True
-        with pytest.raises(OwnerDeviceError, match="keys .*deleted.*try again"):
+        with pytest.raises(OwnerDeviceError, match=r"keys .*deleted.*try again"):
             await second.turn_off(AGENT, OWNER)
         assert list(record.parent.iterdir()) == [record]
         assert json.loads(record.read_text())["off"] is True
@@ -414,7 +419,7 @@ async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server
         await asyncio.wait_for(server.logged_out.wait(), timeout=3)
         assert server.logout_attempts == 2
         if retry != "on":
-            assert not record.parent.exists()
+            await _wait_for_device_removal(record.parent)
     finally:
         await first.close()
         await second.close()
