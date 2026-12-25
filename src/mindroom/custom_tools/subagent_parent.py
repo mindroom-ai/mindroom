@@ -65,7 +65,7 @@ class SubagentParentTools(Toolkit):
         return self._observation.steering if running_child_run() is self._observation else None
 
     async def list_peers(self, limit: int = 20, offset: int = 0) -> str:
-        """List your ID and other running subagents here, newest first."""
+        """List the other subagents running in this conversation, newest first, and your own ID."""
         validate_job_list_bounds(limit, offset)
         if (sender := self._peer_channel()) is None:
             return _PEER_UNBOUND
@@ -83,9 +83,12 @@ class SubagentParentTools(Toolkit):
         return json.dumps({"you": {"id": sender.subagent_id, "started_by": sender.started_by}, "peers": rows})
 
     async def send_peer_message(self, to: str, text: str) -> str:
-        """Queue text without waiting; queued does not mean read.
+        """Send a private message to another running subagent. It arrives before its next step; queued does not mean read.
 
-        Use an `id` from `list_peers` or a unique prefix of at least 8 characters.
+        Args:
+            to: An `id` from `list_peers`, not a name, or a unique prefix of at least 8 characters.
+            text: The message.
+
         """
         if not 0 < len(text.strip()) <= MAX_STEERING_CHARS:
             return f"Provide 1 to {MAX_STEERING_CHARS} characters of text."
@@ -105,9 +108,10 @@ class SubagentParentTools(Toolkit):
         }[outcome]
 
     async def wait_for_peer_message(self, wait_seconds: float) -> str:
-        """Messages arrive before requests. Wait a positive, finite time only when idle.
+        """Wait until a message from another subagent arrives or `wait_seconds` pass. You read it in your next step.
 
-        The message comes with the next request, not this result. With running children, use `job(action="wait")`.
+        Messages also arrive without waiting, so wait only when you have nothing else to do.
+        If you have running subagents of your own, use `job(action="wait")` instead.
         """
         seconds = validate_wait_seconds(wait_seconds, argument="wait_seconds")
         if not seconds:

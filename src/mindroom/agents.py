@@ -2789,10 +2789,7 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 channel=channel,
                 minimal=True,
-                peer_messages=all(
-                    (function := spec.functions.get(name)) is not None and function.toolkit == "subagent"
-                    for name in ("list_peers", "send_peer_message")
-                ),
+                peer_messages="send_peer_message" in spec.functions,
                 private_shell_scratch=tool_assembly.private_shell_scratch,
             ),
             toolkit_names=tuple(dict.fromkeys(roster)),
