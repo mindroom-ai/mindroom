@@ -254,9 +254,35 @@ async def test_another_member_gets_403(room: _Room, ask: Callable[..., PendingSe
 
 
 @pytest.mark.asyncio
-async def test_a_refused_member_does_not_block_an_overlapping_answer(
+@pytest.mark.parametrize(
+    ("first_user", "first_body", "status", "detail", "logs_expected"),
+    [
+        pytest.param(
+            BOB,
+            {"decline": True},
+            403,
+            "Only the person the agent asked can answer.",
+            ["forbidden", "saved"],
+            id="not-the-requester",
+        ),
+        pytest.param(
+            ALICE,
+            {"secret": SECRET, "keep": "disk"},
+            422,
+            "A key is always stored as the agent's key, so it has no keep to choose.",
+            ["saved"],
+            id="keep-on-a-key",
+        ),
+    ],
+)
+async def test_a_refused_key_answer_does_not_block_an_overlapping_answer(
     room: _Room,
     ask: Callable[..., PendingSecretRequest],
+    first_user: str,
+    first_body: dict[str, object],
+    status: int,
+    detail: str,
+    logs_expected: list[str],
 ) -> None:
     """The route refuses the first caller without holding the claim across a yield to the requester."""
     request = ask()
@@ -264,15 +290,15 @@ async def test_a_refused_member_does_not_block_an_overlapping_answer(
     # The in-process requests reach the route in order without any network I/O before it claims the card.
     with capture_logs() as logs:
         refused, saved = await asyncio.gather(
-            _answer(room, BOB, request.request_id, {"decline": True}),
+            _answer(room, first_user, request.request_id, first_body),
             _answer(room, ALICE, request.request_id, {"secret": SECRET}),
         )
 
-    assert refused.status_code == 403
+    assert (refused.status_code, refused.json()) == (status, {"detail": detail})
     assert saved.status_code == 204
     assert request.outcome.result() == "saved"
     assert _stored(room, request) == SECRET
-    assert [entry["status"] for entry in logs if entry["event"] == "secret_request_answered"] == ["forbidden", "saved"]
+    assert [entry["status"] for entry in logs if entry["event"] == "secret_request_answered"] == logs_expected
 
 
 @pytest.mark.asyncio
@@ -375,6 +401,26 @@ async def test_revoked_permission_gets_403_and_stores_nothing(
     assert not request.outcome.done()
     assert (await _answer(room, ALICE, request.request_id, {"decline": True})).status_code == 204
     assert request.outcome.result() == "declined"
+
+
+@pytest.mark.asyncio
+async def test_a_missing_key_scope_does_not_block_an_overlapping_decline(
+    room: _Room,
+    ask: Callable[..., PendingSecretRequest],
+) -> None:
+    """Losing access to the agent refuses a key without blocking the requester's decline."""
+    request = ask()
+    room.serve(_config(code_users=(BOB,)))
+
+    refused, declined = await asyncio.gather(
+        _answer(room, ALICE, request.request_id, {"secret": SECRET}),
+        _answer(room, ALICE, request.request_id, {"decline": True}),
+    )
+
+    assert (refused.status_code, refused.json()) == (403, {"detail": CANNOT_SET})
+    assert declined.status_code == 204
+    assert request.outcome.result() == "declined"
+    assert _stored(room, request) is None
 
 
 @pytest.mark.asyncio
@@ -801,6 +847,29 @@ async def test_an_invalid_temporary_value_is_refused(
     assert request.kept is None
     assert _given(room, given) == {}
     assert _secret_files(room) == []
+
+
+@pytest.mark.asyncio
+async def test_a_blank_temporary_answer_does_not_block_an_overlapping_answer(
+    room: _Room,
+    ask_temporary: Callable[[], PendingSecretRequest],
+    given: _TemporarySecrets,
+) -> None:
+    """A synchronous value refusal cannot make an overlapping valid answer see an inactive card."""
+    request = ask_temporary()
+
+    with capture_logs() as logs:
+        refused, saved = await asyncio.gather(
+            _answer(room, ALICE, request.request_id, {"secret": "   ", "keep": "disk"}),
+            _answer(room, ALICE, request.request_id, {"secret": TEMPORARY}),
+        )
+
+    assert (refused.status_code, refused.json()) == (422, {"detail": "Secret cannot be empty or whitespace"})
+    assert saved.status_code == 204
+    assert (request.outcome.result(), request.kept) == ("saved", "memory")
+    assert _given(room, given) == {"SUDO_PASSWORD": TEMPORARY}
+    assert _secret_files(room) == []
+    assert [entry["status"] for entry in logs if entry["event"] == "secret_request_answered"] == ["invalid", "saved"]
 
 
 @pytest.mark.asyncio
