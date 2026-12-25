@@ -252,6 +252,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         mode = "" if as_job else "Waits inline. "
         if matrix:
             mode = "No new Matrix thread. " if not mode else "Waits inline; no new Matrix thread. "
+        if as_job:
+            mode += "Subagents that run at the same time can message each other. "
         workspace = " except in dedicated scratch" if self._scratch_workers and self._dedicated_workers else ""
         return (
             f"New child; allowed: {available_targets}. "

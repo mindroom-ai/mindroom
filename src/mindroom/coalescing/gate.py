@@ -96,6 +96,8 @@ class _QueuedEvent:
     source_event_id: str | None
     ready_result: ReadyPendingEvent
     lane_slot: LaneSlot | None = None
+    # Fresh automation yields to people still waiting in the queue.
+    yields: bool = False
 
     @property
     def pending_event(self) -> PendingEvent:
@@ -218,9 +220,9 @@ class CoalescingGate:
     Ingress enters a per-(room, sender) lane in receipt order; lanes deliver
     only ready, conversation-assigned events to this gate. State machine per
     (room, thread, sender) key:
-    IDLE (absent) -> DEBOUNCE -> flush -> IN_FLIGHT, while all undispatched
-    work remains in one FIFO queue. Ordinary text completes a live utterance
-    and flushes immediately; adaptive text waits its configured quiet period.
+    IDLE (absent) -> DEBOUNCE -> flush -> IN_FLIGHT.
+    Waiting automation yields to people, preserving receipt order within each group and the place of interrupted replays.
+    Ordinary text completes a live utterance and flushes immediately; adaptive text waits its configured quiet period.
     A live batch ending in media waits the debounce window for more attachments or a trailing
     caption (a continuous attachment stream extends the window without
     bound). A composer submission marks its events instead: one that says
@@ -537,7 +539,7 @@ class CoalescingGate:
             return None
 
         start, end = burst
-        # Excise the burst in place without disturbing the receipt order around it.
+        # Excise the burst in place without disturbing the queue order around it.
         room_gate.queue.rotate(-start)
         for _ in range(start, end):
             room_gate.queue.popleft()
@@ -663,8 +665,9 @@ class CoalescingGate:
 
     @staticmethod
     def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> None:
+        order = (admission.yields, admission.receipt_time)
         for index, queued in enumerate(gate.queue):
-            if admission.receipt_time < queued.receipt_time:
+            if order < (queued.yields, queued.receipt_time):
                 gate.queue.insert(index, admission)
                 return
         gate.queue.append(admission)
@@ -722,7 +725,7 @@ class CoalescingGate:
         run_limit: int | None,
     ) -> bool:
         normal_count = CoalescingGate._live_run_length(gate.queue, run_limit=run_limit)
-        return normal_count < len(gate.queue)
+        return normal_count < len(gate.queue) and not gate.queue[normal_count].yields
 
     def _turn_length(
         self,
@@ -1001,21 +1004,25 @@ class CoalescingGate:
         enqueue_start = time.monotonic()
         key = self._busy_conversation_key(key, ready_result)
         gate = self._gate_for_admission(key)
+        pending_event = ready_result.pending_event
+        claim = pending_event.claim
         admission = _QueuedEvent(
             received_at=received_at if received_at is not None else time.time(),
             receipt_time=receipt_time if receipt_time is not None else time.monotonic(),
             source_event_id=source_event_id,
             ready_result=ready_result,
             lane_slot=lane_slot,
+            yields=pending_event.facts.origin.automation_origin is not None
+            and (claim is None or not claim.prepares_replay(key.room_id, key.thread_id)),
         )
         self._insert_queued_event(gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
-        path = self._enqueue_path(kind, ready_result.pending_event)
+        path = self._enqueue_path(kind, pending_event)
         self._record_enqueue(
             key,
             gate,
-            ready_result.pending_event,
+            pending_event,
             enqueue_start,
             path=path,
             flush_outcome="scheduled_drain" if path == "zero_debounce" else None,

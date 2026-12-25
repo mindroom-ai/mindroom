@@ -83,7 +83,10 @@ __all__ = [
     "CredentialsUnreadableError",
     "StoredCredentialsUpdate",
     "credential_layers",
+    "decode_credentials_encryption_key",
+    "decrypt_credentials_payload",
     "delete_scoped_credentials",
+    "encrypt_credentials_payload",
     "get_runtime_credentials_manager",
     "get_runtime_shared_credentials_manager",
     "load_scoped_credentials",
@@ -128,7 +131,8 @@ def _scoped_credentials_dir_part(value: str) -> str:
     return f"{safe_prefix or 'scope'}-{digest}"
 
 
-def _decode_credentials_encryption_key(value: str) -> bytes:
+def decode_credentials_encryption_key(value: str) -> bytes:
+    """Decode the configured base64-encoded credential encryption key."""
     normalized = value.strip()
     padding = "=" * (-len(normalized) % 4)
     try:
@@ -163,19 +167,21 @@ def _decode_credentials_json(payload: bytes, service: str) -> dict[str, Any]:
     return data
 
 
-def _encrypted_credentials_payload(
+def encrypt_credentials_payload(
     credentials: dict[str, Any],
     *,
     service: str,
     key: bytes,
 ) -> bytes:
+    """Encrypt a JSON credential record, binding it to its storage scope."""
     plaintext = json.dumps(credentials, separators=(",", ":"), sort_keys=True).encode("utf-8")
     nonce = secrets.token_bytes(_AES_GCM_NONCE_SIZE)
     ciphertext = AESGCM(key).encrypt(nonce, plaintext, _credentials_aad(service))
     return _ENCRYPTED_CREDENTIALS_MAGIC + base64.urlsafe_b64encode(nonce + ciphertext)
 
 
-def _decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) -> dict[str, Any]:
+def decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) -> dict[str, Any]:
+    """Decrypt and authenticate a credential record for its storage scope."""
     if not payload.startswith(_ENCRYPTED_CREDENTIALS_MAGIC):
         msg = "Plaintext credential JSON is not accepted when credential encryption is enabled"
         raise ValueError(msg)
@@ -189,7 +195,7 @@ def _decrypt_credentials_payload(payload: bytes, *, service: str, key: bytes) ->
 
 def _decode_credentials_payload(payload: bytes, *, service: str, key: bytes | None) -> dict[str, Any]:
     if key is not None:
-        return _decrypt_credentials_payload(payload, service=service, key=key)
+        return decrypt_credentials_payload(payload, service=service, key=key)
     return _decode_credentials_json(payload, service)
 
 
@@ -488,7 +494,7 @@ class CredentialsManager:
         self._encryption_key_config = _runtime_env_policy.credentials_encryption_key_value(encryption_key)
         self._declared: Mapping[str, DeclaredCredential] = dict(declared or {})
         self._encryption_key = (
-            _decode_credentials_encryption_key(self._encryption_key_config)
+            decode_credentials_encryption_key(self._encryption_key_config)
             if self._encryption_key_config is not None
             else None
         )
@@ -571,7 +577,7 @@ class CredentialsManager:
         """Serialize credentials with the same policy used by the file store."""
         normalized_service = validate_service_name(service)
         if self._encryption_key is not None:
-            return _encrypted_credentials_payload(
+            return encrypt_credentials_payload(
                 credentials,
                 service=normalized_service,
                 key=self._encryption_key,
@@ -869,7 +875,7 @@ def read_primary_runtime_requester_credentials(
         key = (
             None
             if runtime_key.encryption_key is None
-            else _decode_credentials_encryption_key(runtime_key.encryption_key)
+            else decode_credentials_encryption_key(runtime_key.encryption_key)
         )
         return _decode_credentials_payload(payload, service=service, key=key)
     except _UNREADABLE_CREDENTIALS_ERRORS as exc:

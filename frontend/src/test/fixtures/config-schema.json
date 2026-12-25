@@ -3086,6 +3086,53 @@
         "name"
       ]
     },
+    "GeminiDecisionsJudgmentConfig": {
+      "additionalProperties": false,
+      "description": "Use Gemini Decisions API probabilities.",
+      "properties": {
+        "tags": {
+          "default": [],
+          "description": "AI policy tags for this judgment backend",
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "timeout_seconds": {
+          "default": 1.5,
+          "description": "Seconds to wait for the judgment before falling back",
+          "exclusiveMinimum": 0.0,
+          "maximum": 30.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "provider": {
+          "const": "gemini_decisions",
+          "description": "Judge with the Gemini Decisions API",
+          "title": "Provider",
+          "type": "string"
+        },
+        "credentials_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Credential service holding the Gemini API key; defaults to the Google provider credential",
+          "title": "Credentials Service"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "GeminiDecisionsJudgmentConfig",
+      "type": "object"
+    },
     "GitHubEventSourceConfig": {
       "additionalProperties": false,
       "description": "Shared GitHub webhook event source configuration.",
@@ -3419,6 +3466,7 @@
     "JudgmentConfig": {
       "discriminator": {
         "mapping": {
+          "gemini_decisions": "#/$defs/GeminiDecisionsJudgmentConfig",
           "llm": "#/$defs/LLMJudgmentConfig",
           "openai_decisions": "#/$defs/OpenAIDecisionsJudgmentConfig",
           "typesafe": "#/$defs/TypeSafeJudgmentConfig"
@@ -3434,6 +3482,9 @@
         },
         {
           "$ref": "#/$defs/OpenAIDecisionsJudgmentConfig"
+        },
+        {
+          "$ref": "#/$defs/GeminiDecisionsJudgmentConfig"
         }
       ]
     },
@@ -4621,6 +4672,20 @@
         }
       },
       "title": "MatrixSyncConfig",
+      "type": "object"
+    },
+    "MatrixUserConfig": {
+      "additionalProperties": false,
+      "description": "Deployment settings for Matrix access as a personal agent's owner.",
+      "properties": {
+        "encrypted_rooms": {
+          "default": false,
+          "description": "Allow owners to enable encrypted rooms for matrix_user",
+          "title": "Encrypted Rooms",
+          "type": "boolean"
+        }
+      },
+      "title": "MatrixUserConfig",
       "type": "object"
     },
     "MemoryAutoFlushConfig": {
@@ -8130,6 +8195,13 @@
         "expected_generation": null
       },
       "description": "Workflow run database settings, pinned at startup"
+    },
+    "matrix_user": {
+      "$ref": "#/$defs/MatrixUserConfig",
+      "default": {
+        "encrypted_rooms": false
+      },
+      "description": "Matrix access as an owner"
     },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",

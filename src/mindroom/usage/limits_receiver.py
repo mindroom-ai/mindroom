@@ -14,7 +14,6 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     ToDeviceAdmission,
     ToDeviceDroppedError,
-    authenticated_sender_is_current,
     authenticated_sender_matches,
     pinned_authenticated_sender,
     register_admitted_to_device_callback,
@@ -146,36 +145,29 @@ class _Receiver:
         reason = self.admission.reserve(key, target)
         return True if reason is None else _drop(event, request, reason)
 
+    def _require_current_admin(self, event: nio.AuthenticatedToDeviceEvent, target: PinnedMatrixDevice) -> Config:
+        """Run before the work and again before the reply: admin or device can change while the snapshot is computed."""
+        config = self.config_getter()
+        if not is_platform_administrator(event.sender, config, self.paths):
+            raise ToDeviceDroppedError(reason="not_admin")
+        if not authenticated_sender_matches(self.client, event, target):
+            raise ToDeviceDroppedError(reason="sender_device_changed")
+        return config
+
     async def _respond(
         self,
         event: nio.AuthenticatedToDeviceEvent,
         request: _Request,
         target: PinnedMatrixDevice,
     ) -> int:
-        config = self.config_getter()
-        if not is_platform_administrator(event.sender, config, self.paths):
-            raise ToDeviceDroppedError(reason="not_admin")
-        if not authenticated_sender_is_current(self.client, event) or not authenticated_sender_matches(
-            self.client,
-            event,
-            target,
-        ):
-            raise ToDeviceDroppedError(reason="sender_device_changed")
+        config = self._require_current_admin(event, target)
         snapshot = await get_provider_usage_snapshot(
             config=config,
             runtime_paths=self.paths,
             force_refresh=request.force_refresh,
         )
         content = fit_to_device_budget(snapshot.to_dict(request_id=request.request_id), max_bytes=_MAX_RESPONSE_BYTES)
-        # Recheck admin status and pinned sender device immediately before sending the encrypted reply.
-        if not is_platform_administrator(event.sender, self.config_getter(), self.paths):
-            raise ToDeviceDroppedError(reason="not_admin")
-        if not authenticated_sender_is_current(self.client, event) or not authenticated_sender_matches(
-            self.client,
-            event,
-            target,
-        ):
-            raise ToDeviceDroppedError(reason="sender_device_changed")
+        self._require_current_admin(event, target)
         await send_encrypted_to_device(
             self.client,
             target,
