@@ -88,7 +88,7 @@ Those files replace the ones the primary's own CA variables name, so they keep t
 Listing the tool says an agent may use Agent Keys, not that a user wants a connected account to work without the approvals of its native tools.
 Without the second opt-in, connecting a tool whose writes ask for approval would silently give the agent's commands the same account with its full scopes.
 Allowing an account therefore requires acknowledging that commands skip those approvals.
-Until then the broker never reads the connection; only the egress pages show that an account is connected, so a user can see what allowing it would use.
+Until then the broker never reads the connection; the egress pages still show whether an account is connected, so a user can see what allowing it would use.
 
 - The opt-in lives in the store of the connection it unlocks, and the broker and both APIs resolve that store through one function, so it cannot unlock another requester's or scope's account.
 - For a requester-scoped provider it covers the service of that name on all of the requester's agents, because the account itself is the requester's.
@@ -99,10 +99,11 @@ Until then the broker never reads the connection; only the egress pages show tha
 
 **An account can be allowed to read only, if the service declares how its API reads.**
 A routine that only reads would otherwise have to be granted writes or nothing.
-HTTP methods map onto reads and writes only for APIs that follow REST conventions, so a service offers this only through a `read_only` declaration.
+HTTP methods map onto reads and writes only for APIs that follow REST conventions, so a service offers this only through a `read_only` declaration, whose `post_paths` list the path prefixes of endpoints that read with `POST`.
 `github` declares none, because git clone and fetch read with `POST` to `git-upload-pack`, which a path prefix cannot name.
 WebSocket upgrades and method-override headers are refused under read, since either can write whatever the method says.
 A read opt-in gets no token once its service drops `read_only`, so it never fails open.
+An existing opt-in without an access level stays read and write.
 A stored API key is never limited this way, since a key is scoped where it is issued.
 The record is [Read-Only Access for Agent Keys Account Opt-Ins](../dev/2026-10-27-agent-keys-read-only-access-design.md).
 
@@ -115,7 +116,7 @@ A request therefore picks it with the `X-Agent-Keys-Service` header; changing th
 Rejected: labelled accounts beside each provider connection, which made each account a second kind of thing to list, connect, allow, and remove.
 The record is [Separate Accounts for Agent Keys Services](../dev/2026-10-27-agent-keys-separate-accounts-design.md).
 
-**An administrator key is one key for every agent, personal agents included.**
+**An administrator key is one key for every agent the service serves, personal agents included.**
 Users can see that it is set but never change it, so only the dashboard writes it and the Connections page refuses it.
 Rejected: a fallback key that a scope's own key overrides, because users could then change which key their agent uses.
 
@@ -132,7 +133,7 @@ Even a personal worker shares the workspace folder on a non-private agent, so pe
 
 **Everyone who uses a shared agent sees which account it acts as.**
 Its Google connections, and Atlassian ones registered with `requester_scoped=False`, belong to the agent, so everyone acts as the connected account.
-Connecting one therefore asks for confirmation first.
+The Connections page therefore asks for confirmation before connecting one; its API does not enforce that.
 
 **Configuration is trusted.**
 Whoever can write the `egress_broker` config, including agents with `config_manager`, can point a service at another host and so send its key there.
