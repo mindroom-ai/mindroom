@@ -69,11 +69,11 @@ def _requester_reply_sources(request: ResponseRequest) -> tuple[str, ...]:
         or request.disposition is not None
         or request.edit_regeneration
         or request.rerun_of_event_id is not None
-        or request.interactive_span_id is not None
     ):
         return ()
     if request.routed_requester_reply:
         return request.prompt_source_event_ids
+    # A selection answers through its human source, regardless of whether its acknowledgement span survives.
     return request.sources.logical_source_event_ids if origin._human_authored else ()
 
 
