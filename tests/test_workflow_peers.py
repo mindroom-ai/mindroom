@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from mindroom import authorization, secret_requests
+from mindroom import ai, authorization, secret_requests
 from mindroom import workflow as workflow_sdk
 from mindroom.agents import create_agent
 from mindroom.api.listener import serve_listener
@@ -32,6 +32,7 @@ from mindroom.delegation.lifecycle import (
     _CHILD_RUN,
     ChildRunObservation,
     child_run_context,
+    observe_child_event,
     prepare_child_turn,
     start_child_turn,
 )
@@ -50,7 +51,7 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
 )
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ReasoningDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TurnCompleted, UsageReported
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -101,6 +102,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.hooks.context import ToolBeforeBatchContext, ToolBeforeCallContext
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import JobGrant
@@ -594,8 +596,16 @@ async def test_mail_only_continuation_discards_a_refused_revision(
     routes = [(small, 4_000), (codex, None)] if codex_exhausted else [(small, 4_000)]
     _script_peer_fallbacks(stack, monkeypatch, *routes)
     args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+    reasoning: list[ReasoningDelta | ReasoningReset] = []
 
+    async def observe(event: RunEvent) -> None:
+        if isinstance(event, ReasoningDelta | ReasoningReset):
+            reasoning.append(event)
+        await observe_child_event(event)
+
+    monkeypatch.setattr(ai, "observe_child_event", observe)
     assert await stack.result("@0", "agent", args, {"name": "designer"}) == {"color": "blue"}
+    assert reasoning == [ReasoningDelta("Abandoned revision."), ReasoningReset()]
 
     _, attempted = primary.requests
     assert attempted.requires_optional_tail
