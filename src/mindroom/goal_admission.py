@@ -229,20 +229,24 @@ def finish_goal_turn(
     recorder: TurnRecorder,
     ending: TurnEnding,
     *,
-    steered: bool,
-    steer_sources: tuple[str, ...] = (),
+    follow_up_sources: tuple[str, ...] | None = None,
 ) -> SettleGoal | None:
-    """Snapshot the model outcome for the reply transaction. A clean steer or shutdown is not failure."""
+    """Snapshot the model outcome for the reply transaction."""
     if not isinstance(ending, Completed | Failed | Owed | Suppressed):
         return None
     reason = (recorder.run_metadata or {}).get(RUN_LOOP_STOP_REASON)
     budget_reached = recorder.model_call_limit_reached or reason in {"max_model_calls", "output_limit"}
     if budget_reached or reason in {"max_tool_calls", "failing_tool"}:
         return SettleGoal("pause", "budget_limit" if budget_reached else "step_limit")
-    if steered:
+    has_answer = (
+        isinstance(ending, Completed | Owed)
+        and bool(recorder.assistant_text.strip())
+        and not is_standalone_no_reply(recorder.assistant_text)
+    )
+    if follow_up_sources is not None:
         return (
-            SettleGoal("progress", steer_sources=steer_sources)
-            if steer_sources and isinstance(ending, Completed)
+            SettleGoal("progress", has_answer=has_answer, follow_up_sources=follow_up_sources)
+            if isinstance(ending, Completed)
             else None
         )
     # A visible wake's audit replaces delivery of an explicit answer, not an empty model reply.
@@ -255,9 +259,4 @@ def finish_goal_turn(
         return SettleGoal("empty") if human else SettleGoal("pause", "empty_replies")
     if isinstance(ending, Failed) or ending == Suppressed(Suppression.PARTICIPATION_FAILED):
         return SettleGoal("pause", "turn_error")
-    return SettleGoal(
-        "progress",
-        has_answer=isinstance(ending, Completed | Owed)
-        and bool(recorder.assistant_text.strip())
-        and not is_standalone_no_reply(recorder.assistant_text),
-    )
+    return SettleGoal("progress", has_answer=has_answer)

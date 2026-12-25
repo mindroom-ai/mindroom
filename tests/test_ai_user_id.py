@@ -2103,7 +2103,7 @@ class TestUserIdPassthrough:
         config, runtime_paths = _bound(tmp_path)
         _install(monkeypatch, answer("Partial response"))
         with queued_message_signal_context(None) as signal:
-            signal.ended_for_follow_up = True
+            signal.follow_up_sources = ()
             result = await _respond(make_turn_context("general", session_id="session1"), config, runtime_paths)
 
         payload = result.run_metadata[AI_RUN_METADATA_KEY]

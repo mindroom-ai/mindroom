@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.goal_rules import OUTCOMES, Action, Outcome, objective_error
+from mindroom.reply_lifecycle import ReplyState
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 
 from .identity import agent_of_principal, encode_thread_id
@@ -161,13 +162,20 @@ def halt(tx: Transaction, goal: Goal, *, clear: bool) -> bool:
 
 def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
     """Commit the model outcome with its reply, never against a replaced, paused or fulfilled goal."""
-    if effect.steer_sources:
-        return  # A clean Steer settles its own goal when its source dispatches.
     goal = _read(tx, reply.room_id, encode_thread_id(reply.thread_id))
     if not goal or goal.bound_reply_id != reply.reply_id:
         return
     action, reason = effect.action, effect.reason
-    if goal.waiting_for_requester:
+    if effect.follow_up_sources is not None:
+        # A clean yield leaves other goals alone. Only prose or a fresh requester can carry an open question.
+        if (
+            not goal.waiting_for_requester
+            or (reply.state is ReplyState.COMPLETED and effect.has_answer)
+            or _has_requester_reply_after_wait(tx, goal, effect.follow_up_sources, check_sender=True)
+        ):
+            return
+        action, reason = "pause", "turn_error"
+    elif goal.waiting_for_requester:
         # Keep the wait only if this turn durably answered, not for a tools-only or budget-ended reply.
         if action != "pause" and effect.has_answer:
             return
@@ -207,19 +215,9 @@ def pause_bound(
     reason: Literal["stopped_by_user", "turn_error"],
     *,
     requester_only: bool = False,
-    steer_sources: tuple[str, ...] = (),
     restored: bool = False,
 ) -> None:
     """Pause failed work or undeliverable questions; only a Stop interrupts an event wait."""
-    if steer_sources:
-        goal = _read(tx, reply.room_id, encode_thread_id(reply.thread_id))
-        if (
-            goal is not None
-            and goal.bound_reply_id == reply.reply_id
-            and goal.waiting_for_requester
-            and _has_requester_reply_after_wait(tx, goal, steer_sources, check_sender=True)
-        ):
-            return
     # A restored answer is what was shown before the failed regeneration, not a new write.
     # Without a write after the wait was committed, that answer cannot contain its question.
     tx.execute(

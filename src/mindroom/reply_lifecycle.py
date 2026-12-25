@@ -350,7 +350,7 @@ class SettleGoal:
     action: Literal["pause", "empty", "progress"]
     reason: str = ""
     has_answer: bool = False
-    steer_sources: tuple[str, ...] = ()
+    follow_up_sources: tuple[str, ...] | None = None
 
 
 type Effect = SettleSources | FenceApproval | CancelSpan | SettleGoal

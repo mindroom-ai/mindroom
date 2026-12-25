@@ -176,6 +176,11 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
     reply_messages.persist(transaction, principal_id, transition)
     post_commit: list[PostCommitEffect] = []
     for effect in transition.effects:
+        if isinstance(effect, rl.SettleGoal) and effect.follow_up_sources is not None:
+            assert reply is not None
+            if restored or reply.state is rl.ReplyState.FAILED:
+                continue
+            terminal_failure = False  # The yield settles even a reply that left no event.
         _run(transaction, principal_id, transition, effect, post_commit)
     if reply is not None:
         if terminal_failure or restored:
@@ -185,20 +190,11 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
                 and reply.owed_write is not None
                 and reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
             )
-            steer_sources = (
-                next(
-                    (effect.steer_sources for effect in transition.effects if isinstance(effect, rl.SettleGoal)),
-                    (),
-                )
-                if reply.state is rl.ReplyState.GONE
-                else ()
-            )
             goals.pause_bound(
                 transaction,
                 reply,
                 "turn_error",
                 requester_only=not pauses_active,
-                steer_sources=steer_sources,
                 restored=restored,
             )
         held = reply_messages.held_by(transaction, principal_id, reply.reply_id)

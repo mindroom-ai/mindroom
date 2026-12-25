@@ -568,7 +568,7 @@ async def _settle(
     ) as handle:
         active, _ = await _admit(journal, request, handle.reply_id)
         assert active.owner_run
-        handle.goal_effect = lambda result: finish_goal_turn(active, recorder, result, steered=False)
+        handle.goal_effect = lambda result: finish_goal_turn(active, recorder, result)
         await handle.runtime.decide(handle, handle.with_goal(suppress_decision(handle), ending))
 
 
@@ -664,8 +664,8 @@ async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) 
     assert initial
     assert initial.auto_wake_count == 0
     empty = Failed(FailureCause.NOTHING_TO_SHOW)
-    assert finish_goal_turn(active, TurnRecorder(), Cancelled("sync_restart"), steered=False) is None
-    assert finish_goal_turn(active, TurnRecorder(), empty, steered=True) is None
+    assert finish_goal_turn(active, TurnRecorder(), Cancelled("sync_restart")) is None
+    assert finish_goal_turn(active, TurnRecorder(), empty, follow_up_sources=("$steer",)) is None
     assert await store.get(request.room_id, request.thread_id) == initial
     for reply in ("second", "third"):
         await _settle(journal_store, request, reply, TurnRecorder(), empty)

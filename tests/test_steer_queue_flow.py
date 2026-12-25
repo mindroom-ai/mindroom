@@ -234,7 +234,7 @@ def _room() -> nio.MatrixRoom:
     return room
 
 
-async def _admit(turn: _Turn, event_id: str = _STEER) -> None:
+async def _admit(turn: _Turn, event_id: str = _STEER, *, sender: str = _REQUESTER) -> None:
     """Admit the message to the journal, as its ingress does."""
     await turn.bot.journal_principal().admit(
         InboundEvent(
@@ -243,7 +243,7 @@ async def _admit(turn: _Turn, event_id: str = _STEER) -> None:
             thread_id=None,
             kind=EventKind.MESSAGE,
             event_class=EventClass.ACTIONABLE,
-            sender=_REQUESTER,
+            sender=sender,
             origin_server_ts=2,
             source={},
         ),
@@ -1113,15 +1113,23 @@ async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
 
 
 @pytest.mark.parametrize("fresh", [True, False], ids=["fresh-steer", "pre-wait-steer"])
+@pytest.mark.parametrize("show_tool_calls", [False, True], ids=["placeholder", "tool-trace"])
 @pytest.mark.usefixtures("tools")
 async def test_only_fresh_requester_steer_continues_goal_before_question_is_shown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     fresh: bool,
+    show_tool_calls: bool,
 ) -> None:
-    """A clean Steer hands off the goal even when the old reply's placeholder goes away."""
-    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []}, show_tool_calls=False)
+    """A clean Steer can hand off an unanswered wait whether the old reply survives or not."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={"default": []},
+        show_tool_calls=show_tool_calls,
+        streaming=not show_tool_calls,
+    )
     first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
     goals = turn.bot.journal_principal().goals
     notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
@@ -1157,8 +1165,9 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
     assert waiting is not None
     old_reply = await _reply(turn, _SOURCE)
     assert waiting.bound_reply_id == old_reply.reply_id
-    assert old_reply.state is rl.ReplyState.GONE
-    assert old_reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
+    assert old_reply.state is (rl.ReplyState.COMPLETED if show_tool_calls else rl.ReplyState.GONE)
+    if not show_tool_calls:
+        assert old_reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
     assert not await goals.has_requester_reply_after_wait(waiting, (_SOURCE,))
     assert await goals.has_requester_reply_after_wait(waiting, (_STEER,)) is fresh
     await _dispatch(turn, notice)
@@ -1171,3 +1180,68 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
     else:
         assert (goal.status, goal.outcome, goal.auto_wake_count) == ("completed", "achieved", 0)
         assert goal.bound_reply_id == (await _reply(turn, _STEER)).reply_id
+
+
+@pytest.mark.parametrize(
+    ("fresh", "sender"),
+    [
+        pytest.param(False, _REQUESTER, id="pre-wait"),
+        pytest.param(True, "@other:localhost", id="non-requester"),
+        pytest.param(True, _REQUESTER, id="fresh-requester"),
+    ],
+)
+@pytest.mark.usefixtures("tools")
+async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requester(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fresh: bool,
+    sender: str,
+) -> None:
+    """An Auto cutoff leaves a tool trace, not a question for the requester to answer."""
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={"default": [], "judge": [answer(_CANNOT_WAIT)]},
+        judge=True,
+        streaming=False,
+    )
+    first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
+    goals = turn.bot.journal_principal().goals
+    notices, arrive = _arrival(turn, mode=MidTurnMode.AUTO, sender=sender)
+
+    async def queue() -> None:
+        await _admit(turn, sender=sender)
+        arrive()
+
+    wait = calls(tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True))
+    echo = calls(tool_call("echo", "echo", text="Still checking"))
+    model = turn.models["default"]
+    model.turns.extend([wait, [Await(queue), *echo]] if fresh else [[Await(queue), *wait]])
+    handoff = fresh and sender == _REQUESTER
+    if handoff:
+        model.turns.append(calls(tool_call("complete_goal", "done", status="achieved")))
+    model.turns.append(answer("Checked deployment and printed the date."))
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(first)
+
+    [notice] = notices
+    assert notice.stopped_reply
+    old_reply = await _reply(turn, _SOURCE)
+    assert old_reply.state is rl.ReplyState.COMPLETED
+    assert len(model.requests) == (2 if fresh else 1)
+    assert len(turn.models["judge"].requests) == 1
+    goal = await goals.get(first.room_id, first.thread_id)
+    assert goal is not None
+    assert goal.bound_reply_id == old_reply.reply_id
+    assert goal.waiting_for_requester is handoff
+    if sender == _REQUESTER:
+        await _dispatch(turn, notice, mode=MidTurnMode.AUTO)
+    settled = await goals.get(first.room_id, first.thread_id)
+    assert settled is not None
+    assert settled.goal_id == goal.goal_id
+    if handoff:
+        assert (settled.status, settled.outcome, settled.auto_wake_count) == ("completed", "achieved", 0)
+        assert settled.bound_reply_id == (await _reply(turn, _STEER)).reply_id
+    else:
+        assert (settled.status, settled.reason, settled.bound_reply_id) == ("paused", "turn_error", old_reply.reply_id)
