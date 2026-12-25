@@ -7142,7 +7142,6 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.events",
     "mindroom.turn_record",
-    "mindroom.turn_store",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.runtime_context",

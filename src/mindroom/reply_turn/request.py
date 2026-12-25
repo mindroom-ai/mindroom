@@ -165,7 +165,6 @@ class ResponseRequest:
     notices: tuple[QueuedHumanNoticeReservation, ...] = ()
     # The source revisions that chose this response before any locked history retry.
     source_event_revisions: Mapping[str, SourceEventRevision] | None = None
-    validate_source_revisions: bool = False
     # Which sources became terminal while the request waited for its lock: deleted, or answered elsewhere.
     prepare_source_turn: Callable[[Sequence[ResolvedVisibleMessage]], Coroutine[Any, Any, SourcePreparation]] | None = (
         None

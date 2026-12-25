@@ -101,6 +101,7 @@ if TYPE_CHECKING:
 
     from mindroom.coalescing.batch import PreparedTurn
     from mindroom.event_journal.goals import Goal
+    from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import AfterResponseContext
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.response_sources import SourceFate
     from mindroom.turn_store import SourcePreparation
     from mindroom.turns.facts import IngressFacts
     from tests.fakes.scripted_model import ScriptStep
@@ -720,7 +722,20 @@ def _thread_observers(helper: _Turn) -> tuple[_Turn, _Turn]:
     return observer(ROUTER_AGENT_NAME), observer("writer")
 
 
-@pytest.mark.parametrize("case", ["adaptive", "mentions", "placeholder", "context", "deleted", "retargeted", "relay"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "adaptive",
+        "mentions",
+        "placeholder",
+        "context",
+        "deleted",
+        "retargeted",
+        "relay",
+        "edit-before-read",
+        "edit-after-claim",
+    ],
+)
 async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 - scripted journal and reply interleaving
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -730,6 +745,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     helper = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": []}, seed_source=False)
     router, writer = _thread_observers(helper)
     redaction_race = case not in {"adaptive", "mentions"}
+    keeps_mention = case in {"edit-before-read", "edit-after-claim"}
     if case == "adaptive":
         helper.bot.config.agents["general"].participation = ParticipationConfig(debounce_seconds=1)
     if case == "mentions":
@@ -760,21 +776,46 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
             event_class=EventClass.CONTEXT_ONLY,
         )
 
+    edited_source_read = False
+    errors: list[str] = []
+
+    async def edit_follow_up(mention: str) -> None:
+        edited = {"msgtype": "m.text", "body": _STEER_TEXT, "m.mentions": {"user_ids": [mention]}}
+        relation = {"rel_type": "m.replace", "event_id": _STEER}
+        await _dispatch_room_message(helper, "$edit", 6, edited | {"m.new_content": edited, "m.relates_to": relation})
+
     async def read_projection(
         resolver: ConversationResolver,
         room_id: str,
         thread_id: str,
         **_kwargs: object,
     ) -> ThreadHistoryResult:
+        nonlocal edited_source_read
         page = await resolver.deps.conversation_reader.store.read_conversation(
             room_id=room_id,
             thread_id=thread_id,
             limit=20,
         )
-        return thread_history_result(projected_visible_messages(page), is_full_history=True)
+        messages = projected_visible_messages(page)
+        edited_source_read |= any(message.latest_event_id == "$edit" for message in messages)
+        return thread_history_result(messages, is_full_history=True)
 
     monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
-    errors: list[str] = []
+    claim_reply = helper.runner._claim_reply_span
+
+    async def edit_after_claim(
+        request: ResponseRequest,
+        *,
+        history_scope: HistoryScope,
+    ) -> ResponseRequest | SourceFate:
+        claimed = await claim_reply(request, history_scope=history_scope)
+        if request.sources.logical_source_event_ids == (_STEER,):
+            assert (await _reply(helper, _STEER)).event_id is None
+            await edit_follow_up(_AGENT_ID)
+        return claimed
+
+    if case == "edit-after-claim":
+        monkeypatch.setattr(helper.runner, "_claim_reply_span", edit_after_claim)
     prepare = TurnStore.prepare_pending_response_source
     dispatch = helper.bot._journal_dispatcher
     room = helper.bot.client.rooms[_ROOM]
@@ -800,27 +841,14 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
             assert removed is not None
             assert removed in {message.event_id for message in thread_history}
             await redact(removed)
-        elif source_event_ids == (_STEER,) and case == "retargeted":
-            assert any(message.latest_event_id == "$edit" for message in thread_history)
         try:
             return await prepare(store, target=target, source_event_ids=source_event_ids, thread_history=thread_history)
         except RevisionSnapshotChangedError as exc:
             errors.append(str(exc))
             if first_check and case == "deleted":
                 await redact(_STEER)
-            if first_check and case == "retargeted":
-                edited = {
-                    "msgtype": "m.text",
-                    "body": "Writer, please answer",
-                    "m.mentions": {"user_ids": [_RELAY_SENDER]},
-                }
-                relation = {"rel_type": "m.replace", "event_id": _STEER}
-                await _dispatch_room_message(
-                    helper,
-                    "$edit",
-                    6,
-                    edited | {"m.new_content": edited, "m.relates_to": relation},
-                )
+            if first_check and case in {"retargeted", "edit-before-read"}:
+                await edit_follow_up(_AGENT_ID if keeps_mention else _RELAY_SENDER)
             raise
 
     if redaction_race:
@@ -830,6 +858,9 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         first = await _reply(helper, _SOURCE)
         assert first.event_id is not None
         [placeholder] = helper.homeserver.writes
+        follow_up = threaded | {"body": _STEER_TEXT}
+        if keeps_mention:
+            follow_up |= {"m.mentions": {"user_ids": [_AGENT_ID]}, "body": "Also prnit the date"}
         for observer in (router, writer, helper):
             if redaction_race and (observer is not helper or case != "context"):
                 await _dispatch_room_message(
@@ -840,7 +871,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
                     sender=_AGENT_ID,
                     event_class=EventClass.CONTEXT_ONLY,
                 )
-            await _dispatch_room_message(observer, _STEER, 5, threaded | {"body": _STEER_TEXT})
+            await _dispatch_room_message(observer, _STEER, 5, follow_up)
             if observer is not helper:
                 await drain_coalescing(observer.bot)
         await asyncio.Future[None]()
@@ -885,6 +916,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
 
     assert (await _reply(helper, _SOURCE)).state is rl.ReplyState.GONE
     assert errors == (["Conversation revision changed before locked response preparation"] if redaction_race else [])
+    assert edited_source_read is (keeps_mention or case == "retargeted")
     for observer in (router, writer):
         assert not await observer.bot.journal_principal().is_pending(_STEER)
         assert await observer.bot.journal_principal().replies.for_sources((_STEER,)) is None
@@ -897,7 +929,8 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     assert (await _reply(helper, _STEER)).state is rl.ReplyState.COMPLETED
     await _assert_settled(helper, _STEER)
     assert len(model.requests) == 2
-    assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
+    if not keeps_mention:
+        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
     if case == "context":
         assert all(old_context not in text for text in _contents(model.requests[-1]))
     if case == "relay":
