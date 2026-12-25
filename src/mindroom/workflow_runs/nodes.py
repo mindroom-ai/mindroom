@@ -343,9 +343,9 @@ def _recovery_mismatch(prefix: Prefix, detail: str) -> Never:
 def _check_recovery_boundary(prefix: Prefix, key: str | None) -> None:
     if key is not None and split_key(key)[0]:
         if (group := prefix.closed_parent(key)) is not None:
-            _recovery_mismatch(prefix, f"Recovered script added work to protected group n{group.seq}.")
+            _recovery_mismatch(prefix, f"Recovered script added work to protected group {group.public_id}.")
     elif (missing := prefix.omitted()) is not None:
-        _recovery_mismatch(prefix, f"Recovered script omitted protected call n{missing.seq}.")
+        _recovery_mismatch(prefix, f"Recovered script omitted protected call {missing.public_id}.")
 
 
 async def run_info(
@@ -478,7 +478,7 @@ async def saved_source(
         except WorkflowRunStoreError:
             if candidate is None:
                 if protected and saved is not None and saved_workflow(saved, name) is not None:
-                    _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+                    _recovery_mismatch(prefix, f"Cannot read protected saved workflow {saved.public_id}.")
                 raise
             source = None
         if source is None:
@@ -490,7 +490,7 @@ async def saved_source(
                 "Candidate changed or could not read an original saved workflow.",
             )
         if protected and saved is not None and saved_workflow(saved, name) is None:
-            _recovery_mismatch(prefix, f"Cannot read protected saved workflow n{saved.seq}.")
+            _recovery_mismatch(prefix, f"Cannot read protected saved workflow {saved.public_id}.")
         raw, sha256 = source
         return (raw, sha256) if sha256 is not None else await _snapshot_saved_source(engine, run, name, raw)
 
@@ -641,7 +641,7 @@ def _ordinary_request(run: WorkflowRun, request: NodeRequest) -> NodeRequest:
 
 
 def _unverified_recovery(prefix: Prefix, saved: WorkflowNode) -> Never:
-    _recovery_mismatch(prefix, f"Cannot verify recovered call n{saved.seq}.")
+    _recovery_mismatch(prefix, f"Cannot verify recovered call {saved.public_id}.")
 
 
 async def _admit_live(  # noqa: C901 - one protected replay and dispatch boundary
@@ -1659,7 +1659,7 @@ async def _run_tool_node(
         # A run that moved on meanwhile reads the call's receipt itself.
         with suppress(SupersededAttemptError):
             await asyncio.to_thread(_settle_broker, engine, node, epoch, resolution)
-            engine.wake_node(node.run_id, f"n{node.seq}")
+            engine.wake_node(node.run_id, node.public_id)
         await engine.release_slot(node.run_id, node.key, epoch)
     except BaseException:
         engine.drop_slot(node.run_id, node.key, epoch=epoch)
@@ -1776,7 +1776,7 @@ async def reconcile(  # noqa: C901, PLR0911, PLR0912 - settle or reattach by the
         return not stop
     if node.kind == "inbox" and node.state is WorkflowNodeState.WAITING:
         if await asyncio.to_thread(finish_inbox, engine.store, node, epoch, recover=True):
-            engine.wake_node(run.run_id, f"n{node.seq}")
+            engine.wake_node(run.run_id, node.public_id)
             return False
         if not stop:
             return True  # Only the reattached caller may start reading fresh mail again.
@@ -1911,7 +1911,9 @@ async def result_delivery(
         assert candidate is not None
         assert candidate.prefix.seen(node)
         if not complete:
-            await amendments.reject_candidate(engine, run, candidate, f"Original result of n{node.seq} is unavailable.")
+            await amendments.reject_candidate(
+                engine, run, candidate, f"Original result of {node.public_id} is unavailable."
+            )
         candidate.prefix.deliver(node)
 
 

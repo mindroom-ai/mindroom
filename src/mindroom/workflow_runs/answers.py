@@ -214,7 +214,7 @@ def _question_content(
     raw_options = _options(node)
     return {
         "run": run.run_id,
-        "node": f"n{node.seq}",
+        "node": node.public_id,
         "question_id": question_id(run.run_id, node.seq, node.generation),
         "requester": run.owner_user_id,
         "text": clip(str(node.request.get("question")), chars),
@@ -292,7 +292,7 @@ async def find_question_cards(
         return {}
     root = run.thread_root_event_id
     relation = build_thread_relation(root, latest_thread_event_id=root) if root else None
-    by_id = {f"n{node.seq}": node for node in nodes}
+    by_id = {node.public_id: node for node in nodes}
     matches: dict[tuple[str, int], set[str]] = {}
     try:
         async with asyncio.timeout(2):
