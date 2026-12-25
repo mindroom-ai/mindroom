@@ -1598,7 +1598,7 @@ async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
 )
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["placeholder", "tool-trace"])
 @pytest.mark.usefixtures("tools")
-async def test_only_fresh_requester_steer_continues_goal_before_question_is_shown(
+async def test_requester_steer_continues_goal_before_question_is_shown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1637,7 +1637,7 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         [
             calls(tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True)),
             [StreamProgress(), ModelSelected(SYNTHETIC, "default", Capabilities()), Await(stall)],
-            *([calls(tool_call("complete_goal", "done", status="achieved"))] if fresh else []),
+            calls(tool_call("complete_goal", "done", status="achieved")),
             answer("Checked deployment and printed the date."),
         ],
     )
@@ -1655,18 +1655,18 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         assert old_reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
     assert not await goals.has_requester_reply_after_wait(waiting, (_SOURCE,))
     assert await goals.has_requester_reply_after_wait(waiting, (_STEER,)) is fresh
-    if fresh:
-        assert await goals.get(first.room_id, first.thread_id) == waiting
+    handed_off = await goals.get(first.room_id, first.thread_id)
+    assert handed_off is not None
+    # A message from before the wait cannot answer it, so the goal goes back to work instead of pausing.
+    assert (handed_off == waiting) is fresh
+    assert handed_off.status == ("waiting" if fresh else "active")
     await _dispatch(turn, notice, sender=sender)
 
     goal = await goals.get(first.room_id, first.thread_id)
     assert goal is not None
     assert goal.goal_id == waiting.goal_id
-    if not fresh:
-        assert (goal.status, goal.reason, goal.bound_reply_id) == ("paused", "turn_error", old_reply.reply_id)
-    else:
-        assert (goal.status, goal.outcome, goal.auto_wake_count) == ("completed", "achieved", 0)
-        assert goal.bound_reply_id == (await _reply(turn, _STEER)).reply_id
+    assert (goal.status, goal.outcome, goal.auto_wake_count) == ("completed", "achieved", 0)
+    assert goal.bound_reply_id == (await _reply(turn, _STEER)).reply_id
 
 
 @pytest.mark.parametrize(
@@ -1680,7 +1680,7 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
     ],
 )
 @pytest.mark.usefixtures("tools")
-async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requester(
+async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_its_requester(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1714,7 +1714,7 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     echo = calls(tool_call("echo", "echo", text="Still checking"))
     model = turn.models["default"]
     model.turns.extend([wait, [Await(queue), *echo]] if fresh else [[Await(queue), *wait]])
-    handoff = fresh and sender in {_REQUESTER, _BRIDGE_REQUESTER}
+    handoff = sender in {_REQUESTER, _BRIDGE_REQUESTER}
     if handoff:
         model.turns.append(calls(tool_call("complete_goal", "done", status="achieved")))
     model.turns.append(answer("Checked deployment and printed the date."))
@@ -1735,8 +1735,12 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     assert len(turn.models["judge"].requests) == 1
     goal = await goals.get(first.room_id, first.thread_id)
     assert goal is not None
-    assert goal.bound_reply_id == old_reply.reply_id
-    assert goal.waiting_for_requester is handoff
+    status = ("waiting" if fresh else "active") if handoff else "paused"
+    assert (goal.status, goal.waiting_for_requester, goal.bound_reply_id) == (
+        status,
+        handoff and fresh,
+        old_reply.reply_id,
+    )
     await _dispatch(turn, notice, mode=MidTurnMode.AUTO, sender=sender)
     if relay_during_judgment:
         await _dispatch(turn, relay_notices[0], mode=MidTurnMode.AUTO, event_id=_RELAY_EVENT, sender=_RELAY_SENDER)

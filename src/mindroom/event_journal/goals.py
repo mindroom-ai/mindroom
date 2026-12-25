@@ -175,7 +175,8 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
             or _has_source_after_wait(tx, goal, sources)
         ):
             return
-        action, reason = "pause", "turn_error"
+        # The question was never shown, so the requester's earlier message continues the work instead of answering it.
+        action, reason = ("bind", "") if sources else ("pause", "turn_error")
     elif goal.waiting_for_requester:
         # Keep the wait only if this turn durably answered, not for a tools-only or budget-ended reply.
         if action != "pause" and effect.has_answer:
