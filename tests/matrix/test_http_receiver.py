@@ -417,18 +417,21 @@ async def test_admitted_byte_overload_replies_after_a_recent_notice(paths: Runti
     assert reply["error"]["retry_after_ms"] == 2000
 
 
-@pytest.mark.parametrize("segment", ["secret-requests", "%73ecret-requests"])
+@pytest.mark.parametrize(
+    "answer_path",
+    ["secret-requests/request", "%73ecret-requests/request", "secret-requests/request///"],
+)
 async def test_secret_answers_reject_mxc_before_download(
     paths: RuntimePaths,
     monkeypatch: pytest.MonkeyPatch,
-    segment: str,
+    answer_path: str,
 ) -> None:
     """The inline-only boundary matches the decoded route before media I/O."""
     download = AsyncMock(return_value=b"unused")
     monkeypatch.setattr(http_receiver, "download_encrypted_http_body", download)
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
     bot = make_bot(target, paths)
-    await bot.receive(mxc_request(path=f"/api/rooms/%21room1%3Aexample.org/{segment}/request"))
+    await bot.receive(mxc_request(path=f"/api/rooms/%21room1%3Aexample.org/{answer_path}"))
     download.assert_not_awaited()
     assert bot.reply()["error"]["code"] == "invalid_request"
 

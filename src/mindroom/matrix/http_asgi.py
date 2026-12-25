@@ -33,8 +33,8 @@ _SECRET_ANSWER_ROUTE, _, _ = compile_path(SECRET_ANSWER_PATH)
 
 
 def is_secret_answer_path(decoded_path: str) -> bool:
-    """Match the ASGI path, including the slash variant that Starlette would redirect."""
-    return _SECRET_ANSWER_ROUTE.fullmatch(decoded_path.removesuffix("/")) is not None
+    """Match the decoded ASGI path with the router's trailing-slash normalization."""
+    return _SECRET_ANSWER_ROUTE.fullmatch(decoded_path.rstrip("/")) is not None
 
 
 async def invoke_client_api_asgi(  # noqa: C901 - ASGI framing and body limits are checked at the boundary
