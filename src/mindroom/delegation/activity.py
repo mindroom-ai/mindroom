@@ -122,13 +122,11 @@ def _clip(text: str, limit: int) -> str:
 
 
 def _clip_task(text: str) -> str:
-    """Redact the whole prompt within the scan limit, then fit its nio JSON string, including quotes and any ellipsis."""
-    if len(text) > REDACTION_MAX_TEXT_INPUT_CHARS:
-        # A raw slice could leave an incomplete credential that the redactor cannot recognize.
-        return REDACTION_FAILED + "…"
-    redacted = redact_sensitive_text(text)
-    if len(json.dumps(redacted)) <= _MAX_TASK_JSON_BYTES:
-        return redacted
+    """Redact a bounded head of the prompt, then fit its nio JSON string, including quotes and any ellipsis."""
+    redacted = redact_sensitive_text(text[:REDACTION_MAX_TEXT_INPUT_CHARS])
+    shown = redacted + "…" if len(text) > REDACTION_MAX_TEXT_INPUT_CHARS else redacted
+    if len(json.dumps(shown)) <= _MAX_TASK_JSON_BYTES:
+        return shown
     # The encoded size grows with each code point; never cut partway through a JSON escape.
     end = bisect_right(range(len(redacted)), _MAX_TASK_JSON_BYTES, key=lambda n: len(json.dumps(redacted[:n] + "…")))
     return redacted[: end - 1] + "…"
