@@ -254,6 +254,28 @@ async def test_another_member_gets_403(room: _Room, ask: Callable[..., PendingSe
 
 
 @pytest.mark.asyncio
+async def test_a_refused_member_does_not_block_an_overlapping_answer(
+    room: _Room,
+    ask: Callable[..., PendingSecretRequest],
+) -> None:
+    """The route refuses the first caller without holding the claim across a yield to the requester."""
+    request = ask()
+
+    # The in-process requests reach the route in order without any network I/O before it claims the card.
+    with capture_logs() as logs:
+        refused, saved = await asyncio.gather(
+            _answer(room, BOB, request.request_id, {"decline": True}),
+            _answer(room, ALICE, request.request_id, {"secret": SECRET}),
+        )
+
+    assert refused.status_code == 403
+    assert saved.status_code == 204
+    assert request.outcome.result() == "saved"
+    assert _stored(room, request) == SECRET
+    assert [entry["status"] for entry in logs if entry["event"] == "secret_request_answered"] == ["forbidden", "saved"]
+
+
+@pytest.mark.asyncio
 async def test_unknown_or_expired_request_gets_404(room: _Room, ask: Callable[..., PendingSecretRequest]) -> None:
     """An unknown request, an expired one, and one asked in another room are not active here."""
     expired = ask(now=time.time() - SECRET_REQUEST_TTL_SECONDS - 1)
@@ -891,17 +913,19 @@ async def test_olm_answer_is_bound_to_the_asking_user_and_device(
 
     async def send(request_id: str, number: int, *, body: dict = answer, as_bob: bool = False) -> dict:
         receiver = wrong_requester if as_bob else bot
+        reply_id = f"answer-{number}"
         await receiver.receive(
             {
                 **POST_REQUEST,
                 "path": url + request_id,
-                "request_id": f"answer-{number}",
+                "request_id": reply_id,
                 "expires_at_ms": now_ms() + 30_000,
                 "body_b64": base64.b64encode(json.dumps(body).encode()).decode(),
                 "headers": {**POST_REQUEST["headers"], "x-mindroom-recipient-device": device.device_id},
             },
         )
         reply = receiver.reply()
+        assert reply["request_id"] == reply_id
         assert "body_mxc" not in reply
         assert SECRET.encode() not in base64.b64decode(reply.get("body_b64", ""))
         return reply

@@ -323,7 +323,10 @@ def test_generated_agents_never_discovered_by_non_owners(paths: RuntimePaths, mo
     assert read_owners.call_count == 2
 
 
-def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: RuntimePaths) -> None:
+def test_generated_agent_discovery_honors_live_co_owner_revocation(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A new discovery request sees a roster change without waiting for the config reload."""
     entry = CreatedAgentEntry(
         agent_name="created",
@@ -343,8 +346,7 @@ def test_generated_agent_discovery_honors_live_co_owner_revocation(paths: Runtim
     persist_offline_entity_accounts(config, paths)
     publish_api_config(main.app, config)
     created = "@mindroom_created:localhost"
-    bot = _pin_bot(created)
-    app_state(main.app).room_bots = {"created": bot}
+    monkeypatch.setattr(app_state(main.app), "room_bots", {"created": _pin_bot(created)})
     expected = {"agents": [{"user_id": created, "kind": "agent"}]}
     assert _get(_CAROL).json() == expected
     assert [pin["user_id"] for pin in _get(_CAROL, path=_PINS).json()["devices"]] == [created]

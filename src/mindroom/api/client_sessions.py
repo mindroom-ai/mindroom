@@ -138,8 +138,8 @@ def client_session_store(app: FastAPI) -> ClientSessionStore:
 
 def authenticated_client_user_id(request: Request) -> str:
     """Resolve the internal Olm identity, or require a live direct HTTP session."""
-    internal = request.scope.get(AUTHENTICATED_USER_SCOPE_KEY)
-    return internal.user_id if isinstance(internal, AuthenticatedMatrixUser) else presented_session(request).user_id
+    internal = AuthenticatedMatrixUser.from_scope(request.scope)
+    return internal.user_id if internal is not None else presented_session(request).user_id
 
 
 def presented_session(request: Request) -> ClientSession:

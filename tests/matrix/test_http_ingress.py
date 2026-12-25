@@ -130,11 +130,11 @@ async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sq
         if outcome == "rollback":
             monkeypatch.setattr(durable, "_complete_input", Mock(side_effect=RuntimeError("abort capture")))
             with pytest.raises(RuntimeError, match="abort capture"):
-                await capture("s1", events[:3])
+                await capture("s1", events[:-1])
             await asyncio.sleep(0)  # let the delivery task observe the rollback
         else:
             started = _hold_sqlite_commit(monkeypatch, durable, release, fail=outcome == "commit-error")
-            capturing = asyncio.create_task(capture("s1", events[:3]))
+            capturing = asyncio.create_task(capture("s1", events[:-1]))
             await asyncio.wait_for(started.wait(), timeout=5)
             delivery = client._matrix_http_delivery
             assert delivery is not None
@@ -162,10 +162,10 @@ async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sq
             if closing is not None:
                 await closing
         if outcome == "deliver":
-            assert [event.source["content"] for event in typed_events] == requests[:3]
+            assert [event.source["content"] for event in typed_events] == requests[:-1]
             await ack_completion()
             # Captures are serialized; the follow-up starts after the first commit.
-            await capture("s2", events[3:])
+            await capture("s2", events[-1:])
             if (delivery := client._matrix_http_delivery) is not None:
                 await delivery
             await ack_completion()

@@ -465,7 +465,6 @@ class MatrixHttpReceiver:
             if target.closing:
                 raise HttpProtocolError("unavailable")
             request.check_freshness(target.boot_epoch, now_ms())
-            recipient_user, recipient_device = self.client.user_id, self.client.device_id
             status, headers, payload = await invoke_client_api_asgi(
                 target.asgi_app,
                 request=request,
@@ -474,9 +473,7 @@ class MatrixHttpReceiver:
                     pin.user_id,
                     pin.device_id,
                     event.authenticated_sender.curve25519,
-                    recipient=MatrixDeviceAddress(recipient_user, recipient_device)
-                    if recipient_user and recipient_device
-                    else None,
+                    recipient=MatrixDeviceAddress.from_ids(self.client.user_id, self.client.device_id),
                 ),
                 timeout_seconds=when - loop.time(),
                 max_response_bytes=max(MAX_INLINE_BODY_BYTES, limit),

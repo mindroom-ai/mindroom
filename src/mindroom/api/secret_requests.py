@@ -31,7 +31,7 @@ from mindroom.egress_broker.user_services import (
     user_service_hosts_error,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY, AuthenticatedMatrixUser
+from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
 from mindroom.matrix.http_asgi import SECRET_ANSWER_PATH
 from mindroom.plugin_http import ClientUser, require_room_member
 from mindroom.secret_requests import (
@@ -81,8 +81,9 @@ class SecretRequestAnswer(BaseModel):
 
 
 async def require_olm_secret_answer(request: Request) -> None:
-    """The isolated route accepts only the internal Olm transport, not a direct session."""
-    if not isinstance(request.scope.get(AUTHENTICATED_USER_SCOPE_KEY), AuthenticatedMatrixUser):
+    """The isolated route needs an internal Olm identity with a receiving device, not a direct session."""
+    sender = AuthenticatedMatrixUser.from_scope(request.scope)
+    if sender is None or sender.recipient is None:
         raise HTTPException(404, _NOT_ACTIVE)
 
 
@@ -105,16 +106,19 @@ async def answer_secret_request(
     with the reason when the value is refused, or when a key's answer names a keep. A 403 or 422 leaves the request
     pending.
     """
-    sender = request.scope.get(AUTHENTICATED_USER_SCOPE_KEY)
-    recipient = None
-    if isinstance(sender, AuthenticatedMatrixUser):
-        recipient = sender.recipient
-        if recipient is None:
-            raise HTTPException(404, _NOT_ACTIVE)
+    sender = AuthenticatedMatrixUser.from_scope(request.scope)
+    recipient = None if sender is None else sender.recipient
+    if sender is not None and recipient is None:
+        raise HTTPException(404, _NOT_ACTIVE)
     registry = secret_request_registry()
     pending = registry.claim(request_id, room_id=room_id, now=time.time(), recipient=recipient)
     if pending is None:
         raise HTTPException(404, _NOT_ACTIVE)
+    # Refuse before yielding: a held claim would make an overlapping answer see an inactive card.
+    if user.user_id != pending.requester_id:
+        registry.release(request_id)
+        _log_answer(pending, user, "forbidden")
+        raise HTTPException(403, "Only the person the agent asked can answer.")
 
     async def settle() -> None:
         try:
@@ -137,13 +141,10 @@ async def _apply_answer(
     user: ClientUser,
     answer: SecretRequestAnswer,
 ) -> SecretRequestOutcome:
-    """Check the caller and store the key, or raise the refusal; a decline needs only the requester.
+    """Store the key or temporary secret, or raise the refusal; a decline needs no further checks.
 
     Returns `expired` when the request no longer matches the config served now (see `_save_where_asked`).
     """
-    if user.user_id != pending.requester_id:
-        _log_answer(pending, user, "forbidden")
-        raise HTTPException(403, "Only the person the agent asked can answer.")
     target = pending.target
     if isinstance(target, KeyTarget) and answer.keep is not None:
         raise HTTPException(422, "A key is always stored as the agent's key, so it has no keep to choose.")
@@ -210,9 +211,7 @@ async def _give_to_conversation(
 
 
 def _invalid_value_detail(request: Request, error: ValueError) -> str:
-    if isinstance(request.scope.get(AUTHENTICATED_USER_SCOPE_KEY), AuthenticatedMatrixUser):
-        return "The secret was refused."
-    return str(error)
+    return str(error) if AuthenticatedMatrixUser.from_scope(request.scope) is None else "The secret was refused."
 
 
 def _save_where_asked(

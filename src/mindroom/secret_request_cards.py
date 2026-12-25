@@ -1,8 +1,8 @@
 """The card an agent's secret request posts, and the wait for the requester's answer to it.
 
 The tools that ask for a secret share this: they decide who may be asked and what the card says, then post it here
-and wait. The answer goes from MindRoom Chat to the backend route and never passes through a tool, Matrix, or the
-model.
+and wait. MindRoom Chat answers the backend over HTTPS or inline Matrix Olm, never through a room event, a tool,
+or the model.
 """
 
 from __future__ import annotations
@@ -220,13 +220,12 @@ async def ask_with_card(
     # A Stop of the reply that started this call's job, before the card is posted, posts none.
     job_checkpoint(approval=True)
     registry = secret_request_registry()
-    user_id, device_id = context.client.user_id, context.client.device_id
     request = registry.register(
         room_id=context.room_id,
         requester_id=card.requester_id,
         agent_name=agent_name,
         target=card.target,
-        asking_device=MatrixDeviceAddress(user_id, device_id) if user_id and device_id else None,
+        asking_device=MatrixDeviceAddress.from_ids(context.client.user_id, context.client.device_id),
         now=time.time(),
     )
     try:
@@ -270,9 +269,9 @@ async def _edit_card(
     event_id: str,
     card: SecretRequestCard,
     request: PendingSecretRequest,
-    status: SecretRequestStatus,
 ) -> None:
-    """Replace the posted card with its final `status`; a failed edit is only logged, never the reason."""
+    """Replace the posted card with the request's final outcome; log a failed edit without its error detail."""
+    status = request.outcome.result()
     content = card.message(request, status)
     try:
         delivered = await edit_message_result(
@@ -319,11 +318,11 @@ async def _await_outcome(
         finally:
             # Shield the write, not the Matrix edit, which can retry on an unavailable homeserver.
             if request.outcome.done():
-                await _edit_card(context, event_id, card, request, request.outcome.result())
+                await _edit_card(context, event_id, card, request)
         if isinstance(interrupted, asyncio.CancelledError):
             raise
         return
-    await _edit_card(context, event_id, card, request, request.outcome.result())
+    await _edit_card(context, event_id, card, request)
 
 
 @contextlib.asynccontextmanager
