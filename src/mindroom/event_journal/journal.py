@@ -48,6 +48,7 @@ from .membership_state import claim_membership_epoch, current_membership_epoch, 
 from .models import (
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
+    WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
     AdmissionFacts,
     AdmissionResult,
     DeliveryProjectionPendingError,
@@ -160,8 +161,9 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     p = item.projected
     if effect is not IngestionRecordDisposition.SEMANTIC_EVENT:
         require(e is None and p is None)
-        if effect is IngestionRecordDisposition.HISTORY_LOSS:
+        if effect in {IngestionRecordDisposition.HISTORY_LOSS, IngestionRecordDisposition.ROOM_HISTORY}:
             require(storable_matrix_id(room_id) is not None)
+            require(effect is not IngestionRecordDisposition.ROOM_HISTORY or item.membership is None)
         elif effect is IngestionRecordDisposition.ROOM_LIFECYCLE:
             require(item.membership is not None)
         elif item.membership is None:
@@ -187,8 +189,8 @@ def _validate_ingestion_record(item: IngestionRecordAdmission) -> None:
     require(projected.event_id == event.event_id and projected.room_id == event.room_id)
     require(projected.thread_id == event.thread_id and projected.sender == event.sender)
     require(projected.origin_server_ts == event.origin_server_ts)
-    relations = projected.replaces_event_id, projected.redacts_event_id
-    require(all(v is None or storable_matrix_id(v) is not None for v in relations))
+    redacts = projected.redacts_event_id
+    require(redacts is None or storable_matrix_id(redacts) is not None)
 
 
 def _validate_membership_effect(item: IngestionRecordAdmission) -> None:
@@ -257,8 +259,10 @@ def _require_matching_semantic_event(
         raise IngestionBatchIntegrityError
     # An opaque history marker identifies an envelope, whose encrypted kind
     # and thread are unknown. It never owns a callback or becomes actionable.
+    # A redacted membership event still arrives, without any thread relation.
     if EventKind.OPAQUE_HISTORY not in (row["kind"], event.kind) and (
-        row["kind"] != event.kind.value or decode_thread_id(row["thread_id"]) != event.thread_id
+        row["kind"] != event.kind.value
+        or (event.kind is not EventKind.ROOM_LIFECYCLE and decode_thread_id(row["thread_id"]) != event.thread_id)
     ):
         raise IngestionBatchIntegrityError
     return row
@@ -375,6 +379,21 @@ def _apply_ingestion_disposition(
 
     if disposition is IngestionRecordDisposition.HISTORY_LOSS:
         _record_room_history_recovery(transaction, principal_id, cast("str", admission.room_id))
+        return False
+
+    if disposition is IngestionRecordDisposition.ROOM_HISTORY:
+        room_id = cast("str", admission.room_id)
+        # Claim the same row as a walk so it cannot republish a stale marker after this delete.
+        transaction.execute(
+            """
+            INSERT INTO room_membership (principal_id, room_id, membership_epoch, history_generation)
+            VALUES (?, ?, 0, 1)
+            ON CONFLICT (principal_id, room_id) DO UPDATE
+            SET history_generation = room_membership.history_generation + 1
+            """,
+            (principal_id, room_id),
+        )
+        reads.revoke_room_hydration(transaction, principal_id, room_id=room_id)
         return False
 
     return _apply_semantic_ingestion_disposition(
@@ -847,9 +866,9 @@ def _advance_membership_epoch(
     # survive, as everything above does, because they are still the proof that
     # these events already had their one turn.
     #
-    # Only the turn-backed kinds and reactions already claimed by an interactive
-    # response. Other reactions do not enqueue an answer and still owe their
-    # hook work. A redaction in particular still owes real cleanup -- removing
+    # Settle turn-backed kinds, workflow decisions, and reactions already claimed by an interactive
+    # response. Ordinary job wakes and other reactions keep their independent pending work. A
+    # redaction in particular still owes real cleanup -- removing
     # the redacted request from durable turn and session state -- and sweeping
     # it up here would drop that work silently and let the redacted content
     # survive in later context.
@@ -860,6 +879,7 @@ def _advance_membership_epoch(
         WHERE principal_id = ? AND room_id = ? AND state = 'pending'
           AND (
             kind IN ({_TURN_BACKED_KIND_PLACEHOLDERS})
+            OR (kind = ? AND substr(event_id, 1, ?) = ?)
             OR (kind = ? AND semantic_consumer = ?)
           )
         """,  # noqa: S608 - placeholders are generated, values are still bound
@@ -868,6 +888,9 @@ def _advance_membership_epoch(
             principal_id,
             room_id,
             *_TURN_BACKED_KIND_VALUES,
+            EventKind.JOB_FOLLOW_UP.value,
+            len(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX),
+            WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
             EventKind.REACTION.value,
             SemanticConsumer.INTERACTIVE_REACTION.value,
         ),
@@ -983,15 +1006,10 @@ def admit_snapshotting_source(
 
     Batch admission snapshots only the actionable events it admits, after their disposition, so it calls ``_admit``.
     """
-    if (
-        event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN}
-        and claim_active(
-            transaction,
-            principal_id,
-            room_id=event.room_id,
-        )
-        is None
-    ):
+    needs_membership = event.kind in {EventKind.COMPACTION, EventKind.TURN_RERUN} or (
+        event.kind is EventKind.JOB_FOLLOW_UP and event.event_id.startswith(WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX)
+    )
+    if needs_membership and claim_active(transaction, principal_id, room_id=event.room_id) is None:
         return AdmissionResult.MEMBERSHIP_FENCED
     result = _admit(transaction, principal_id, event, projected)
     if result is AdmissionResult.ADMITTED:
@@ -1010,10 +1028,9 @@ def _snapshot_interactive_source(
     candidate = interactive_questions.source_candidate(event)
     if candidate is None:
         return
-    target_event_id, _key = candidate
     membership_epoch = current_membership_epoch(transaction, principal_id, event.room_id)
     text_prompt = None
-    if target_event_id is None:
+    if candidate.question is None:
         text_prompt = interactive_questions.oldest_open_text_prompt(
             transaction,
             principal_id,
@@ -1026,7 +1043,7 @@ def _snapshot_interactive_source(
         principal_id,
         room_id=event.room_id,
         membership_epoch=membership_epoch,
-        target_event_id=target_event_id,
+        target_event_id=candidate.question,
         thread_id=event.thread_id,
         oldest_question_event_id=None if text_prompt is None else str(text_prompt["question_event_id"]),
     ):

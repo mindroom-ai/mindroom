@@ -36,6 +36,8 @@ export interface ServiceEditing {
   /** The service whose editor is open: opening it again would only offer to discard what is typed there. */
   editingName?: string | null;
   onEdit: (service: EgressCredentialService) => void;
+  /** Only the agent's own services can be disabled, never the administrator's. */
+  onDisable?: (service: EgressCredentialService) => void;
   /** Rejects with an Error whose message the row shows. */
   onDelete: (service: EgressCredentialService) => Promise<void>;
   deleteWarning: (service: EgressCredentialService) => string;
@@ -46,7 +48,7 @@ export interface ServiceEditing {
    * GitHub, when the viewer can manage the agent.
    */
   onLimitToRepositories?: (service: EgressCredentialService) => void;
-  /** Turns Limit to repositories and Add another account off while the editor is open. */
+  /** Turns Limit to repositories, Add another account and Disable off while the editor is open. */
   limitDisabled?: boolean;
   /** Add another account on a row: adds a service with another account of its provider; null where none can be added. */
   addAccount?: (service: EgressCredentialService) => (() => void) | null;

@@ -48,7 +48,7 @@ dependencies = [
   "mcp[cli]>=2.3,<3",
   "mdit-py-plugins>=0.5",
   # Owned to-device transport requires the durable NIO API.
-  "mindroom-nio[e2e]==1.4.13",
+  "mindroom-nio[e2e]==1.5.1",
   "ollama>=0.6.1",
   # 3.30 returns a streamed Chat Completions connection to the pool.
   "openai>=3.30",
@@ -383,6 +383,7 @@ oxylabs = [
 pandas = [
   "pandas>=2.2",
 ]
+personal_status = []
 polls = []
 postgres = [
   "psycopg[binary]",

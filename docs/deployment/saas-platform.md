@@ -436,6 +436,16 @@ Then delete the row with `DELETE FROM instances WHERE instance_id = <instance_id
 Apply migration `009_drop_subscription_limits.sql` only after deploying the backend release that stops writing `max_agents` and `max_messages_per_day`, because older backends fail to create or update subscriptions once those columns are gone.
 Likewise, apply `010_drop_usage_metrics.sql` only after deploying the backend release that stops reading `usage_metrics`, because older backends then fail the GDPR export and mark every nightly cleanup run failed.
 
+#### Hosted invitation-only signup
+
+On a fresh Hosted database, apply `000_consolidated_complete_schema.sql` followed by `014_hosted_signup_hook.sql`; on an upgrade, apply `014_hosted_signup_hook.sql` after `013_instance_member_writes.sql`.
+Before activation on a fresh project, bootstrap the first owner account and its invitation-ready workspace, because the hook has no first-owner exception.
+In Supabase **Authentication → Hooks**, enable **Before User Created** with the Postgres function `hosted_signup.before_user_created`.
+Leave new-user signups enabled for invitees, and keep `hosted_signup` out of the Data API's exposed schemas.
+In an isolated project, verify that email and OAuth can create accounts with a pending eligible invite but not without one, and that existing users can still sign in.
+The hook gates new account creation only; invitees still need to confirm the invited email and claim a seat through Platform OIDC.
+For rollback, disable the hook before removing its function; disabling it reopens public account creation wherever signups are enabled and does not change existing accounts or invitations.
+
 ## Multi-Tenant Architecture
 
 Each customer instance gets:

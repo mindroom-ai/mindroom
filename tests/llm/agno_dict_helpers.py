@@ -7,8 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
+from mindroom.llm.runs import RunRecord, TeamRunRecord
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -27,6 +26,7 @@ DROPPED_TOOL_EXECUTION_KEYS = frozenset(
         "metrics",
         "created_at",
         "external_execution_silent",
+        "external_execution_required",
     },
 )
 # The defaults of the message and tool-execution keys the owned writers store only when they differ, since the reader
@@ -42,7 +42,6 @@ TOOL_EXECUTION_DEFAULTS: dict[str, object] = {
             "requires_confirmation",
             "confirmed",
             "confirmation_note",
-            "external_execution_required",
             "approval_type",
         ),
         None,
@@ -130,6 +129,8 @@ def expected_tool_dict(data: dict[str, Any]) -> dict[str, Any]:
 def expected_run_dict(data: dict[str, Any]) -> dict[str, Any]:
     """Agno's run dict minus dropped keys and defaults, recursively over every nested record."""
     result = without(data, DROPPED_RUN_KEYS)
+    if isinstance(result.get("metadata"), dict):
+        result["metadata"] = without(result["metadata"], frozenset({"mindroom_delegation"}))
     if isinstance(result.get("metrics"), dict):
         result["metrics"] = expected_metrics_dict(result["metrics"])
     if "messages" in result:
@@ -159,25 +160,6 @@ def stored_run_record(data: Mapping[str, Any]) -> AnyRunRecord:
     return TeamRunRecord.from_dict(data) if "team_id" in data else RunRecord.from_dict(data)
 
 
-def _take_pause_ids(record: AnyRunRecord, stored: Mapping[str, Any]) -> None:
-    """Give each paused delegation call of ``record`` the id of the waiting requirement ``stored`` holds for it.
-
-    The waiting requirements under one call id take its paused calls in call order; a resolved one, or one of a call
-    that is not a delegation call, leaves its call as stored.
-    """
-    ids: dict[str, list[str]] = {}
-    for entry in stored.get("requirements") or ():
-        call = entry["tool_execution"]
-        waits = call.get("requires_confirmation") or call.get("external_execution_required")
-        if entry.get("member_run_id") in (None, record.run_id) and waits:
-            ids.setdefault(call["tool_call_id"], []).append(entry["id"])
-    for tool in record.tools or ():
-        if tool.is_paused and ids.get(tool.tool_call_id):
-            pause_id = ids[tool.tool_call_id].pop(0)
-            if tool.tool_name in DELEGATION_FUNCTIONS and tool.external_execution_required:
-                tool.pause_id = pause_id
-
-
 def upgraded_run_record(data: Mapping[str, Any]) -> AnyRunRecord:
     """Decode a run dict an earlier release stored as the store reads it once layout versions 6 and 8 rewrote it.
 
@@ -188,13 +170,6 @@ def upgraded_run_record(data: Mapping[str, Any]) -> AnyRunRecord:
     """
     run = stored_run_record(data)
     members = run.member_responses if isinstance(run, TeamRunRecord) else []
-    delegation = (run.metadata or {}).get("mindroom_delegation")
-    if isinstance(delegation, dict):
-        delegation.pop("pending_requirements", None)
-    if run.status is RunStatus.paused:
-        stored_members = data.get("member_responses") or []
-        for record, stored in ((run, data), *zip(members, stored_members, strict=True)):
-            _take_pause_ids(record, stored)
     for record in (run, *members):
         if str(record.content).startswith(PAUSED_NOTICE_OPENINGS):
             record.content = None

@@ -154,14 +154,16 @@ Live controls return inline; omit `background_after`.
   No hook or checkpoint is needed: validation starts before a new top-level durable call or successful return from `main`, without interrupting active calls, groups, or nested workflows.
   A pending peer or human wait can delay that boundary indefinitely.
   Recorded SDK effects aren't repeated and the budget isn't reset; direct Python side effects aren't protected.
-  A `queued` receipt isn't acceptance; poll `workflow_read(action="get", run_id=run_id)` for the proposal ID in `amendments` to see `applied`, `rejected` (original stays in charge), or `overtaken`.
+  A `queued` receipt isn't acceptance. The original owning agent gets an automatic follow-up when the amendment settles, if it can still respond there with workflow access.
+  If you need to verify the outcome, use `workflow_read(action="get", run_id=run_id)` and match the proposal ID in `amendments`: `applied`, `rejected` (original stays in charge), or `overtaken`.
 - To use enough completed reviews, find the running standalone agent with `workflow_read(action="get")`, then use `action="node"` for its `branch.group_id` and zero-based `branch.index`.
   Unless the script already handles the intended skip, FIRST use amend to queue a full replacement wrapping the identical group (or enclosing saved `run()`) in `except PartialFailure as e`.
   Require the expected failed index and `AgentError(kind="skipped")` in `e.errors`, re-raise other errors, and use `e.results` with its original indexes.
-  THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")`; pass the observed `attempt` after the first attempt.
+  THEN call `workflow_write(action="skip", run_id=run_id, node_id="n10", reason="Nine reviews suffice")` without waiting for amend to apply; pass the observed `attempt` after the first attempt.
   Skip requests stop only that reviewer, not sessions, proxy calls or schema correction turns; they neither undo tools nor replace a real answer.
   Give reviewers material upfront or use known read-only tools: even `git diff` via a general shell can make a stop indeterminate.
-  Check `workflow_read(action="node")` for the actual outcome and `get` for the amendment decision and final report; `requested` isn't a skip result.
+  `requested` isn't a skip result. The same automatic follow-up reports the reviewer's actual outcome.
+  To verify, use `workflow_read(action="node", run_id=run_id, node_id=node_id)` and check that the node is from the requested attempt; use `get` for the amendment decision and final report.
   A clean skip can offer the amendment when the group has joined, not during it; without a handler, an uncaught skip still fails the run.
 
 Before (tests are running, review has not started):
@@ -186,7 +188,7 @@ def main(args):
 
 Advanced workflow reference
 
-- Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks.
+- Fresh copies from agent(task, ...) do not inherit the conversation. Supply context in task. system_prompt replaces the role; tools/skills/knowledge narrow access (require system_prompt). A saved subagents/<profile>.md provides persona options. timeout is seconds; worker/sandbox options match run_subagent. spawn(name, **agent_opts) creates a conversation; use sequential s.ask(message, *, schema=None, timeout=None). Use separate sessions for concurrent asks. Use s.fork() to branch at a settled turn with its tool-bearing history.
 - agent() and s.ask() accept include_stop_reason=True to return AgentResult(answer, stop_reason). tool("delegate", "run_subagent", ...) returns only the answer. For example, 'cost_limit' can accompany a usable budget wrap-up; None means no persisted reason is available, not a guarantee of exhaustive completion. Return its fields, not the object itself, in a JSON report.
 - agent and ask return parsed JSON with schema (JSON Schema dict); up to 5 turns to match, then AgentError kind "schema", or "indeterminate" if the agent used tools. schema excludes output_path, which saves the answer in the caller workspace.
   To persist validated JSON, get the value first, then call tool("filesystem.write_file", path=..., content=json.dumps(value, indent=2)). Avoid script-level open() for writes, which repeat on replay. Check for a "Wrote ..." confirmation: errors are returned as text. This requires the owner's filesystem toolkit (use shell() if unavailable), and the node request must fit within 1 MiB. Resume reuses the cached write receipt; rerun the node to recreate a manually deleted file.
@@ -536,19 +538,19 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
             "usage": usage,
             "breakdown": breakdown,
             "waiting": [
-                {"id": f"n{node.seq}", "label": node.label, "waiting_on": node.waiting_on}
+                {"id": node.public_id, "label": node.label, "waiting_on": node.waiting_on}
                 for node in calls
                 if node.state is WorkflowNodeState.WAITING
             ],
             "failed": [
-                {"id": f"n{node.seq}", "label": node.label, "error": node.error}
+                {"id": node.public_id, "label": node.label, "error": node.error}
                 for node in calls
                 if node.state in _FAILED
             ],
             "nodes": [
                 _node_metadata(node)
                 | {"status": node.state.value, "error": node.error}
-                | ({"links": node.links} if node.links else {})
+                | ({"links": _public_links(node)} if node.links else {})
                 | ({"preview": previews[node.key]} if node.key in previews else {})
                 | ({"usage": used[node.key]} if node.key in used else {})
                 | {"runtime": node_runtime_facts(node, used.get(node.key, {}))}
@@ -590,7 +592,7 @@ class WorkflowTools(Toolkit, ManagedWorkflowToolkit):
 
         detail = await run_blocking_until_complete(_node_detail, store, node)
         truncated_fields: list[str] = []
-        detail["request"], clipped = _node_preview(node.request)
+        detail["request"], clipped = _node_preview(detail["request"])
         if clipped:
             truncated_fields.append("request")
         if (error := node.error) is not None:
@@ -897,6 +899,18 @@ def _amendment_receipt(amendment: Amendment) -> dict[str, object]:
     return receipt
 
 
+def _amendment_ack(amendment: Amendment) -> dict[str, str]:
+    receipt = {"id": amendment.id, "status": amendment.status}
+    if amendment.status in ("queued", "validating"):
+        receipt["message"] = (
+            "Amendment not applied yet. The owning agent is notified automatically when it settles if it still has "
+            "access. If you need a reviewer skip, request it now; don't wait for this amendment to apply."
+        )
+    elif amendment.status == "rejected" and amendment.detail is not None:
+        receipt["detail"] = amendment.detail
+    return receipt
+
+
 def _control_reason(reason: str, *, subject: str) -> str:
     reason = reason.strip()
     if len(reason) > 1000 or "\0" in reason:
@@ -916,7 +930,7 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
     if action == "amend":
         prior = await run_blocking_until_complete(engine.store.amendment, run_id, op_id)
         if prior is not None:
-            return json.dumps({"run_id": run_id, **_amendment_receipt(prior)})
+            return json.dumps({"run_id": run_id, **_amendment_ack(prior)})
         if run.state not in SERVED_RUN_STATES or run.finished_at is not None:
             msg = "This workflow is no longer accepting live controls."
             raise WorkflowRunStoreError(msg)
@@ -945,10 +959,18 @@ async def _live_control(action: str, run_id: str, arguments: dict[str, Any]) -> 
                     refusal=refusal,
                 ),
             )
+            receipt["message"] = "Delivered to the workflow inbox; not proof the script read or acted on it."
         else:
             digest = hashlib.sha256(source.encode()).hexdigest()
-            proposed = Amendment(op_id, current.epoch, context.requester_id, reason, current.source_digest, digest)
-            receipt = _amendment_receipt(
+            proposed = Amendment(
+                op_id,
+                current.epoch,
+                context.requester_id,
+                reason,
+                current.source_digest,
+                digest,
+            )
+            receipt = _amendment_ack(
                 await run_blocking_until_complete(
                     partial(
                         engine.store.propose_amendment,
@@ -981,7 +1003,17 @@ async def _live_skip(
             msg = "The skip targets a different attempt. Read the current run before requesting a skip."
             raise WorkflowRunStoreError(msg)
         await skip_agent(engine, current, node_id, op_id=op_id, reason=reason, epoch=run.epoch)
-    receipt = {"run_id": run.run_id, "id": op_id, "node_id": node_id, "attempt": attempt, "status": "requested"}
+    receipt = {
+        "run_id": run.run_id,
+        "id": op_id,
+        "node_id": node_id,
+        "attempt": attempt,
+        "status": "requested",
+        "message": (
+            "Stop requested; reviewer not yet confirmed skipped. The owning agent is notified automatically "
+            "of the outcome if it still has access."
+        ),
+    }
     return json.dumps(receipt)
 
 
@@ -1376,7 +1408,7 @@ async def _workflow_job_outcome(engine: WorkflowEngine, run: WorkflowRun) -> Bac
 
 def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     return {
-        "id": f"n{node.seq}",
+        "id": node.public_id,
         "kind": node.kind,
         "label": node.label,
         "phase": node.phase,
@@ -1389,17 +1421,24 @@ def _node_metadata(node: WorkflowNode) -> dict[str, object]:
     }
 
 
+def _public_links(node: WorkflowNode) -> dict[str, str]:
+    """Exclude internal replay evidence from workflow inspection results."""
+    return {key: value for key, value in node.links.items() if not key.startswith("_")}
+
+
 def _node_detail(store: WorkflowRunStore, node: WorkflowNode) -> dict[str, object]:
     usage = store.node_usage(node.run_id, node.key, node.generation)
     detail = _node_metadata(node) | {
         "state": node.state.value,
-        "request": node.request,
-        "links": node.links,
+        "request": {
+            key: value for key, value in node.request.items() if not (node.kind == "session" and key == "fork")
+        },
+        "links": _public_links(node),
         "runtime": node_runtime_facts(node, usage),
     }
     if (branch := fanout_branch(node, store.get_node)) is not None:
         group, index = branch
-        detail["branch"] = {"group_id": f"n{group.seq}", "index": index}
+        detail["branch"] = {"group_id": group.public_id, "index": index}
     return detail
 
 

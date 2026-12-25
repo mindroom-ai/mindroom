@@ -23,7 +23,7 @@ from mindroom.providers.github_copilot.errors import classify_copilot_error
 from mindroom.providers.github_copilot.prompt import plan_continuation, rebuild_input
 from mindroom.providers.github_copilot.session import SESSIONS
 from mindroom.providers.github_copilot.turn import read_step
-from mindroom.providers.tool_policy import disables_tools
+from mindroom.providers.tool_policy import disables_tools, is_one_off
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
 
@@ -156,19 +156,7 @@ class GitHubCopilotProvider:
             await session.session.send(prompt, attachments=attachments or None)
         return True
 
-    def _superseded(self, request: ModelRequest, session: LiveSession | None) -> LiveSession | None:
-        # A one-off decision or summary must not retire the conversation's sessions.
-        if disables_tools(request.tool_choice) or request.overrides.prompt_cache is False:
-            return session
-        held = {call["id"] for message in request.messages for call in message.tool_calls or ()}
-        stale = SESSIONS.superseded(self._conversation, held)
-        if session is None and stale:
-            session = stale.pop(0)
-        for other in stale:
-            SESSIONS.retire(other)
-        return session
-
-    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+    async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:  # noqa: C901 - keep session ownership in one scope
         """Continue the matching conversation, or start fresh with a checkpoint of MindRoom's history."""
         self._check_credentials()
         timer = TurnTimer(text_decode_only=True)
@@ -187,7 +175,7 @@ class GitHubCopilotProvider:
         rests = False
         closed_early = False
         no_tools = disables_tools(request.tool_choice)
-        keep_idle = self.scope is not None and not no_tools and request.overrides.prompt_cache is not False
+        keep_idle = self.scope is not None and not is_one_off(request)
         try:
             if session is None or not await self._continue(request, tail, session):
                 system, prompt, attachments = await asyncio.to_thread(
@@ -195,7 +183,9 @@ class GitHubCopilotProvider:
                     request.messages,
                     self.identity.provider,
                 )
-                session = self._superseded(request, session)
+                if not is_one_off(request):
+                    held = {call["id"] for message in request.messages for call in message.tool_calls or ()}
+                    session = SESSIONS.supersede(conversation, held, session)
                 session = await SESSIONS.start(
                     provider=self.identity.provider,
                     storage_root=self.storage_root,

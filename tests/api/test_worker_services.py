@@ -56,7 +56,7 @@ from mindroom.tool_system.worker_routing import (
     subagent_worker_key,
     thread_worker_key,
 )
-from mindroom.workers.in_flight import touch_workers_in_flight
+from mindroom.workers.in_use import _touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
@@ -1135,9 +1135,9 @@ async def test_a_relayed_stream_keeps_its_service_and_its_worker_in_use_while_it
             await upstream.send_str("two")
             assert (await upstream.receive_str()).endswith(":two")
             touches = workers.touches
-            touch_workers_in_flight(workers)  # type: ignore[arg-type]
+            _touch_workers_in_flight(workers)  # type: ignore[arg-type]
             assert workers.touches == touches + 1
-        touch_workers_in_flight(workers)  # type: ignore[arg-type]
+        _touch_workers_in_flight(workers)  # type: ignore[arg-type]
         assert workers.touches == touches + 1
         # An answer passes as the service sent it, compressed or not.
         async with relay.http("GET", "/gzip", service="echo") as answer:

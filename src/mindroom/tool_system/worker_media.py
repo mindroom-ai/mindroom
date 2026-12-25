@@ -79,14 +79,15 @@ def serialize_worker_tool_result(result: object) -> object:
         if media_transport.is_media_result_envelope(result):
             return media_transport.encode_media_result(result)
         return result
-    if sum(1 for _ in value.media()) > media_transport.MAX_MEDIA_COUNT:
+    max_items, max_bytes, max_total_bytes = media_transport.media_limits()
+    if sum(1 for _ in value.media()) > max_items:
         msg = "Worker media exceeds the item limit."
         raise ValueError(msg)
     total = 0
     prepared: dict[str, list[Any]] = {"images": [], "audios": [], "videos": [], "files": []}
     for field, items in zip(prepared, (value.images, value.audios, value.videos, value.files), strict=True):
         for media in items:
-            limit = min(media_transport.MAX_MEDIA_BYTES, media_transport.MAX_TOTAL_MEDIA_BYTES - total)
+            limit = min(max_bytes, max_total_bytes - total)
             item, size = _materialize_media(media, limit)
             total += size
             prepared[field].append(item)

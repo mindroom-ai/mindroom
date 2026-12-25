@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.approval_continuations import ApprovalFailure
@@ -24,7 +24,8 @@ from mindroom.history.types import HistoryScope
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind
@@ -106,7 +107,7 @@ class _ApprovalCase:
             model = AsyncMock(side_effect=AssertionError("A held reply regenerates only once its approval ended"))
             await self.principal.admit(
                 _inbound_event(self.room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                _projected_event(self.room.room_id, event, EventKind.MESSAGE, self_sender=self.bot.matrix_id.full_id),
+                projected_event(self.room.room_id, event),
             )
         with (
             patch.object(
@@ -139,7 +140,7 @@ class _ApprovalCase:
         )
         await self.principal.admit(
             _inbound_event(self.room.room_id, event, EventKind.REDACTION, EventClass.CONTEXT_ONLY),
-            _projected_event(self.room.room_id, event, EventKind.REDACTION, self_sender=self.bot.matrix_id.full_id),
+            projected_event(self.room.room_id, event),
         )
 
     async def stop(self) -> None:
@@ -285,7 +286,7 @@ async def _paused_case(  # noqa: PLR0915
     for inbound in (original, event):
         await principal.admit(
             _inbound_event(room_id, inbound, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(room_id, inbound, EventKind.MESSAGE, self_sender=bot.matrix_id.full_id),
+            projected_event(room_id, inbound),
         )
     await principal.settle_many((source_id,))
     gateway = unwrap_extracted_collaborator(bot._delivery_gateway)

@@ -203,6 +203,7 @@ class ProcessLiveVoiceBridge:
         ack: Callable[[bool], None] | None = None,
         ready: Callable[[], bool] = lambda: True,
         native_ready: Callable[[], None] | None = None,
+        parent_key: bytes | None = None,
     ) -> bool:
         """Report whether this publication was handled, so a pending Start remains retryable."""
 
@@ -230,6 +231,7 @@ class ProcessLiveVoiceBridge:
             available=available,
             native_ready=native_ready,
             native_admit=mark_private if native_ready is not None else None,
+            parent_key=parent_key,
         )
 
     def screen_capture_ready(self, share: ScreenShare) -> bool:
@@ -356,6 +358,8 @@ class ProcessLiveVoiceBridge:
 
     def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
         """Install one participant's media frame key in the child."""
+        if participant_identity in self._roster:
+            self._screen.current()  # Revoke a derived sender before forwarding a changed parent key.
         self._send(
             {"type": "SetFrameKey", "identity": participant_identity, "key": encode_key(key), "index": key_index},
         )

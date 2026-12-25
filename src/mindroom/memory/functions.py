@@ -552,8 +552,9 @@ async def build_memory_prompt_parts(
     execution_identity: ToolExecutionIdentity | None = None,
     *,
     conversation: ConversationRef | None = None,
+    recall: bool = True,
 ) -> MemoryPromptParts:
-    """Split stable entrypoint context from turn-local searched memories.
+    """Split stable entrypoint context from turn-local searched memories (omitted when ``recall`` is false).
 
     A turn in ``conversation`` keeps the entrypoint that conversation last sent while its inlined copy only gains lines,
     anywhere in a file within its preload limit, and its prompt cache may be warm.
@@ -563,7 +564,7 @@ async def build_memory_prompt_parts(
         if call is None:
             return MemoryPromptParts()
         backend, ctx = call
-        search_outcome = await _search(backend, ctx, prompt, recall=True)
+        search_outcome = await _search(backend, ctx, prompt, recall=True) if recall else MemorySearchOutcome(results=[])
         label = backend.context_label
         entrypoint = (
             await backend.load_entrypoint_context(replace(ctx, operation="load_entrypoint_context"))

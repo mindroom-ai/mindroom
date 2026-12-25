@@ -1811,7 +1811,7 @@ def _write_hook_plugins_config(
 ) -> None:
     """Write the config file of the plugin reload tests: one agent and ``plugin_entries`` in order."""
     config_data = {
-        "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-5"}},
+        "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-6"}},
         "router": {"model": "default"},
         "agents": {"assistant": {"display_name": "Assistant", "role": role, "model": "default", "rooms": ["lobby"]}},
         "administrators": ["@owner:localhost"],

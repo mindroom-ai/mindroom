@@ -800,7 +800,7 @@ def test_a_stored_tool_turn_continues_whatever_the_model_name(tmp_path: Path) ->
 
 def _claude_tool_turn() -> list[Message]:
     """Return a Claude tool turn as a thread stores it: text beside a ``toolu_`` call, its result, then the answer."""
-    claude = MessageMeta(model=ModelProvenance("claude-sonnet-5-5", "Anthropic"))
+    claude = MessageMeta(model=ModelProvenance("claude-sonnet-5-6", "Anthropic"))
     call = {
         "id": "toolu_01Weather",
         "type": "function",
@@ -1092,7 +1092,6 @@ async def test_a_turn_after_an_approved_run_finished_continues_the_chain_it_left
                 build_resume_request(paused=stored.messages, summary=None, history=[]),
                 approved=[approval],
                 denied={},
-                external_results={},
                 context=lambda run_id: context(run_id=run_id),
                 hooks=LoopHooks(before_request=(approval_receipt_hook,)),
                 persist=None,

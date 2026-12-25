@@ -364,7 +364,7 @@ def _owner_context(tmp_path: Path, tools: list[str]) -> ToolRuntimeContext:
                 "helper": AgentConfig(display_name="Helper", tools=[]),
             },
             defaults=DefaultsConfig(tools=[]),
-            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
         ),
     )
 

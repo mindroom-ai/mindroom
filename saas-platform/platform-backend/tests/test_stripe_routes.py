@@ -77,6 +77,7 @@ class TestStripeRoutesEndpoints:
         yield
         app.dependency_overrides.clear()
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_create_checkout_session_success(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
@@ -154,6 +155,7 @@ class TestStripeRoutesEndpoints:
         assert response.status_code == 500
         assert "Failed to create" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_create_checkout_new_customer(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
@@ -171,6 +173,7 @@ class TestStripeRoutesEndpoints:
         assert response.status_code == 200
         assert mock_stripe.checkout.Session.create.call_args.kwargs["customer"] == "cus_new_123"
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_uses_single_flat_price(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):
@@ -194,6 +197,7 @@ class TestStripeRoutesEndpoints:
             call_args = mock_stripe.checkout.Session.create.call_args.kwargs
             assert call_args["line_items"] == [{"price": "price_test_123", "quantity": 1}]
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     @pytest.mark.parametrize(
         ("history", "expects_trial"),
         [
@@ -228,6 +232,7 @@ class TestStripeRoutesEndpoints:
         params = mock_stripe.checkout.Session.create.call_args.kwargs
         assert ("trial_period_days" in params["subscription_data"]) is expects_trial
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     @pytest.mark.parametrize("tier", ["byok", "hobby", "pro"])
     @pytest.mark.parametrize("cycle", ["monthly", "yearly"])
     def test_hosted_checkout_offers_no_trial_or_promotion_code(
@@ -287,13 +292,13 @@ class TestStripeRoutesEndpoints:
         with patch("backend.routes.stripe_routes.get_stripe_price_id", return_value="price_test_123"):
             response = client.post("/stripe/checkout", json={"tier": "hobby", "billing_cycle": "monthly"})
 
-        assert response.status_code == 200
+        mock_stripe.checkout.Session.create.assert_not_called()
         if opens_portal:
-            mock_stripe.checkout.Session.create.assert_not_called()
+            assert response.status_code == 200
             assert response.json()["url"] == "https://billing.stripe.com/session/x"
         else:
             mock_stripe.billing_portal.Session.create.assert_not_called()
-            assert response.json()["url"] == "https://checkout.stripe.com/pay/cs_test_123"
+            assert response.status_code == 403
 
     @pytest.mark.parametrize("status", ["trialing", "active"])
     @pytest.mark.parametrize("configuration_exists", [True, False])
@@ -455,6 +460,7 @@ class TestStripeRoutesEndpoints:
         assert "configuration" not in session
         mock_stripe.billing_portal.Configuration.list.assert_not_called()
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_stripe_error(
         self, client: TestClient, mock_supabase: MagicMock, mock_stripe: Mock, mock_verify_user: Mock
     ):

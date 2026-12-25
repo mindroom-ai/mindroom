@@ -18,7 +18,7 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
@@ -153,6 +153,7 @@ def _arrival(
     *,
     mode: MidTurnMode,
     sender: str = _REQUESTER,
+    thread_id: str | None = None,
 ) -> tuple[list[QueuedHumanNoticeReservation], Callable[[], None]]:
     """Return a callback that reserves ``$steer`` once, as its ingress does, and its reservations."""
     notices: list[QueuedHumanNoticeReservation] = []
@@ -160,7 +161,7 @@ def _arrival(
     def arrive() -> None:
         if notices:
             return
-        target = _target(reply_to_event_id=_STEER)
+        target = _target(thread_id=thread_id, reply_to_event_id=_STEER)
         envelope = replace(
             _envelope(target, source_event_id=_STEER),
             body=_STEER_TEXT,
@@ -188,13 +189,13 @@ def _queue_while_tool_runs(
     return notices
 
 
-def _first_request() -> ResponseRequest:
+def _first_request(*, thread_id: str | None = None) -> ResponseRequest:
     """Return the request for ``$event``, with the full room history a judge reads before it: none."""
     history = thread_history_result(
         [make_visible_message(sender=_REQUESTER, body="hello", event_id=_SOURCE)],
         is_full_history=True,
     )
-    return replace(_plain_request(_target()), thread_history=history)
+    return replace(_plain_request(_target(thread_id=thread_id)), thread_history=history)
 
 
 async def _respond_person_approved(turn: _Turn, request: ResponseRequest) -> None:
@@ -874,6 +875,51 @@ async def test_hidden_tool_only_steer_of_a_person_approved_resume_ends_with_its_
     assert "error" not in turn.homeserver.statuses
     assert len(turn.agent_runs()) == 2
     await _assert_settled(turn, _STEER)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
+async def test_hidden_tool_only_steer_of_the_attempt_after_a_resume_ends_with_its_completion_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """A Steer that ends the attempt a resumed run's model switch started keeps the approval's completion text too."""
+    switch = tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")
+    turn = await _flow(
+        tmp_path,
+        monkeypatch,
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi")), calls(switch)], "alternate": []},
+        show_tool_calls=False,
+        streaming=streaming,
+    )
+    agent = turn.bot.config.agents["general"]
+    # A model switch needs a thread.
+    agent.thread_mode = "thread"
+    agent.tools = [_TOOL, "thread_model"]
+    turn.bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER, thread_id="$thread")
+
+    async def stall() -> None:
+        arrive()
+        await asyncio.Future[None]()
+
+    fresh = turn.models["alternate"]
+    fresh.turns.append([Await(stall)])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _respond_auto_approved(turn, _first_request(thread_id="$thread"))
+
+    [notice] = notices
+    assert notice.stopped_reply
+    notice.release()
+    assert (len(turn.models["default"].requests), len(fresh.requests)) == (2, 1)
+    assert turn.homeserver.bodies[-1] == _APPROVAL_FALLBACK
+    old_reply = await _reply(turn, _SOURCE)
+    assert old_reply.state is rl.ReplyState.COMPLETED
+    _assert_steered(_last_edit(turn, old_reply.event_id))
+    assert "error" not in turn.homeserver.statuses
+    assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None
+    await _assert_settled(turn, _SOURCE)
 
 
 @pytest.mark.usefixtures("tools")

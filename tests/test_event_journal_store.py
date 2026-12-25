@@ -27,7 +27,7 @@ import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -42,6 +42,7 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.event_journal import (
+    approval_calls,
     journal,
     outbox,
     reads,
@@ -53,7 +54,7 @@ from mindroom.event_journal import (
 )
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
-from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure, ApprovalMemoryTurn
 from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
 from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome
 from mindroom.event_journal.identity import (
@@ -79,7 +80,7 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.event_journal.offloading import ThreadOffload, settled
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
 from mindroom.event_journal.schema import (
@@ -90,6 +91,7 @@ from mindroom.event_journal.schema import (
 )
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.history.types import HistoryScope
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
@@ -631,7 +633,6 @@ def message(
         sender=sender,
         origin_server_ts=ts,
         content=body,
-        replaces_event_id=replacement_target(body),
         redacts_event_id=redacts,
     )
     return inbound, projected
@@ -2139,7 +2140,7 @@ class TestAdmittedThreadId:
         ["$target\x00suffix", "$target\ud800", "$" + "a" * 5_000],
         ids=["nul", "surrogate", "overlong"],
     )
-    @pytest.mark.parametrize("field_name", ["thread_id", "replaces_event_id", "redacts_event_id"])
+    @pytest.mark.parametrize("field_name", ["thread_id", "redacts_event_id"])
     async def test_direct_batch_admission_rejects_unstorable_targets(self, target: str, field_name: str) -> None:
         """A caller cannot bypass relation extraction by supplying an invalid admission view."""
         event, projected = message("$event", thread_id=target if field_name == "thread_id" else None)
@@ -5040,7 +5041,7 @@ class TestMembershipEpoch:
         )
 
         assert not await alice.conversation_is_complete(room_id=ROOM, thread_id=None)
-        assert await alice.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+        assert (await alice.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
     async def test_rejoining_drops_answers_the_previous_membership_never_sent(
         self,
@@ -6337,10 +6338,7 @@ class TestOutbox:
         assert claimed.payload["body"] == "final preview"
         assert claimed.result == {"body": "final full result"}
 
-    async def test_claiming_freezes_the_payload_and_rejects_a_late_preflight_failure(
-        self,
-        alice: PrincipalStore,
-    ) -> None:
+    async def test_claiming_freezes_the_payload(self, alice: PrincipalStore) -> None:
         """Claiming freezes the payload and its live delivery state.
 
         The case this closes: Matrix accepted the old text, and the regenerated
@@ -6361,7 +6359,6 @@ class TestOutbox:
             room_id=ROOM,
             thread_id=None,
             payload=text("regenerated"),
-            permanent_failure_reason="regenerated payload cannot fit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
@@ -6479,11 +6476,11 @@ class TestOutbox:
         assert await alice.unacknowledged_matrix_deliveries() == ()
         assert await alice.claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL) is None
 
-    async def test_preflight_failure_atomically_hands_sources_to_terminal_state(
+    async def test_refusing_an_unattempted_final_answer_keeps_its_sources_settled(
         self,
         alice: PrincipalStore,
     ) -> None:
-        """A locally impossible payload and its source ownership commit together."""
+        """A final answer refused before any attempt stays refused, and its turn is not replayed."""
         await admit(alice, "$turn")
 
         enqueued = await alice.enqueue_final_answer(
@@ -6492,12 +6489,18 @@ class TestOutbox:
             thread_id=None,
             payload=text("unrepresentable"),
             turn_key=None,
-            permanent_failure_reason="matrix event exceeds the hard size limit",
+        )
+        assert enqueued is not None
+        assert enqueued.settled_event_ids == ("$turn",)
+        assert not await alice.is_pending("$turn")
+
+        await alice.record_permanent_matrix_delivery_failure(
+            delivery_id="$turn",
+            stage=DeliveryStage.FINAL,
+            reason="matrix event exceeds the hard size limit",
         )
 
         stored = await alice.load_matrix_delivery(delivery_id="$turn", stage=DeliveryStage.FINAL)
-        assert enqueued is not None
-        assert enqueued.settled_event_ids == ("$turn",)
         assert stored is not None
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
         assert not stored.attempted
@@ -6613,6 +6616,153 @@ _RUN_DELIVERY = _RUN_SOURCES.delivery_id
 class TestApprovalContinuations:
     """A paused run remains owned by its original journal sources."""
 
+    async def test_every_continuation_fact_round_trips_with_the_previous_wire_format(
+        self,
+        alice: PrincipalStore,
+    ) -> None:
+        """Cover every fact and pin the preceding writer's context_json, including nested records."""
+        await self.admit_sources(alice)
+        base = self.continuation()
+        original = replace(
+            base,
+            generation=2,
+            entity_kind="team",
+            show_tool_calls=False,
+            origin=replace(base.origin, _human_authored=True, restrictions=TurnRestrictions(no_tools=True)),
+            runtime_model_name="large",
+            budget_fallback_from="small",
+            routing_metadata={"route": ["large"]},
+            team_member_names=("helper",),
+            team_member_model_names=(("helper", "large"),),
+            team_mode="coordinate",
+            attachment_ids=("att_input",),
+            runtime_attachment_ids=("att_output",),
+            memory_exposures=(("plugin:notes", "token"),),
+            memory_destination="plugin:notes",
+            mentioned_agents=("helper",),
+            hook_source="message",
+            message_received_depth=1,
+            dispatch_policy_source_kind="message",
+            correlation_id="correlation",
+            reply_to_event_id="$original",
+            history_scope=HistoryScope(kind="team", scope_id="agent"),
+            scheduled_history_budget=ScheduledHistoryBudget(limit=3, source_event_id="$source-2"),
+            silent_schedule={"name": "morning"},
+            participation_turn=True,
+            memory_prompt="remember this",
+            memory_thread_history=(ApprovalMemoryTurn(sender="Alice", body="Draft."),),
+            thread_summary_message_count_hint=4,
+            cli_call={"arguments": {"items": ["notes"]}},
+            continuation_count=2,
+        )
+        paused = await paused_for_approval(alice, original)
+        assert paused is not None
+        assert paused.span_id is not None
+        # Seed an already decided generation alongside the generation that just paused.
+        earlier = (replace(base.calls[0], tool_call_id="earlier"),)
+        await alice._backend.write(
+            lambda transaction: approval_calls.insert_reply_generation(
+                transaction,
+                alice.principal_id,
+                approval_id=original.approval_id,
+                generation=1,
+                calls=earlier,
+            ),
+        )
+        claimed = await claim_continuation(alice, original.approval_id, runtime_generation="runtime-live")
+        assert claimed is not None
+        assert claimed.claim_span_id is not None
+        expected = replace(
+            original,
+            earlier_calls=earlier,
+            state="claimed",
+            runtime_generation="runtime-live",
+            span_id=paused.span_id,
+            claim_span_id=claimed.claim_span_id,
+        )
+        assert asdict(claimed) == asdict(expected)
+        failure = ApprovalFailure(ApprovalFailureKind.ERROR, "The model ended.")
+        assert (
+            await alice.approvals.request_approval_failure(
+                claimed.approval_id,
+                failure,
+                expected_state="claimed",
+                expected_generation=2,
+                expected_runtime_generation="runtime-live",
+            )
+            is not None
+        )
+        loaded = await alice.approvals.approval_continuation(claimed.approval_id)
+        assert loaded is not None
+        assert asdict(loaded) == asdict(replace(expected, state="failing", failure=failure, runtime_generation=None))
+        for fact in fields(ApprovalContinuation):
+            default = fact.default_factory() if fact.default_factory is not MISSING else fact.default
+            value = failure if fact.name == "failure" else getattr(expected, fact.name)
+            assert value is not None, fact.name
+            assert value != default, fact.name
+
+        assert await self.stored_context(alice) == {
+            "attachment_ids": ["att_input"],
+            "budget_fallback_from": "small",
+            "cli_call": {"arguments": {"items": ["notes"]}},
+            "continuation_count": 2,
+            "correlation_id": "correlation",
+            "dispatch_policy_source_kind": "message",
+            "entity_kind": "team",
+            "execution_identity": {
+                "channel": "matrix",
+                "agent_name": "agent",
+                "requester_id": ALICE,
+                "room_id": ROOM,
+                "thread_id": "$thread",
+                "resolved_thread_id": "$thread",
+                "session_id": "session-1",
+                "tenant_id": None,
+                "account_id": None,
+                "transport_agent_name": None,
+            },
+            "history_scope": {"kind": "team", "scope_id": "agent"},
+            "hook_source": "message",
+            "memory_destination": "plugin:notes",
+            "memory_exposures": [["plugin:notes", "token"]],
+            "memory_prompt": "remember this",
+            "memory_thread_history": [{"sender": "Alice", "body": "Draft."}],
+            "mentioned_agents": ["helper"],
+            "message_received_depth": 1,
+            "origin": {
+                "transport_sender_id": ALICE,
+                "requester_id": ALICE,
+                "sender_entity_name": None,
+                "requester_entity_name": None,
+                "sender_kind": "user",
+                "requester_kind": "user",
+                "intent": "user_message",
+                "source_kind": "message",
+                "trust": "external",
+                "acts_for_requester": False,
+                "automation_origin": None,
+                "silent": False,
+                "restrictions": {"denied": [], "no_tools": True},
+                "direct_human_authored": True,
+            },
+            "participation_turn": True,
+            "reply_to_event_id": "$original",
+            "request_body": "run it",
+            "requester_id": ALICE,
+            "routing_metadata": {"route": ["large"]},
+            "run_id": "run-1",
+            "runtime_attachment_ids": ["att_output"],
+            "runtime_model_name": "large",
+            "scheduled_history_budget": {"limit": 3, "source_event_id": "$source-2"},
+            "session_id": "session-1",
+            "silent_schedule": {"name": "morning"},
+            "team_member_names": ["helper"],
+            "team_member_model_names": [["helper", "large"]],
+            "team_mode": "coordinate",
+            "thread_summary_message_count_hint": 4,
+            "turn_id": "turn-paused",
+        }
+
     @pytest.mark.parametrize("next_count", [None, 3])
     async def test_continuation_count_survives_reopen_and_advance(
         self,
@@ -6690,7 +6840,10 @@ class TestApprovalContinuations:
         """No references are inferred from a legacy row's prompt or tool calls."""
         await self.admit_sources(alice)
         await paused_for_approval(alice, self.continuation())
-        assert "memory_exposures" not in await self.stored_context(alice)
+        context = await self.stored_context(alice)
+        context.pop("memory_exposures", None)
+        context.pop("memory_destination", None)
+        await self.store_context(alice, context)
         loaded = await alice.approvals.approval_continuation("approval-1")
         assert loaded is not None
         assert loaded.memory_exposures == ()
@@ -6739,6 +6892,17 @@ class TestApprovalContinuations:
         assert loaded is not None
         assert loaded.attachment_ids == ("att_input",)
         assert loaded.runtime_attachment_ids == ()
+
+    async def test_legacy_delegation_bindings_are_ignored(self, alice: PrincipalStore) -> None:
+        """Old approval context keys must not change how ordinary continuations load."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, self.continuation())
+        expected = await alice.approvals.approval_continuation("approval-1")
+        assert expected is not None
+        context = await self.stored_context(alice)
+        context["delegation_storage_bindings"] = {"helper": {"route": ["local"]}}
+        await self.store_context(alice, context)
+        assert await alice.approvals.approval_continuation("approval-1") == expected
 
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:

@@ -18,10 +18,16 @@ from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.tool_approval import resolve_tool_approval_approver
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.delegation.state import is_delegate_toolkit_function
 from mindroom.json_utils import has_only_finite_numbers, object_with_unique_keys
 from mindroom.scheduling.errors import SchedulingError
-from mindroom.tool_approval_grants import ANY_ARGUMENTS, canonical_arguments
+from mindroom.tool_approval_grants import (
+    ANY_ARGUMENTS,
+    canonical_arguments,
+    is_shell_toolkit,
+    requires_exact_worker_approval,
+)
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import validate_tool_arguments
@@ -32,6 +38,7 @@ from mindroom.tool_system.tool_schema import tool_parameters
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallRefusal
     from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -108,13 +115,14 @@ def bind_live_tools(
     middleware: Sequence[ToolMiddleware],
     *,
     has_reader: bool = False,
+    target_authority: ToolMiddleware | None = None,
 ) -> tuple[ToolMiddleware, ...]:
     """Return ``middleware`` behind a first step that shows each call the run's functions, for scheduled calls.
 
     ``functions`` are the permitted scheduling targets, by name; generated functions with no toolkit are not
     schedulable. Set ``has_reader`` when a scheduler reader is reachable outside ``functions``, including through a
-    lazy CLI toolkit. A run with no scheduler reader gets ``middleware`` as it is. Stored calls run under that
-    middleware alone because the enclosing ``run_scheduled_call`` already bound the functions.
+    lazy CLI toolkit. A run with no scheduler reader gets ``middleware`` as it is. If supplied, ``target_authority``
+    binds the stored call's own live grant without running job admission again.
     """
     rest = tuple(middleware)
     if not has_reader and SCHEDULED_CALL_READERS.isdisjoint(functions):
@@ -122,8 +130,10 @@ def bind_live_tools(
     # The step binds the policy without itself: holding the policy that holds it would be a reference cycle, which
     # keeps all of the run's functions until the cyclic garbage collector runs.
 
+    target_middleware = rest if target_authority is None else (target_authority, *rest)
+
     async def bind_live_functions(call: ToolCall, call_next: ToolNext) -> object:
-        token = _LIVE_TOOLS.set(_LiveTools(functions=functions, middleware=rest, context=call.context))
+        token = _LIVE_TOOLS.set(_LiveTools(functions=functions, middleware=target_middleware, context=call.context))
         try:
             return await call_next(call.arguments)
         finally:
@@ -173,6 +183,7 @@ def unschedulable_reason(
 def _resolve_live_function(
     live: _LiveTools | None,
     tool_name: str,
+    runtime_paths: RuntimePaths,
     toolkit_name: str | None = None,
 ) -> LiveFunction | str:
     """Find the function a scheduled call can run, the one the run offers by that name, or return why it cannot."""
@@ -180,15 +191,24 @@ def _resolve_live_function(
     if (reason := unschedulable_reason(tool_name, function, stored_toolkit=toolkit_name)) is not None:
         return reason
     assert function is not None
+    if requires_exact_worker_approval(function.name, function.registered_toolkit) and auxiliary_scratch_selected(
+        runtime_paths,
+    ):
+        return "Auxiliary scratch worker commands require a direct human reply and cannot run as a scheduled call."
     return LiveFunction(
         function=function,
         authored_confirmation=function.gate is ToolGate.CONFIRM,
     )
 
 
-def prepare_scheduled_call(tool_name: str, arguments_json: str) -> tuple[LiveFunction, dict[str, object]]:
+def prepare_scheduled_call(
+    tool_name: str,
+    arguments_json: str,
+    *,
+    runtime_paths: RuntimePaths,
+) -> tuple[LiveFunction, dict[str, object]]:
     """Resolve the function and arguments a new scheduled call stores, or raise why it cannot."""
-    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name)
+    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name, runtime_paths)
     if isinstance(resolved, str):
         _raise_unschedulable(resolved)
     arguments = _parse_arguments(arguments_json)
@@ -200,7 +220,7 @@ def prepare_scheduled_call(tool_name: str, arguments_json: str) -> tuple[LiveFun
     return resolved, arguments
 
 
-async def run_scheduled_call(  # noqa: PLR0911 - one refusal per broken condition
+async def run_scheduled_call(  # noqa: C901, PLR0911 - one refusal per broken condition
     context: ToolRuntimeContext,
     task_id: str,
     arguments_json: str | None,
@@ -241,12 +261,20 @@ async def run_scheduled_call(  # noqa: PLR0911 - one refusal per broken conditio
     # The run's tool-call policy owns every synchronous body the call starts until it finishes. The reply shows only
     # this runner's call, never the stored call or its arguments, so its hooks read it as hidden.
     # The reply reports the stored call's result; it cannot replace the approved action.
+    call_context = replace(live.context, call_id=f"scheduled-{task_id}")
+    if requires_exact_worker_approval(claimed.tool_name, function.registered_toolkit):
+        if claimed.placement_digest is None:
+            await manager.record_scheduled_call_outcome(task_id, "failed")
+            return _refused(task_id, _REFUSALS["placement"])
+        call_context = replace(call_context, human_approved=True, approved_worker_digest=claimed.placement_digest)
+        # The spent exact approval, not a second job approval, is what admission must check.
+        function = replace(function, gate=None)
     async with owned_sync_tool_completion():
         with tool_runtime_context(replace(context, tool_calls_shown=False, _matrix_reply_available=False)):
             result = await run_tool_call(
                 function,
                 json.loads(arguments_text),
-                replace(live.context, call_id=f"scheduled-{task_id}"),
+                call_context,
                 middleware=live.middleware,
             )
     await manager.record_scheduled_call_outcome(task_id, "completed" if result.succeeded else "failed")
@@ -270,20 +298,33 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
         context.agent_name,
     ):
         return _REFUSALS["elsewhere"]
-    resolved = _resolve_live_function(live, call.tool_name, call.toolkit_name)
+    arguments_text = call.arguments_json
+    arguments = json.loads(arguments_text)
+    # LEGACY_COMPAT: Scheduled named shell selectors must be re-approved, never translated.
+    # Legacy format: a stored shell.run_shell_command call with a non-null worker selector, including any-arguments scope.
+    # Last legacy release: v2026.12.580 still writes this format; the explicit worker-command release replaces it.
+    # Handling: Refuse the original call before validating any override or spending its approval.
+    # Coverage: tests/test_scheduled_tool_approval.py::test_retired_named_shell_schedule_refuses_without_spending_approval.
+    if (
+        call.tool_name == "run_shell_command"
+        and is_shell_toolkit(call.toolkit_name)
+        and arguments.get("worker") is not None
+    ):
+        return "cancel this legacy schedule, reschedule it with `run_worker_command` and obtain fresh approval"
+    resolved = _resolve_live_function(live, call.tool_name, context.runtime_paths, call.toolkit_name)
     if isinstance(resolved, str):
         return resolved
-    arguments_text = call.arguments_json
     if arguments_json is not None:
         replacement = _parse_arguments(arguments_json)
         if isinstance(replacement, str):
             return replacement
-        arguments_text = canonical_arguments(replacement)
+        arguments = replacement
+        arguments_text = canonical_arguments(arguments)
         if arguments_text != call.arguments_json and (
             call.approved_scope != ANY_ARGUMENTS or resolved.authored_confirmation
         ):
             return _REFUSALS["arguments"]
-    invalid = _invalid_arguments(resolved.function, json.loads(arguments_text))
+    invalid = _invalid_arguments(resolved.function, arguments)
     if invalid is not None:
         return invalid
     approver_id = resolve_tool_approval_approver(context.config, context.runtime_paths, call.requester_id)

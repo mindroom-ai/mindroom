@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.api.dictation import DictationLimiter
     from mindroom.api.mcp_gateway import GatewayRuntime
     from mindroom.api.recall import RecallLimiter
+    from mindroom.api.run_service import RunService
     from mindroom.api.usage_export import UsageExportRunner
     from mindroom.bot import AgentBot
     from mindroom.budgets.monitor import BudgetMonitor
@@ -129,6 +130,7 @@ class _MindroomAppState:
     # The runtime's registry for the primary app, and the gateway listener app's own binding of the same registry.
     agent_cli_registry: TurnToolRegistry | None = None
     agent_cli_gateway: bool = False
+    run_service: RunService | None = None
     openai_responses: set[ActiveResponseIdentity] = field(default_factory=set)
     mcp_gateway_runtime: GatewayRuntime | None = None
     computer_sessions: ComputerSessionStore | None = None

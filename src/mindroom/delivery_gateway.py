@@ -36,7 +36,6 @@ from mindroom.event_journal.matrix_delivery import (
     StuckDelivery,
 )
 from mindroom.event_journal.outbox import RUN_SUCCEEDED_RESULT_KEY, matrix_delivery_payload
-from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
     AppliedTransition,
     PreparedReplyRow,
@@ -79,6 +78,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.mentions import room_message_formatter
 from mindroom.matrix.message_builder import build_message_content, build_reaction_content
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
@@ -132,7 +132,6 @@ from mindroom.stop import send_stop_button
 from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import (
     build_tool_trace_content,
-    tool_markers_in_text,
     tool_markers_match_trace,
     without_terminal_no_report,
 )
@@ -147,6 +146,7 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.event_journal.matrix_delivery import RecoveryReason
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import Decide, PostCommitEffect
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.history.reply_compactions import ReplyCompactions
@@ -583,6 +583,7 @@ class _DeliveredText:
 
     event_id: str
     body: str
+    revision_event_id: str | None
 
 
 @dataclass(frozen=True)
@@ -773,8 +774,11 @@ class DeliveryGateway:
         if row is None:
             return DeliveredMatrixEvent(event_id=event_id, content_sent=fallback)
         assert row.payload is not None, "an acknowledged delivery has a wire payload"
-        content = dict(row.payload)
-        return DeliveredMatrixEvent(event_id=event_id, content_sent=content)
+        return DeliveredMatrixEvent(
+            event_id=event_id,
+            content_sent=dict(row.payload),
+            revision_event_id=row.acknowledged_event_id,
+        )
 
     async def _send_claimed(
         self,
@@ -865,31 +869,9 @@ class DeliveryGateway:
         if not isinstance(timestamp, int) or isinstance(timestamp, bool):
             msg = f"Matrix returned delivered event {event_id!r} without a server timestamp"
             raise _DeliveryObservationError(msg)
-        unsigned = source.get("unsigned") if isinstance(source, dict) else None
-        if isinstance(unsigned, dict) and "redacted_because" in unsigned:
-            return None
-        content = source.get("content") if isinstance(source, dict) else None
-        if not isinstance(content, dict):
-            msg = f"Matrix returned delivered event {event_id!r} without content"
-            raise _DeliveryObservationError(msg)
-        event_type = source.get("type")
-        if not isinstance(event_type, str):
-            msg = f"Matrix returned delivered event {event_id!r} without an event type"
-            raise _DeliveryObservationError(msg)
-        # This account sent the event, and the projection holds its replies with their tool markers in their text.
-        content = tool_markers_in_text(content)
-        return ProjectedEvent(
-            event_id=event_id,
-            room_id=room_id,
-            thread_id=thread_root(content),
-            sender=event.sender,
-            origin_server_ts=timestamp,
-            transaction_id=event.transaction_id if isinstance(event.transaction_id, str) else None,
-            content=content,
-            replaces_event_id=replacement_target(content),
-            redacts_event_id=None,
-            event_type=event_type,
-        )
+        projected = projected_event(room_id, event)
+        # An event deleted since it was sent shows nothing; its redaction event is what removes it.
+        return None if projected is None or projected.redacts_event_id is not None else projected
 
     async def _observe_delivered(self, claimed: MatrixDelivery, event_id: str) -> tuple[ProjectedEvent, ...]:
         """Return the target and result one delivered outbox row made visible."""
@@ -1616,6 +1598,7 @@ class DeliveryGateway:
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
         silent_schedule: Mapping[str, str] | None = None,
+        unapproved: Mapping[tuple[str, str], str] | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1625,12 +1608,13 @@ class DeliveryGateway:
         """
 
         async def compose() -> _NoteRow | bool:
+            replies = self.deps.outbox.replies
             while True:
-                reply = await self.deps.outbox.replies.for_event(event_id)
+                reply = await replies.for_event(event_id)
                 assert reply is not None, "a continuation's paused reply exists while the continuation does"
                 if reply.current_span_id is None or not await self._end_span_left_behind(reply, reply.current_span_id):
                     break
-            span = await self.deps.outbox.replies.span(reply.last_span_id)
+            span = await replies.span(reply.last_span_id)
             assert span is not None, "a reply's last span exists"
             final = await self.deps.outbox.load_matrix_delivery(delivery_id=span.delivery_id, stage=DeliveryStage.FINAL)
             if final is not None:
@@ -1653,7 +1637,8 @@ class DeliveryGateway:
             presentation = _shown_before(reply, matching_handle)
             if turn_restrictions is not None:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
-            shown = await self._note_presentation(reply.reply_id, presentation, approval_note)
+            recorded = await recorded_pending_tool_calls(replies, reply.reply_id, presentation, unapproved=unapproved)
+            shown = _with_note(presentation, approval_note, recorded_by_span=recorded)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
             write = approval_note_write(
                 reply,
@@ -1949,7 +1934,7 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            return _DeliveredText(outcome.event_id, content["body"])
+            return _DeliveredText(outcome.event_id, content["body"], outcome.revision_event_id)
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -2033,7 +2018,7 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return _DeliveredText(request.event_id, content["body"])
+            return _DeliveredText(request.event_id, content["body"], outcome.revision_event_id)
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,
@@ -2319,6 +2304,7 @@ class DeliveryGateway:
             tool_trace=answer.trace,
             extra_content={**extra_content, **prompt_content},
             interactive_metadata=metadata,
+            revision_event_id=delivered.revision_event_id,
         )
 
     def _add_final_metadata(

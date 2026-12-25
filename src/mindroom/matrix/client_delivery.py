@@ -68,6 +68,8 @@ class DeliveredMatrixEvent:
 
     event_id: str
     content_sent: dict[str, Any]
+    # The acknowledgement of a journal-owned delivery, whose event_id can name the logical message.
+    revision_event_id: str | None = None
 
 
 class MatrixDeliveryFailureKind(enum.Enum):
@@ -443,6 +445,7 @@ async def send_message_outcome(
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
+    wire_event_type: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
     validate_send: Callable[[], Awaitable[None]] | None = None,
@@ -461,6 +464,7 @@ async def send_message_outcome(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
+        wire_event_type=wire_event_type,
         write_allowed=write_allowed,
         sidecar_required=sidecar_required,
         validate_send=validate_send,
@@ -520,12 +524,19 @@ async def _send_resolved_message(
     message_type: str,
     operation: str,
     transaction_id: str | None = None,
+    wire_event_type: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
     validate_send: Callable[[], Awaitable[None]] | None = None,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Prepare and send one message with the room encryption its caller resolved after any upload it references."""
+    current_event_type = "m.room.encrypted" if room_encrypted and message_type != "m.reaction" else message_type
+    if wire_event_type is not None and current_event_type != wire_event_type:
+        return MatrixDeliveryFailure(
+            MatrixDeliveryFailureKind.ENCRYPTION_GUARD,
+            "Room encryption changed the expected event type",
+        )
     emit_timing_event(
         "Matrix send timing",
         phase="prepare_start",
@@ -556,6 +567,7 @@ async def _send_resolved_message(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
+        wire_event_type=wire_event_type,
         write_allowed=write_allowed,
         transient_failure_recoverable=transient_failure_recoverable,
         validate_send=validate_send,
@@ -679,6 +691,7 @@ async def send_message_result(
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
+    wire_event_type: str | None = None,
     write_allowed: Callable[[], bool] | None = None,
     sidecar_required: bool = False,
     validate_send: Callable[[], Awaitable[None]] | None = None,
@@ -692,6 +705,7 @@ async def send_message_result(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
+        wire_event_type=wire_event_type,
         write_allowed=write_allowed,
         sidecar_required=sidecar_required,
         validate_send=validate_send,

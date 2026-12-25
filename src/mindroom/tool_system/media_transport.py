@@ -9,29 +9,36 @@ import math
 from dataclasses import dataclass, fields
 from typing import Any, cast, get_args, get_origin, get_type_hints
 
+from mindroom.inline_byte_limits import (
+    MAX_MEDIA_BYTES,
+    MAX_MEDIA_COUNT,
+    MAX_TOTAL_MEDIA_BYTES,
+)
 from mindroom.llm.media import MEDIA_MIME_FAMILIES, Audio, File, Image, Video, is_document_mime_type
 from mindroom.tool_system.tool_function import ToolValue
 
 __all__ = [
-    "MAX_MEDIA_BYTES",
-    "MAX_MEDIA_COUNT",
-    "MAX_TOTAL_MEDIA_BYTES",
     "decode_media_result",
     "encode_media_result",
     "is_media_result_envelope",
+    "media_limits",
 ]
 
-MAX_MEDIA_COUNT = 8
-MAX_MEDIA_BYTES = 10 * 1024 * 1024
-MAX_TOTAL_MEDIA_BYTES = 20 * 1024 * 1024
 _MAX_CONTENT_CHARS = 4 * 1024 * 1024
 _MAX_METADATA_CHARS = 64 * 1024
 _MAX_ENCODED_BYTES = 4 * ((MAX_MEDIA_BYTES + 2) // 3)
+
+
 _MAX_MEDIA_ID_CHARS = 256
 _KEY = "mindroom_tool_result"
 _MEDIA_MODELS = {"images": Image, "audios": Audio, "videos": Video, "files": File}
 _RESOURCE_FIELDS = {"content", "url", "filepath"}
 type _Media = Image | Audio | Video | File
+
+
+def media_limits() -> tuple[int, int, int]:
+    """Return the codec's current item, per-item byte, and total byte limits for materialization."""
+    return MAX_MEDIA_COUNT, MAX_MEDIA_BYTES, MAX_TOTAL_MEDIA_BYTES
 
 
 def _json_types(hint: object) -> tuple[object, ...]:

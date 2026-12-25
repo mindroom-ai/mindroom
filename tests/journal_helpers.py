@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, cast
 from mindroom.event_journal import journal
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, RoomMembershipPosition
 from mindroom.event_journal.schema import SQLITE_DIALECT, render, schema_statements
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -36,7 +37,7 @@ async def admit_dispatch_event(
     store = cast("PrincipalStore", dispatcher.store)
     await store.admit(
         _inbound_event(room.room_id, event, kind, event_class),
-        _projected_event(room.room_id, event, kind, self_sender=room.own_user_id),
+        projected_event(room.room_id, event),
     )
     dispatcher.wake()
 

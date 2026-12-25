@@ -3,28 +3,20 @@ import '@testing-library/jest-dom'
 import SignupPage from '../page'
 import LoginPage from '../../login/page'
 
-jest.mock('@/components/auth/auth-shell', () => ({
-  AuthShell: ({ children, switchHref, switchLabel }: { children: React.ReactNode; switchHref: string; switchLabel: string }) => (
-    <div>{children}<a href={switchHref}>{switchLabel}</a></div>
-  ),
-}))
+jest.mock('@/components/auth/ParticleBackground', () => ({ ParticleBackground: () => null }))
+jest.mock('@/components/PlausibleAnalytics', () => ({ PlausibleAnalytics: () => null }))
 jest.mock('@/components/auth/auth-wrapper', () => ({
   AuthWrapper: ({ redirectTo }: { redirectTo?: string }) => <output aria-label="Redirect">{redirectTo ?? 'default'}</output>,
 }))
 
 describe('SignupPage', () => {
-  it('opens the upgrade page on the plan picked on the landing page after signup', async () => {
-    render(await SignupPage({ searchParams: Promise.resolve({ plan: 'byok' }) }))
+  it.each([undefined, 'byok', 'hobby', 'pro'])('pauses direct signup with plan %s', async plan => {
+    render(await SignupPage({ searchParams: Promise.resolve({ plan, redirect_to: undefined }) }))
 
-    const redirect = new URL(screen.getByLabelText('Redirect').textContent!, 'https://app.example.com')
-    expect(redirect.pathname).toBe('/auth/callback')
-    expect(redirect.searchParams.get('next')).toBe('/dashboard/billing/upgrade?plan=byok')
-  })
-
-  it('keeps the default redirect without a plan', async () => {
-    render(await SignupPage({ searchParams: Promise.resolve({}) }))
-
-    expect(screen.getByLabelText('Redirect')).toHaveTextContent('default')
+    expect(screen.getByText(/isn’t accepting new customers/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/auth/login')
+    expect(screen.getByRole('link', { name: 'Self-host MindRoom' })).toHaveAttribute('href', '/#self-host')
+    expect(screen.queryByLabelText('Redirect')).not.toBeInTheDocument()
   })
 })
 
@@ -50,13 +42,20 @@ it('keeps the Matrix OIDC continuation when switching Login → Sign Up → Logi
   expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', `/auth/login?redirect_to=${encodeURIComponent(target)}`)
 })
 
-it.each([
-  ['login', LoginPage, 'Sign up', '/auth/signup'],
-  ['signup', SignupPage, 'Sign in', '/auth/login'],
-] as const)('drops an external redirect from the %s switch link and callback', async (_, Page, switchLabel, switchPath) => {
-  render(await Page({ searchParams: Promise.resolve({ redirect_to: 'https://external.example.net/continue' }) }))
+it.each([undefined, 'https://external.example.net/continue'])('keeps invite signup available from login with redirect %s', async redirect_to => {
+  const login = render(await LoginPage({ searchParams: Promise.resolve({ redirect_to }) }))
+  const signupHref = new URL(screen.getByRole('link', { name: 'Sign up' }).getAttribute('href')!, appOrigin)
+  expect(signupHref.pathname).toBe('/auth/signup')
+  expect(new URL(screen.getByLabelText('Redirect').textContent!).searchParams.get('next')).toBe('/dashboard')
+  login.unmount()
 
-  const callback = new URL(screen.getByLabelText('Redirect').textContent!)
-  expect(callback.searchParams.get('next')).toBe('/dashboard')
-  expect(screen.getByRole('link', { name: switchLabel })).toHaveAttribute('href', switchPath)
+  render(await SignupPage({ searchParams: Promise.resolve({ redirect_to: signupHref.searchParams.get('redirect_to')! }) }))
+  expect(new URL(screen.getByLabelText('Redirect').textContent!).searchParams.get('next')).toBe('/dashboard')
+})
+
+it('drops an external redirect instead of continuing a plan signup', async () => {
+  render(await SignupPage({ searchParams: Promise.resolve({ plan: 'pro', redirect_to: 'https://external.example.net/continue' }) }))
+
+  expect(screen.queryByLabelText('Redirect')).not.toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/auth/login')
 })

@@ -1475,7 +1475,7 @@ def test_migrations_run_in_order_from_version_zero(
     path = tmp_path / "w.sqlite3"
     store = open_store(path)
     store.reserve_run(_run())
-    assert _schema_version(path) == store_module.SCHEMA_VERSION == 10
+    assert _schema_version(path) == store_module.SCHEMA_VERSION == 11
 
     calls: list[str] = []
 
@@ -2549,3 +2549,41 @@ def test_transfer_retry_admits_again_after_rollback(
     assert store.get_run(run.run_id).revision is None
     [decision] = store.amendments(run.run_id)
     assert decision.status == "validating"
+
+
+@pytest.mark.parametrize("outcome", ["applied", "rejected", "overtaken", "interrupted"])
+def test_workflow_control_decision_is_pending_until_handoff(
+    open_backend_store: OpenStore,
+    tmp_path: Path,
+    outcome: str,
+) -> None:
+    """Keep only the actual decision, including across a restart and the retention pass."""
+    path = tmp_path / "feedback.sqlite3"
+    store = open_backend_store(path)
+    store.reserve_run(_run())
+    run = set_run(store, _RUN_A, state=WorkflowRunState.RUNNING, attempt=1)
+    proposal = Amendment("owner:proposal", run.epoch, run.owner_user_id, "private reason", "old", "new")
+    store.propose_amendment(run.run_id, proposal, "replacement source", available=True)
+    assert store.pending_control_decisions() == []
+    if outcome != "overtaken":
+        assert store.decide_amendment(run, proposal.id, "validating", lambda: None) == ("replacement source", [])
+    assert store.pending_control_decisions() == []
+    if outcome == "interrupted":
+        store.close()
+        store = open_backend_store(path)
+        run = store.update_run(run.run_id, run.epoch, state=WorkflowRunState.STARTING)
+    elif outcome != "overtaken":
+        assert store.decide_amendment(run, proposal.id, outcome, lambda: None) == outcome
+    store.update_run(run.run_id, run.epoch, state=WorkflowRunState.COMPLETED, finished_at="2026-12-19T00:00:00Z")
+    store.close()
+
+    store = open_backend_store(path)
+    [decision] = store.pending_control_decisions()
+    expected = "rejected" if outcome == "interrupted" else outcome
+    assert (decision.run_id, decision.op_id, decision.outcome) == (run.run_id, proposal.id, expected)
+    assert decision.node_seq is None
+    assert "private reason" not in repr(decision)
+    assert store.prune("2026-12-20T00:00:00Z") == 0
+    store.retire_control_decision(decision)
+    assert store.pending_control_decisions() == []
+    assert store.prune("2026-12-20T00:00:00Z") == 1

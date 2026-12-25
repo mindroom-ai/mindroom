@@ -16,6 +16,7 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, child_execution_identity
+from mindroom.delegation.storage import delegation_storage_config
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -78,7 +79,8 @@ async def start_child_record(
 ) -> DelegationRecordLocator:
     """Start an audit projection and return its locator to the lifecycle owner."""
     child_identity = child_execution_identity(child)
-    handle = await DelegationRecordOwner(config, runtime_paths).start(
+    owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
+    handle = await owner.start(
         DelegationMetadata(
             caller_agent_name=child.caller_agent_name,
             child_agent_name=child.child_agent_name,
@@ -367,7 +369,7 @@ async def _open_record(
     config: Config,
     runtime_paths: RuntimePaths,
 ) -> tuple[DelegationRecordOwner, DelegationRecordHandle]:
-    owner = DelegationRecordOwner(config, runtime_paths)
+    owner = DelegationRecordOwner(delegation_storage_config(config, child.storage_bindings), runtime_paths)
     return owner, await owner.reopen(_record_locator(child))
 
 

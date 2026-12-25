@@ -164,6 +164,7 @@ describe("forms rendered from the real configuration schema", () => {
     for (const [label, provider] of [
       ["TypeSafe", "typesafe"],
       ["OpenAI decisions", "openai_decisions"],
+      ["Gemini decisions", "gemini_decisions"],
     ]) {
       const option = within(type).getByRole<HTMLOptionElement>("option", {
         name: label,

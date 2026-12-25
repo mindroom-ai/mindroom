@@ -12,9 +12,9 @@ import nio
 import pytest
 
 from mindroom.approval import manager as approval_manager
+from mindroom.approval.card_actions import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.approval.manager import ApprovalActionResult
-from mindroom.approval.tool_approval import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -23,7 +23,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND
+from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.event_journal.models import (
     AdmissionResult,
     DepartureSource,
@@ -50,6 +50,7 @@ from mindroom.response_turn import PausedAttempt
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.turn_origin import TurnIntent, TurnTrust
 from mindroom.turn_record import TurnRecord, canonicalize_turn_record
 from mindroom.turns.interactive_selection import InteractiveSelectionDispatch
 from tests.approval_continuation_helpers import approval_continuation
@@ -224,7 +225,11 @@ async def _start_selection_response(
     selection, _target = _claimed_test_selection(bot, room_id=target.room_id)
     await selections._start_interactive_selection(
         nio.MatrixRoom(target.room_id, bot.matrix_id.full_id),
-        InteractiveSelectionDispatch(selection=selection, response_target=target),
+        InteractiveSelectionDispatch(
+            selection=selection,
+            response_target=target,
+            answer_source_kind=INTERACTIVE_SELECTION_SOURCE_KIND,
+        ),
         facts=make_ingress_facts(
             "@user:localhost",
             source_kind=INTERACTIVE_SELECTION_SOURCE_KIND,
@@ -1484,7 +1489,6 @@ class TestAgentBot(AgentBotTestBase):
                     sender="@user:localhost",
                     origin_server_ts=ordinal,
                     content={"body": "run it"},
-                    replaces_event_id=None,
                     redacts_event_id=None,
                 ),
             )
@@ -1625,7 +1629,6 @@ class TestAgentBot(AgentBotTestBase):
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "exercise the tool"},
-            replaces_event_id=None,
             redacts_event_id=None,
         )
         assert await first.journal_principal().admit(source, projected)
@@ -2047,8 +2050,14 @@ class TestAgentBot(AgentBotTestBase):
             assert len(captured_requests) == 1
             request = captured_requests[0]
             assert request.user_id == owner_id
-            assert request.response_envelope.origin.transport_sender_id == bridge_id
-            assert request.response_envelope.origin.requester_id == owner_id
+            origin = request.response_envelope.origin
+            assert origin.transport_sender_id == bridge_id
+            assert origin.requester_id == owner_id
+            assert origin.intent is TurnIntent.USER_MESSAGE
+            assert origin.trust is TurnTrust.EXTERNAL
+            assert origin.source_kind == MESSAGE_SOURCE_KIND
+            assert origin.may_answer_interactive_prompt
+            assert origin.speaker_id is None
         finally:
             await bot._response_runner.inbox.drain_inbox_responses()
 

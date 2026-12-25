@@ -7,6 +7,7 @@ something it can express. Cross-principal reads belong to the shared store.
 
 from __future__ import annotations
 
+import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from . import (
     tool_jobs,
     turn_rows,
 )
+from .api_runs import ApiRunStore
 from .approval_signals import ApprovalSignals
 from .goals import GoalStore
 from .identity import agent_of_principal
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction, TransactionBackend
+    from .interactive_questions import AnswerableQuestion
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -230,6 +233,11 @@ class EventJournalStore:
         """The conversation slot is shared across all responders."""
         return GoalStore(self.backend)
 
+    @property
+    def api_runs(self) -> ApiRunStore:
+        """The journal tables owned by the detached run API."""
+        return ApiRunStore(self.backend)
+
     def principal(self, principal_id: str) -> PrincipalStore:
         """Return the bound view for one bot."""
         if not principal_id:
@@ -259,6 +267,23 @@ class EventJournalStore:
                 selection_key=selection_key,
                 source_event_id=source_event_id,
                 eligible_principal_ids=eligible_principal_ids,
+            ),
+        )
+
+    async def answerable_interactive_question(
+        self,
+        question_event_id: str,
+        *,
+        revision_event_id: str,
+        principal_ids: tuple[str, ...],
+    ) -> AnswerableQuestion | None:
+        """Return the named revision if it is still visible to its owner."""
+        return await self.backend.read(
+            partial(
+                interactive_questions.answerable_question,
+                question_event_id=question_event_id,
+                revision_event_id=revision_event_id,
+                principal_ids=principal_ids,
             ),
         )
 
@@ -409,6 +434,24 @@ class EventJournalStore:
         ownership is the only one whose saves land.
         """
         return ToolJobStore(_backend=self.backend, _runtime_generation=runtime_generation)
+
+    async def load_tool_job_adapter_field(self, job_id: str, key: str) -> object:
+        """Read one job's committed adapter field without owning its runtime or loading its result payload."""
+
+        def read(transaction: Transaction) -> object:
+            saved = tool_jobs.load_by_id(transaction, job_id=job_id)
+            if saved is None:
+                return None
+            try:
+                snapshot = json.loads(saved.job_json)
+            except ValueError:
+                return None
+            if not isinstance(snapshot, dict) or snapshot.get("job_id") != job_id:
+                return None
+            adapter = snapshot.get("adapter")
+            return adapter.get(key) if isinstance(adapter, dict) else None
+
+        return await self.backend.read(read)
 
     async def close(self) -> None:
         """Release every connection the backend owns."""

@@ -1,4 +1,7 @@
-"""Direct client HTTP endpoints for opted-in Find anything embeddings."""
+"""Direct client-session routes for Find anything status and bounded query and document embeddings.
+
+The routes are not exposed over Matrix HTTP.
+"""
 
 from __future__ import annotations
 

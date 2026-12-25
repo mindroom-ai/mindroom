@@ -18,20 +18,19 @@ from mindroom.budgets.run_budget import (
     format_wall_time,
 )
 from mindroom.delegation.cost import descendant_receipts
-from mindroom.event_journal.goals import OUTCOMES, Outcome
 from mindroom.goal_mode import (
     GOAL_CONTINUATION_NOTICE_TEXT,
     GOAL_INSTRUCTIONS,
     GoalTools,
     observed_goal_owner,
-    recorded_goal_status,
     stamp_goal_owner,
     stateless_completion,
 )
+from mindroom.goal_rules import OUTCOMES, Outcome, recorded_goal_status
 from mindroom.history.interrupted_replay import stored_prompt_index
-from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block, render_transient_context
+from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, render_transient_context
 from mindroom.reply_scope import current_span
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
 from mindroom.tool_jobs.control import job_owns_execution
@@ -49,7 +48,8 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal.goals import Action, Goal
+    from mindroom.event_journal.goals import Goal
+    from mindroom.goal_rules import Action
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_scope import SpanHandle

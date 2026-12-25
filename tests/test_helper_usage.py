@@ -17,6 +17,7 @@ import pytest
 from openai.types import CompletionUsage
 
 from mindroom.agent_cli.approval import CliApprovalCall
+from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.approval import ToolApprovalConfig
@@ -73,6 +74,7 @@ from tests.history_helpers import (
     _session,
 )
 from tests.identity_helpers import persist_entity_accounts
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401
 from tests.response_runner_helpers import _bot
 from tests.support.sessions import seed_session_state
 from tests.support.turn_deps import unwrap_extracted_collaborator
@@ -106,6 +108,7 @@ def _resumed_turn(outcome: str) -> list[ScriptStep]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize(
     "caller",
     [
@@ -154,6 +157,10 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             session_id="approval-session",
         ),
         agent_name="general",
+        membership_turn_id="$source" if is_cli else None,
+        orchestrator=SimpleNamespace(config=config, agent_cli_registry=TurnToolRegistry(), budgets=None)
+        if is_cli
+        else None,
     )
     identity = context.execution_identity
     turns = [calls(tool_call("calculate", "approved", action="add", a=2, b=3)), _resumed_turn(outcome)]
@@ -246,7 +253,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             scope_context.session.session_id,
             paused.run_id,
             {"agent_mode": "minimal"},
-            session=scope_context.session,
         )
     calls_ = (
         ApprovalCall(
@@ -271,15 +277,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             delegation_depth=0,
         ).to_dict()
 
-        async def recovered_response(*_args: object, **_kwargs: object) -> CompletedApprovalRun:
-            # The approved helper has already run; the old Bash is never replayed.
-            if outcome == "error":
-                msg = "Resumed provider failed"
-                raise RuntimeError(msg)
-            return CompletedApprovalRun(response_text="Finished.", metadata_content={})
-
-        monkeypatch.setattr("mindroom.approval.execution._stream_continuation_turn", recovered_response)
-
     async def resume() -> CompletedApprovalRun | PausedAttempt:
         if caller == "team":
             with tool_runtime_context(context):
@@ -302,7 +299,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
                     progress=None,
                     member_model_names=None,
                     show_tool_calls=True,
-                    tool_trace_collector=[],
                     system_enrichment_items=(),
                     quiet=False,
                 )
@@ -323,7 +319,6 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
             ),
             paused_answer=PausedAnswer(),
             tool_context=context,
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -334,9 +329,7 @@ async def test_approval_resumed_helpers_keep_caller_usage_and_reset_context(  # 
     if outcome == "completed":
         assert isinstance(await resume(), CompletedApprovalRun)
     else:
-        # A native resume raises the provider's failure; the CLI follow-up turn raises its reply's error.
-        failure = RuntimeError if is_cli else ProviderError
-        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else failure):
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else ProviderError):
             await resume()
     assert get_helper_usage_owner() is None
     assert helper_results == ["Sample helper output."]

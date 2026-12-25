@@ -100,7 +100,7 @@ def minimal_system_message(
         guidance.append(
             "Named workers: `mindroom-agent workers run NAME -- COMMAND` runs a command in a separate worker of its "
             "own on the same workspace (add `--sandbox` or `--mount-dir DIR [--mount-read-only]` to isolate it); "
-            "`mindroom-agent tools describe shell.run_shell_command` explains them.",
+            "`mindroom-agent tools describe shell.run_worker_command` explains them.",
         )
     return _prompt_lines(
         [

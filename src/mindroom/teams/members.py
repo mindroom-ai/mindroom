@@ -21,7 +21,9 @@ from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
+from mindroom.hooks.enrichment import render_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
+from mindroom.llm.messages import render_transient_context
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
@@ -39,17 +41,17 @@ from mindroom.tool_system.worker_routing import execution_channel
 from mindroom.turn_model import ModelScope, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild, InlineToolApproval
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
-    from mindroom.agent_loop.tools import ToolBatch
+    from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import ResolvedHistorySettings
     from mindroom.hooks.registry import HookRegistry
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -154,8 +156,7 @@ async def resolve_exact_team_members(
             inline_tool_approval=inline_tool_approval,
             required_tool_names=(required_tool_names or {}).get(agent_name, ()),
             delegation_executor=DelegationExecutor(
-                run_child=run_delegated_child_response,
-                run_direct_child=partial(run_delegated_child_response, correlation_id=correlation_id),
+                run_child=partial(run_delegated_child_response, correlation_id=correlation_id),
                 build_job=delegation_call_job,
             ),
         )
@@ -270,8 +271,8 @@ def _member_build(
     """Build one member as the team runs it: this turn's system messages, its loop hooks, and its toolkit owners.
 
     A member runs under the agent hook policy: its own tool-call policy, output-limit policy, portable tool search,
-    mid-turn compaction, and the approval receipt hook. Batch planning, tool-call policy, and tools use the member's
-    identity. The member replays no history, so its compaction stays within the run, and the leader owns the turn's
+    mid-turn compaction, and the approval receipt hook. All plugin callbacks and tools run as the member. The member
+    replays no history, so its compaction stays within the run, and the leader owns the turn's
     queued-message notices. The member runs on its configured model for this turn (``members.model_names``), whose
     window its compaction sizes against.
     """
@@ -290,16 +291,22 @@ def _member_build(
 
     def new_hooks() -> LoopHooks:
         hooks = agent_loop_hooks(build, turn, queued_notices=False)
-        plan = hooks.plan_tool_batch
-        if plan is not None:
 
-            async def plan_as_member(state: LoopState, batch: ToolBatch) -> ToolBatch:
+        # Every plugin boundary adopts the member's identity, not the leader's transport account.
+        def as_member_hook[**P, T](hook: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
+            async def call(*args: P.args, **kwargs: P.kwargs) -> T:
                 with member_tool_scope(build.spec.id, model_name):
-                    return await plan(state, batch)
+                    return await hook(*args, **kwargs)
 
-            hooks = replace(hooks, plan_tool_batch=plan_as_member)
-        # Outermost, so job admission and the managed job a call becomes, which inherits its context, act as the member.
-        return replace(hooks, tool_middleware=(as_member, *hooks.tool_middleware))
+            return call
+
+        return replace(
+            hooks,
+            plan_tool_batch=as_member_hook(hooks.plan_tool_batch) if hooks.plan_tool_batch is not None else None,
+            rewrite_request=as_member_hook(hooks.rewrite_request) if hooks.rewrite_request is not None else None,
+            continue_after_text=tuple(as_member_hook(hook) for hook in hooks.continue_after_text),
+            tool_middleware=(as_member, *hooks.tool_middleware),
+        )
 
     return MemberBuild(
         spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_enabled=True)),
@@ -403,6 +410,7 @@ def build_team_spec(
     configured_team_name: str | None,
     timezone: str,
     system_enrichment: str = "",
+    member_enrichment_items: Sequence[EnrichmentItem] = (),
     owner_tool_offers: tuple[OwnerToolOffer, ...] = (),
 ) -> BuiltTeam:
     """Build the team the leader loop runs: its model, prompt, job controls, call budget, and members.
@@ -461,7 +469,12 @@ def build_team_spec(
         turn_context=turn_context,
     )
     return BuiltTeam(
-        spec=TeamSpec(leader=replace(leader, system_messages=system_messages), mode=mode, members=team_members),
+        spec=TeamSpec(
+            leader=replace(leader, system_messages=system_messages),
+            mode=mode,
+            members=team_members,
+            member_task_context=render_transient_context((render_enrichment_block(list(member_enrichment_items)),)),
+        ),
         history_settings=team_scope.history_settings,
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,

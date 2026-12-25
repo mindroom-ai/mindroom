@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.tool_system.tool_function import ToolFunction
 
-_CLAUDE = {"provider": "anthropic", "id": "claude-sonnet-5-5", "extra_kwargs": {"api_key": "test-key"}}
+_CLAUDE = {"provider": "anthropic", "id": "claude-sonnet-5-6", "extra_kwargs": {"api_key": "test-key"}}
 _CALCULATOR_FUNCTIONS = {"calculate"}
 
 
@@ -148,7 +148,7 @@ def test_create_agent_builds_the_spec_prompt_and_owners(tmp_path: Path) -> None:
     assert (build.spec.id, build.spec.name, build.spec.model.identity.id) == (
         "assistant",
         "Assistant",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
     )
     assert build.spec.system_messages == ()
     assert [toolkit.name for toolkit in build.spec.toolkits] == [

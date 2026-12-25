@@ -118,6 +118,7 @@ A bare `#fragment` in a task file refers to its public page; use that page's tas
 - Hooks: `page__hooks__index.md`
 - External Triggers: `page__external-triggers__index.md`
 - OpenAI-Compatible API: `page__openai-api__index.md`
+- Run API: `page__run-api__index.md`
 - Headless Runs: `page__headless__index.md`
 - MCP Gateway: `page__deployment__mcp-gateway__index.md`
 

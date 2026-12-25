@@ -69,5 +69,5 @@ When two toolkits define a function with the same name, the one listed first in 
 
 ## Minimal Mode
 
-In CLI-enabled [minimal mode](agent-cli.md), every request still exposes only Bash.
+In CLI-enabled [minimal mode](agent-cli.md), Bash is the entry point for configured tools; native controls such as goal tools can still appear directly.
 The agent lists and calls its deferred tools through `mindroom-agent` like its other tools.

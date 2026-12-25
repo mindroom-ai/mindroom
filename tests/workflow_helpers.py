@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.llm.provider import ModelProvider
     from mindroom.script_runs.manager import ScriptRunLimits
     from mindroom.script_runs.models import ScriptToolGrant
@@ -773,12 +774,14 @@ class WorkflowStack:
         counting_tool: CountingTool,
         *,
         database: ResolvedStoreDatabase | None = None,
+        job_journal: Callable[[], EventJournalStore] | None = None,
         **owner_options: Any,  # noqa: ANN401
     ) -> None:
         self.tmp_path = tmp_path
         self.counting_tool = counting_tool
         self.owner_options = owner_options
         self.database = database or ResolvedStoreDatabase(backend="sqlite")
+        self.open_job_journal = job_journal
         self.run_id = ""
         self.tokens: dict[str, str] = {}
         self.admission: JobGrant = "allowed"
@@ -1054,6 +1057,7 @@ class WorkflowStack:
         """The job coordinator of the stack, for its passes over ended jobs."""
         self.jobs = await tool_job_runtime(
             paths.storage_root,
+            journal=self.open_job_journal() if self.open_job_journal is not None else None,
             grant=lambda _job: self.admission,
             # What the coordinator's runtime does for a job whose own handler is gone or declined.
             cancel=coordinator._interrupt,
@@ -1153,7 +1157,7 @@ class WorkflowStack:
                     return decoded["report"]
         return result
 
-    async def restart(self, *, kill: bool = False) -> WorkflowStack:
+    async def restart(self, *, kill: bool = False, jobs_enabled: bool | None = None) -> WorkflowStack:
         """Stop the runtimes and reopen them on the same databases, as a primary restart does.
 
         A primary that is killed closes nothing: its tasks stop where they are, and only what was saved survives.
@@ -1163,6 +1167,8 @@ class WorkflowStack:
         await self._stop_runtimes(kill=kill)
         await asyncio.to_thread(self.store.close)
         self._open()
+        if jobs_enabled is not None:
+            self.has_jobs = self.context.config.background_tool_jobs.enabled = jobs_enabled
         if self.has_jobs:
             await (await self.open_jobs()).recover()
         return self

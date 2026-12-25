@@ -59,7 +59,7 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     _runtime_paths,
     direct_failure_text,
-    native_delegation_config,
+    inline_delegation_config,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import entity_ids
@@ -809,7 +809,7 @@ def _delegating_turn(
         agents["child"].delegate_to = ["grandchild"]
         agents["grandchild"] = AgentConfig(display_name="Grandchild", tools=["calculator"])
         models["grandchild"] = ScriptedModel(grandchild_turns)
-    config = native_delegation_config(agents=agents)
+    config = inline_delegation_config(agents=agents)
     if child_model is not None:
         config.models["default"] = child_model
         models["child"].identity = model_identity(child_model)
@@ -1079,7 +1079,7 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     room = FrameRoom(encrypted=encrypted)
     child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
     turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
-    config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-5", display_name="Opus 5.5")
+    config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-6", display_name="Opus 5.6")
     context, _bot = _in_room(runtime, room)
 
     with tool_runtime_context(context):
@@ -1088,7 +1088,7 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     assert result.text.endswith("Done")
     frames = await _run_frames(room)
     first, last = frames[0], frames[-1]
-    model = {"config": "default", "display_name": "Opus 5.5", "id": "claude-opus-5-5", "provider": "anthropic"}
+    model = {"config": "default", "display_name": "Opus 5.6", "id": "claude-opus-5-6", "provider": "anthropic"}
     assert all(frame["meta"]["model"] == model for frame in frames)
     assert {frame["run"] for frame in frames} == {first["run"]}
     assert "snapshot" in first
@@ -1180,7 +1180,7 @@ async def test_subagent_usage_prices_the_run_model(
     [
         # Anthropic's own API counts cache reads and writes outside the input.
         (
-            ModelConfig(provider="anthropic", id="claude-opus-5-5"),
+            ModelConfig(provider="anthropic", id="claude-opus-5-6"),
             usage(100, 10, cache_read_tokens=900, cache_write_tokens=50),
         ),
         # So does Claude on Vertex AI, whose usage names the provider Gemini shares and here an ID without "claude".
@@ -1194,7 +1194,7 @@ async def test_subagent_usage_prices_the_run_model(
             usage(100, 10, cache_read_tokens=900, cache_write_tokens=50),
         ),
         # OpenRouter counts them in it.
-        (ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.5"), usage(1_050, 10, cache_read_tokens=900)),
+        (ModelConfig(provider="openrouter", id="anthropic/claude-opus-5.6"), usage(1_050, 10, cache_read_tokens=900)),
     ],
     ids=["anthropic", "vertex_claude_custom_id", "vertex_claude_spelled_otherwise", "openrouter"],
 )
@@ -1306,7 +1306,7 @@ async def test_a_run_the_child_does_not_own_reports_no_usage(seen: _Sink) -> Non
     """Only the child's own run counts as its usage, not another run whose loop runs in the child's context."""
     child = _child()
     _open(seen, delegation_id=child.delegation_id)
-    config = native_delegation_config(agents={"child": AgentConfig(display_name="Child")})
+    config = inline_delegation_config(agents={"child": AgentConfig(display_name="Child")})
     before_request = lifecycle.child_usage_hook(config)
     used = RunMetrics(tokens=TokenCounts(input_tokens=7, output_tokens=3))
 
@@ -1522,7 +1522,7 @@ async def test_a_workflow_participant_reports_source_workflow(
 ) -> None:
     """A workflow child run on the direct path ends completed with source='workflow'."""
     paths = _runtime_paths(tmp_path)
-    config = native_delegation_config({"leader": AgentConfig(display_name="Leader", tools=["workflow"])})
+    config = inline_delegation_config({"leader": AgentConfig(display_name="Leader", tools=["workflow"])})
     entity_ids(config, paths)
     identity = _identity()
     ScriptedAgents({"leader": ScriptedModel([answer("Answer 0.")])}).install(monkeypatch)

@@ -44,7 +44,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TurnProgressHook
     from mindroom.agent_loop.run import ApprovedCall
     from mindroom.agent_loop.spec import AgentSpec, RunContext
-    from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ProviderCalls, RunRequirement
@@ -82,7 +81,6 @@ def run_team(
     persist: Persist[AnyRunRecord],
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
-    member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
     prior_provider_calls: Decoded[ProviderCalls] = EMPTY_PROVIDER_CALLS,
 ) -> AsyncIterator[TeamRunEvent]:
     """Run one team turn: the leader's system messages, then ``run_input`` as the history subsystem built it.
@@ -108,7 +106,6 @@ def run_team(
         persist=persist,
         template=request_template,
         on_usage_updated=on_usage_updated,
-        member_tool_output_readers=member_tool_output_readers,
     )
 
 
@@ -123,16 +120,14 @@ def continue_team(
     persist: Persist[AnyRunRecord],
     request_template: ModelRequest,
     on_usage_updated: TeamUsageHook | None = None,
-    member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
 ) -> AsyncIterator[TeamRunEvent]:
     """Resume a paused team run: its paused members with the decisions on their calls, then the leader.
 
     ``messages`` is the leader's resume request, built from ``paused`` as ``build_resume_request`` builds it, and
     ``context`` returns the context of the run with a given id, which the resume calls with ``paused``'s.
-    Every member whose paused run the resume continues must be built (``TeamMember.ensure_built``): its run in this
-    team built it, or a saved approval's resume builds it first. Every call the team waits for must be covered
-    exactly, as ``resume_agent`` requires, and every decision must name a waiting call, else ``ValueError`` here
-    before anything runs.
+    The caller builds each member whose paused run will resume (``TeamMember.ensure_built``). Every call the team waits
+    for must be covered exactly, as ``resume_agent`` requires, and every decision must name a waiting call, else
+    ``ValueError`` here before anything runs.
     A member whose resumed run ends answers the delegation call that waited on it (``answer_delegation``), even while
     another member still waits, so the leader reads every member's result once none waits; a member that pauses
     again keeps the team paused, waiting on its new calls, and the leader sends no request.
@@ -149,7 +144,6 @@ def continue_team(
         record,
         approved=leader.approved,
         denied=leader.denied,
-        external_results=leader.external_results,
     )
     check_approved_tools_offered(spec.leader, leader.approved)
     decisions.require_consumed()
@@ -173,7 +167,6 @@ def continue_team(
         entry=entry,
         resumed=decided,
         on_usage_updated=on_usage_updated,
-        member_tool_output_readers=member_tool_output_readers,
     )
 
 
@@ -183,7 +176,6 @@ class _Decided:
 
     approved: tuple[ApprovedCall, ...]
     denied: dict[str, str | None]
-    external_results: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -195,7 +187,6 @@ class TeamDecisions:
 
     approved: Mapping[TeamCallKey, ApprovedCall]
     denied: Mapping[TeamCallKey, str | None]
-    external_results: Mapping[TeamCallKey, str]
     consumed: set[TeamCallKey] = field(default_factory=set, init=False)
 
     def take(self, member_id: str | None, call_ids: set[str]) -> _Decided:
@@ -205,12 +196,11 @@ class TeamDecisions:
         return _Decided(
             approved=tuple(call for key, call in self.approved.items() if key in keys),
             denied={key[1]: note for key, note in self.denied.items() if key in keys},
-            external_results={key[1]: result for key, result in self.external_results.items() if key in keys},
         )
 
     def require_consumed(self) -> None:
         """Refuse a decision that names no call the team waits for."""
-        stray = ({*self.approved, *self.denied, *self.external_results}) - self.consumed
+        stray = ({*self.approved, *self.denied}) - self.consumed
         if stray:
             named = sorted(stray, key=lambda key: (key[0] or "", key[1]))
             msg = f"Decisions name calls the team does not wait for: {named!r}; retry the request"
@@ -245,7 +235,6 @@ def _plan_member_resumes(spec: TeamSpec, paused: TeamRunRecord, decisions: TeamD
             member_record,
             approved=decided.approved,
             denied=decided.denied,
-            external_results=decided.external_results,
         )
         plans.append(_MemberResume(member, build, member_record, plan))
     return plans
@@ -311,11 +300,11 @@ class _MemberRuns:
     ctx: RunContext
     emit: _Emit
     persist: Persist[AnyRunRecord]
+    member_task_context: str
     on_usage_updated: Callable[[], None] | None = None
-    tool_output_readers: dict[str, ToolOutputReader] = field(default_factory=dict)
 
-    def _member_hooks(self, build: MemberBuild, run_id: str) -> LoopHooks:
-        hooks = build.hooks(run_id)
+    def _member_hooks(self, build: MemberBuild) -> LoopHooks:
+        hooks = build.new_hooks()
         return replace(hooks, on_usage_updated=_compose_usage_hooks(hooks.on_usage_updated, self._note_member_usage))
 
     def _note_member_usage(self, state: LoopState) -> None:
@@ -325,7 +314,7 @@ class _MemberRuns:
             self.on_usage_updated()
 
     async def run(self, member: TeamMember, task: str) -> RunRecord:
-        """Run ``member`` on the leader's task as a child of the team run; the task text is its whole input.
+        """Run ``member`` on the leader's task and its transient context, without conversation history.
 
         The member's first run builds it (``TeamMember.ensure_built``). A member that cannot be built ends the run as
         failed with why (``fail_unbuilt_run``), so the leader reads the reason as it reads a failed run's, and the team
@@ -333,6 +322,8 @@ class _MemberRuns:
         """
         ctx = self._member_context(str(uuid4()))
         run_input = [Message(role="user", content=task)]
+        if self.member_task_context:
+            run_input.append(Message(role="user", content=self.member_task_context, is_turn_context=True))
         try:
             build = await member.ensure_built()
         except Exception as error:
@@ -357,21 +348,21 @@ class _MemberRuns:
             build.spec,
             run_input,
             ctx=ctx,
-            hooks=self._member_hooks(build, ctx.run_id),
+            hooks=self._member_hooks(build),
             persist=self._persist,
             request_template=build.request_template,
         )
         return await self._finish(member, ctx.run_id, stream)
 
     async def resume(self, planned: _MemberResume) -> RunRecord:
-        """Resume a member's paused run, under that run's hooks, from its stored messages, which hold no history."""
+        """Resume a member with fresh hooks and its stored messages, which contain no conversation history."""
         build, paused = planned.build, planned.paused
         stream = resume_planned(
             build.spec,
             planned.plan,
             build_resume_request(paused=paused.messages, summary=None, history=[]),
             context=self._member_context,
-            hooks=self._member_hooks(build, paused.run_id),
+            hooks=self._member_hooks(build),
             persist=self._persist,
             request_template=build.request_template,
         )
@@ -383,15 +374,12 @@ class _MemberRuns:
             self.ctx,
             run_id=run_id,
             parent_run_id=self.record.run_id,
-            tool_output_reader=self.tool_output_readers.setdefault(run_id, bind_tool_output_reader(None)),
+            tool_output_reader=bind_tool_output_reader(None),
         )
 
     async def _persist(self, record: RunRecord) -> None:
-        # The team keeps member runs in the order they first ended; a member resumed within the run ends twice, and
-        # its later record replaces the paused one where it stood.
+        # Approval recovery hydrates the paused member row. Replace it in place to count that run only once.
         self.record.active_member_runs.pop(record.run_id, None)
-        if record.status is not RunStatus.paused:
-            self.tool_output_readers.pop(record.run_id, None)
         run_ids = [run.run_id for run in self.record.ended_member_runs]
         if record.run_id in run_ids:
             self.record.ended_member_runs[run_ids.index(record.run_id)] = record
@@ -440,7 +428,6 @@ async def _drive_team(
     entry: Callable[[_MemberRuns], Awaitable[None]] | None = None,
     resumed: Sequence[RunRequirement] | None = None,
     on_usage_updated: TeamUsageHook | None = None,
-    member_tool_output_readers: dict[str, ToolOutputReader] | None = None,
 ) -> AsyncIterator[TeamRunEvent]:
     """Stream the leader's loop over ``messages`` and its members' runs, owning the team run's cancellation.
 
@@ -474,8 +461,8 @@ async def _drive_team(
             ctx,
             emit,
             persist,
+            member_task_context=spec.member_task_context,
             on_usage_updated=None if on_usage_updated is None else notify_usage,
-            tool_output_readers={} if member_tool_output_readers is None else member_tool_output_readers,
         )
         leader_hooks = (
             hooks

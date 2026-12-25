@@ -1670,7 +1670,7 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         )
         for tool in tools
     ]
-    decided: list[tuple[bool, str | None]] = []
+    decided: list[BackgroundApprovalDecision] = []
 
     async def operation() -> BackgroundOutcome:
         decided.extend(
@@ -1692,7 +1692,7 @@ async def test_job_cards_offer_timed_approval_only_for_calls_the_policy_gated(
         await runtime.wait("job-1", owner=owner, depth=0, claim=claim)
     finally:
         await runtime.shutdown()
-    assert decided == [(True, None)] * 3
+    assert decided == [BackgroundApprovalDecision("approved", None)] * 3
     (entity, grant), *one_call_only = cards.grants
     assert entity == "parent"
     assert one_call_only == [("parent", None), ("parent", None)]

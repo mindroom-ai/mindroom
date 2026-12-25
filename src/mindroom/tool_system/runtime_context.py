@@ -205,6 +205,9 @@ class ToolRuntimeContext:
     # Whether people see this turn's calls in its reply, which tool hooks read as ``shown``; only a reply that shows tool
     # calls in a turn that is not quiet sets it.
     tool_calls_shown: bool = False
+    # Whether an approval resumed this team reply, which then ends on the models it paused with. Its delegated children
+    # inherit the flag, but can still continue on another model.
+    _resumed_team_reply: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
     _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # The authenticated human from interactive ingress, never inferred from a tool's execution identity.
@@ -817,10 +820,10 @@ def require_tool_runtime_context() -> ToolRuntimeContext:
 
 
 def current_execution_identity() -> ToolExecutionIdentity | None:
-    """Return who the running tool call acts for: its conversation's identity, else the one its runner bound.
+    """Return the identity bound to the current turn or tool call, including in model-loop hooks.
 
-    A runner without a Matrix conversation, such as the OpenAI-compatible API, the MCP gateway, or a worker, binds
-    the identity with ``detached_tool_scope``.
+    A runner without a Matrix conversation can bind the identity with ``detached_tool_scope``. Return None if no
+    identity is bound.
     """
     context = get_tool_runtime_context()
     return context.execution_identity if context is not None else detached_execution_identity()

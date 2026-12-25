@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.approval.placement import scratch_approval_digest
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.config.agent import AgentConfig
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
@@ -383,6 +384,7 @@ async def test_a_detached_delegation_card_cannot_authorize_a_different_placement
         },
     )
     manager.runtime_paths = scratch_paths
+    arguments = {"dedicated_worker": True, "task": "Check the draft"}
 
     async def ask(owner: ApprovalManager) -> BackgroundApprovalDecision:
         return await owner.request_background_approval(
@@ -398,7 +400,7 @@ async def test_a_detached_delegation_card_cannot_authorize_a_different_placement
             requester_id="@alice:localhost",
             approver_user_id="@alice:localhost",
             tool_name="run_subagent",
-            arguments={"dedicated_worker": True, "task": "Check the draft"},
+            arguments=arguments,
             timeout_seconds=30.0,
         )
 
@@ -420,14 +422,17 @@ async def test_a_detached_delegation_card_cannot_authorize_a_different_placement
 
     recovered, reopened, _initial = await _approval_manager(tmp_path)
     try:
+        key = (tool_job_run_id("worker"), "call-1")
         recovered.runtime_paths = scratch_paths
+        assert await recovered.background_approval_matches(
+            *key,
+            scratch_approval_digest("run_subagent", arguments, scratch_paths),
+        )
         assert (await ask(recovered)).status == "approved"
         recovered.runtime_paths = ordinary_paths
         assert not await recovered.background_approval_matches(
-            tool_job_run_id("worker"),
-            "call-1",
-            "run_subagent",
-            {"dedicated_worker": True, "task": "Check the draft"},
+            *key,
+            scratch_approval_digest("run_subagent", arguments, ordinary_paths),
         )
         assert (await ask(recovered)).status == "denied"
     finally:

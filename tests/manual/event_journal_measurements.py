@@ -86,7 +86,6 @@ def _event(index: int, *, thread_id: str | None = None) -> tuple[InboundEvent, P
         sender=SENDER,
         origin_server_ts=1_000_000 + index,
         content=content,
-        replaces_event_id=None,
         redacts_event_id=None,
     )
     return inbound, projected

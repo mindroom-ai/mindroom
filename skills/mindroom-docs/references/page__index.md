@@ -4,6 +4,14 @@
 
 # MindRoom
 
+<p class="mr-support">
+  Supported by
+  <a href="https://allpurpose.com/">
+    <img class="only-light" src="https://allpurpose.com/brand/wordmark-primary-green-xtrabold.svg" alt="All Purpose" width="144" height="20" referrerpolicy="no-referrer" />
+    <img class="only-dark" src="https://allpurpose.com/brand/wordmark-light.svg" alt="All Purpose" width="144" height="20" referrerpolicy="no-referrer" />
+  </a>
+</p>
+
 <p class="mr-tagline">AI agents that know you and your work, in a chat app anyone can use.</p>
 
 <p class="mr-lede">
@@ -15,7 +23,6 @@ You can run all of it yourself: the chat app, the server, and the AI backend.
 
 [:lucide-rocket: Get started](https://docs.mindroom.chat/getting-started/){ .md-button .md-button--primary }
 [:lucide-play: See it in action](https://docs.mindroom.chat/showcase/){ .md-button }
-[:lucide-cloud: Try hosted MindRoom](https://mindroom.chat/#hosted){ .md-button }
 [:lucide-arrow-right-left: Coming from OpenClaw?](https://docs.mindroom.chat/openclaw/){ .md-button }
 
 </div>

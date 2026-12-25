@@ -8,7 +8,7 @@ These built-in tools let an agent hand tasks to other agents, publish reports th
 
 ## Tools On This Page
 
-- [`delegate`](#delegate) - Run a configured agent as a fresh subagent and wait for its answer.
+- [`delegate`](#delegate) - Run, fork, or continue a subagent.
 - [`report_publishing`](#report_publishing) - Publish workflow reports or workspace static sites through revocable public links.
 - [`config_manager`](#config_manager) - Inspect and patch the full configuration, and create, update, or validate agents and teams.
 - [`self_config`](#self_config) - Let an agent read and update only its own configuration.
@@ -30,7 +30,7 @@ Related tools documented elsewhere:
   <source src="https://github.com/user-attachments/assets/c7205856-98ff-4b11-a8ff-7dee91b04dc1" type="video/mp4">
 </video>
 
-`delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a fresh session and return its answer inside the same tool call.
+`delegate` gives an agent `run_subagent` and `continue_subagent`, which run another configured agent in a new or existing session and return its answer or a job handle.
 Use it when the caller needs a specialist's result before continuing; use [`matrix_message`](matrix-message.md#agent-conversations) for a conversation that should be visible in Matrix.
 With [background jobs](#background-jobs) enabled, managed calls accept `background_after`, a child that needs approval posts its own cards from its job, and detached children may overlap.
 Use `steer_subagent(subagent_id, message)` to queue a redirection or new context for a running child from the same caller, requester, and conversation.
@@ -77,7 +77,7 @@ run_subagent(
     task: str,
     agent_name: str | None = None,
     model: str | None = None,
-    minimal: bool = False,
+    minimal: bool | None = None,
     system_prompt: str | None = None,
     tools: list[str] | None = None,
     skills: list[str] | None = None,
@@ -87,41 +87,78 @@ run_subagent(
     resource_profile: Literal["small", "standard", "large"] | None = None,
     *,
     title: str,
+    max_cost_usd: float | None = None,
+    fork_of: str | None = None,
+    at_turn: int | None = None,
 ) -> str
-continue_subagent(subagent_id: str, message: str) -> str
+continue_subagent(
+    subagent_id: str,
+    message: str,
+    model: str | None = None,
+    max_cost_usd: float | None = None,
+) -> str
 ```
 
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
 Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
-Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](../configuration/models.md#reasoning-levels), to override the child's model for that session; it takes precedence over thread and room model choices, and omitting it uses normal model selection.
+Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](../configuration/models.md#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.
+A fresh child without `model` uses normal model selection.
 Set `minimal=True` to run the child in [minimal mode](agent-cli.md#minimal-subagents), which saves tokens when the child does not need its full system prompt.
 Set `dedicated_worker=True` to run the child's worker tools in a worker of its own; see [Dedicated Workers](#dedicated-workers).
-The caller waits for the child to finish and receives its answer, a stable `Subagent ID`, and an audit reference.
+A finished child returns its answer, a stable `Subagent ID`, and an audit reference.
 In MindRoom Chat, each running child also appears in the Sub-agents panel of its room or thread, with its text and tool calls as they happen, whether it is waiting for an approval, and its result when it ends; see [Live Updates](../streaming.md#live-updates).
 The panel needs [live updates](../streaming.md#live-updates), shows tool call details only when the caller's turn shows its tool calls, and loses a run when MindRoom restarts.
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
-When a child in a Matrix conversation calls a tool that needs approval, the approval card appears in the source room and thread, and the delegation continues after the decision.
-Subagent calls that run as [background jobs](#background-jobs) start at the same time when a parent makes several in one step; otherwise a parent in a Matrix conversation runs its subagents one at a time.
+When a subagent job needs approval for a tool, the card appears in the source room and thread and the job continues after the decision.
+Subagents started in the same step can run concurrently.
+At most four background subagents, not counting agents of workflow runs, begin their setup at the same time; the others wait their turn.
+When background jobs are off, `delegate` is excluded, or an agent of a workflow run starts them, subagents run inside the call and are not offered tools that need approval.
+An approval rule for `run_subagent` or `continue_subagent` can still ask for approval of the call itself.
+A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
+These jobs run only until the subagent's turn ends, including while it waits for approval; the other tools of a subagent still run inline.
+Only the immediate caller's model receives the jobs' results and updates.
+This does not apply to minimal or sandboxed subagents, agents in workflows, or subagents running inline or outside Matrix.
 Delegated runs through the OpenAI-compatible API have fewer tools available; see [OpenAI-Compatible API](../openai-api.md).
 Both calls accept the standard `mindroom_output_path` argument described in [Execution & Coding](execution-and-coding.md#workspace-and-tool-output-files).
 
 Use `continue_subagent` with the returned ID to send a follow-up into the same child session after its previous turn returns.
 The ID works across parent turns and restarts, but only for the same caller, requester, and originating conversation.
-Follow-ups keep the child's history, model, and mode, and recheck current permissions.
+Follow-ups keep the child's history and mode and recheck current permissions.
+Pass `model` to switch that child from this turn on without changing the conversation's model; omit it to keep the child's model.
+Both tools enforce the caller's [allowed subagent models](../configuration/agents.md).
+Pass `max_cost_usd` as a positive amount to either tool to limit known spend for that child turn and its descendants.
+MindRoom checks the limit between model requests, so a request can put spend over the limit.
+Omit it for no separate turn limit; any caller limits still apply, and a follow-up does not inherit the previous turn's limit.
 A follow-up sent while the child is still running or awaiting approval is refused; finish that turn first.
-If MindRoom restarts while a child works as a background job, the child continues on its own after the restart, from the work it had done and under the same job.
+If MindRoom restarts while a chat reply's child works as a background job, the child can continue on its own, from the work it had done and under the same job.
+Its own subagent jobs are interrupted; it hears which ones stopped and can continue them.
 MindRoom runs none of its calls again, and the child is told which calls finished so that it does not repeat them.
 A call that finished just before a crash, before its result was saved, is reported to the child as one that may have partly run; the child is told to check before repeating it, and nothing enforces that.
-A child that was waiting for an approval, another decision of a person, or a subagent of its own, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
+A child that was waiting for an approval or another decision of a person, or whose job restarts have cut short three times, is reported as interrupted instead, and a follow-up continues it.
 So is a child whose parent reply was stopped: a Stop leaves a working child running, but no restart continues it.
 Its job's result then says that the user stopped it and tells the parent not to continue it unless the user asks.
 That is an instruction to the parent, not a guarantee: a follow-up the parent sends anyway is not refused.
 So is a child whose agent left the room meanwhile, or whose requester's room access stays unresolved for 10 minutes.
 The 10 minutes start once the agent's bot has finished its first sync after the restart and found the access unresolved, so a job whose bot never finishes that sync stays waiting.
 Until the job ends, a follow-up to that child is refused as busy.
-A child turn that runs inside its parent's reply is reported as interrupted instead of being rerun; a pending approval of a child running as a background job is denied, and one that paused its parent's reply stays pending.
+A child turn that runs inside its parent's reply is reported as interrupted instead of being rerun; a pending approval of a child running as a background job is denied.
+
+Use `run_subagent(fork_of=<subagent_id>, ...)` to try another direction without changing the source.
+It copies all completed turns by default; pass `at_turn=1` to copy only through the first completed turn.
+If a stop or restart cut a turn short but its work was kept in the child's history, it counts as a turn and the fork copies it.
+Name the source's agent in `agent_name` unless it is the caller itself.
+A fork uses the worker options of its own call.
+To fork out of a sandbox, pass `dedicated_worker=False` or `sandbox=False`.
+The fork keeps the source's model, mode, and persona unless you override them.
+Passing `system_prompt`, `tools`, `skills`, `knowledge`, or `profile` replaces the source's persona as a whole.
+The fork's model reads the copied history within its usual [history limits](../configuration/history.md), so a model with a small context window may not see all of it.
+The source must be settled and belong to the same caller, requester, and conversation.
+A session forked by a workflow script cannot be forked this way.
+If the selected history is unavailable, compacted, pruned, has a provider checkpoint, or is missing tool results or media, the fork is refused rather than starting with partial history.
+Try an earlier cut if only later turns have missing content, or start a fresh child with the context it needs.
+A fork copies messages, not files: a dedicated worker or sandbox starts fresh, with any explicitly shared workspace or mounts still shared.
 
 ```python
 run_subagent(
@@ -140,6 +177,15 @@ run_subagent(
 continue_subagent(
     subagent_id="<returned-subagent-id>",
     message="Now assess how your recommendation changes with multiple hosts.",
+    model="sonnet",
+)
+
+run_subagent(
+    agent_name="research",
+    fork_of="<returned-subagent-id>",
+    at_turn=1,
+    title="Revisit queue tradeoffs",
+    task="Reevaluate the decision for a read-heavy queue.",
 )
 ```
 
@@ -147,6 +193,7 @@ Common errors:
 
 - `Cannot delegate to '<name>'. Allowed subagents: ...` - the target is not in the caller's `delegate_to`.
 - `Cannot delegate to '<name>': that agent is not allowed to reply to you.` - the requester is not allowed to use the target agent under its [access settings](../authorization.md).
+- `at_turn` requires `fork_of` and a positive number no higher than the number of completed turns.
 - `Cannot delegate: Unknown model '<model>'. Available models: ...` - `model` is not an alias in `models:`.
 - `Cannot delegate: the maximum delegation depth was reached.` - the chain of subagents is already 3 deep.
 - `Subagent ID prefix "<prefix>" matches several subagents in this conversation: <id1>, <id2>. Pass the full ID.` - the prefix matched more than one of this caller's subagents in the conversation.
@@ -195,7 +242,7 @@ run_subagent(
 Outside scratch mode, a dedicated worker without `sandbox=True` sees the same workspace, shared directories, and knowledge as the subagent's normal worker, with the same file access, leased tool settings, and shared credentials.
 Credentials and settings saved in the normal worker's own credential store and packages installed into its environment are not there, so a subagent that needs extra packages installs them again or uses a virtual environment in the workspace.
 The subagent's first worker call waits for the new worker to start, and `continue_subagent` follow-ups use the same worker while it exists.
-Ordinary dedicated workers have a 30-minute default idle timeout (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`).
+A non-sandboxed dedicated subagent worker expires after 30 minutes of inactivity, or sooner if the general worker idle timeout (`MINDROOM_KUBERNETES_WORKER_IDLE_TIMEOUT_SECONDS` or `MINDROOM_DOCKER_WORKER_IDLE_TIMEOUT_SECONDS`) is shorter.
 Sandboxed Kubernetes dedicated workers, including off-cluster scratch workers, use `MINDROOM_KUBERNETES_NAMED_WORKER_IDLE_TIMEOUT_SECONDS` (600 seconds by default).
 With a nonzero `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS`, idle cleanup removes the worker even while the subagent waits for an approval and stops any processes left there.
 A later follow-up starts a new worker.
@@ -347,7 +394,8 @@ An approval wait still shows up and notifies as usual. To check or stop a servic
 
 ### Seeing and cancelling jobs
 
-MindRoom Chat shows a jobs bar in the room or thread with each running job, a ✕ to cancel it, and **Stop all**.
+MindRoom Chat shows a jobs bar in the room or thread with the chat agent's running jobs, a ✕ to cancel a job, and **Stop all**.
+Jobs a subagent starts do not appear in the bar or `!jobs`, but their approval cards still appear in the thread.
 A call the reply still waits for joins the bar once it has run for 5 seconds, so the many calls that end sooner never appear; a job waiting for approval or being cancelled, or one its call left running in the background, appears at once.
 The bar lists an agent's jobs only in rooms where the agent may send the `io.mindroom.background_jobs` state event, which the rooms MindRoom creates allow; elsewhere, use `!jobs`.
 The bar lists only the newest of an agent's running jobs in a room that fit in 27,000 bytes of room state.
@@ -384,7 +432,7 @@ A work job a restart interrupted is reported as interrupted, with a warning that
 
 ### The `job` function
 
-The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, after_revision=None, mindroom_output_path=None)` function manages ordinary tools and native delegation.
+The automatically added `job(action, job_id=None, limit=20, offset=0, wait_timeout=None, after_revision=None, mindroom_output_path=None)` function manages ordinary tools and subagent jobs.
 The management function never asks for approval, since it acts only on the caller's own jobs.
 Enabling background jobs reserves the function name `job`; custom and plugin tools must use another function name.
 
@@ -395,7 +443,7 @@ Enabling background jobs reserves the function name `job`; custom and plugin too
 | `cancel` | Ask one job to stop and return at once; accepts a full job ID or a unique prefix of at least 8 lowercase hex characters. The next notice reports how a work job ended; use `wait` for a service. |
 | `collect` | Return and acknowledge ended work jobs of the conversation that the caller may see, excluding services. |
 
-Omit `wait_timeout` to wait until completion instead of polling: MindRoom automatically wakes the caller on a newer user message or blocker.
+Omit `wait_timeout` to wait instead of polling: a newer user message, an unread blocker, or another job whose ending has not been reported to this reply (`wake_reason: "jobs_ended"`) can wake the wait.
 `job(action="wait")` and the default job handle withhold output and mark `"access": "pending"` while MindRoom is still verifying access.
 
 Each summary contains at most 500 characters; `summary_truncated` reports whether text was clipped, while `wait` retrieves the complete stored result.
@@ -550,7 +598,7 @@ manage_config(operation="inspect", path="/authorization")
 manage_config(
     operation="patch",
     changes=[
-        {"op": "replace", "path": "/models/default/id", "value": "claude-sonnet-5-5"},
+        {"op": "replace", "path": "/models/default/id", "value": "claude-sonnet-5-6"},
         {"op": "add", "path": "/agents/triage/instructions/-", "value": "Escalate anything urgent."},
     ],
 )
@@ -697,7 +745,7 @@ agents:
     model: default
     tools:
       - claude_agent:
-          model: claude-sonnet-5-5
+          model: claude-sonnet-5-6
           cwd: /workspace/project
           permission_mode: acceptEdits
           continue_conversation: true

@@ -392,3 +392,9 @@ def test_dashboard_schema_publishes_agent_not_default_ai_zone() -> None:
     assert {option["type"] for option in schema["anyOf"]} == {"array", "null", "string"}
     [inherit] = [option for option in schema["anyOf"] if option["type"] == "string"]
     assert inherit["const"] == "any"
+
+
+def test_matrix_user_encrypted_rooms_is_opt_in() -> None:
+    """Owner device support is an explicit deployment opt-in."""
+    assert Config().matrix_user.encrypted_rooms is False
+    assert Config.model_validate({"matrix_user": {"encrypted_rooms": True}}).matrix_user.encrypted_rooms is True

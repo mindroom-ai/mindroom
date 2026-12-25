@@ -105,6 +105,8 @@ class ApprovalCall:
     human_approval_required: bool | None = None
     toolkit_name: str | None = None
     arguments_digest: str | None = None
+    # In-memory only: a resume keeps the original worker binding when it normalizes the argument digest.
+    approved_worker_digest: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def approved(self) -> bool:
@@ -124,6 +126,7 @@ class BackgroundApprovalDecision:
     reason: str | None
     # Distinguish an authenticated denial from publication or job failure.
     answered_by_user: bool = field(default=False, compare=False)
+    arguments_digest: str | None = field(default=None, compare=False)
 
 
 def tool_job_run_id(job_id: str) -> str:
@@ -324,7 +327,7 @@ def detached_decision(transaction: Transaction, principal_id: str, call: CallKey
     """Return one detached call's decision, if it has one."""
     row = transaction.fetchone(
         """
-        SELECT decision, reason, resolved_by FROM approval_calls
+        SELECT decision, reason, resolved_by, arguments_digest FROM approval_calls
         WHERE principal_id = ? AND owner_id = ? AND generation = ? AND tool_call_id = ?
         """,
         (principal_id, call.owner_id, call.generation, call.tool_call_id),
@@ -335,6 +338,7 @@ def detached_decision(transaction: Transaction, principal_id: str, call: CallKey
         status=cast("DecisionStatus", str(row["decision"])),
         reason=row["reason"],
         answered_by_user=row["resolved_by"] is not None,
+        arguments_digest=row["arguments_digest"],
     )
 
 

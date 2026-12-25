@@ -58,11 +58,12 @@ _SELECTION_RESPONSE_SOURCE_KIND = MESSAGE_SOURCE_KIND
 class InteractiveSelectionDispatch:
     """One admitted selection carried through receipt-ordered coalescing, which dispatch then runs.
 
-    Its barrier event is the answering event, whose turn carries that event's facts with the selection source kind.
+    The barrier has its own source kind; keep the answering event's for classifying the response origin.
     """
 
     selection: InteractiveSelection
     response_target: MessageTarget
+    answer_source_kind: str
 
 
 def _allow_active_run(_room_id: str) -> bool:
@@ -104,6 +105,12 @@ class InteractiveSelections:
         selected_value: str,
     ) -> MessageEnvelope:
         """Build the canonical response envelope for one interactive selection."""
+        # A trusted relay speaks as the requester even though its response is treated as a message.
+        origin = (
+            replace(facts.origin, source_kind=_SELECTION_RESPONSE_SOURCE_KIND)
+            if facts.trusted_user_relay
+            else replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin
+        )
         return MessageEnvelope(
             source_event_id=source_event_id,
             target=target,
@@ -111,7 +118,7 @@ class InteractiveSelections:
             attachment_ids=(),
             mentioned_agents=(),
             agent_name=self.deps.agent_name,
-            origin=replace(facts, source_kind=_SELECTION_RESPONSE_SOURCE_KIND).origin,
+            origin=origin,
         )
 
     def _selection_turn_record(
@@ -238,7 +245,6 @@ class InteractiveSelections:
         ``facts`` classify the answering event: a digit message or a reaction.
         """
         response_target = self._interactive_selection_target(room.room_id, selection)
-        facts = replace(facts, source_kind=INTERACTIVE_SELECTION_SOURCE_KIND)
         pending_event = PendingEvent(
             event=PreparedIngress(
                 sender=facts.physical_sender,
@@ -247,8 +253,12 @@ class InteractiveSelections:
                 source={},
             ),
             room=room,
-            facts=facts,
-            selection=InteractiveSelectionDispatch(selection=selection, response_target=response_target),
+            facts=replace(facts, source_kind=INTERACTIVE_SELECTION_SOURCE_KIND),
+            selection=InteractiveSelectionDispatch(
+                selection=selection,
+                response_target=response_target,
+                answer_source_kind=facts.source_kind,
+            ),
         )
         ticket.admit(
             requester_coalescing_key(
@@ -270,7 +280,7 @@ class InteractiveSelections:
         await self._start_interactive_selection(
             turn.room,
             dispatch,
-            facts=turn.facts,
+            facts=replace(turn.facts, source_kind=dispatch.answer_source_kind),
             source_event_id=turn.event.event_id,
         )
         return True

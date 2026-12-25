@@ -32,7 +32,13 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
-    from mindroom.hooks.context import JudgmentCompletedContext, ToolBeforeBatchContext, ToolBeforeCallContext
+    from mindroom.hooks.context import (
+        AfterAnswerContext,
+        BeforeRequestContext,
+        JudgmentCompletedContext,
+        ToolBeforeBatchContext,
+        ToolBeforeCallContext,
+    )
     from mindroom.judgment.client import JudgmentClient
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.response_turn import ResponseTurnContext
@@ -65,7 +71,7 @@ from mindroom.api.openai_request_parsing import (
     openai_incompatible_agents,
 )
 from mindroom.api.openai_streaming_protocol import OpenAIJSONResponse, OpenAIStreamingResponse, error_response
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
@@ -76,7 +82,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig, ToolConfigEntry
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.execution_preparation import _PreparedExecutionContext
+from mindroom.execution_preparation import PreparedExecutionContext
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
@@ -84,7 +90,7 @@ from mindroom.history.session_context import (
     create_scope_session_storage,
     load_bound_scope_session,
 )
-from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
+from mindroom.history.types import CompactionDecision, HistoryScope, PreparedHistoryState, ResolvedReplayPlan
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_JUDGMENT_COMPLETED, EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
 from mindroom.judgment.typesafe import _PINNED_MODEL
@@ -100,11 +106,11 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import Decoded, MessageMetrics, ProviderCall, RunMetrics, TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.memory.functions import MemoryPromptParts
+from mindroom.plugin_api import RequestMessage
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams import envelope as team_envelope
-from mindroom.teams.envelope import _PreparedTeamExecution
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
 from mindroom.tool_system.authoring import Toolkit
@@ -202,14 +208,14 @@ def _knowledge_indexes(knowledge: object) -> list[object]:
 def _prepared_team_execution_context(
     *,
     final_prompt: str,
-    run_metadata: dict[str, object] | None = None,
+    run_metadata: dict[str, Any] | None = None,
     replay_plan: ResolvedReplayPlan | None = None,
     replays_persisted_history: bool = False,
     messages: list[Message] | None = None,
     history: Sequence[Message] = (),
     prepared_context_tokens: int | None = None,
-) -> _PreparedTeamExecution:
-    """Return a prepared team turn as ``_prepare_materialized_team_execution`` builds one: its turn, replayed history, and run metadata."""
+) -> tuple[PreparedExecutionContext, dict[str, Any]]:
+    """Return a prepared team turn as ``_prepare_materialized_team_execution`` does: what its leader is sent, and the run metadata."""
     turn_messages = list(messages or [Message(role="user", content=final_prompt)])
     turn = TurnMessages(prompt=turn_messages[-1], context=tuple(turn_messages[:-1]))
     prepared_history = PreparedHistoryState(
@@ -218,15 +224,14 @@ def _prepared_team_execution_context(
         prepared_context_tokens=prepared_context_tokens,
         native_history=None,
     )
-    return _PreparedTeamExecution(
+    prepared = PreparedExecutionContext(
         turn=turn,
-        history=tuple(history),
-        summary=None,
-        run_metadata=cast("dict[str, Any] | None", run_metadata)
-        or build_prepared_history_metadata_content(prepared_history),
+        unseen_event_ids=[],
         prepared_history=prepared_history,
         runtime_model_name="default",
+        history=tuple(history),
     )
+    return prepared, run_metadata or build_prepared_history_metadata_content(prepared_history)
 
 
 @pytest.fixture(autouse=True)
@@ -357,7 +362,7 @@ def test_list_models_keeps_auth_runtime_bound_across_runtime_swap(test_config: C
         return openai_compat._AuthenticatedCaller(session_namespace="old-key-namespace", requester_id=None)
 
     with (
-        patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
+        patch("mindroom.api.openai_compat.authenticate_request", side_effect=_authenticate_and_swap),
         _openai_client(test_config, runtime_a) as client,
     ):
         response = client.get("/v1/models", headers={"authorization": "Bearer old-key"})
@@ -619,7 +624,7 @@ def test_chat_completions_keeps_auth_runtime_bound_across_runtime_swap(test_conf
 
     completion = AsyncMock(return_value=OpenAIJSONResponse({"ok": True}))
     with (
-        patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
+        patch("mindroom.api.openai_compat.authenticate_request", side_effect=_authenticate_and_swap),
         patch("mindroom.api.openai_compat._non_stream_completion", new=completion),
         _openai_client(test_config, runtime_a) as client,
     ):
@@ -952,12 +957,12 @@ class TestChatCompletions:
                     build_ai_run_metadata_content,
                     Config(
                         agents={},
-                        models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-5")},
+                        models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5-6")},
                         router=RouterConfig(model="default"),
                     ),
                     RunRecord(
                         run_id="run-1",
-                        model="claude-sonnet-5-5",
+                        model="claude-sonnet-5-6",
                         model_provider="Anthropic",
                         metrics=RunMetrics(
                             tokens=TokenCounts(
@@ -3999,11 +4004,11 @@ class TestTeamCompletion:
         preparation_ctx = mock_prepare.await_args.args[0]
         assert preparation_kwargs["built"] is built
         assert preparation_kwargs["message"] == "Build it"
-        assert preparation_kwargs["thread_history"] == []
+        assert preparation_ctx.thread_history == []
         assert preparation_ctx.reply_to_event_id is None
         assert preparation_ctx.active_event_ids == frozenset()
         assert preparation_kwargs["response_sender_id"] is None
-        assert preparation_kwargs["current_sender_id"] is None
+        assert preparation_ctx.outside_matrix is True
         assert preparation_ctx.room_id is None
         assert preparation_ctx.thread_id is None
         assert preparation_ctx.requester_id is None
@@ -4162,7 +4167,7 @@ class TestTeamCompletion:
             ),
             answer("Team consensus result", usage(100, 20, cache_read_tokens=1000, cache_write_tokens=200)),
             members=[("general", "GeneralAgent", member)],
-            leader_identity=ModelIdentity(id="claude-sonnet-5-5", provider="Anthropic"),
+            leader_identity=ModelIdentity(id="claude-sonnet-5-6", provider="Anthropic"),
         )
 
         with (
@@ -4277,7 +4282,10 @@ class TestTeamCompletion:
         request_log_contexts: list[dict[str, object]] = []
         run_metadata: list[dict[str, Any] | None] = []
 
-        async def mock_prepare_team_execution(ctx: ResponseTurnContext, **_kwargs: object) -> _PreparedTeamExecution:
+        async def mock_prepare_team_execution(
+            ctx: ResponseTurnContext,
+            **_kwargs: object,
+        ) -> tuple[PreparedExecutionContext, dict[str, Any]]:
             assert ctx.requester_id is None
             prepared_correlation_ids.append(ctx.correlation_id)
             return _prepared_team_execution_context(
@@ -4887,7 +4895,7 @@ class TestTeamCompletion:
         assert response.status_code == 200
         assert mock_prepare.await_args.kwargs["message"] == "Follow-up"
         assert mock_prepare.await_args.kwargs["built"] is team
-        assert [message.body for message in mock_prepare.await_args.kwargs["thread_history"]] == ["Start", "Ack"]
+        assert [message.body for message in mock_prepare.await_args.args[0].thread_history] == ["Start", "Ack"]
         [run] = runs
         assert [message.content for message in run.messages] == ["Start", "Ack", "Follow-up"]
 
@@ -5082,18 +5090,22 @@ class TestTeamCompletion:
         leader = ScriptedModel([[Await(observe_request), *answer("Done")]], model_params={"temperature": 0.7})
         built = _scripted_team(members=[("general", "GeneralAgent", ScriptedModel([]))])
         built = replace(built, spec=replace(built.spec, leader=replace(built.spec.leader, model=leader)))
-        prepared_execution = _PreparedExecutionContext(
+        prepared_execution = PreparedExecutionContext(
             turn=TurnMessages(
                 context=(Message(role="assistant", content="Previous team reply"),),
                 prompt=Message(role="user", content="Analyze this."),
             ),
             unseen_event_ids=[],
-            prepared_history=PreparedHistoryState(native_history=None),
+            prepared_history=PreparedHistoryState(
+                compaction_decision=CompactionDecision(mode="none", reason="missing_session"),
+                native_history=None,
+            ),
+            runtime_model_name="default",
         )
         with (
             patch("mindroom.teams.envelope._build_detached_team", return_value=built),
             patch(
-                "mindroom.teams.envelope.prepare_bound_team_run_context",
+                "mindroom.teams.envelope.prepare_execution_context",
                 new=AsyncMock(return_value=prepared_execution),
             ),
         ):
@@ -5114,7 +5126,7 @@ class TestTeamCompletion:
         assert metadata is not None
         # The run records no route settings: nothing reads them, and the request log keeps them.
         assert {"tools_schema", "model_params"}.isdisjoint(metadata)
-        assert metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["compaction"]["decision"] == "none"
+        assert metadata[run_metadata_keys.AI_RUN_METADATA_KEY]["compaction"]["reason"] == "missing_session"
 
     @pytest.mark.parametrize(
         ("mode", "expected"),
@@ -5779,3 +5791,55 @@ def test_response_activity_releases_cancelled_openai_request(
         assert len(state.openai_responses) == 0
 
     asyncio.run(check())
+
+
+def test_chat_completions_run_model_loop_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The OpenAI-compatible route uses the same detached registry for both model-loop events."""
+    config = Config(agents={"general": AgentConfig(display_name="General")}, memory={"backend": "none"})
+    paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    model = ScriptedModel([answer("Checking"), answer("Done")])
+    install_model_providers(monkeypatch, {"default": model})
+    seen: list[str] = []
+
+    @hook("turn:before_request", agents=["general"])
+    async def rewrite(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        seen.append(ctx.agent_name)
+        return (*ctx.messages, RequestMessage(role="user", text="Plugin request"))
+
+    @hook("turn:after_answer", agents=["general"])
+    async def decide(ctx: AfterAnswerContext) -> None:
+        if ctx.continuations == 0:
+            ctx.continue_with("One more check")
+
+    publish_hook_plugin(config, paths, "loop", [rewrite, decide])
+    with _openai_client(config, paths) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "general", "messages": [{"role": "user", "content": "Start"}]},
+        )
+    assert response.status_code == 200
+    assert "Done" in response.json()["choices"][0]["message"]["content"]
+    assert seen == ["general", "general"]
+    assert [r.messages[-1].content for r in model.requests] == ["Plugin request"] * 2
+
+
+@pytest.mark.asyncio
+async def test_detached_agent_turn_setup_keeps_execution_identity(app_client: TestClient, test_config: Config) -> None:
+    """A detached caller supplies the turn's session and requester and gets the configured model."""
+    paths = _runtime_paths({})
+    runtime = app_state(app_client.app).runtime
+    identity = build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name="general",
+        session_id="detached",
+        runtime_paths=paths,
+        requester_id=None,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+    turn = await openai_compat.prepare_agent_turn(identity, test_config, paths, "Do this", runtime)
+    assert turn.execution_identity is identity
+    assert turn.session_id == "detached"
+    assert turn.prompt == "Do this"
+    assert turn.active_model_name == test_config.agents["general"].model

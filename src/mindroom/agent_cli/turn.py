@@ -15,8 +15,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.agent_cli.checkpoint import BatchCheckpoint
-from mindroom.agent_cli.delegation import advance_cli_delegation, approval_calls_for_cli_pause, refuse_cli_delegation
-from mindroom.agent_cli.events import emit_cli_run_event, emit_cli_tool_event
+from mindroom.agent_cli.events import emit_cli_tool_event
 from mindroom.agent_cli.json_io import (
     MAX_ENVELOPE_BYTES,
     MAX_LONG_POLL_SECONDS,
@@ -50,12 +49,12 @@ from mindroom.agent_cli.session import (
     CliShuttingDownError,
     TurnToolBridge,
 )
-from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, bound_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import WORKER_SHELL_FUNCTION, bound_agent_cli_shell_env, is_shell_command
+from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
-from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
-from mindroom.llm.runs import ThreadWorkerPlacementChangedError
+from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
 from mindroom.tool_system.agent_tool_calls import (
@@ -67,14 +66,13 @@ from mindroom.tool_system.agent_tool_calls import (
     UnknownToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
-    structured_result_preview,
 )
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.invocation import client_tool_result
+from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.progress import (
     display_progress,
-    structured_result_requested,
     structured_tool_result,
     tool_progress_reporter,
 )
@@ -86,6 +84,7 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
+from mindroom.workers.named import named_shell_refusal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -93,8 +92,6 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.protocol import AgentCliOperation
     from mindroom.agent_cli.session import CliTurnOwner
     from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-    from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRequirement
     from mindroom.tool_system.agent_tool_calls import (
         PreparedAgentToolBinding,
@@ -212,7 +209,7 @@ def _structured_outcome(event: AgentToolCallStep, metadata: dict[str, object]) -
     assert result is not None
     code = metadata.get("exit_code")
     shell_exit = (
-        event.key == ToolKey("shell", SHELL_FUNCTION)
+        is_shell_command(event.key.toolkit, event.key.function)
         and type(code) is int
         and (result.succeeded or not event.counts_as_tool_failure)
     )
@@ -241,9 +238,7 @@ class LiveTurnTools(TurnToolBridge):
         context: Mapping[str, ContextDocument],
         output_file_policy: ToolOutputFilePolicy | None,
         delegation_depth: int,
-        refresh_scheduler: KnowledgeRefreshScheduler | None,
         sandbox_only: bool = False,
-        run_child: ChildResponseRunner | None = None,
     ) -> None:
         if owner.execution_identity != catalog.effective_execution_identity:
             msg = "CLI catalog execution identity does not match its turn owner"
@@ -262,12 +257,9 @@ class LiveTurnTools(TurnToolBridge):
         # Media from admitted calls, kept per owning Bash window until that window's result is built.
         self._media: dict[str, list[ToolValue]] = {}
         self._delegation_depth = delegation_depth
-        self._refresh_scheduler = refresh_scheduler
-        self._run_child = run_child
         self._active_bash = 0
         self._bash_idle = asyncio.Event()
         self._bash_idle.set()
-        self._delegation = asyncio.Lock()
         self._admission = asyncio.Lock()
         self._calls: dict[str, _Call] = {}
         self._long_poll_waiters = 0
@@ -886,7 +878,7 @@ class LiveTurnTools(TurnToolBridge):
             # Sync calls must finish before the owning operation's lifetime ends.
             return await wait_for_future_until_complete(asyncio.create_task(asyncio.to_thread(entrypoint, **arguments)))
 
-    async def _execute(  # noqa: C901 - one call through its approval waits and its delegation
+    async def _execute(
         self,
         binding: PreparedAgentToolBinding,
         call_id: str,
@@ -920,32 +912,18 @@ class LiveTurnTools(TurnToolBridge):
                     yield event
             if waiting is None:
                 return
-            if waiting.needs_external_execution and binding.key.toolkit == "delegate" and parent is not None:
-                async with self._delegation:
-                    delegated = self._execute_delegation(
-                        binding,
-                        waiting,
-                        call_id=call_id,
-                        parent=parent,
-                        authorize=authorize,
-                    )
-                    async with closing_async_stream(delegated):
-                        async for event in delegated:
-                            if structured_result_requested() and isinstance(text := event.call.result, str):
-                                shown = replace(event, call=replace(event.call, result=structured_result_preview(text)))
-                            else:
-                                shown = event
-                            emit_cli_tool_event(shown, parent)
-                            yield event
-                return
-            if not waiting.needs_confirmation or waiting.needs_external_execution:
-                msg = "CLI approval contains an unsupported non-confirmation requirement"
-                raise RuntimeError(msg)
             runtime = self.catalog.runtime_context
             if runtime is None or (handler := runtime.cli_approval_handler) is None or parent is None:
                 msg = "CLI approval requires its response owner"
                 raise RuntimeError(msg)
-            # Native iterator has closed; no catalog mutation lock spans human time.
+            # The tool stream is closed; do not hold a catalog lock while waiting for the requester.
+            with self.catalog.tool_scope():
+                freeze_worker_approval_options(
+                    (waiting,),
+                    runtime.runtime_paths,
+                    self.catalog.agent_name,
+                    {binding.function.name: binding.function},
+                )
             await self.checkpoint.persist_approval(parent)
             presentation = CollectedStreamPresentation(
                 show_tool_calls=True,
@@ -1003,98 +981,9 @@ class LiveTurnTools(TurnToolBridge):
         finally:
             call.awaiting_approval = False
         if call.cancel_requested:
-            # Only a delegation, whose child may have run, has started before it waits for approval.
-            msg = (
-                "Call cancelled before dispatch"
-                if call.receipt.status == "waiting"
-                else "Call interrupted after dispatch; effects may have occurred"
-            )
+            msg = "Call cancelled before dispatch"
             raise _StaleAttemptError(msg)
         return resolved
-
-    async def _execute_delegation(  # noqa: C901 - serialized child lifecycle across approval waits
-        self,
-        binding: PreparedAgentToolBinding,
-        requirement: RunRequirement,
-        *,
-        call_id: str,
-        parent: str,
-        authorize: Callable[[], Awaitable[None]],
-    ) -> AsyncIterator[AgentToolCallStep]:
-        if self._run_child is None:
-            msg = "CLI delegation requires a child response runner"
-            raise RuntimeError(msg)
-        approval_calls = None
-        started = False
-        child_toolkits: dict[str, str | None] = {}
-
-        def on_child_event(event: object) -> None:
-            if isinstance(event, ToolStarted | ToolCompleted):
-                child_call_id = event.call.tool_call_id
-                if child_call_id in child_toolkits:
-                    emit_cli_run_event(event, parent=parent, toolkit_name=child_toolkits[child_call_id])
-
-        while True:
-            try:
-                async with self.catalog.dispatch(binding, authorize, exclusive=False):
-                    if not started:
-                        started = True
-                        yield AgentToolCallStep("started", binding.key, requirement.tool_execution.call)
-                    # Child progress and refusals belong to its own calls, not this call's receipt.
-                    with call_progress_sink_scope(None):
-                        result = await advance_cli_delegation(
-                            binding,
-                            requirement,
-                            parent_bash_call_id=parent,
-                            delegation_depth=self._delegation_depth,
-                            refresh_scheduler=self._refresh_scheduler,
-                            approval_calls=approval_calls,
-                            on_event=on_child_event,
-                            run_child=self._run_child,
-                        )
-            except (CliCatalogReloadedError, ThreadWorkerPlacementChangedError) as exc:
-                # Dispatch has unwound; only an already presented child wait can need settlement.
-                if approval_calls is None:
-                    raise
-                reason = str(exc)
-                with call_progress_sink_scope(None):
-                    settled = await refuse_cli_delegation(binding, requirement, reason=reason, on_event=on_child_event)
-                call = replace(requirement.tool_execution.call, result=reason, is_error=True)
-                completion = AgentToolCallStep("completed", binding.key, call)
-                if isinstance(exc, CliCatalogReloadedError):
-                    if settled:
-                        emit_cli_tool_event(completion, parent)
-                    raise
-                yield completion
-                return
-            if not isinstance(result, PausedAttempt):
-                yield AgentToolCallStep("completed", binding.key, result.call)
-                return
-            runtime = self.catalog.runtime_context
-            if runtime is None or (handler := runtime.cli_approval_handler) is None:
-                msg = "CLI approval requires its response owner"
-                raise RuntimeError(msg)
-            await self.checkpoint.persist_approval(parent)
-            presentation = CollectedStreamPresentation(
-                show_tool_calls=True,
-                track_hidden_tools=True,
-                preview_limits=runtime.current_config.defaults.tool_trace_preview.to_limits(),
-            )
-            for tool in result.tools:
-                child_toolkit = result.toolkit_owners.get(
-                    (result.approval_agent_name or self.catalog.agent_name, tool.tool_name),
-                )
-                child_toolkits[tool.tool_call_id] = child_toolkit
-                emit_cli_run_event(ToolStarted(tool.call), parent=parent, toolkit_name=child_toolkit)
-                presentation.start_tool(tool.call, origin=ToolCallOrigin(parent, child_toolkit))
-            paused = replace(result, response_text=presentation.final_text(), tool_trace=tuple(presentation.tool_trace))
-            resolved = await self._approved(call_id, handler, paused)
-            approval_calls = approval_calls_for_cli_pause(
-                paused,
-                self.catalog.agent_name,
-                resolved,
-                self.catalog.runtime_paths,
-            )
 
     def _check_control(self, event: AgentToolCallEvent) -> None:
         if isinstance(event, AgentToolCallStep) and event.kind == "continuation_required":
@@ -1291,7 +1180,7 @@ class LiveTurnTools(TurnToolBridge):
                         arguments,
                         parent=call.receipt.parent_bash_call_id,
                         shell_leaf=partial(self._invoke_shell, binding, window=window)
-                        if key == ToolKey("shell", SHELL_FUNCTION)
+                        if is_shell_command(key.toolkit, key.function)
                         else None,
                         authorize=authorize,
                     )
@@ -1317,6 +1206,18 @@ class LiveTurnTools(TurnToolBridge):
             result = str(exc)
         except (UnknownToolError, CliCatalogReloadedError) as exc:
             result = str(exc)
+            if key == ToolKey("shell", WORKER_SHELL_FUNCTION) and isinstance(exc, UnknownToolError):
+                context = self.catalog.runtime_context
+                if context is not None:
+                    config, agent, paths = context.current_config, context.agent_name, context.runtime_paths
+                    routed = agent in config.agents and tool_placement(paths, context.plugins.tools).runs_in_worker(
+                        "shell",
+                        config.resolve_agent(agent).tools.worker_tools,
+                    )
+                    with self.catalog.tool_scope():
+                        reason = named_shell_refusal(agent, config, paths, routed=routed)
+                    if reason is not None:
+                        result, refused = reason, True
         except (ValueError, PermissionError):
             result = "Tool is unavailable or arguments are invalid"
         except asyncio.CancelledError:
@@ -1353,7 +1254,7 @@ class LiveTurnTools(TurnToolBridge):
                     data["outcome"] = (
                         str(result)[:2048]
                         if operation.raw_result
-                        else project_cli_result(result, self._output_file_policy, key.function, allow_output_files)
+                        else project_cli_result(result, self._output_file_policy, key, allow_output_files)
                     )
                     call.receipt = ToolCallReceipt.model_validate(data)
             except Exception:  # Projection failure cannot undo an observed completed execution.

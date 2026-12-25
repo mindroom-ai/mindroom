@@ -1791,6 +1791,12 @@ async def test_user_service_edits_apply_to_the_running_broker(
         # A new service starts without a key, so the key is set after it.
         save_secret(manager, target, "mine", "alice-key")
         saved = await get_through(env)
+        _save_mine(manager, target, config, {**_GITHUB, "enabled": False})
+        assert "GH_TOKEN" not in execution_env_for_worker(runtime_paths, config=config, worker_target=target)
+        assert "authorization" not in (await get_through(env)).json()["headers"]
+        _save_mine(manager, target, config, _GITHUB)
+        assert execution_env_for_worker(runtime_paths, config=config, worker_target=target)["GH_TOKEN"] == _PLACEHOLDER
+        assert (await get_through(env)).json()["headers"] == saved.json()["headers"]
         assert delete_user_service(manager, target, "mine", config_services=config.egress_broker.services)
         deleted = await get_through(env)
     assert "authorization" not in before.json()["headers"]

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MethodType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from mindroom.event_journal.goals import MAX_OBJECTIVE, OUTCOMES, Outcome, objective_error
+from mindroom.goal_rules import MAX_OBJECTIVE, Outcome, goal_start_error, recorded_goal_status
 from mindroom.run_metadata_keys import OWNER_RUN_METADATA_KEY
 from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolOutcome
@@ -16,20 +16,19 @@ from mindroom.tool_system.tool_schema import closed_parameters
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mindroom.event_journal.goals import Action
+    from mindroom.goal_rules import Action
     from mindroom.llm.runs import AnyRunRecord
 
 __all__ = [
     "GOAL_CONTINUATION_NOTICE_TEXT",
     "GOAL_INSTRUCTIONS",
+    "REFUSED_GOAL_START_TOOL_OFFER",
     "START_GOAL_TOOL_OFFER",
     "GoalTools",
-    "goal_start_error",
     "is_goal_action",
     "is_goal_start",
     "observed_goal_owner",
     "persist_goal_outcome",
-    "recorded_goal_status",
     "stamp_goal_owner",
     "stateless_completion",
 ]
@@ -41,11 +40,6 @@ GOAL_INSTRUCTIONS = (
 GOAL_CONTINUATION_NOTICE_TEXT = (
     "Goal mode is still active. Keep working on the task, or call `complete_goal` with its status."
 )
-
-
-def recorded_goal_status(value: object) -> Outcome | None:
-    """Read only recognized agent-reported outcomes from durable metadata or tool arguments."""
-    return cast("Outcome", value) if isinstance(value, str) and value in OUTCOMES else None
 
 
 def observed_goal_owner(record: AnyRunRecord) -> Mapping[str, Any] | None:
@@ -82,11 +76,6 @@ def persist_goal_outcome(record: AnyRunRecord) -> None:
     saved = (record.metadata or {}).get(OWNER_RUN_METADATA_KEY)
     if (owner := observed_goal_owner(record)) is not None and owner is not saved:
         record.metadata = stamp_goal_owner(record.metadata, owner)
-
-
-def goal_start_error(goal: object) -> str | None:
-    """Validate the start_goal argument both before approval and at execution."""
-    return objective_error(goal.strip() if isinstance(goal, str) else "")
 
 
 def _start_goal(goal: str) -> ToolOutcome:
@@ -127,6 +116,23 @@ START_GOAL_TOOL_OFFER = OwnerToolOffer(
         instructions=None,
     ),
     minimal_wire_policy="always",
+)
+
+
+def _refuse_goal_start(goal: str) -> ToolOutcome:  # noqa: ARG001 - same parameters as the real goal tool
+    return ToolOutcome(content="This turn cannot start a goal. Continue without one.", is_error=True)
+
+
+_GOAL_START_TOOLKIT = START_GOAL_TOOL_OFFER.toolkit
+_REFUSED_GOAL_START = replace(
+    _GOAL_START_TOOLKIT.functions[0],
+    entrypoint=_refuse_goal_start,
+    gate=None,
+    may_stop_run=False,
+)
+REFUSED_GOAL_START_TOOL_OFFER = replace(
+    START_GOAL_TOOL_OFFER,
+    toolkit=replace(_GOAL_START_TOOLKIT, functions=(_REFUSED_GOAL_START,)),
 )
 
 

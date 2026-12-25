@@ -34,6 +34,7 @@ from mindroom.credentials.service_names import validate_service_name
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url, local_api_origin
 from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.tool_system.tool_function import OAUTH_CONNECTION_REQUIRED_KEY
 
 if TYPE_CHECKING:
     from typing import Self
@@ -65,7 +66,6 @@ __all__ = [
     "OAuthTokenResponseBodyError",
     "OAuthTokenResult",
     "OAuthUserFacingError",
-    "is_oauth_connection_required_result",
     "is_oauth_loopback_hostname",
     "is_terminal_oauth_refresh_error_code",
     "is_valid_hosted_oauth_callback_for_request",
@@ -330,24 +330,11 @@ class OAuthConnectionRequired(OAuthProviderError):  # noqa: N818
         self.reset_required = reset_required
 
 
-def is_oauth_connection_required_result(result: object) -> bool:
-    """Return whether a tool answered with an OAuth connection prompt: the payload, or its JSON as a tool returns it."""
-    if isinstance(result, str):
-        # Most tool text is not a prompt; parse only text that could be one.
-        if "oauth_connection_required" not in result:
-            return False
-        try:
-            result = json.loads(result)
-        except ValueError:
-            return False
-    return isinstance(result, Mapping) and cast("Mapping[str, object]", result).get("oauth_connection_required") is True
-
-
 def oauth_connection_required_payload(exc: OAuthConnectionRequired) -> dict[str, object]:
     """Return the structured tool payload for one OAuth connection prompt."""
     payload: dict[str, object] = {
         "error": str(exc),
-        "oauth_connection_required": True,
+        OAUTH_CONNECTION_REQUIRED_KEY: True,
         "provider": exc.provider_id,
         "connect_url": exc.connect_url,
     }

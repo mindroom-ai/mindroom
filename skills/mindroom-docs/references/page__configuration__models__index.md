@@ -5,7 +5,7 @@ Public page: https://docs.mindroom.chat/configuration/models/
 Choose a task or match the URL fragment:
 
 - Providers, model fields & examples: `page__configuration__models__providers-model-fields-examples.md`
-  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-55-fable-and-mythos-limits`
+  `#model-configuration` `#supported-providers` `#model-config-fields` `#long-context-pricing` `#configuration-examples` `#claude-56-fable-and-mythos-limits`
 
 - Environment variables & file-based secrets: `page__configuration__models__environment-variables-file-based-secrets.md`
   `#environment-variables` `#file-based-secrets`

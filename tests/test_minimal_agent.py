@@ -30,7 +30,7 @@ from mindroom.agent_cli.session import (
     TurnToolRegistry,
 )
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.model_loop import NO_HOOKS
+from mindroom.agent_loop.model_loop import NO_HOOKS, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_modes import resolve_agent_mode, set_agent_mode
@@ -42,10 +42,9 @@ from mindroom.constants import primary_records_dir, resolve_runtime_paths
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, describe_reply_error
-from mindroom.hooks.enrichment import is_transient_context
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, system_text
+from mindroom.llm.messages import Message, is_transient_context, system_text
 from mindroom.llm.provider import DeferredTools
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
@@ -105,6 +104,7 @@ async def _attempt(
     *,
     store: ConversationStore | None = None,
     run_id: str = "generation-1",
+    base_hooks: LoopHooks = NO_HOOKS,
 ):
     """Bind one managed minimal attempt of ``build`` as a reply does, returning the run's spec, hooks, and context."""
     run = RunContext(
@@ -115,13 +115,12 @@ async def _attempt(
     spec, hooks = await minimal_attempt(
         build,
         replace(build.spec, system_messages=_turn(build).system_messages),
-        NO_HOOKS,
+        base_hooks,
         run=run,
         storage=RunStorage(store, session, None),
         response_context=_turn_context(),
         context_documents=minimal_context_documents(build),
         delegation_depth=0,
-        refresh_scheduler=None,
     )
     return spec, hooks, run
 
@@ -465,9 +464,19 @@ async def test_live_preparation_keeps_hidden_catalog_and_budget_pure(tmp_path: P
         owner_tool_offers=resolve_owner_run(owner).owner_tool_offers,
     )
     direct = ["bash"] if owner is None else ["bash", "complete_goal"]
+
+    async def standard_checkpoint(*_args: object) -> None:
+        pytest.fail("Minimal mode must keep the Bash batch checkpoint")
+
     with tool_runtime_context(context):
         async with response_cli_lifetime() as lifetime:
-            spec, _hooks, _run = await _attempt(build, context, _session(context))
+            spec, hooks, _run = await _attempt(
+                build,
+                context,
+                _session(context),
+                base_hooks=LoopHooks(after_partial_dispatch=standard_checkpoint),
+            )
+            assert hooks.after_partial_dispatch is None
             assert list(spec.functions) == direct
             cli_owner = lifetime.owner
             assert cli_owner is not None
@@ -793,10 +802,12 @@ async def test_prepared_minimal_prompt_moves_optional_enrichment_to_context(
         config=runtime.config,
         execution_identity=runtime.execution_identity,
     )
-    assert "actual current user request" in prepared.prompt_text
-    turn_context = next(message for message in prepared.turn.in_request_order() if note.text in str(message.content))
+    assert "actual current user request" in prepared.execution.prompt_text
+    turn_context = next(
+        message for message in prepared.execution.turn.in_request_order() if note.text in str(message.content)
+    )
     assert is_transient_context(turn_context.get_content_string())
-    assert "optional plugin" not in prepared.prompt_text
+    assert "optional plugin" not in prepared.execution.prompt_text
     assert prepared.spec.system_messages
     assert "optional system" not in system_text(prepared.spec.system_messages)
     assert "memory" not in prepared.cli_context
@@ -933,7 +944,7 @@ async def test_deferred_mcp_catalog_is_only_a_collision_veto(tmp_path: Path, cac
 @pytest.mark.usefixtures("agent_cli_api")
 @pytest.mark.parametrize("switch_model", [False, True])
 @pytest.mark.parametrize("defer", [True, "code_mode"], ids=["deferred", "code-mode-only"])
-async def test_real_response_requests_only_bash_after_deferred_call_and_history(
+async def test_real_response_keeps_configured_tools_behind_bash_after_deferred_call_and_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     switch_model: bool,
@@ -1021,7 +1032,7 @@ async def test_real_response_requests_only_bash_after_deferred_call_and_history(
     assert len(minimal_requests) == 2
     assert len(models["other"].requests) == (1 if switch_model else 0)
     for request in minimal_requests:
-        assert offered_tools(request) == ["bash"]
+        assert offered_tools(request) == ["bash", "start_goal"]
         assert "optional long role" not in str(request.messages)
         assert "actual current request" in str(request.messages)
     store = owners[0].catalog.store

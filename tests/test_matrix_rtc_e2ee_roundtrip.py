@@ -54,9 +54,10 @@ async def test_cold_screen_start_requires_fresh_olm_after_key_discovery() -> Non
         assert retry.type == SCREEN_SHARE_EVENT
         parsed = parse_screen_share(retry.source["content"], retry.sender, retry.authenticated_sender.device_id)
         assert parsed is not None
-        share, active, media_e2ee = parsed
+        share, active, media_e2ee, parent_key_index = parsed
         assert active is True
         assert media_e2ee is False
+        assert parent_key_index is None
 
         await send_encrypted_to_device(
             peer,

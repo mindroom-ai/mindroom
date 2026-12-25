@@ -52,7 +52,7 @@ from mindroom.api.worker_responses import (
     serialize_sandbox_worker_response,
 )
 from mindroom.attachments.ids import normalize_attachment_id
-from mindroom.background_tasks import wait_for_future_until_complete
+from mindroom.background_tasks import run_blocking_until_complete, wait_for_future_until_complete
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES, browser_request_budget_seconds
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
@@ -144,6 +144,12 @@ from mindroom.workers.backends.local import (
     ensure_local_worker_state_locked,
     get_local_worker_manager,
     local_worker_state_paths_for_root,
+)
+from mindroom.workers.command_files import (
+    command_workspace,
+    encode_workspace_files,
+    publish_workspace_files,
+    require_new_files,
 )
 from mindroom.workers.protocol import (
     WORKER_PROTOCOL_VERSION,
@@ -1078,6 +1084,9 @@ class _WorkerFailureRoute(APIRoute):
                 # Another release's request usually fails on its shape first, so its protocol says why.
                 if (failure := await _request_body_protocol_failure(request)) is not None:
                     return JSONResponse(failure.model_dump(mode="json"))
+                if any("files" in error["loc"] for error in exc.errors()):
+                    invalid = WorkerFailure(error="Invalid worker file transfer envelope.", failure_kind="tool")
+                    return JSONResponse(invalid.model_dump(mode="json"), status_code=422)
                 return JSONResponse(_worker_failure(exc).model_dump(mode="json"), status_code=422)
             except HTTPException as exc:
                 # Authentication failures stay untyped, like the token middleware's, so they count against the worker.
@@ -1317,7 +1326,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
         tool_name=request.tool_name,
         function_name=request.function_name,
         run_as_job=request.run_as_job,
-        structured_result=request.structured_result,
+        structured_result=request.structured_result or request.files is not None,
         track_output_writes=call.track_output_writes,
         shell_scope_id=request.shell_scope_id,
         args=list(request.args),
@@ -1380,6 +1389,38 @@ def _oauth_connection_required_response(
     return ExecuteResponse(ok=True, result=oauth_connection_required_payload(exc))
 
 
+def _build_prepared_toolkit(
+    prepared: PreparedSandboxRunnerExecuteRequest,
+    *,
+    runtime_paths: RuntimePaths,
+    config: Config,
+    tools: ToolRegistry,
+    execution_identity: ToolExecutionIdentity | None,
+    credentials_manager: CredentialsManager | None = None,
+) -> tuple[Toolkit, Callable[..., object]]:
+    """Build the toolkit and entrypoint ``prepared`` names, without binding ``execution_identity``."""
+    return _resolve_entrypoint(
+        runtime_paths=runtime_paths,
+        config=config,
+        tools=tools,
+        tool_name=prepared.tool_name,
+        function_name=prepared.function_name,
+        execution_identity=execution_identity,
+        credential_overrides=prepared.credential_overrides or None,
+        tool_config_overrides=prepared.tool_config_overrides or None,
+        tool_init_overrides=prepared.tool_init_overrides or None,
+        runtime_overrides=prepared.runtime_overrides or None,
+        credentials_manager=credentials_manager,
+        worker_scope=prepared.worker_scope,
+        routing_agent_name=prepared.routing_agent_name,
+        private_agent_names=_freeze_private_agent_names(prepared.private_agent_names),
+        tool_output_workspace_root=(
+            Path(prepared.tool_output_workspace_root) if prepared.tool_output_workspace_root is not None else None
+        ),
+        sandbox=prepared.sandbox,
+    )
+
+
 def _resolve_prepared_entrypoint(
     prepared: PreparedSandboxRunnerExecuteRequest,
     runtime_paths: RuntimePaths,
@@ -1393,28 +1434,14 @@ def _resolve_prepared_entrypoint(
         if prepared.execution_identity is not None
         else None
     )
-    private_agent_names = _freeze_private_agent_names(prepared.private_agent_names)
-    tool_output_workspace_root = (
-        Path(prepared.tool_output_workspace_root) if prepared.tool_output_workspace_root is not None else None
-    )
     with bind_detached_execution_identity(execution_identity):
-        toolkit, entrypoint = _resolve_entrypoint(
+        toolkit, entrypoint = _build_prepared_toolkit(
+            prepared,
             runtime_paths=runtime_paths,
             config=config,
             tools=tools,
-            tool_name=prepared.tool_name,
-            function_name=prepared.function_name,
             execution_identity=execution_identity,
-            credential_overrides=prepared.credential_overrides or None,
-            tool_config_overrides=prepared.tool_config_overrides or None,
-            tool_init_overrides=prepared.tool_init_overrides or None,
-            runtime_overrides=prepared.runtime_overrides or None,
             credentials_manager=credentials_manager,
-            worker_scope=prepared.worker_scope,
-            routing_agent_name=prepared.routing_agent_name,
-            private_agent_names=private_agent_names,
-            tool_output_workspace_root=tool_output_workspace_root,
-            sandbox=prepared.sandbox,
         )
     return execution_identity, toolkit, entrypoint
 
@@ -1573,6 +1600,7 @@ async def _execute_request_shell_supervised(call: _ExecuteCall) -> ExecuteRespon
         with shell_supervisor.bind_shell_dispatch_context(
             socket_path=socket_path,
             process_environ=subprocess_context.subprocess_env,
+            named_execution=call.request.named_shell,
         ):
             execution_identity, toolkit, entrypoint = _resolve_prepared_entrypoint(
                 prepared_request.request,
@@ -1634,24 +1662,12 @@ def _shell_launch[Launch](
     route = call.route
     prepared = _prepare_execute_request(call)
     shell = prepared.request
-    toolkit, _ = _resolve_entrypoint(
+    toolkit, _ = _build_prepared_toolkit(
+        shell,
         runtime_paths=prepared.runtime_paths,
         config=route.config,
         tools=call.tools,
-        tool_name=shell.tool_name,
-        function_name=shell.function_name,
         execution_identity=route.identity,
-        credential_overrides=shell.credential_overrides or None,
-        tool_config_overrides=shell.tool_config_overrides or None,
-        tool_init_overrides=shell.tool_init_overrides or None,
-        runtime_overrides=shell.runtime_overrides or None,
-        worker_scope=shell.worker_scope,
-        routing_agent_name=shell.routing_agent_name,
-        private_agent_names=_freeze_private_agent_names(shell.private_agent_names),
-        tool_output_workspace_root=(
-            Path(shell.tool_output_workspace_root) if shell.tool_output_workspace_root is not None else None
-        ),
-        sandbox=shell.sandbox,
     )
     if not isinstance(toolkit, SupportsTerminalLaunch):
         raise TerminalError(400, "This shell cannot start a terminal.")
@@ -2291,6 +2307,14 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name != "shell":
         raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell.")
+    if request.files is not None and (
+        (request.tool_name, request.function_name) != ("shell", "run_shell_command")
+        or request.named_shell != "named"
+        or not request.sandbox
+        or request.base_dir is not None
+        or request.shell_scope_id is not None
+    ):
+        raise HTTPException(status_code=400, detail="File transfer requires an isolated named shell without mounts.")
     if request.shell_scope_id is not None and (
         not request.shell_scope_id.strip()
         or (request.tool_name, request.function_name) != ("shell", "run_shell_command")
@@ -2421,24 +2445,12 @@ async def _execute_worker_browser(
         browser_request_budget_seconds(payload.tool_name, payload.function_name),
     )
     with bind_detached_execution_identity(route.identity):
-        toolkit, current_entrypoint = _resolve_entrypoint(
+        toolkit, current_entrypoint = _build_prepared_toolkit(
+            prepared,
             runtime_paths=browser_paths,
             config=config,
             tools=call.tools,
-            tool_name=payload.tool_name,
-            function_name=payload.function_name,
             execution_identity=route.identity,
-            credential_overrides=prepared.credential_overrides or None,
-            tool_config_overrides=prepared.tool_config_overrides or None,
-            tool_init_overrides=prepared.tool_init_overrides or None,
-            runtime_overrides=prepared.runtime_overrides or None,
-            worker_scope=prepared.worker_scope,
-            routing_agent_name=prepared.routing_agent_name,
-            private_agent_names=_freeze_private_agent_names(prepared.private_agent_names),
-            tool_output_workspace_root=(
-                Path(prepared.tool_output_workspace_root) if prepared.tool_output_workspace_root is not None else None
-            ),
-            sandbox=prepared.sandbox,
         )
         browser_toolkit = provider.validate_toolkit(toolkit)
 
@@ -2607,12 +2619,64 @@ def _persistent_browser_runtime(
     return browser if isinstance(browser, WorkerBrowserRuntime) else None
 
 
+async def _execute_file_shell(call: _ExecuteCall, frames: asyncio.Queue[bytes] | None) -> ExecuteResponse:
+    """Stage validated inputs and finish the call only after collecting the whole requested output set."""
+    workspace = call.route.workspace
+    files = call.request.files
+    assert files is not None
+    assert workspace is not None  # Validated before dispatch.
+
+    def stage() -> None:
+        data = files.inputs.decode()
+        with command_workspace(workspace) as root:
+            require_new_files(root, list(data))
+            publish_workspace_files(root, data)
+
+    def collect() -> ExecuteResponse:
+        with command_workspace(workspace) as root:
+            return response.model_copy(update={"files": encode_workspace_files(root, files.outputs)})
+
+    try:
+        await run_blocking_until_complete(stage)
+    except (OSError, ValueError) as exc:
+        detail = str(exc) if isinstance(exc, ValueError) else "Worker workspace is unavailable."
+        return ExecuteResponse(
+            ok=True,
+            result=f"Command did not run: worker inputs could not be staged: {detail}",
+            is_error=True,
+            metadata={"not_started": True},
+        )
+    if sandbox_request_cancellation.request_cancelled():
+        return _cancelled_response()
+    response = (
+        await _execute_streamed(call, frames) if frames is not None else await _execute_request_shell_supervised(call)
+    )
+    if not response.ok or response.is_error:
+        return response
+    if sandbox_request_cancellation.request_cancelled():
+        return _cancelled_response()
+    try:
+        if frames is None and (response.metadata or {}).get("exit_code") != 0:
+            msg = "The worker did not confirm a successful exit."
+            raise ValueError(msg)  # noqa: TRY301 - the same transfer failure as an unreadable output
+        return await run_blocking_until_complete(collect)
+    except (OSError, ValueError) as exc:
+        detail = str(exc) if not isinstance(exc, OSError) else "Worker workspace is unavailable."
+        return ExecuteResponse(ok=True, result=f"Command ended, but file transfer failed: {detail}", is_error=True)
+
+
 async def _dispatch_tool_call(call: _ExecuteCall, frames: asyncio.Queue[bytes] | None) -> ExecuteResponse:
+    if call.request.files is not None:
+        return await _run_cancellable(_execute_file_shell(call, frames))
     if frames is not None:
         return await _run_cancellable(_execute_streamed(call, frames))
     # Worker-routed calls also take the subprocess path, so the per-worker virtualenv and worker-specific
     # process environment stay authoritative even when this pod is itself a dedicated worker runtime.
-    if sandbox_exec.runner_uses_subprocess(call.route.runtime_paths) or call.route.worker_key is not None:
+    if (
+        call.request.named_shell
+        or sandbox_exec.runner_uses_subprocess(call.route.runtime_paths)
+        or call.route.worker_key is not None
+    ):
         if (call.request.tool_name, call.request.function_name) == ("shell", "run_shell_command"):
             return await _run_cancellable(_execute_request_shell_supervised(call))
         return await _execute_request_subprocess(call)
@@ -2631,6 +2695,8 @@ def _prepare_tool_call(
     # The loader re-runs only plugins whose tools, hooks, or OAuth module changed since their last load.
     tools = refresh_plugins(route.config, route.runtime_paths).tools
     request = _validated_execute_request(payload, tool_metadata=tools.entries)
+    if request.files is not None and route.workspace is None:
+        raise HTTPException(status_code=400, detail="Worker workspace is unavailable.")
     credential_overrides: dict[str, Any] = {}
     if request.lease_id is not None:
         credential_overrides = sandbox_worker_prep.consume_credential_lease(

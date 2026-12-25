@@ -41,7 +41,7 @@ from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs import interactions, nodes
-from mindroom.workflow_runs.agent_nodes import AgentRuntime, node_prompt, node_work_left, works
+from mindroom.workflow_runs.agent_nodes import AgentRuntime, accepted_skip, node_prompt, node_work_left, works
 from mindroom.workflow_runs.budget_recovery import BudgetRecovery
 from mindroom.workflow_runs.limits import (
     WorkflowLimits,
@@ -225,12 +225,14 @@ class WorkflowEngine:
         clock: Callable[[], float] = time.monotonic,
         *,
         runtime_paths: RuntimePaths,
+        load_job_adapter_field: Callable[[str, str], Awaitable[object]] | None = None,
     ) -> None:
         self.store = store
         self.scripts = scripts
         self.broker = broker
         self.clock = clock
         self.runtime_paths = runtime_paths
+        self.load_job_adapter_field = load_job_adapter_field
         # What agent turns run on, None while there is no job runtime; set by the runtime that knows it.
         self.agents: Callable[[], AgentRuntime | None] = lambda: None
         # What the saved owner of a run may start an attempt with now; set by the runtime that knows the live bots.
@@ -274,10 +276,16 @@ class WorkflowEngine:
         """Bind a newly reserved workflow in its caller's context."""
         self._budgets.bind(run, budget, standalone=standalone)
 
-    async def ensure_run_budget(self, run: WorkflowRun, *, defer_pending: bool = False) -> bool:
-        """Restore missing workflow scopes, returning false if a pending restore was deferred."""
+    async def ensure_run_budget(
+        self,
+        run: WorkflowRun,
+        *,
+        defer_pending: bool = False,
+        defer_busy: bool = False,
+    ) -> bool:
+        """Restore missing scopes, returning false on deferral. Only maintenance opts out of waiting for the lock."""
         try:
-            await self._budgets.ensure(run)
+            await self._budgets.ensure(run, defer_busy=defer_busy)
         except DelegationPendingError:
             if not defer_pending:
                 raise
@@ -875,8 +883,18 @@ class WorkflowEngine:
         owner = node if "attempt" in changes and changes["attempt"] != node.attempt else None
         return await self._fenced(self.store.update_node, node, epoch, ignore, display_owner=owner, **changes)
 
-    async def settle_node(self, node: WorkflowNode, epoch: int, *, ignore: bool = False, **changes: object) -> bool:
-        """Apply a fenced `settle_node` off the event loop."""
+    async def settle_node(
+        self,
+        node: WorkflowNode,
+        epoch: int,
+        *,
+        run: WorkflowRun | None = None,
+        ignore: bool = False,
+        **changes: object,
+    ) -> bool:
+        """Apply a fenced settlement, including an accepted skip even when Stop cannot read the result."""
+        if (skip := await accepted_skip(self, node, run=run)) is not None:
+            changes["skip"] = skip
         return await self._fenced(self.store.settle_node, node, epoch, ignore, **changes)
 
     async def refuse_dispatch(
@@ -912,7 +930,7 @@ class WorkflowEngine:
                 raise
             return False
         if changed:
-            self.wake_node(n.run_id, f"n{n.seq}")
+            self.wake_node(n.run_id, n.public_id)
         return changed
 
     @property
@@ -1835,7 +1853,7 @@ class WorkflowEngine:
             return text
         all_nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
         bad = (WorkflowNodeState.FAILED, WorkflowNodeState.INDETERMINATE)
-        failed = [f"n{node.seq}" for node in all_nodes if node.kind != "group" and node.state in bad]
+        failed = [node.public_id for node in all_nodes if node.kind != "group" and node.state in bad]
         if not failed:
             return text
         named = ", ".join(failed[:_MAX_FAILED_NAMED]) + (", ..." if len(failed) > _MAX_FAILED_NAMED else "")

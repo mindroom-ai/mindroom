@@ -58,7 +58,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig, RouterConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry, personal_agent_roster_path
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.voice import VoiceSTTConfig
 from mindroom.constants import ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
@@ -121,9 +120,10 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_reads import ConversationReader  # noqa: TC001
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.large_messages import prepare_large_message
 from mindroom.matrix.media import carried_media_content
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.provenance import OutboundProvenance, stamped
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.segmented_messages import segment_matrix_content
@@ -167,6 +167,7 @@ from mindroom.turn_store import (
 from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher
 from mindroom.turns.facts import command_for
 from mindroom.turns.ingress import TurnIngress, TurnIngressDeps
+from mindroom.turns.interactive_answers import _answer_relay_content
 from mindroom.turns.interactive_selection import (
     InteractiveSelectionDispatch,
     InteractiveSelections,
@@ -188,6 +189,7 @@ from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_n
 from tests.authorization_helpers import (
     make_test_turn_policy_deps,
 )
+from tests.bot_helpers import _hook_plugin
 from tests.desktop_roster_helpers import seed_desktop_document
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
@@ -668,7 +670,6 @@ def _conversation_reader(thread_history: ThreadHistoryResult | None = None) -> C
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(return_value=page),
             read_strict=AsyncMock(return_value=page),
         ),
@@ -2379,6 +2380,7 @@ async def test_a_selection_coalesced_with_another_message_is_refused(config: Con
                 thread_id=None,
             ),
             response_target=target,
+            answer_source_kind=MESSAGE_SOURCE_KIND,
         ),
     )
     message = PendingEvent(
@@ -3304,15 +3306,9 @@ async def test_unmentioned_managed_attachment_settles_before_unavailable_thread_
     async def received(context: MessageReceivedContext) -> None:
         received_event_ids.append(context.envelope.source_event_id)
 
-    plugin = SimpleNamespace(
-        name="managed-ingress-observer",
-        discovered_hooks=(received,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/managed-ingress-observer"),
-        plugin_order=0,
-    )
+    plugin = _hook_plugin("managed-ingress-observer", [received])
     hook_context = harness.dispatcher.deps.ingress_hook_runner.hook_context
-    hook_context.hook_registry_state.registry = HookRegistry.from_plugins([cast("Any", plugin)])
+    hook_context.hook_registry_state.registry = HookRegistry.from_plugins([plugin])
 
     outcome = await harness.ingress.handle_media_event(room, event)
     await harness.gate.drain_all()
@@ -7707,17 +7703,17 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     )
     event = _text_event("1", event_id="$selection:localhost", thread_id=selection.thread_id)
 
-    outcome = await harness.ingress.handle_text_event(
-        _room_with_members(config, "general"),
-        event,
-    )
+    room = _room_with_members(config, "general")
+    expected_origin = harness.ingress.deps.ingress.classify(event, room_id=room.room_id).origin
+    outcome = await harness.ingress.handle_text_event(room, event)
     # The queue and the runner-owned task own the answer, so a retry of its source is not refused as claimed.
     assert harness.turn_store.has_live_turn_claim(event.event_id) is False
     await harness.gate.drain_all()
     await harness.runner.settle_inbox_responses()
 
     assert outcome is TurnDispatchOutcome.DEFERRED
-    assert len(harness.runner.requests) == 1
+    [request] = harness.runner.requests
+    assert request.response_envelope.origin == expected_origin
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is False
     assert harness.ignored_dispatch_sources == []
 
@@ -7766,7 +7762,7 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
     for event in (root, question):
         await principal.admit(
             _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=bot_a_id),
+            projected_event(room.room_id, event),
         )
 
     answer = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_002)
@@ -7789,6 +7785,117 @@ async def test_steward_does_not_route_another_bots_numeric_selection(
         await answer_on_owner()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender_entity", [ROUTER_AGENT_NAME, "general"], ids=["owner-relay", "asker-relay"])
+@pytest.mark.parametrize("scenario", ["race", "edit-before-admission", "replay", "typed"])
+async def test_a_plugin_answer_answers_only_its_revision(  # noqa: PLR0915 - exercise each outcome at the same journal and ingress seam
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    scenario: str,
+    sender_entity: str,
+) -> None:
+    """Only the winning relay starts a turn, and replay resumes its claimed selection instead of chatting."""
+    config = _two_agent_config(tmp_path)
+    entities = (
+        ("general", "research", ROUTER_AGENT_NAME) if sender_entity == ROUTER_AGENT_NAME else ("general", "research")
+    )
+    room = _room_with_members(config, *entities)
+    asker_id = _entity_user_id(config, "general")
+    principal_id = journal_principal_id("general", asker_id)
+    principal = journal_store.principal(principal_id)
+    await _project_text_prompt(room, principal, asker_id)
+    question = await journal_store.answerable_interactive_question(
+        "$question",
+        revision_event_id="$question",
+        principal_ids=(principal_id,),
+    )
+    assert question is not None
+    content = _answer_relay_content(
+        "$question",
+        "$question",
+        question,
+        option=1,
+        requester_id=_SENDER,
+        display_name="User",
+    )
+
+    def relay(event_id: str, ts: int) -> nio.RoomMessageText:
+        return nio.RoomMessageText.from_dict(
+            {
+                "content": content,
+                "event_id": event_id,
+                "sender": _entity_user_id(config, sender_entity),
+                "origin_server_ts": ts,
+                "room_id": _ROOM_ID,
+                "type": "m.room.message",
+            },
+        )
+
+    answer = relay("$answer", 1_000_003)
+    if scenario == "edit-before-admission":
+        revised = _text_event("* New question?", sender=asker_id, event_id="$revision", origin_server_ts=1_000_002)
+        prompt = InteractivePrompt("general", "New question?", {"1": "yes"}, {"1": "Yes"}, _THREAD_ROOT)
+        revised.source["content"].update(
+            {
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$question"},
+                "m.new_content": {"msgtype": "m.text", "body": "New question?", **interactive_prompt_content(prompt)},
+            },
+        )
+        await principal.admit(
+            _inbound_event(room.room_id, revised, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
+            projected_event(room.room_id, revised),
+        )
+    await principal.admit(_inbound_event(room.room_id, answer, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    if scenario == "replay":
+        assert await principal.claim_interactive_text(source_event_id=answer.event_id) is not None
+
+    harness = _build_harness(config, tmp_path, agent_name="general")
+    _replace_harness_deps(harness, interactive_questions=journal_store.principal(principal_id))
+    facts = harness.ingress.deps.ingress.classify(answer, room_id=room.room_id)
+    assert facts.trusted_user_relay
+    assert facts.run_requester_id == _SENDER
+    assert facts.origin.may_answer_interactive_prompt
+    assert not facts.aimed_at_owner
+    second = relay("$second", 1_000_004) if scenario == "race" else None
+    if second is not None:
+        await principal.admit(_inbound_event(room.room_id, second, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    with turn_dispatch_recovery_scope(active=scenario == "replay"):
+        outcome = await harness.ingress.handle_text_event(room, answer)
+    if scenario == "edit-before-admission":
+        assert outcome is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+        await harness.gate.drain_all()
+        await harness.runner.settle_inbox_responses()
+        assert harness.runner.requests == []
+        return
+    assert outcome is TurnDispatchOutcome.DEFERRED
+    if second is not None:
+        assert await harness.ingress.handle_text_event(room, second) is TurnDispatchOutcome.INTENTIONALLY_IGNORED
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
+
+    [request] = harness.runner.requests
+    origin = request.response_envelope.origin
+    assert origin.may_answer_interactive_prompt
+    assert origin.speaker_id is None
+    assert origin.requester_id == _SENDER
+    assert origin.source_kind == MESSAGE_SOURCE_KIND
+    assert origin == replace(facts.origin, source_kind=MESSAGE_SOURCE_KIND)
+    assert request.response_envelope.target.reply_to_event_id == "$question"
+    answered = await journal_store.answerable_interactive_question(
+        "$question",
+        revision_event_id="$question",
+        principal_ids=(principal_id,),
+    )
+    assert answered is not None
+    assert answered.answered
+    if scenario == "typed":
+        typed = _text_event("1", thread_id=_THREAD_ROOT, origin_server_ts=1_000_005)
+        await principal.admit(_inbound_event(room.room_id, typed, EventKind.MESSAGE, EventClass.ACTIONABLE))
+        assert await harness.ingress.handle_text_event(room, typed) is TurnDispatchOutcome.DEFERRED
+        await harness.gate.drain_all()
+        assert any(typed.event_id == batch.event.event_id for batch in harness.gate_batches)
+
+
 async def _project_text_prompt(
     room: nio.MatrixRoom,
     principal: PrincipalStore,
@@ -7802,7 +7909,7 @@ async def _project_text_prompt(
     for event in (root, question):
         await principal.admit(
             _inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.CONTEXT_ONLY),
-            _projected_event(room.room_id, event, EventKind.MESSAGE, self_sender=owner_id),
+            projected_event(room.room_id, event),
         )
 
 
@@ -9705,19 +9812,12 @@ async def test_a_routed_message_runs_its_room_hook_once(tmp_path: Path, first_em
     async def observe(context: MessageReceivedContext) -> None:
         observed.append((context.envelope.source_event_id, context.envelope.agent_name))
 
-    plugin = SimpleNamespace(
-        name="room-observer",
-        discovered_hooks=(observe,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/room-observer"),
-        plugin_order=0,
-    )
     orchestrator = SimpleNamespace(
         room_steward=lambda _room_id: None,
         event_journal_store=lambda: harness.journal_store,
     )
     hooks = HookRegistryState(
-        HookRegistry.from_plugins([cast("Any", plugin)]),
+        HookRegistry.from_plugins([_hook_plugin("room-observer", [observe])]),
         room_hook_owner=partial(runs_room_hooks, orchestrator),
     )
     harness.dispatcher.deps.ingress_hook_runner.hook_context.hook_registry_state = hooks.lifetime("research")
@@ -10499,14 +10599,7 @@ async def test_a_route_runs_nothing_in_an_agent_it_does_not_name(tmp_path: Path)
     async def observe(context: MessageReceivedContext) -> None:
         observed.append(context.envelope.body)
 
-    plugin = SimpleNamespace(
-        name="observer",
-        discovered_hooks=(observe,),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/observer"),
-        plugin_order=0,
-    )
-    hooks = HookRegistryState(HookRegistry.from_plugins([cast("Any", plugin)]))
+    hooks = HookRegistryState(HookRegistry.from_plugins([_hook_plugin("observer", [observe])]))
     harness.dispatcher.deps.ingress_hook_runner.hook_context.hook_registry_state = hooks.lifetime("research")
 
     await harness.deliver(room, _route_message(config, steward=ROUTER_AGENT_NAME, entity="general"))

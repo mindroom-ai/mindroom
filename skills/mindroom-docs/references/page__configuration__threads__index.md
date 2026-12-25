@@ -313,7 +313,7 @@ The exception is a steered reply resuming after a [tool approval](https://docs.m
 It gets the agent's `defer_reaction`, if set, and is answered as its own turn after the reply finishes.
 
 **Auto** lets the mid-turn judge decide, as described above.
-When the judge explicitly says a message cannot wait, which includes a TypeSafe or OpenAI Decisions probability below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
+When the judge explicitly says a message cannot wait, including when a probability backend puts the chance that the task may continue below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
 A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, still sends the wrap-up notice.
 
 ## Activity in Other Threads

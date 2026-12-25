@@ -12,13 +12,14 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.tool_approval import shutdown_approval_runtime
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.config.agent import RoomConfig
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_PREFIX
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks.context import ResponseDraft
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import COMPACTIONS_CONTENT_KEY, STREAM_STATUS_COMPLETED, STREAM_STATUS_KEY
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE
@@ -118,7 +119,7 @@ async def _admit(bot: AgentBot, *events: nio.Event, actionable: bool = True) -> 
         kind = EventKind.MEDIA if isinstance(event, MATRIX_MEDIA_EVENT_TYPES) else EventKind.MESSAGE
         await bot.journal_principal().admit(
             _inbound_event(_ROOM, event, kind, event_class),
-            _projected_event(_ROOM, event, kind, self_sender=_BOT),
+            projected_event(_ROOM, event),
         )
     bot._journal_dispatcher.wake()
 

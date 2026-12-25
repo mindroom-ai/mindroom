@@ -143,6 +143,7 @@ async def recover_runs(  # noqa: C901, PLR0912
                 if not engine.scratch_mode_refusal(settled) and not await engine.ensure_run_budget(
                     settled,
                     defer_pending=True,
+                    defer_busy=True,
                 ):
                     continue
                 # What was asked about is the owner the run had: a run that another one took since is left to it.

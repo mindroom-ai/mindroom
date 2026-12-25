@@ -627,6 +627,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
         system_enrichment_items=(),
     )
     with (
+        patch("mindroom.approval.continuation_runner.blank_redacted_messages", return_value=[]),
         patch("mindroom.approval.continuation_runner.correlation_id_for_request", return_value="c1"),
         patch("mindroom.approval.continuation_runner._paused_answer", return_value=MagicMock()),
         patch("mindroom.approval.continuation_runner.response_typing_indicator", return_value=typing_cm),
@@ -636,7 +637,6 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
             cont,
             request=req,
             target=ctx.target,
-            tool_trace_collector=[],
             progress=None,
         )
     assert isinstance(res, CompletedApprovalRun)

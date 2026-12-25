@@ -98,7 +98,10 @@ _CHAT_UI_INSTRUCTIONS = (
     "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot."
 )
 
-
+_CANVAS_EXAMPLES_HINT = (
+    "When explaining something users could better understand by experimenting, "
+    "embed interactive examples directly alongside the explanation using `show_canvas`."
+)
 # Added only when the agent has both show_canvas and open_panel.
 _REAL_WEBSITE_HINT = (
     "To show a real website, open it in your worker browser (first call shows the Computer panel); a canvas cannot."
@@ -234,6 +237,8 @@ class ChatUITools(Toolkit):
         """Return cross-function Chat UI rules and enabled dynamic hints for ``function_names``."""
         enabled = set(function_names)
         lines: list[str] = []
+        if "show_canvas" in enabled:
+            lines.append(_CANVAS_EXAMPLES_HINT)
         if {"show_canvas", "open_panel"} <= enabled:
             lines.append(_REAL_WEBSITE_HINT)
         # Remote assets include the library source, and the libraries hint says no other source works.
@@ -488,11 +493,12 @@ class ChatUITools(Toolkit):
         """Create/replace HTML canvas you wrote (charts, diagrams, mockups, pickers, forms, dashboards, slides) inline or panel.
 
         New: title + html or path. Replace: original canvas_event_id + html or path. Reopen unchanged: no call; user picks in room header.
-        Use when seeing/clicking beats text (quick choice: ask in reply). Prefer show_canvas over ASCII art; use ```mermaid fences for simple inline diagrams.
+        Use when visuals or trying values beat prose, even unasked (quick choice: ask in reply).
+        Prefer show_canvas over ASCII art; use ```mermaid fences for simple inline diagrams.
 
-        Layout: prefer inline=true (~700px desktop/360px phone) for in-flow/multi-step flows; panel (default) for persistent views/slides/long docs.
-        Use any returned `place` verbatim in the final answer, on its own with blank lines around it.
-        Inline themed: html/body has no background/card/title banner/side padding/vh/height:100%; fixed px chart heights; keep forms themed (no raw/width); scroll-away restarts (use id/name or saveState); next step: update or new.
+        Prefer inline=true in flow (~700px desktop/360px phone), one call per independent example; panel (default) for persistent views/slides/long docs.
+        Use each returned `place` verbatim between related paragraphs in the final answer, alone between blank lines.
+        Themed inline (no raw/width): native controls, minimal CSS; no html/body background/card/title banner/side padding/vh/height:100%; fixed px chart heights; scroll-away restarts (id/name or saveState); next step: update/new.
         Site/app preview: inline=true, raw=true (no Chat styles/vars), width (320-2560, e.g. 1440/390, scaled; overrides inline rules; <=16:10, 568-1080px, vh/scroll work; panel uses own width).
 
         Sandbox & theme: responsive, SVG/CSS over images, summarize large data, skip needless interactivity, <=4 MB; only your HTML (appears as yours; typed data could leave; no real websites). Blocked: fetch/XHR/WebSockets, user data, external assets unless instructions allow (embed data: images; pass libraries for Chart.js/D3/Mermaid/KaTeX, never CDN).

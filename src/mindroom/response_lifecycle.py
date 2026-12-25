@@ -48,6 +48,7 @@ from mindroom.hooks.types import (
     EVENT_TURN_STARTED,
     TurnOutcome,
 )
+from mindroom.interactive_models import interactive_prompt_from_content
 from mindroom.logging_config import get_logger
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, is_standalone_no_reply
 from mindroom.message_target import ResponseLifecycleKey
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import ApprovalSignals, PausedReply
     from mindroom.final_delivery import FinalDeliveryOutcome, TurnEnding
     from mindroom.hooks.context import HookContextSupport, MessageEnvelope
+    from mindroom.interactive_models import InteractivePrompt
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
@@ -1092,6 +1094,8 @@ class ResponseHookService:
         response_text: str,
         response_event_id: str,
         delivery_kind: Literal["sent", "edited"],
+        interactive_prompt: InteractivePrompt | None,
+        revision_event_id: str | None,
         run: RunTelemetry | None = None,
     ) -> None:
         if identity.response_kind == "ai" and self.reply_mirror is not None:
@@ -1123,6 +1127,8 @@ class ResponseHookService:
                 delivery_kind=delivery_kind,
                 response_kind=identity.response_kind,
                 envelope=identity.response_envelope,
+                interactive_prompt=interactive_prompt,
+                revision_event_id=revision_event_id,
             ),
             run=run,
         )
@@ -1372,6 +1378,8 @@ class ResponseLifecycle:
                         response_text=final_delivery_outcome.final_visible_body,
                         response_event_id=response_event_id,
                         delivery_kind=final_delivery_outcome.delivery_kind,
+                        interactive_prompt=interactive_prompt_from_content(final_delivery_outcome.extra_content or {}),
+                        revision_event_id=final_delivery_outcome.revision_event_id,
                         run=run,
                     )
             elif (failure_reason := hook_failure_reason(final_delivery_outcome.ending)) is not None:

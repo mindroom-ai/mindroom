@@ -819,7 +819,7 @@ async def test_matrixrtc_membership_advertises_native_video_from_join_profile(tm
 
         writes = client.room_put_state.await_args_list
         assert [write.args[1] for write in writes] == [CALL_MEMBER_EVENT_TYPE, CALL_MEMBER_EVENT_TYPE]
-        for hint in ("io.mindroom.native_video", "io.mindroom.native_camera"):
+        for hint in ("io.mindroom.native_video", "io.mindroom.native_camera", "io.mindroom.native_ios_screen"):
             if profile == "live-video":
                 assert all(write.args[2][hint] is True for write in writes)
             else:

@@ -1008,7 +1008,11 @@ async def _live_membership(
         tool_runtime_support=SimpleNamespace(context_for_identity=resolve),
     )
     resolver = _LiveScriptRuntimeResolver(context.runtime_paths, lambda _name: bot, lambda _run: None)  # type: ignore[arg-type]
-    script_runtime = SimpleNamespace(resolver=resolver, config_provider=lambda: config)
+    script_runtime = SimpleNamespace(
+        resolver=resolver,
+        config_provider=lambda: config,
+        workflow_control_changed=asyncio.Event(),
+    )
     lifecycle = WorkflowRuntimeLifecycle(engine=stack.engine, script_runtime=script_runtime)  # type: ignore[arg-type]
     await lifecycle.start()
     assert lifecycle._access(_run(stack)) is context

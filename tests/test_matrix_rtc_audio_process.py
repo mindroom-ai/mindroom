@@ -160,6 +160,7 @@ class FakeLiveBridge:
     latest: LatestScreenFrame | None = None
     matched: Callable[[str, int], None] | None = None
     native_ready: Callable[[], None] | None = None
+    sender_key: bytes | None = None
 
     def set_screen(self, identity: str, share: str, sid: str, callback: Callable[[str, int], None]) -> None:
         """Keep the authorized subscription callback."""
@@ -176,10 +177,12 @@ class FakeLiveBridge:
         callback: Callable[[str, int], None],
         *,
         source: str = "screen",
+        sender_key: bytes | None = None,
     ) -> None:
         """Expose independent publication readiness and sample events to the test."""
         self.calls.append(("native_screen", identity, share, sid, generation, source))
         self.native_ready = ready
+        self.sender_key = sender_key
         self.matched = callback
 
     def admit_native_screen(self, generation: int) -> None:
@@ -1149,12 +1152,12 @@ async def test_screen_delegation_requires_a_matched_sample_and_speech_under_the_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["screen", "camera"])
-async def test_native_window_request_delegates_desktop_for_screen_but_not_camera(
+@pytest.mark.parametrize("source", ["screen", "camera", "ios_app", "ios_screen"])
+async def test_native_window_request_delegates_desktop_only_for_a_window(
     source: ScreenSource,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Even with the same current desktop binding and explicit request, a camera cannot grant control."""
+    """Even with the same current desktop binding and explicit request, non-window sources cannot grant control."""
     share = ScreenShare("!call:x", "@alice:x", "ALICE", "018baf70-bbef-4a09-8842-e63dd23b12db", "TR_shared", source)
     desktop = Mock(spec=LiveDesktop)
     prompt = "MindRoom, ask the agent to click the blue button, end request"
@@ -1167,7 +1170,7 @@ async def test_native_window_request_delegates_desktop_for_screen_but_not_camera
         assert delegated_desktop.get() is (desktop if source == "screen" else None)
         return CallAgentResponse("reply")
 
-    async with proxy_bridge() as (bridge, media, _children):
+    async with proxy_bridge(encrypted=False) as (bridge, media, _children):
         bridge.live_desktop = desktop
         # Keep the binding current for both cases so only admission of the source decides the grant.
         monkeypatch.setattr(bridge, "current_desktop_turn", lambda: desktop_turn.get() == binding)

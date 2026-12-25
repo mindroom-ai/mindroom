@@ -26,7 +26,6 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import RuntimePaths, tracking_dir
 from mindroom.custom_tools.claude_agent import ClaudeAgentTools
 from mindroom.hooks.context import (
@@ -70,8 +69,8 @@ from mindroom.script_runs.store import (
 from mindroom.tool_system import sandbox_proxy, toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.progress import report_tool_metadata
+from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate, ToolOutcome, ToolValue
-from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
     WorkerScope,
@@ -81,6 +80,7 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from tests.agent_activity.helpers import recording
 from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.bot_helpers import _hook_plugin
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     flush_tool_call_logs,
@@ -145,14 +145,7 @@ def _hook_registry(events: list[str], *, decline: str | None = None) -> HookRegi
     async def after(_context: ToolAfterCallContext) -> None:
         events.append("tool:after_call")
 
-    plugin = SimpleNamespace(
-        name="script-broker-test",
-        discovered_hooks=(before, environment, after),
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/script-broker-test"),
-        plugin_order=0,
-    )
-    return HookRegistry.from_plugins([plugin])
+    return HookRegistry.from_plugins([_hook_plugin("script-broker-test", [before, environment, after])])
 
 
 def _context(

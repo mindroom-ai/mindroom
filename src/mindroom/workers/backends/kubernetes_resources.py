@@ -106,6 +106,7 @@ __all__ = [
     "ANNOTATION_SANDBOX_AGENT_NAME",
     "ANNOTATION_STATE_SUBPATH",
     "ANNOTATION_TEMPLATE_HASH",
+    "ANNOTATION_WORKER_IMAGE",
     "ANNOTATION_WORKER_KEY",
     "ANNOTATION_WORKSPACE_TEMPLATE_HASH",
     "LABEL_WORKER_ID",
@@ -151,6 +152,7 @@ _ANNOTATION_PRIVATE_AGENT_NAMES = "mindroom.ai/private-agent-names"
 _ANNOTATION_STATE_SCOPE_WORKER_KEY = "mindroom.ai/state-scope-worker-key"
 _ANNOTATION_RESOURCE_PROFILE = "mindroom.ai/resource-profile"
 _ANNOTATION_SANDBOX = "mindroom.ai/worker-sandbox"
+ANNOTATION_WORKER_IMAGE = "mindroom.ai/worker-image"
 ANNOTATION_SANDBOX_AGENT_NAME = "mindroom.ai/sandbox-agent-name"
 _ANNOTATION_WORKSPACE_SOURCES_HASH = "mindroom.ai/workspace-sources-hash"
 # The template hash this release wrote, so a template an older release rewrote after a downgrade reads as old.
@@ -990,6 +992,7 @@ class KubernetesResourceManager:
         private_agent_names: frozenset[str] | None = None,
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
         recreate: bool = False,
@@ -1010,6 +1013,7 @@ class KubernetesResourceManager:
             private_agent_names=private_agent_names,
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
+            image=image,
             sandbox=sandbox,
             sandbox_agent_name=sandbox_agent_name,
             resource_scope_worker_key=resource_scope_worker_key,
@@ -1461,6 +1465,7 @@ class KubernetesResourceManager:
         private_agent_names: frozenset[str] | None,
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
     ) -> bool:
@@ -1486,17 +1491,27 @@ class KubernetesResourceManager:
             state_subpath=state_subpath,
             startup_annotations={_ANNOTATION_STARTUP_MANIFEST_HASH: startup_manifest_hash},
             launch=launch,
-            private_agent_names=private_agent_names,
+            workspace_mounts=workspace_mounts,
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
+            image=image,
             sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
         )
         return _launch_drifted(
             deployment.metadata.annotations or {},
             _template_hash(template),
             stable_json_digest(workspace_source_inodes(workspace_mounts)) if sandbox is None else None,
         )
+
+    def _apply_ephemeral_storage_resources(self, requests: dict[str, str], limits: dict[str, str]) -> None:
+        scratch = self.config.scratch_only
+        # Preserve the pod's ephemeral-storage budget; disk-backed /tmp also counts against it.
+        limit = self.config.tmp_size_limit or ("2Gi" if scratch else None)
+        request = limit if scratch else self.config.ephemeral_storage_request or limit
+        if limit is not None:
+            limits["ephemeral-storage"] = limit
+        if request is not None:
+            requests["ephemeral-storage"] = request
 
     def _pod_template(
         self,
@@ -1506,11 +1521,11 @@ class KubernetesResourceManager:
         state_subpath: str,
         startup_annotations: Mapping[str, str],
         launch: WorkerLaunchConfig,
-        private_agent_names: frozenset[str] | None,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
         resource_scope_worker_key: str | None = None,
     ) -> dict[str, object]:
         resolved_state_scope_worker_key = resolve_state_scope_worker_key(worker_key, state_scope_worker_key)
@@ -1520,10 +1535,7 @@ class KubernetesResourceManager:
             worker_key=resource_scope_worker_key or resolved_state_scope_worker_key,
         )
         scratch = self.config.scratch_only
-        ephemeral_limit = self.config.tmp_size_limit or ("2Gi" if scratch else None)
-        if ephemeral_limit is not None:
-            # Preserve the pod's ephemeral-storage budget; disk-backed /tmp also counts against it.
-            resource_requests["ephemeral-storage"] = resource_limits["ephemeral-storage"] = ephemeral_limit
+        self._apply_ephemeral_storage_resources(resource_requests, resource_limits)
         worker_labels = _labels(extra_labels=self._worker_labels, worker_id=worker_id)
         template_annotations = {} if scratch else dict(self.config.extra_annotations)
         template_annotations[ANNOTATION_WORKER_KEY] = worker_key
@@ -1556,7 +1568,7 @@ class KubernetesResourceManager:
             "containers": [
                 {
                     "name": _CONTAINER_NAME,
-                    "image": self.config.image,
+                    "image": image or self.config.image,
                     "imagePullPolicy": self.config.image_pull_policy,
                     # A container command replaces the image's tini entrypoint, so name tini here:
                     # PID 1 must reap the children a killed command's process group leaves behind.
@@ -1573,11 +1585,10 @@ class KubernetesResourceManager:
                     "volumeMounts": self._volume_mounts(
                         worker_key,
                         state_subpath,
-                        private_agent_names,
                         launch=launch,
+                        workspace_mounts=workspace_mounts,
                         state_scope_worker_key=state_scope_worker_key,
                         sandbox=sandbox,
-                        workspace_mounts=workspace_mounts,
                     ),
                     "readinessProbe": {
                         "httpGet": {"path": "/healthz", "port": "api"},
@@ -1639,7 +1650,7 @@ class KubernetesResourceManager:
             "spec": template_spec,
         }
 
-    def _deployment_manifest(
+    def _deployment_manifest(  # noqa: PLR0912 - render one Deployment and its placement annotations
         self,
         *,
         worker_key: str,
@@ -1651,6 +1662,7 @@ class KubernetesResourceManager:
         private_agent_names: frozenset[str] | None = None,
         state_scope_worker_key: str | None = None,
         resource_profile: str | None = None,
+        image: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
         sandbox_agent_name: str | None = None,
         resource_scope_worker_key: str | None = None,
@@ -1688,17 +1700,21 @@ class KubernetesResourceManager:
             state_subpath=state_subpath,
             startup_annotations=startup_annotations,
             launch=launch,
-            private_agent_names=private_agent_names,
+            workspace_mounts=workspace_mounts,
             state_scope_worker_key=state_scope_worker_key,
             resource_profile=resource_profile,
+            image=image,
             sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
             resource_scope_worker_key=resource_scope_worker_key,
         )
         # The Deployment carries its pods' labels, the tailnet SSH mark among them; its selector never has the mark.
         template_labels = cast("dict[str, dict[str, str]]", template["metadata"])["labels"]
         desired_annotations = dict(annotations)
         desired_annotations[ANNOTATION_TEMPLATE_HASH] = _template_hash(template)
+        if image is not None:
+            desired_annotations[ANNOTATION_WORKER_IMAGE] = image
+        else:
+            desired_annotations.pop(ANNOTATION_WORKER_IMAGE, None)
         desired_annotations.update(
             self._workspace_source_annotations(state_scope_worker_key or worker_key, sandbox, workspace_mounts),
         )
@@ -1902,12 +1918,11 @@ class KubernetesResourceManager:
         self,
         worker_key: str,
         state_subpath: str,
-        private_agent_names: frozenset[str] | None,
         *,
         launch: WorkerLaunchConfig,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
         state_scope_worker_key: str | None = None,
         sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
     ) -> list[dict[str, object]]:
         if self.config.scratch_only:
             root = Path(self._worker_layout(state_subpath).dedicated_root)
@@ -1921,29 +1936,14 @@ class KubernetesResourceManager:
                 },
             ]
         agent_policies = launch.agent_policies
-        mounts = self._scoped_storage_mounts(
-            worker_key,
-            state_subpath,
-            private_agent_names=private_agent_names,
-            agent_policies=agent_policies,
-            state_scope_worker_key=state_scope_worker_key,
-            sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
-        )
+        mounts = self._scoped_storage_mounts(worker_key, state_subpath, workspace_mounts)
         if sandbox is None:
-            mounts.extend(
-                {
-                    "name": WORKER_STORAGE_VOLUME_NAME,
-                    "mountPath": str(shared_mount.worker_visible_path),
-                    "subPath": str(shared_mount.local_path.relative_to(self.storage_root)),
-                    **({"readOnly": True} if shared_mount.read_only else {}),
-                }
-                for shared_mount in self.plan_shared_directory_mounts(
-                    worker_key,
-                    state_scope_worker_key=state_scope_worker_key,
-                    agent_policies=agent_policies,
-                )
+            shared_mounts = self.plan_shared_directory_mounts(
+                worker_key,
+                state_scope_worker_key=state_scope_worker_key,
+                agent_policies=agent_policies,
             )
+            mounts.extend(self._storage_volume_mounts(shared_mounts))
         mounts.append({"name": WORKER_TMP_VOLUME_NAME, "mountPath": "/tmp"})  # noqa: S108
         if sandbox is None:
             mounts.extend(
@@ -2065,21 +2065,9 @@ class KubernetesResourceManager:
         self,
         worker_key: str,
         state_subpath: str,
-        *,
-        private_agent_names: frozenset[str] | None,
-        agent_policies: Mapping[str, ResolvedAgentPolicy],
-        state_scope_worker_key: str | None = None,
-        sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
+        workspace_mounts: tuple[ScopedWorkspaceMount, ...],
     ) -> list[dict[str, object]]:
-        mounts = self._workspace_storage_mounts(
-            worker_key,
-            private_agent_names=private_agent_names,
-            agent_policies=agent_policies,
-            state_scope_worker_key=state_scope_worker_key,
-            sandbox=sandbox,
-            workspace_mounts=workspace_mounts,
-        )
+        mounts = self._storage_volume_mounts(workspace_mounts)
         mounts.append(
             {
                 "name": WORKER_STORAGE_VOLUME_NAME,
@@ -2168,35 +2156,18 @@ class KubernetesResourceManager:
             sandbox_agent_name=sandbox_agent_name,
         )
 
-    def _workspace_storage_mounts(
+    def _storage_volume_mounts(
         self,
-        worker_key: str,
-        *,
-        private_agent_names: frozenset[str] | None,
-        agent_policies: Mapping[str, ResolvedAgentPolicy],
-        state_scope_worker_key: str | None,
-        sandbox: WorkerSandboxConfig | None = None,
-        workspace_mounts: tuple[ScopedWorkspaceMount, ...] | None = None,
+        mounts: tuple[ScopedWorkspaceMount | SharedDirectoryMount, ...],
     ) -> list[dict[str, object]]:
-        planned_mounts = (
-            self.plan_workspace_mounts(
-                worker_key,
-                private_agent_names=private_agent_names,
-                agent_policies=agent_policies,
-                state_scope_worker_key=state_scope_worker_key,
-                sandbox=sandbox,
-            )
-            if workspace_mounts is None
-            else workspace_mounts
-        )
         return [
             {
                 "name": WORKER_STORAGE_VOLUME_NAME,
-                "mountPath": str(workspace_mount.worker_visible_path),
-                "subPath": str(workspace_mount.local_path.relative_to(self.storage_root)),
-                **({"readOnly": True} if workspace_mount.read_only else {}),
+                "mountPath": str(mount.worker_visible_path),
+                "subPath": str(mount.local_path.relative_to(self.storage_root)),
+                **({"readOnly": True} if mount.read_only else {}),
             }
-            for workspace_mount in planned_mounts
+            for mount in mounts
         ]
 
     def _knowledge_storage_mounts(

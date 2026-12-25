@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
-from mindroom import ai
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
@@ -20,7 +19,6 @@ from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import create_agent
 from mindroom.ai_runtime import queued_notice_after_tool_batch
-from mindroom.approval.resume import ResumeRunner
 from mindroom.bot import AgentBot
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
@@ -28,7 +26,6 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.delegation.background import delegation_child, delegation_job, reconcile_delegation
-from mindroom.delegation.execution import _drive_delegations
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.state import DelegationChild
 from mindroom.event_journal.approval_calls import (
@@ -251,6 +248,7 @@ class JobApprovalCards:
 async def tool_job_runtime(
     storage_root: Path,
     *,
+    journal: EventJournalStore | None = None,
     grant: Callable[[BackgroundJob], JobGrant] = _grant_all,
     authorize_execution: Callable[[ToolExecutionIdentity, JobTool, Mapping[str, Any]], None] = _allow_execution,
     cancel: Callable[[BackgroundJob], Awaitable[BackgroundOutcome | None]] = _no_cleanup,
@@ -266,7 +264,7 @@ async def tool_job_runtime(
     `continue_stopped_jobs`; without, every job a restart stops ends.
     """
     runtime = ProcessRuntime(
-        tool_job_journal(storage_root),
+        journal if journal is not None else tool_job_journal(storage_root),
         grant=grant,
         authorize_execution=authorize_execution,
         cancel=cancel,
@@ -608,7 +606,6 @@ async def resume_job_turn(
         build_resume_request(paused=paused.messages, summary=None, history=[]),
         approved=approved,
         denied={},
-        external_results={},
         context=lambda run_id: RunContext(run_id=run_id, session=session),
         hooks=hooks,
         persist=persist,
@@ -865,7 +862,7 @@ def job_owner() -> ToolExecutionIdentity:
 
 
 def job_child(job_id: str = "a" * 32) -> DelegationChild:
-    """A native child owned by `job_owner`, with a reusable subagent ID."""
+    """A child job owned by `job_owner`, with a reusable subagent ID."""
     return DelegationChild(
         delegation_id=job_id,
         parent_tool_call_id="call",
@@ -901,7 +898,7 @@ def managed_team_config(tmp_path: Path) -> Config:
 
 
 def completed_delegation_job() -> BackgroundJob:
-    """A finished native delegation from `lead` to `worker`, as `managed_team_config` routes it."""
+    """A finished delegation job from `lead` to `worker`, as `managed_team_config` routes it."""
     owner = ToolExecutionIdentity(
         channel="matrix",
         agent_name="lead",
@@ -1047,12 +1044,7 @@ def delegating_config(
 
 @dataclass
 class DelegatingLeader:
-    """The leader as a reply builds it: its subagent calls run as jobs, or pause for the native driver without jobs.
-
-    Each turn builds the leader with ``create_agent`` and runs it on the owned loop with the hooks every agent turn
-    installs; ``drive`` hands the delegations a turn paused on to the native driver, which continues it through the
-    production resume.
-    """
+    """Build a leader reply and run its subagent calls as jobs or inline, according to its config."""
 
     config: Config
     paths: RuntimePaths
@@ -1082,13 +1074,16 @@ class DelegatingLeader:
         run_child: ChildResponseRunner | None = None,
         run_id: str = "parent-run",
     ) -> RunRecord:
-        """Run the leader on ``turns`` until it completes or pauses on its delegations.
+        """Run the leader on ``turns`` until it completes or pauses for approval.
 
         The turn owns its tool execution as a reply does: its managed calls become jobs whose results the leader's saved
         run acknowledges.
         """
         executor = default_delegation_executor()
-        executor = replace(executor, run_child=run_child or self.run_child or executor.run_child)
+        executor = replace(
+            executor,
+            run_child=run_child or self.run_child or executor.run_child,
+        )
         set_consumption_storage(lambda: self.store)
         self.agents.models["leader"] = ScriptedModel(list(turns))
         self.build = build = create_agent(
@@ -1130,34 +1125,11 @@ class DelegatingLeader:
         finished = [event.record async for event in events if isinstance(event, RunFinished)]
         return finished[-1]
 
-    async def drive(self, record: RunRecord, run_child: ChildResponseRunner) -> RunRecord:
-        """Advance ``record``'s delegations with ``run_child`` and continue the leader with their results."""
-        assert self.build is not None
-        runner = ResumeRunner(
-            build=self.build,
-            config=self.config,
-            runtime_paths=self.paths,
-            model_name="default",
-            storage=RunStorage(self.store, self.session, _LEADER_SCOPE),
-            user_id=self.identity.requester_id,
-        )
-        return await _drive_delegations(
-            record,
-            continue_parent=runner,
-            agent_name="leader",
-            run_child=run_child,
-            config=self.config,
-            runtime_paths=self.paths,
-            execution_identity=self.identity,
-            delegation_depth=self.depth,
-        )
-
     async def reply(
         self,
         *turns: Sequence[ScriptStep],
         run_child: ChildResponseRunner | None = None,
         run_id: str = "parent-run",
     ) -> RunRecord:
-        """Run one leader reply; the native driver runs the delegations it pauses on with ``run_child``."""
-        runner = run_child or self.run_child or ai.run_delegated_child_response
-        return await self.drive(await self.turn(*turns, run_child=runner, run_id=run_id), runner)
+        """Run one leader reply, optionally substituting its child response runner."""
+        return await self.turn(*turns, run_child=run_child, run_id=run_id)

@@ -14,8 +14,8 @@ import pytest
 
 from mindroom import interactive
 from mindroom import reply_lifecycle as rl
+from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.failure import read_final
-from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -36,7 +36,8 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -56,6 +57,7 @@ from mindroom.reply_presentation import (
     note_segment,
     render_body,
     with_answer,
+    with_trailing_note,
 )
 from mindroom.reply_scope import current_span, recorded_pending_tool_calls
 from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
@@ -77,7 +79,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_
 from tests.agent_tool_helpers import tool_policy
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
-from tests.fakes.scripted_model import ScriptedModel, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import seed_pending_idle_compaction
 from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target
 from tests.streaming_metadata_helpers import stream_status, visible_content
@@ -268,16 +270,31 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-async def test_an_empty_model_budget_stop_completes_the_approved_reply(
+@pytest.mark.parametrize(
+    ("limit", "ending"),
+    [
+        pytest.param(1, "Stopped after reaching the model-call limit.", id="resumed-run"),
+        pytest.param(2, "Stopped after reaching the model-call limit.", id="model-switch"),
+        pytest.param(3, "Stopped after reaching the model-call limit.", id="fresh-attempt"),
+        pytest.param(4, "Tool approval continuation completed", id="no-limit-reached"),
+    ],
+)
+async def test_an_approved_reply_that_shows_nothing_completes_with_a_notice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
+    limit: int,
+    ending: str,
 ) -> None:
-    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice."""
+    """A resumed turn with hidden tool calls and no prose ends the paused reply with the notice that says why.
+
+    The limit ends the resumed run itself, stops the attempt its model switch asks for, or ends that attempt; the
+    last case lets that attempt answer nothing.
+    """
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         agent = bot.config.agents[bot.agent_name]
         agent.tools = ["calculator", "thread_model", "sleep"]
-        agent.max_model_calls_per_turn = 3
+        agent.max_model_calls_per_turn = limit
         bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
         bot.config.background_tool_jobs.enabled = False
         bot.config.tool_approval = ToolApprovalConfig(
@@ -290,19 +307,20 @@ async def test_an_empty_model_budget_stop_completes_the_approved_reply(
                     tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
                 ),
                 calls(tool_call("sleep", "wait", seconds=0)),
+                answer(""),
             ],
         )
         install_model_providers(monkeypatch, {"default": model, "alternate": model})
         with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
             await bot._response_runner.generate_response(_plain_request(_target(thread_id="$thread")))
 
-        assert len(model.requests) == 3
+        assert len(model.requests) == limit
         assert (await _reply(bot)).state is rl.ReplyState.COMPLETED
         assert await _span_kinds(bot) == [
             (rl.SpanKind.TURN, rl.SpanOutcome.PAUSED),
             (rl.SpanKind.APPROVAL_RESUME, rl.SpanOutcome.COMPLETED),
         ]
-        assert _sent_bodies(bot)[-1] == "Stopped after reaching the model-call limit."
+        assert _sent_bodies(bot)[-1] == ending
 
 
 @pytest.mark.parametrize("ending", ["approved", "failed"])
@@ -700,7 +718,7 @@ async def test_deleting_the_message_of_a_paused_reply_cancels_its_approval_and_r
         assert isinstance(redaction, nio.RedactionEvent)
         await bot.journal_principal().admit(
             _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+            projected_event(room.room_id, redaction),
         )
         with _journal_wakes(bot) as wakes:
             await bot._on_redaction(room, redaction)
@@ -1033,6 +1051,26 @@ async def test_a_relabelled_approval_segment_reconciles_only_within_its_continua
         ("reused", True, "Interrupted before returning a result; outcome unknown."),
         ("reused", False, "from the replay"),
     ]
+
+
+async def test_a_call_nobody_approved_says_why_also_for_a_tool_with_private_results() -> None:
+    """The reason is no result of the tool, so the rules that hide such a tool's results do not reach it."""
+    pending = ToolTraceEntry(type="tool_call_started", tool_name="workflow_write", tool_call_id="start")
+    waiting = Segment(kind="answer", text="🔧 `workflow_write` [1] ⏳", span_id="turn", tool_trace=(pending,))
+    shown = Presentation(segments=(waiting,))
+    store = AsyncMock(spec=ReplyStore)
+    store.spans.return_value = ()
+    store.tool_calls_by_span.return_value = {}
+
+    recorded = await recorded_pending_tool_calls(
+        store,
+        "reply",
+        shown,
+        unapproved={("start", "workflow_write"): "Too early."},
+    )
+    _, (entry,) = render_body(with_trailing_note(shown, note_segment(NoteKind.CANCELLED), recorded_by_span=recorded))
+
+    assert (entry.type, entry.is_error, entry.result_preview) == ("tool_call_completed", True, "Too early.")
 
 
 async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> None:  # noqa: PLR0915

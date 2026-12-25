@@ -8,7 +8,7 @@ import { AuthShell } from '@/components/auth/auth-shell'
 jest.mock('@/components/PlausibleAnalytics', () => ({
   PlausibleAnalytics: () => <div data-testid="plausible" />,
 }))
-jest.mock('@/components/landing/HeroParticleBackground', () => ({ HeroParticleBackground: () => null }))
+jest.mock('@/components/auth/ParticleBackground', () => ({ ParticleBackground: () => null }))
 jest.mock('next/font/google', () => ({
   Bricolage_Grotesque: () => ({ variable: 'font-display' }),
   Hanken_Grotesk: () => ({ variable: 'font-sans' }),

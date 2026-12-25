@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
-from mindroom.config.models import ToolConfigEntry
+from mindroom.config.models import TOOL_PRESETS, ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
 from mindroom.mcp.config import resolved_mcp_tool_prefix
@@ -42,6 +42,8 @@ __all__ = [
     "canonical_arguments",
     "grant_operation",
     "is_current_grant_operation",
+    "is_shell_toolkit",
+    "requires_exact_worker_approval",
     "valid_auto_approve_seconds",
 ]
 
@@ -52,6 +54,7 @@ ANY_ARGUMENTS = "any_arguments"
 SCHEDULED_SCOPE_OPTIONS = (EXACT_ARGUMENTS, ANY_ARGUMENTS)
 _DESKTOP_GRANT_EXCLUSIONS = frozenset({"desktop_read", "desktop_control", "run_desktop_shell"})
 _BROWSER_HOST_SCOPE = "browser-host:"
+_TOOLKIT_SCOPE = "toolkit:"
 
 
 def valid_auto_approve_seconds(value: object) -> bool:
@@ -78,6 +81,7 @@ class ApprovalOperation:
     tool_name: str
     mcp_server_id: str | None = None
     mcp_tool_name: str | None = None
+    toolkit_scope: str | None = None
 
     @property
     def key(self) -> str:
@@ -86,6 +90,9 @@ class ApprovalOperation:
         if self.mcp_server_id is not None and self.mcp_tool_name is not None:
             operation.extend((self.mcp_server_id, self.mcp_tool_name))
         target = _BROWSER_HOST_SCOPE if self.tool_name in BROWSER_FUNCTION_NAMES else ""
+        if self.toolkit_scope is not None:
+            target = _TOOLKIT_SCOPE
+            operation.append(self.toolkit_scope)
         return self.binding + ":" + target + json.dumps(operation, separators=(",", ":"))
 
     def scope_wire(self, scope_id: str, entity_name: str, invoking_agent: str) -> dict[str, object]:
@@ -101,14 +108,28 @@ class ApprovalOperation:
         }
 
 
+def is_shell_toolkit(toolkit_name: str | None) -> bool:
+    """Recognize persisted toolkit owners of built-in shell commands, including authored presets."""
+    return toolkit_name == "shell" or "shell" in TOOL_PRESETS.get(toolkit_name or "", ())
+
+
+def requires_exact_worker_approval(tool_name: str, toolkit_name: str | None) -> bool:
+    """An exact shell worker grant binds one call and placement."""
+    return tool_name == "run_worker_command" and is_shell_toolkit(toolkit_name)
+
+
 def is_current_grant_operation(tool_name: str, operation: str) -> bool:
     """Reject persisted scopes for operations that can no longer receive the consent they offered."""
+    target = operation.partition(":")[2]
+    if tool_name == "run_worker_command":
+        # A name-only operation cannot distinguish an exact-only shell command from a plugin homonym.
+        return target.startswith(_TOOLKIT_SCOPE)
     # LEGACY_COMPAT: Pre-roster Desktop and Browser scopes did not bind a target.
     # Legacy format: action keys without a routing scope, last written by v2026.12.387 before multi-computer Desktop.
     # Handling: Reject Desktop scopes and Browser scopes without the host marker; exact-call approval is unaffected.
     # Coverage: tests/test_tool_approval_grants.py::test_pre_upgrade_desktop_offers_and_grants_are_stale_after_restart.
     return tool_name not in _DESKTOP_GRANT_EXCLUSIONS and (
-        tool_name not in BROWSER_FUNCTION_NAMES or operation.partition(":")[2].startswith(_BROWSER_HOST_SCOPE)
+        tool_name not in BROWSER_FUNCTION_NAMES or target.startswith(_BROWSER_HOST_SCOPE)
     )
 
 
@@ -310,7 +331,9 @@ def _browser_targets_computer(
     )
 
 
-def _grant_excluded(tool_name: str, arguments: dict[str, object]) -> bool:
+def _grant_excluded(tool_name: str, arguments: dict[str, object], toolkit_name: str | None) -> bool:
+    if tool_name == "run_worker_command" and (not toolkit_name or is_shell_toolkit(toolkit_name)):
+        return True
     # Pairings can change without changing an operation's config binding, even for an explicit computer selector.
     if tool_name in _DESKTOP_GRANT_EXCLUSIONS:
         return True
@@ -333,7 +356,7 @@ def grant_operation(
     requester_id: str | None = None,
 ) -> ApprovalOperation | None:
     """Bind a concrete tool operation, including generic MCP dispatch targets and action-dispatched tools."""
-    if _grant_excluded(tool_name, arguments) or (
+    if _grant_excluded(tool_name, arguments, toolkit_name) or (
         tool_name in BROWSER_FUNCTION_NAMES
         and _browser_targets_computer(
             config,
@@ -352,13 +375,15 @@ def grant_operation(
             if not isinstance(remote, str) or not remote.strip():
                 return None
             return ApprovalOperation(approval_binding(config), tool_name, server_id, remote)
+    scope_owner = scope_value = None
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope
         dispatch_value = arguments.get(dispatch_arg)
         if not isinstance(dispatch_value, str) or not dispatch_value.strip():
             return None
-        return ApprovalOperation(approval_binding(config), tool_name, scope_owner, dispatch_value.strip())
-    return ApprovalOperation(approval_binding(config), tool_name)
+        scope_value = dispatch_value.strip()
+    toolkit_scope = toolkit_name if tool_name == "run_worker_command" else None
+    return ApprovalOperation(approval_binding(config), tool_name, scope_owner, scope_value, toolkit_scope=toolkit_scope)
 
 
 def approval_timestamp(timestamp_ns: int) -> str:

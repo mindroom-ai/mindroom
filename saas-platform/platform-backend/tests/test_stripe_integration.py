@@ -119,6 +119,7 @@ class TestCheckoutEndpoint:
             # Use mock key for tests
             stripe.api_key = "sk_test_mock"
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_creates_session(self, client: TestClient) -> None:
         """Test that checkout endpoint creates a Stripe session."""
         # Mock the Stripe checkout session creation in the actual module
@@ -163,6 +164,7 @@ class TestCheckoutEndpoint:
             assert response.status_code == 400
             assert "No price found" in response.json()["detail"]
 
+    @pytest.mark.usefixtures("reopen_hosted_purchases")
     def test_checkout_pro_uses_flat_quantity(self, client: TestClient) -> None:
         """Test checkout for the flat-priced pro plan."""
         with patch("backend.routes.stripe_routes.stripe") as mock_stripe:

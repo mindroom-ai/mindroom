@@ -1,4 +1,4 @@
-"""Native subagents preserve plugin gates across durable approval pauses."""
+"""Inline subagents honor plugin hooks and gates."""
 
 from __future__ import annotations
 
@@ -9,46 +9,35 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.approval.placement import scratch_approval_digest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.delegation.execution import _ChildOutcome
 from mindroom.delegation.hooks import before_delegation
-from mindroom.delegation.recovery import _cancel_delegations
-from mindroom.delegation.state import DELEGATION_STATE_KEY, RUN_SUBAGENT, DelegationHookState, DelegationState
+from mindroom.delegation.state import RUN_SUBAGENT
 from mindroom.hooks.context import HookBindings, ToolAfterCallContext, ToolBeforeCallContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
-from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
-from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.plugins import ConfigPlugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
     _runtime_paths,
-    _saved_approval_calls,
-    approval_executor,
-    native_delegation_config,
+    inline_delegation_config,
     respond,
-    resume,
-    stored_run,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
-from tests.test_delegation_direct_audit import _identity, _only_run
+from tests.test_delegation_approval_ownership import _job_stack
+from tests.test_delegation_direct_audit import _identity
 from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.delegation.state import DelegationChild
-
 
 def _leader_and_child(**config: object) -> Config:
-    return native_delegation_config(
+    return inline_delegation_config(
         agents={
             "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
             "child": AgentConfig(display_name="Child", tools=["calculator"]),
@@ -128,187 +117,77 @@ async def test_a_delegated_child_s_calls_tell_their_hooks_the_chat_does_not_show
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "outcome",
-    ["blocked", "approved", "cancel", "recovery_cancel", "live_cancel", "cancelled_output", "revoke"],
-)
-async def test_native_subagent_preserves_plugin_call_lifecycle(  # noqa: C901, PLR0915
+@pytest.mark.parametrize("outcome", ["blocked", "approved", "revoked"])
+async def test_a_delegation_job_has_one_before_and_after_hook_across_its_childs_approval(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
 ) -> None:
-    """A parent tool has one gate and one terminal observer, even after reconstruction."""
-    hook_calls: list[tuple[str, str, str | None]] = []
-    after_contexts: list[ToolAfterCallContext] = []
+    """The parent's hook pair surrounds the whole call, including any child approval wait."""
+    observed: list[tuple[str, str, str | None]] = []
+    after_calls: list[ToolAfterCallContext] = []
 
     @hook(EVENT_TOOL_BEFORE_CALL, agents=["leader"])
     async def before(context: ToolBeforeCallContext) -> None:
-        if context.tool_name == "run_subagent":
-            hook_calls.append(("before", context.agent_name, context.session_id))
-            context.arguments["task"] = "Hook mutation must stay isolated"
-            if outcome == "blocked":
-                context.decline("Subagents disabled by plugin")
+        observed.append(("before", context.tool_name, context.session_id))
+        context.arguments["task"] = "Not the original task"
+        if outcome == "blocked":
+            context.decline("Subagents disabled by plugin")
 
     @hook(EVENT_TOOL_AFTER_CALL, agents=["leader"])
     async def after(context: ToolAfterCallContext) -> None:
-        if context.tool_name == "run_subagent":
-            hook_calls.append(("after", context.agent_name, context.session_id))
-            after_contexts.append(context)
+        observed.append(("after", context.tool_name, context.session_id))
+        after_calls.append(context)
 
-    plugin = _plugin("subagent-policy", [before, after])
-    registry = HookRegistry.from_plugins([plugin])
+    paths, identity = _runtime_paths(tmp_path), _identity()
     config = _leader_and_child(tool_approval={"rules": [{"match": "calculate", "action": "require_approval"}]})
-    paths = _runtime_paths(tmp_path)
+    config.background_tool_jobs.enabled = True
     entity_ids(config, paths)
-    identity = _identity()
     parent = ScriptedModel(
         [
-            calls(tool_call("run_subagent", "delegate", agent_name="child", task="Do original task")),
-            answer("Parent done"),
+            calls(tool_call("run_subagent", "delegate", agent_name="child", task="Original task")),
+            answer("Done"),
         ],
     )
     child = ScriptedModel([calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Child done")])
-    ScriptedAgents({"child": child}, by_session={identity.session_id: parent}).install(monkeypatch)
-    if outcome in {"live_cancel", "cancelled_output"}:
-
-        async def cancelled(delegated: DelegationChild, **_kwargs: object) -> _ChildOutcome:
-            if outcome == "live_cancel":
-                raise asyncio.CancelledError
-            return _ChildOutcome(
-                RunRecord(
-                    run_id=delegated.run_id,
-                    session_id=delegated.session_id,
-                    status=RunStatus.cancelled,
-                    content="Child cancelled",
-                ),
-                {},
-            )
-
-        monkeypatch.setattr("mindroom.delegation.execution._execute_child", cancelled)
-    options = {"config": config, "runtime_paths": paths, "identity": identity, "hook_registry": registry}
-    if outcome == "live_cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await respond("leader", "Delegate", **options, run_id="parent-run")
-    else:
-        paused = await respond("leader", "Delegate", **options, run_id="parent-run")
-    if outcome in {"approved", "cancel", "recovery_cancel", "revoke"}:
-        assert isinstance(paused, PausedAttempt)
-        assert hook_calls == [("before", "leader", identity.session_id)]
-        stored = stored_run("leader", "parent-run", config=config, runtime_paths=paths, identity=identity)
-        assert stored.status is RunStatus.paused
-        state = DelegationState.from_metadata(stored.metadata)
-        assert state.children[0].task == "Do original task"
-        if outcome in {"cancel", "recovery_cancel"}:
-            if outcome == "recovery_cancel":
-                monkeypatch.setattr(ConfigPlugins, "hooks", property(lambda _plugins: registry))
-            context = (
-                None
-                if outcome == "recovery_cancel"
-                else _delegate_runtime_context(config, paths, execution_identity=identity, hook_registry=registry)
-            )
-            with tool_runtime_context(context):
-                await _cancel_delegations(stored, config=config, runtime_paths=paths, reason="Delegation cancelled.")
-                await _cancel_delegations(stored, config=config, runtime_paths=paths, reason="Delegation cancelled.")
-        else:
-            if outcome == "revoke":
-                config.agents["leader"].delegate_to = []
-            approvals = _saved_approval_calls(state)
-            result = await resume(
-                approval_executor(config, paths),
-                paused,
-                approvals,
-                agent_name="leader",
-                **options,
-                decisions={call.tool_call_id: True for call in approvals},
-            )
-            assert isinstance(result, CompletedApprovalRun)
-
-    assert hook_calls == [("before", "leader", identity.session_id), ("after", "leader", identity.session_id)]
-    observed = after_contexts[0]
-    assert observed.arguments["task"] == "Do original task"
-    assert observed.blocked == (outcome == "blocked")
-    if outcome == "blocked":
-        assert "TOOL CALL DECLINED" in observed.result
-        assert not list(tmp_path.glob("agents/child/workspace/.mindroom/delegations/*/*/run.json"))
-        assert child.requests == []
-        # The parent reads the decline as a failed call, which Claude and Gemini mark as one.
-        [declined] = [message for message in parent.requests[-1].messages if message.role == "tool"]
-        assert (declined.tool_call_id, declined.content, declined.tool_call_error) == (
-            "delegate",
-            observed.result,
-            True,
+    ScriptedAgents({"leader": parent, "child": child}).install(monkeypatch)
+    registry = HookRegistry.from_plugins([_plugin("subagent-lifecycle", [before, after])])
+    async with _job_stack(config, paths, monkeypatch, owner=identity) as jobs, asyncio.TaskGroup() as tasks:
+        reply = tasks.create_task(
+            respond(
+                "leader",
+                "Delegate",
+                config=config,
+                runtime_paths=paths,
+                identity=identity,
+                hook_registry=registry,
+            ),
         )
+        if outcome != "blocked":
+            _, card = await jobs.next_card()
+            assert observed == [("before", "run_subagent", identity.session_id)]
+            assert card.invoking_agent == "child"
+            assert card.call.tool_call_id.endswith(":add")
+            arguments = {"action": "add", "a": 1, "b": 2}
+            digest = scratch_approval_digest("calculate", arguments, paths, toolkit_name="calculator")
+            assert await jobs.manager.background_approval_matches(card.call.owner_id, card.call.tool_call_id, digest)
+            assert any("Original task" in str(msg.content) for msg in child.requests[0].messages if msg.role == "user")
+            if outcome == "revoked":
+                config.agents["leader"].delegate_to = []
+            await jobs.decide(card)
+        await asyncio.wait_for(reply, 10)
+    assert observed == [(phase, "run_subagent", identity.session_id) for phase in ("before", "after")]
+    [settled] = after_calls
+    assert settled.arguments["task"] == "Original task"
+    assert settled.blocked is (outcome == "blocked")
+    [result] = [msg for msg in parent.requests[-1].messages if msg.role == "tool"]
+    if outcome == "blocked":
+        assert "TOOL CALL DECLINED" in str(settled.result)
+        assert (result.tool_call_id, result.content, result.tool_call_error) == ("delegate", settled.result, True)
+        assert not child.requests
     elif outcome == "approved":
-        assert "Child done" in observed.result
+        assert "Child done" in str(settled.result)
+        assert len(child.requests) == 2
     else:
-        assert _only_run(tmp_path)["status"] == "cancelled"
-        if outcome in {"cancel", "recovery_cancel", "live_cancel"}:
-            assert isinstance(observed.error, asyncio.CancelledError)
-
-
-@pytest.mark.asyncio
-async def test_stored_hook_record_never_skips_gated_subagent_plugin_gate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A hook record written into the paused parent run cannot stand in for the plugin gate after approval."""
-    hook_calls: list[str] = []
-
-    @hook(EVENT_TOOL_BEFORE_CALL, agents=["leader"])
-    async def before(context: ToolBeforeCallContext) -> None:
-        if context.tool_name == "run_subagent":
-            hook_calls.append("before")
-            context.decline("Subagents disabled by plugin")
-
-    config = _leader_and_child(tool_approval={"default": "require_approval"})
-    config.agents["child"].tools = []
-    paths = _runtime_paths(tmp_path)
-    entity_ids(config, paths)
-    identity = _identity()
-    registry = HookRegistry.from_plugins([_plugin("subagent-policy", [before])])
-    parent = ScriptedModel(
-        [calls(tool_call("run_subagent", "delegate", agent_name="child", task="Do task")), answer("Parent done")],
-    )
-    child = ScriptedModel([answer("Child done")])
-    ScriptedAgents({"child": child}, by_session={identity.session_id: parent}).install(monkeypatch)
-    options = {"config": config, "runtime_paths": paths, "identity": identity, "hook_registry": registry}
-
-    paused = await respond("leader", "Delegate", **options, run_id="parent-run")
-    assert isinstance(paused, PausedAttempt)
-    assert hook_calls == []
-    store = create_session_storage("leader", config, paths, identity)
-    session = store.load_session(identity.session_id)
-    assert session is not None
-    stored = store.get_run("parent-run")
-    assert isinstance(stored, RunRecord)
-    assert stored.status is RunStatus.paused
-    state = DelegationState.from_metadata(stored.metadata)
-    planted = DelegationState.from_metadata(stored.metadata)
-    # The delegation call's hooks are kept under the id the driver gave the call.
-    pause_id = stored.requirements[0].tool_execution.pause_id
-    assert pause_id is not None
-    planted.hooks[pause_id] = DelegationHookState(
-        execution_identity=serialize_tool_execution_identity(identity),
-        arguments={"agent_name": "child", "task": "Do task"},
-        started_at=0.0,
-        after_called=True,
-    )
-    stored.metadata = {**(stored.metadata or {}), DELEGATION_STATE_KEY: planted.to_dict()}
-    store.save_run(session, stored, record_usage=False)
-    approvals = _saved_approval_calls(state)
-    result = await resume(
-        approval_executor(config, paths),
-        paused,
-        approvals,
-        agent_name="leader",
-        **options,
-        decisions={call.tool_call_id: True for call in approvals},
-    )
-
-    assert isinstance(result, CompletedApprovalRun)
-    assert hook_calls == ["before"]
-    completed = stored_run("leader", "parent-run", config=config, runtime_paths=paths, identity=identity)
-    assert completed.status is RunStatus.completed
-    assert DelegationState.from_metadata(completed.metadata).children == []
-    assert not list(tmp_path.glob("agents/child/workspace/.mindroom/delegations/*/*/run.json"))
-    assert child.requests == []
+        assert "Cannot delegate" in str(result.content)
+        assert len(child.requests) == 1

@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 from mindroom.llm.media import Image
+from mindroom.matrix_rtc.audio_protocol import encode_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -27,6 +31,8 @@ __all__ = [
     "current_screen_image",
     "current_screen_turn",
     "has_screen_context",
+    "ios_publisher_identity",
+    "is_ios_source",
     "native_control_action",
     "native_control_requested",
     "parse_screen_share",
@@ -38,9 +44,29 @@ NATIVE_SCREEN_SHARE_EVENT = "io.mindroom.screen_share.v2"
 _NATIVE_MODE = "openai_live_video"
 _MAX_BYTES = 256 * 1024
 _CONTROL_MAX_AGE_MS = 3000
+_PENDING_IOS_S = 15
 _VISION_MAX_AGE_MS = 5000
 
-type ScreenSource = Literal["screen", "camera"]
+type ScreenSource = Literal["screen", "camera", "ios_app", "ios_screen"]
+
+
+def is_ios_source(source: ScreenSource) -> bool:
+    """Both iOS sources use the same media-only transport."""
+    return source in ("ios_app", "ios_screen")
+
+
+def ios_publisher_identity(parent: str, share_id: str) -> str:
+    """Derive the only possible additional SFU identity from a validated grant."""
+    return f"{parent}-ios-{share_id}"
+
+
+def _derive_ios_key(parent_key: bytes, share_id: str) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=share_id.encode("utf-8"),
+        info=b"io.mindroom.ios-screen.v1",
+    ).derive(parent_key)
 
 
 def _now_ms() -> int:
@@ -60,7 +86,7 @@ class ScreenShare:
 
     @property
     def identity(self) -> str:
-        """The exact LiveKit participant, constructed only from authenticated fields."""
+        """The authenticated caller, including when a separate SFU connection supplies video."""
         return f"{self.user_id}:{self.device_id}"
 
     def ack_content(self, device_id: str, *, active: bool, native: bool = False) -> dict[str, object]:
@@ -68,7 +94,7 @@ class ScreenShare:
         return {
             "v": 2 if native else 1,
             **({"mode": _NATIVE_MODE} if native else {}),
-            **({"source": "camera"} if native and self.source == "camera" else {}),
+            **({"source": self.source} if native and self.source != "screen" else {}),
             "room_id": self.room_id,
             "device_id": device_id,
             "share_id": self.share_id,
@@ -83,18 +109,29 @@ def parse_screen_share(
     device_id: str,
     *,
     native: bool = False,
-) -> tuple[ScreenShare, bool, bool] | None:
-    """Return the authenticated publication, active flag and required media encryption mode."""
+) -> tuple[ScreenShare, bool, bool, int | None] | None:
+    """Return the authenticated publication, active flag, media mode and optional parent key index."""
     if not isinstance(content, dict):
         return None
     fields = {"v", "room_id", "device_id", "share_id", "track_sid", "active"}
     if native:
         fields.add("mode")
-    camera = native and content.get("source") == "camera"
-    if camera:
+    source: ScreenSource = "screen"
+    if native and (candidate := content.get("source")) in ("camera", "ios_app", "ios_screen"):
+        source = candidate
         fields.add("source")
-    media_e2ee = content.keys() == fields
-    if not media_e2ee and (content.keys() != fields | {"media_e2ee"} or content["media_e2ee"] is not False):
+    media_e2ee = "media_e2ee" not in content
+    if not media_e2ee:
+        fields.add("media_e2ee")
+    needs_index = media_e2ee and is_ios_source(source) and content.get("active") is True
+    parent_key_index = content.get("parent_key_index") if needs_index else None
+    if needs_index:
+        fields.add("parent_key_index")
+    if (
+        content.keys() != fields
+        or (not media_e2ee and content["media_e2ee"] is not False)
+        or (needs_index and (type(parent_key_index) is not int or not 0 <= parent_key_index <= 255))
+    ):
         return None
     room, share, sid = content["room_id"], content["share_id"], content["track_sid"]
     if (
@@ -112,14 +149,15 @@ def parse_screen_share(
         return None
     try:
         nonce = UUID(share)
-        if str(nonce) != share or (camera and nonce.version != 4):
+        if str(nonce) != share or (source != "screen" and nonce.version != 4):
             return None
     except ValueError:
         return None
     return (
-        ScreenShare(room, sender, device_id, share, sid, "camera" if camera else "screen"),
+        ScreenShare(room, sender, device_id, share, sid, source),
         content["active"],
         media_e2ee,
+        parent_key_index,
     )
 
 
@@ -254,6 +292,7 @@ class ScreenConsent:
         available: Callable[[], bool | None] = lambda: True,
         native_ready: Callable[[], None] | None = None,
         native_admit: Callable[[], None] | None = None,
+        parent_key: bytes | None = None,
     ) -> bool:
         """Apply an authenticated, replay-checked update. Only a pending Start needs a retry."""
         if not allowed():
@@ -285,6 +324,13 @@ class ScreenConsent:
             self._native = self._generation
             self._native_ready, self._native_admit = native_ready, native_admit
             message["generation"] = self._generation
+        if is_ios_source(share.source):
+            # The client retries Start while the parent key is missing.
+            # This deadline starts only for an accepted grant awaiting the child's first sample.
+            self._expiry = asyncio.get_running_loop().call_later(_PENDING_IOS_S, self._expire, share, 0)
+            if parent_key is not None:
+                # Only this local IPC message carries the derived key, never the Olm transcript.
+                message["sender_key"] = encode_key(_derive_ios_key(parent_key, share.share_id))
         self._send(message)
         return True
 

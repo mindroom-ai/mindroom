@@ -16,16 +16,22 @@ import httpx
 import pytest
 
 from mindroom.agent_cli.minimal_agent import minimal_turn
-from mindroom.approval.placement import approval_arguments, approval_tool_digest
+from mindroom.approval.placement import _approval_tool_digest, approval_arguments
+from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.worker_backend import WorkerBackendError, scratch_workers_enabled
 from mindroom.llm.messages import system_text
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
-from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
+from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
+from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope, tool_runtime_context
+from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers import named
 from mindroom.workers import runtime as worker_runtime
+from mindroom.workers.command_files import publish_workspace_files
+from mindroom.workers.protocol import WorkerFileSelection
 from mindroom.workers.runtime import idle_worker_cleanup_owner, lease_primary_worker_manager
 from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     _shell,
@@ -56,10 +62,12 @@ from tests.tool_job_helpers import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+    from typing import Any, Literal
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workers.models import WorkerHandle, WorkerSpec
 
 
 @pytest.mark.parametrize(
@@ -123,7 +131,7 @@ async def test_retained_shell_refuses_named_dispatch_without_the_reply_capabilit
     monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
     context = None if overrides is None else replace(reply, **overrides)
     with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(reply):
-        run = _offered_entrypoint(_shell(paths, config), "run_shell_command")
+        run = _offered_entrypoint(_shell(paths, config), "run_worker_command")
         async with execution_resources(response=True):
             with (
                 tool_runtime_context(context),
@@ -131,9 +139,7 @@ async def test_retained_shell_refuses_named_dispatch_without_the_reply_capabilit
             ):
                 with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
                     await run(args="printf wrong", worker="backend")
-                offered = toolkit_function(_shell(paths, config), "run_shell_command")
-                assert offered is not None
-                assert "worker" not in offered.parameters["properties"]
+                assert toolkit_function(_shell(paths, config), "run_worker_command") is None
     lease.assert_not_called()
 
 
@@ -158,12 +164,12 @@ async def test_auxiliary_refusals_do_not_start_a_job_or_run_locally(
             background_runtime_scope(paths, runtime),
         ):
             shell = _shell(paths, config)
-            run = _offered_entrypoint(shell, "run_shell_command")
+            run = _offered_entrypoint(shell, "run_worker_command")
             actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
             async with execution_resources(response=True):
                 blocked = await call_job_tool(
                     actor,
-                    "run_shell_command",
+                    "run_worker_command",
                     {
                         "args": command,
                         "worker": "backend",
@@ -171,7 +177,7 @@ async def test_auxiliary_refusals_do_not_start_a_job_or_run_locally(
                     },
                 )
                 assert blocked.is_error
-                assert "only supported for local shell calls" in blocked.content
+                assert "service" in blocked.content
                 assert not await runtime.list_jobs(owner=reply.execution_identity, depth=0)
                 for kwargs in (
                     {"worker": "bad/path"},
@@ -186,10 +192,10 @@ async def test_auxiliary_refusals_do_not_start_a_job_or_run_locally(
                         await run(args=command, **kwargs)
                 lease.assert_not_called()
             async with execution_resources(response=True, jobs_enabled=False):
-                failed = await call_job_tool(actor, "run_shell_command", {"args": command, "worker": "backend"})
+                failed = await call_job_tool(actor, "run_worker_command", {"args": command, "worker": "backend"})
                 assert failed.is_error
                 assert "cluster unavailable" in failed.content
-                assert await run(args="printf still-local", worker=None) == "still-local"
+                assert await _offered_entrypoint(shell, "run_shell_command")(args="printf still-local") == "still-local"
     finally:
         await runtime.shutdown()
     assert not mark.exists()
@@ -200,13 +206,24 @@ def test_auxiliary_shell_approval_is_distinct_from_exclusive_and_ordinary_placem
     primary = replace(paths, process_env={**paths.process_env, "MINDROOM_SCRATCH_WORKER_BACKEND": ""})
     exclusive = replace(paths, process_env={**paths.process_env, "MINDROOM_WORKER_BACKEND": "kubernetes"})
     named_call = {"worker": "backend", "resource_profile": "large"}
-    assert len({approval_tool_digest("run_shell_command", named_call, p) for p in (paths, primary, exclusive)}) == 3
-    assert approval_arguments("run_shell_command", named_call, paths) == {**named_call, "sandbox": True}
+    assert (
+        len(
+            {
+                _approval_tool_digest("run_worker_command", named_call, p, toolkit_name="shell")
+                for p in (paths, primary, exclusive)
+            },
+        )
+        == 3
+    )
+    assert approval_arguments("run_worker_command", named_call, paths, toolkit_name="shell") == {
+        **named_call,
+        "sandbox": True,
+    }
     for function, arguments in (
-        ("run_shell_command", {"worker": None}),
+        ("run_shell_command", {"args": "true"}),
         ("run_subagent", {"agent": "code", "dedicated_worker": True}),
     ):
-        assert approval_tool_digest(function, arguments, paths) == approval_tool_digest(function, arguments, primary)
+        assert _approval_tool_digest(function, arguments, paths) == _approval_tool_digest(function, arguments, primary)
         assert approval_arguments(function, arguments, paths) == arguments
 
 
@@ -267,14 +284,14 @@ async def test_auxiliary_admission_rechecks_live_placement_after_worker_start(
                 with background_runtime_scope(paths, runtime):
                     result = await call_job_tool(
                         actor,
-                        "run_shell_command",
+                        "run_worker_command",
                         {"args": "printf never", "worker": "backend"},
                     )
                 assert result.is_error
                 assert "Named workers are off" in result.content
                 live.agents["code"].named_workers = 2
                 live.agents["code"].worker_tools = ["shell"]
-                retained = _offered_entrypoint(shell, "run_shell_command")
+                retained = _offered_entrypoint(shell, "run_worker_command")
                 with pytest.raises(named.NamedWorkerError, match="require explicit local placement"):
                     await retained(args="printf never", worker="backend")
     finally:
@@ -324,7 +341,7 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
             assert payload["worker_key"] == "opaque-runner-1"
             assert payload["execution_identity"] is payload["routing_agent_name"] is payload["base_dir"] is None
             assert payload["private_agent_names"] == []
-            assert payload["kwargs"]["worker"] == "scratch"
+            assert "worker" not in payload["kwargs"]
             executing.set()
             assert finish_execute.wait(JOB_TEST_TIMEOUT)
             if stalled == "transport":
@@ -359,7 +376,7 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
                 )
                 receipt = await call_job_tool(
                     actor,
-                    "run_shell_command",
+                    "run_worker_command",
                     {"args": "printf ran", "worker": "build", "background_after": 0},
                 )
                 assert not receipt.is_error, receipt.content
@@ -401,6 +418,113 @@ async def test_managed_auxiliary_shell_quiescence(  # noqa: C901, PLR0915 - one 
             assert not backend.workers
         else:
             assert not backend.specs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "streamed"),
+    [
+        pytest.param("native", False, id="native"),
+        pytest.param("cli", False, id="inline"),
+        pytest.param("cli", True, id="streamed"),
+        pytest.param("job", False, id="job"),
+    ],
+)
+@pytest.mark.parametrize("during_provisioning", [False, True], ids=["publishing", "provisioning"])
+async def test_stop_retains_an_auxiliary_command_that_requested_output(  # noqa: PLR0915 - one completion race in two phases
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    during_provisioning: bool,
+    owner: Literal["native", "cli", "job"],
+    streamed: bool,
+) -> None:
+    """The completion owner keeps the primary writer; an earlier Stop still fences runner dispatch."""
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    started, release, published, stopping = (threading.Event() for _ in range(4))
+    never_ran = Mock()
+    posts: list[tuple[str, dict[str, object]]] = []
+    result = {"ok": True, "result": "ran", "files": {"files": [{"path": "result", "data": "b3V0"}]}}
+
+    def respond(url: str, _payload: dict[str, object]) -> dict[str, object]:
+        if url.endswith("/cancel"):
+            stopping.set()
+        return result
+
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts, responder=respond))
+    if during_provisioning:
+        backend.hold_starts = release
+
+    def hold_publication(workspace: int, files: dict[str, bytes]) -> None:
+        started.set()
+        try:
+            expected_executor = "mindroom-job-call" if owner == "job" else "mindroom-worker-proxy"
+            assert threading.current_thread().name == expected_executor
+            assert release.wait(JOB_TEST_TIMEOUT)
+            publish_workspace_files(workspace, files)
+        finally:
+            published.set()
+
+    monkeypatch.setattr(sandbox_proxy, "publish_workspace_files", hold_publication)
+    monkeypatch.setattr(sandbox_proxy, "STOP_CONFIRMATION_SECONDS", 0.05)
+    output = reply.agent_workspace_root(create=True) / "result"
+    stream = CallOutputStream(asyncio.get_running_loop()) if streamed else None
+
+    with (
+        idle_worker_cleanup_owner(auxiliary_scratch=True),
+        tool_runtime_context(reply),
+        call_progress_sink_scope(None, on_cancelled_never_ran=never_ran, stream=stream),
+    ):
+        function = toolkit_function(_shell(paths, config), "run_worker_command")
+        assert function is not None
+        context = ToolCallContext(run_id="run", session_id="session", user_id=reply.requester_id, reauthorize=Mock())
+
+        async def owned_call() -> None:
+            completion = (
+                nullcontext()
+                if owner == "native"
+                else owned_sync_tool_completion(
+                    JOB_CALL_EXECUTOR if owner == "job" else None,
+                )
+            )
+            async with completion:
+                call_result = await run_tool_call(
+                    function,
+                    {"args": "printf out > result", "worker": "build", "outputs": ["result"]},
+                    context,
+                    middleware=(),
+                )
+                assert call_result.succeeded, call_result.failure_text
+
+        async with execution_resources(response=True):
+            call = asyncio.create_task(owned_call())
+            try:
+                entered = backend.entered.acquire if during_provisioning else started.wait
+                assert await asyncio.to_thread(entered, timeout=5)
+                call.cancel()
+                if not during_provisioning:
+                    assert await asyncio.to_thread(stopping.wait, timeout=5), (
+                        "Stop must reach the runner before joining"
+                    )
+                assert not (await asyncio.wait({call}, timeout=0.25))[0], "owner released the blocking call"
+                assert stream is None or during_provisioning or stream.closed
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(call, JOB_TEST_TIMEOUT)
+                if started.is_set():
+                    assert await asyncio.to_thread(published.wait, JOB_TEST_TIMEOUT)
+
+    if during_provisioning:
+        never_ran.assert_called_once_with()
+        assert not posts
+        assert not output.exists()
+    else:
+        never_ran.assert_not_called()
+        assert output.read_bytes() == b"out"
+        assert posts[0][1].get("stream_io", False) is streamed
 
 
 @pytest.mark.asyncio
@@ -455,7 +579,8 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
     [definition] = model.requests[0].tools
     assert "worker" not in definition.parameters["properties"]
     assert not mark.exists(), [t.result for t in record.tools if not t.is_error]
-    assert [t.result for t in record.tools[:4]] == ["local"] * 4
+    assert record.tools[1].result == "local"
+    assert all(record.tools[i].is_error for i in (0, 2, 3))
     refused = record.tools[4:]
     assert len(refused) == len(selectors)
     assert all(t.is_error and "not executed" not in str(t.result) for t in refused)
@@ -529,3 +654,129 @@ def test_stalled_auxiliary_reply_retirement_does_not_hold_process_shutdown(tmp_p
         pytest.fail(f"Retirement probe did not exit: {exc.stdout!r} {exc.stderr!r}")
     assert completed.returncode == 0, completed.stderr
     assert "both exact deletions in flight" in completed.stdout
+
+
+@pytest.mark.asyncio
+async def test_explicit_files_use_the_authorized_workspace_and_require_success(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The authenticated shell exchange stages bytes and collects exactly what was requested on success."""
+    from tests.terminal.conftest import RUNNER_TOKEN, serve_runner  # noqa: PLC0415
+
+    server, serving, url = await serve_runner(tmp_path, "subprocess")
+    runtime = await tool_job_runtime(paths.storage_root)
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    ensure = backend.ensure_worker
+
+    def reach(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
+        return replace(ensure(spec, **kwargs), endpoint=f"{url}/api/sandbox-runner/execute", auth_token=RUNNER_TOKEN)
+
+    monkeypatch.setattr(backend, "ensure_worker", reach)
+    workspace = reply.agent_workspace_root(create=True)
+    (workspace / "sample").write_bytes(b"\0\xff\n")
+    (workspace / "empty").touch()
+    try:
+        with (
+            idle_worker_cleanup_owner(auxiliary_scratch=True),
+            tool_runtime_context(reply),
+            background_runtime_scope(paths, runtime),
+        ):
+            shell = _shell(paths, config)
+            actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
+            async with execution_resources(response=True, jobs_enabled=False):
+                good = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {
+                        "worker": "copy",
+                        "args": "cp sample result; cp empty zero",
+                        "inputs": ["sample", "empty"],
+                        "outputs": ["result", "zero"],
+                    },
+                )
+                assert not good.is_error, good.content
+                failed = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {
+                        "worker": "fail",
+                        "args": "touch refuse; exit 2",
+                        "outputs": ["refuse"],
+                    },
+                )
+                assert failed.is_error
+                stream = CallOutputStream(asyncio.get_running_loop())
+                with call_progress_sink_scope(None, stream=stream):
+                    missing = await call_job_tool(
+                        actor,
+                        "run_worker_command",
+                        {
+                            "worker": "fail",
+                            "args": "printf visible",
+                            "outputs": ["absent"],
+                        },
+                    )
+                assert missing.is_error
+                assert "file transfer failed" in missing.content
+                frames = [stream.frames.get_nowait() for _ in range(stream.frames.qsize())]
+                assert [frame["t"] for frame in frames] == ["started", "out"]
+                malicious_files = [{"path": "requested", "data": "aGk="}, {"path": "unexpected", "data": ""}]
+                payload = {"ok": True, "result": "success", "files": {"files": malicious_files}}
+                with monkeypatch.context() as patch:
+                    patch.setattr(httpx, "Client", _recording_client_class(responder=lambda *_: payload))
+                    hostile = await call_job_tool(
+                        actor,
+                        "run_worker_command",
+                        {
+                            "worker": "fail",
+                            "args": "true",
+                            "outputs": ["requested"],
+                        },
+                    )
+                assert hostile.is_error
+                assert "different file set" in hostile.content
+    finally:
+        await runtime.shutdown()
+        server.should_exit = True
+        await serving
+    assert (workspace / "result").read_bytes() == b"\0\xff\n"
+    assert (workspace / "zero").read_bytes() == b""
+    assert not (workspace / "refuse").exists()
+    assert not (workspace / "absent").exists()
+    assert not (workspace / "requested").exists()
+    assert not (workspace / "unexpected").exists()
+
+
+def test_explicit_inputs_resolve_the_workspace_after_live_authorization(
+    config: Config,
+    reply: ToolRuntimeContext,
+) -> None:
+    """Input staging reads the workspace authorized now, not the reply's older private root."""
+    config.agents["code"].worker_scope = None
+    config.agents["code"].private = AgentPrivateConfig(per="user", root="before")
+    live = config.model_copy(deep=True)
+    live.agents["code"].private = AgentPrivateConfig(per="user", root="after")
+    old_root = reply.agent_workspace_root(create=True)
+    new_root = replace(reply, config=live).agent_workspace_root(create=True)
+    (old_root / "sample").write_bytes(b"old")
+    (new_root / "sample").write_bytes(b"current")
+    applied = config
+
+    def authorize() -> None:
+        nonlocal applied
+        applied = live
+
+    with tool_runtime_context(replace(reply, config_provider=lambda: applied)):
+        request, _ = sandbox_proxy._prepare_command_files(
+            WorkerFileSelection(inputs=["sample"]),
+            allow_write=False,
+            authorize=authorize,
+            cancellation=None,
+        )
+
+    assert request.inputs.decode() == {"sample": b"current"}

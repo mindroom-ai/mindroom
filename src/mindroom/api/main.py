@@ -1,4 +1,5 @@
-# ruff: noqa: D100
+"""Assemble the HTTP API and manage its application lifecycle."""
+
 from __future__ import annotations
 
 import asyncio
@@ -27,8 +28,8 @@ from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves ro
 from mindroom.api.budgets import router as budgets_router
 from mindroom.api.client_api import create_client_api_app, install_client_api_routes
 from mindroom.api.client_sessions import router as client_sessions_router
-from mindroom.api.computers import active_computer_worker_keys, withdraw_computer_runtime
 from mindroom.api.computers import router as computers_router
+from mindroom.api.computers import withdraw_computer_runtime
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState
 from mindroom.api.config_reload import router as config_reload_router
 from mindroom.api.config_schema import router as config_schema_router
@@ -41,6 +42,7 @@ from mindroom.api.connections_api_session import (
     router as connections_api_session_router,
 )
 from mindroom.api.connections_contacts import router as connections_contacts_router
+from mindroom.api.connections_matrix_device import router as connections_matrix_device_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
 from mindroom.api.connections_native import router as connections_native_router
 from mindroom.api.connections_session import router as connections_session_router
@@ -68,6 +70,7 @@ from mindroom.api.provider_setup import router as provider_setup_router
 from mindroom.api.report_publishing import public_router as report_publishing_public_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.response_activity import router as response_activity_router
+from mindroom.api.runs import router as runs_router
 from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
@@ -75,13 +78,12 @@ from mindroom.api.secret_requests import router as secret_requests_router
 from mindroom.api.shared_model_accounts import SHARED_MODEL_ACCOUNTS_PATH, SHARED_MODEL_ACCOUNTS_RESPONSE_HEADERS
 from mindroom.api.shared_model_accounts import router as shared_model_accounts_router
 from mindroom.api.skills import router as skills_router
-from mindroom.api.tailnet_ssh_gateway import active_tailnet_ssh_worker_keys
 from mindroom.api.thread_exports import router as thread_exports_router
 from mindroom.api.tools import router as tools_router
 from mindroom.api.usage import router as usage_router
 from mindroom.api.usage_export import close_usage_export_runner
-from mindroom.api.workers import maintain_leased_workers
 from mindroom.api.workers import router as workers_router
+from mindroom.api.workers import workers_held_open
 from mindroom.api.workflow_gateway import bind_workflow_engine
 from mindroom.api.workflow_gateway import router as workflow_gateway_router
 from mindroom.config.commit import ConfigCommit
@@ -100,6 +102,7 @@ from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
 from mindroom.runtime_state import get_runtime_state
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.usage.codex_connections import CodexUsageReader
+from mindroom.workers.in_use import maintain_leased_workers
 from mindroom.workers.runtime import (
     idle_worker_cleanup_owner,
     lease_configured_primary_worker_manager,
@@ -152,6 +155,7 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/client/agents",
     "/api/client/codex-usage",
     "/api/client/triggers",
+    "/api/personal-status",
     "/api/plugins",
     _CALL_TRANSCRIPTS_PATH,
     "/api/calls",
@@ -412,11 +416,7 @@ async def _worker_cleanup_loop(
             runtime_paths = _app_runtime_paths(api_app)
             if not worker_cleanup_interval_seconds(runtime_paths, auxiliary_scratch=auxiliary_scratch):
                 continue
-            held_worker_keys = (
-                frozenset()
-                if auxiliary_scratch
-                else active_computer_worker_keys(api_app) | active_tailnet_ssh_worker_keys(api_app)
-            )
+            held_worker_keys = frozenset() if auxiliary_scratch else workers_held_open(api_app)
             if auxiliary_scratch:
                 # Await each pass, but do not make Docker's executor shutdown join stalled Kubernetes I/O.
                 cancelled = threading.Event()
@@ -636,6 +636,7 @@ app.include_router(connections_api_session_router)
 app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)
+app.include_router(connections_matrix_device_router)
 app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)
@@ -659,6 +660,7 @@ app.include_router(usage_router)  # Routes require dashboard, signed personal, o
 app.include_router(budgets_router)  # Routes require dashboard or dedicated budget-service authentication.
 app.include_router(workers_router, dependencies=[Depends(verify_user)])
 app.include_router(openai_compat_router)  # Uses its own bearer auth, not verify_user
+app.include_router(runs_router)
 app.include_router(report_publishing_public_router)
 app.include_router(external_triggers_router)
 app.include_router(event_sources_router)

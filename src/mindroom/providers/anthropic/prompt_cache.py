@@ -101,6 +101,7 @@ def _with_prompt_cache_ladder(
     *,
     max_markers: int,
     marker_budget: int,
+    anchor_turn: int | None,
 ) -> dict[str, Any]:
     """Add the message rungs, then the tools marker, within the API's remaining marker budget."""
     if marker_budget <= 0:
@@ -110,6 +111,7 @@ def _with_prompt_cache_ladder(
         body["messages"],
         cache_control,
         min(MESSAGE_RUNG_COUNT, marker_budget),
+        anchor_turn=anchor_turn,
     )
     tools = body.get("tools") if "tools" not in (body.get("extra_body") or {}) else None
     marked_tools, tools_marked = mark_last_tool(tools, cache_control)
@@ -157,6 +159,7 @@ def prepare_request_body(
     endpoint: str | None = None,
     automatic_breakpoint: bool = False,
     prompt_cache_ttl: Literal["1h", "5m"] | None = None,
+    anchor_turn: int | None = None,
 ) -> dict[str, Any]:
     """Return the request body as it goes on the wire.
 
@@ -201,4 +204,10 @@ def prepare_request_body(
         first, *rest = system_blocks  # Mark the stable prompt separately from the turn context.
         prepared = {**prepared, "system": [{**first, "cache_control": dict(cache_control)}, *rest]}
         marker_budget -= 1
-    return _with_prompt_cache_ladder(prepared, cache_control, max_markers=max_markers, marker_budget=marker_budget)
+    return _with_prompt_cache_ladder(
+        prepared,
+        cache_control,
+        max_markers=max_markers,
+        marker_budget=marker_budget,
+        anchor_turn=anchor_turn,
+    )

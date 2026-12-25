@@ -942,6 +942,7 @@ async def test_search_covers_joined_rooms_or_one_room(client: nio.AsyncClient, h
     one_room = await search_messages(client, "budget", room_id=ROOM, page_token="b1", limit=80)  # noqa: S106
 
     assert everywhere == {
+        "note": "Homeserver search does not find encrypted messages.",
         "messages": [
             f"{ROOM} | {message_line('$due', 'Budget is due', minute=1)}",
             f"{other} | {message_line('$plan', 'Budget plan', sender=CAROL)}",
@@ -992,6 +993,7 @@ async def test_search_shows_an_edits_new_text_and_skips_redactions(
     result = await search_messages(client, "budget", room_id=None, page_token=None, limit=None)
 
     assert result == {
+        "note": "Homeserver search does not find encrypted messages.",
         "messages": [
             f"{ROOM} | {message_line('$typo', 'budget is due friday [edit]', minute=5)}",
             f"{ROOM} | {message_line('$plan', 'budget cut [edit]', sender=mallory, minute=4)}",
@@ -1015,6 +1017,7 @@ async def test_search_keeps_an_edit_when_another_sender_edited_the_same_message(
     result = await search_messages(client, "budget", room_id=None, page_token=None, limit=None)
 
     assert result == {
+        "note": "Homeserver search does not find encrypted messages.",
         "messages": [
             f"{ROOM} | {message_line('$plan', 'budget cut [edit]', sender=mallory, minute=5)}",
             f"{ROOM} | {message_line('$plan', 'budget is due friday [edit]', minute=4)}",
@@ -1038,7 +1041,10 @@ async def test_search_prefers_the_original_hit_over_its_edit_hit(
 
     result = await search_messages(client, "budget", room_id=None, page_token=None, limit=None)
 
-    assert result == {"messages": [f"{ROOM} | {message_line('$typo', 'budget is due friday [edited]')}"]}
+    assert result == {
+        "messages": [f"{ROOM} | {message_line('$typo', 'budget is due friday [edited]')}"],
+        "note": "Homeserver search does not find encrypted messages.",
+    }
 
 
 def _file_event(msgtype: str, name: str, mime_type: str, size: int) -> dict[str, object]:
@@ -1158,7 +1164,7 @@ async def test_download_leaves_an_existing_record_of_the_event_untouched(
         (text_message("$file", "Just words"), "That message has no file."),
         (
             room_event("$file", "m.room.encrypted", {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgA"}),
-            "That message is encrypted and cannot be read.",
+            "That message is encrypted. Your owner can turn on encrypted rooms if this deployment allows it.",
         ),
     ],
     ids=["text", "encrypted"],

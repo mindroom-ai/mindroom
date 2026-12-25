@@ -1166,7 +1166,7 @@ def test_two_records_of_one_attempt_merge_to_the_one_that_counted_more() -> None
     assert list(prior_usage_by_run(stored)) == ["run"]
 
 
-async def _run_subagent_job_with_restarts(
+async def _run_subagent_job_with_restarts(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1180,6 +1180,7 @@ async def _run_subagent_job_with_restarts(
     while_stopped: Callable[[AgentBot], None] | None = None,
     while_stalled: Callable[[AgentBot, ToolJobRuntime], Awaitable[None]] | None = None,
     max_cost_usd: float | None = None,
+    follow_up: bool = False,
 ) -> tuple[AgentBot, Any, dict[str, Any]]:
     """Run one background subagent job through ``restarts`` restarts, wait for ``expected_status``, and collect it.
 
@@ -1214,17 +1215,49 @@ async def _run_subagent_job_with_restarts(
             ),
         }
     )
+
+    async def reply(source: str, providers: Mapping[str, ModelProvider]) -> ResponseRequest:
+        install_model_providers(monkeypatch, providers)
+        await _admit_user_message(bot, source_event_id=source)
+        request = _user_request(source_event_id=source)
+        with patch_response_runner_module(
+            should_use_streaming=AsyncMock(return_value=True),
+            typing_indicator=_noop_typing,
+        ):
+            await runner.generate_response(request)
+        return request
+
+    async def seed_child(runtime: ToolJobRuntime) -> BackgroundJob:
+        (worker,) = workers.values()
+        assert isinstance(worker, ScriptedModel)
+        worker.turns.insert(0, answer("Initial answer.", metrics=_REQ_USAGE))
+        seed = _scripted_model(
+            bot,
+            [calls(tool_call("run_subagent", "seed", agent_name="worker", task="Start")), answer("Ready.")],
+        )
+        await reply("$seed-subagent", {"default": seed, **workers})
+        (job,) = runtime.retained_jobs()
+        assert job.status == "completed"
+        assert delegation_child(job).cost_usd == pytest.approx(1.2)
+        return job
+
     runtime = await start_runtime()
     try:
+        initial = await seed_child(runtime) if follow_up else None
+        if initial is None:
+            function = "run_subagent"
+            arguments = {"agent_name": "worker", "task": "Investigate"}
+        else:
+            function = "continue_subagent"
+            arguments = {"subagent_id": delegation_child(initial).subagent_id, "message": "Investigate further"}
         leader_model_1 = _scripted_model(
             bot,
             [
                 calls(
                     tool_call(
-                        "run_subagent",
+                        function,
                         "deleg-1",
-                        agent_name="worker",
-                        task="Investigate",
+                        **arguments,
                         background_after=0,
                         max_cost_usd=max_cost_usd,
                     ),
@@ -1233,14 +1266,7 @@ async def _run_subagent_job_with_restarts(
                 answer("Started worker.", metrics=_REQ_USAGE),
             ],
         )
-        install_model_providers(monkeypatch, {"default": leader_model_1, **workers})
-        await _admit_user_message(bot, source_event_id=start_source)
-        request_1 = _user_request(source_event_id=start_source)
-        with patch_response_runner_module(
-            should_use_streaming=AsyncMock(return_value=True),
-            typing_indicator=_noop_typing,
-        ):
-            await runner.generate_response(request_1)
+        request_1 = await reply(start_source, {"default": leader_model_1, **workers})
         for _ in range(restarts):
             await asyncio.wait_for(CostProbeTools.stalled.wait(), 10)
             CostProbeTools.stalled = asyncio.Event()
@@ -1268,7 +1294,8 @@ async def _run_subagent_job_with_restarts(
             resolved_thread_id="$thread",
             session_id=request_1.response_envelope.target.session_id,
         )
-        [job_info] = await runtime.list_jobs(owner=leader_owner, depth=0)
+        jobs = await runtime.list_jobs(owner=leader_owner, depth=0)
+        [job_info] = [job for job in jobs if initial is None or job.job_id != initial.job_id]
         await wait_for_status(runtime, job_info.job_id, expected_status)
         settled_job = await lookup(runtime, job_info.job_id, owner=leader_owner, depth=0)
         collect_turns = [
@@ -1280,13 +1307,7 @@ async def _run_subagent_job_with_restarts(
             name: ScriptedModel(list(collect_turns), identity=model_identity(model))
             for name, model in bot.config.models.items()
         }
-        install_model_providers(monkeypatch, collectors)
-        await _admit_user_message(bot, source_event_id=collect_source)
-        with patch_response_runner_module(
-            should_use_streaming=AsyncMock(return_value=True),
-            typing_indicator=_noop_typing,
-        ):
-            await runner.generate_response(_user_request(source_event_id=collect_source))
+        await reply(collect_source, collectors)
         _, ai_run = _final_ai_run_metadata(bot)
         return bot, settled_job, ai_run
     finally:
@@ -1483,11 +1504,13 @@ async def test_restart_continued_reply_passes_undated_started_at_to_budgets_to_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cap", "status"), [(3.0, "completed"), (1.2, "interrupted")])
+@pytest.mark.parametrize("follow_up", [False, True], ids=["fresh", "follow-up"])
 async def test_restart_preserves_the_remaining_explicit_child_cap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cap: float,
     status: str,
+    follow_up: bool,
 ) -> None:
     """Automatic continuation debits the initial spend once and won't restart an exhausted child."""
     turns = [calls(tool_call("stall", "first"), metrics=_REQ_USAGE)]
@@ -1504,11 +1527,12 @@ async def test_restart_preserves_the_remaining_explicit_child_cap(
         start_source="$start-cost-capped-subagent",
         collect_source="$collect-cost-capped-subagent",
         max_cost_usd=cap,
+        follow_up=follow_up,
     )
     child = delegation_child(ended)
     if status == "interrupted":
         assert len(turns) == 1
-        assert child.previous_delegation_id is None
+        assert (child.previous_delegation_id is not None) is follow_up
     else:
         assert child.max_cost_usd == pytest.approx(0.6)
 

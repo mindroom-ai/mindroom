@@ -7,6 +7,7 @@ import functools
 import json
 import os
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
@@ -16,21 +17,16 @@ import pytest
 import mindroom.approval.execution as approval_execution_module
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
-from mindroom.approval.execution import (
-    AgentApprovalExecution,
-    _collect_agent_continuation,
-    _continuation_turn_context,
-    _stream_continuation_turn,
-)
+from mindroom.approval.placement import _approval_tool_digest
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.approval.response import continuation_target
+from mindroom.approval.response import continuation_target, plan_approval_calls
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, ModelConfig
+from mindroom.config.models import CompactionConfig, ModelConfig, ToolConfigEntry
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.sleep import SleepTools
-from mindroom.delegation.cost import SubagentCost, receive_subagent_cost
+from mindroom.delegation.cost import receive_subagent_cost
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
@@ -47,16 +43,13 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope, owner_scope
 from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
-from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_context_gauge_message, is_continuation_notice, system_text
-from mindroom.llm.provider import TextDelta, ToolCallReady
+from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.runs import (
     PROVIDER_CALLS_INCOMPLETE,
     RunRecord,
-    RunRequirement,
     RunStatus,
-    ToolExecution,
     decode_provider_calls,
     provider_calls_from_dicts,
 )
@@ -73,7 +66,6 @@ from mindroom.response_turn import (
     PausedAnswer,
     PausedAttempt,
     ResponsePausedForApproval,
-    TurnResume,
     TurnSinks,
 )
 from mindroom.run_metadata_keys import (
@@ -89,11 +81,6 @@ from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_jobs.conversation_key import ConversationKey
-from mindroom.tool_system.events import (
-    CollectedStreamPresentation,
-    StructuredStreamChunk,
-    ToolTraceEntry,
-)
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
@@ -126,13 +113,18 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection
     from pathlib import Path
 
+    from mindroom.ai import AIStreamChunk
+    from mindroom.approval.execution import AgentApprovalExecution
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.approval_continuations import ApprovalContinuation
-    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.tool_jobs.notices import JobNotices
+    from mindroom.tool_system.events import (
+        StructuredStreamChunk,
+    )
+    from tests.test_named_workers import _FakeBackend
 
 
 def _continue_call(
@@ -233,12 +225,55 @@ def _approval_execution(tmp_path: Path, config: Config, paths: RuntimePaths) -> 
     return replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=paths)
 
 
+async def _assert_named_worker_resume(
+    backend: _FakeBackend,
+    model: _CheckedModel,
+    posts: list[tuple[str, dict[str, Any]]],
+    batch: dict[str, dict[str, object]],
+    second_environment: str | None,
+) -> None:
+    from tests.test_named_workers import _retired  # noqa: PLC0415
+
+    results = {msg.tool_call_id: msg for msg in model.requests[-1].messages if msg.role == "tool"}
+    expected_ids = ("approved", "second") if second_environment == "tools" else ("approved",)
+    assert [request["kwargs"]["args"] for _, request in posts] == [batch[call_id]["args"] for call_id in expected_ids]
+    assert len(backend.specs) == len(expected_ids)
+    spec = backend.specs[0]
+    assert (spec.environment.alias if spec.environment else None) == ("tools" if second_environment else None)
+    assert {request["worker_key"] for _, request in posts} == {spec.worker_key}
+    assert all("worker" not in request["kwargs"] for _, request in posts)
+    assert not results["approved"].tool_call_error
+    if second_environment == "default":
+        assert results["second"].tool_call_error
+        assert "placement changed" in results["second"].get_content_string()
+    elif second_environment == "tools":
+        assert not results["second"].tool_call_error
+    assert await _retired(backend) == [spec.worker_key]
+
+
 @pytest.mark.asyncio
-async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
+@pytest.mark.parametrize(
+    ("second_environment", "rotate_default", "follow_up"),
+    [
+        (None, False, None),
+        ("tools", False, None),
+        ("default", False, None),
+        pytest.param(None, True, None, id="restart-with-new-default"),
+        pytest.param("tools", True, None, id="selected-image-survives-default-rotation"),
+        pytest.param(None, False, "environment", id="inherited-environment-after-teardown"),
+        pytest.param(None, False, "mount", id="inherited-read-only-mount-after-teardown"),
+        pytest.param(None, False, "rotate", id="inherited-image-change-refused"),
+        pytest.param(None, False, "conflict", id="inherited-environment-conflicting-lock-refused"),
+    ],
+)
+async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(  # noqa: C901, PLR0915 - shared setup for native approval generations
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    second_environment: str | None,
+    rotate_default: bool,
+    follow_up: str | None,
 ) -> None:
-    """Approval executes the persisted command in a new fleet and retires it after the resumed reply."""
+    """Every approved command in a native batch must run in the placement it inherited or requested."""
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -253,8 +288,15 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         storage_path=tmp_path / "storage",
         process_env={
             "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner/default:test-before",
             "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
             "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+            "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                {
+                    "tools": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Extra tools"},
+                    "other": {"image": "runner/tools@sha256:" + "a" * 64, "description": "Other tools"},
+                },
+            ),
         },
     )
     config = bind_runtime_paths(
@@ -278,8 +320,31 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     has_folded_wake = Mock(return_value=True)
     monkeypatch.setattr("mindroom.history.run_checkpoint.has_folded_wake", has_folded_wake)
     identity = _identity("named-worker-approval")
-    args = {"args": ["printf", "approved"], "worker": "build"}
-    model = _CheckedModel([_call("run_shell_command", "approved", **args), answer("Done.")])
+    batch: dict[str, dict[str, object]] = {"approved": {"args": ["printf", "approved"], "worker": "build"}}
+    if second_environment is not None:
+        batch["approved"]["environment"] = "tools"
+        batch["second"] = {"args": ["printf", "second"], "worker": "build", "sandbox": True}
+        if second_environment == "tools":
+            batch["second"]["environment"] = "tools"
+    inherited_args = {"args": ["printf", "inherited"], "worker": "build"}
+    if follow_up == "mount":
+        batch["approved"].update(mount_dir="inputs", mount_read_only=True)
+    elif follow_up:
+        batch["approved"]["environment"] = "tools"
+    next_batch = [tool_call("run_worker_command", "inherited", **inherited_args)]
+    if follow_up == "conflict":
+        next_batch.insert(
+            0,
+            tool_call("run_worker_command", "competing", args=["true"], worker="build", environment="other"),
+        )
+    model = _CheckedModel(
+        [
+            calls(*(tool_call("run_worker_command", call_id, **args) for call_id, args in batch.items())),
+            *([calls(*next_batch)] if follow_up else []),
+            answer("Done."),
+        ],
+    )
+    model.capabilities = replace(model.capabilities, native_tool_search=True)
     monkeypatch.setattr("mindroom.providers.registry.build_model_provider", lambda *_args, **_kw: model)
     backend = _FakeBackend()
     posts = _route_through(monkeypatch, backend)
@@ -289,7 +354,6 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         lambda _paths: _static_worker_manager_lease(backend),
     )
     runner = unwrap_extracted_collaborator(_bot(tmp_path / "runner")._response_runner)
-    execution = replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=paths)
     context = runner.deps.tool_runtime.build_context(
         MessageTarget(
             identity.room_id,
@@ -303,10 +367,71 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
         turn_id="named-approval-turn",
     )
     assert context is not None
-    context = replace(context, config=config, config_provider=None, runtime_paths=paths)
+    context = replace(context, config=config, config_provider=lambda: config, runtime_paths=paths)
+    if follow_up == "mount":
+        (context.agent_workspace_root() / "inputs").mkdir(parents=True)
+
+    async def execute(
+        approval: ApprovalContinuation,
+        effective_paths: RuntimePaths,
+    ) -> CompletedApprovalRun | PausedAttempt:
+        rebuilt = replace(runner.approvals._approval_execution, config=lambda: config, runtime_paths=effective_paths)
+        return await rebuilt.continue_run(
+            approval,
+            paused_answer=PausedAnswer(),
+            tool_context=replace(context, runtime_paths=effective_paths),
+            progress=None,
+            system_enrichment_items=(),
+            quiet=False,
+        )
+
+    async def approve_follow_up(pause: PausedAttempt, prior: ApprovalContinuation) -> None:
+        first = backend.specs[0]
+        assert await _retired(backend) == [first.worker_key]
+        assert pause.tools[-1].tool_args == inherited_args
+        with tool_runtime_context(context):
+            plan = await plan_approval_calls(
+                tuple((tool, "general") for tool in pause.tools),
+                config=config,
+                runtime_paths=paths,
+                requester_id=identity.requester_id,
+                toolkit_owners=pause.toolkit_owners,
+                room_id=identity.room_id,
+                thread_id=identity.thread_id,
+            )
+        approval = replace(prior, calls=tuple(replace(call, decision=ApprovalDecision.APPROVED) for call in plan.calls))
+        if follow_up == "rotate":
+            changed_paths = replace(
+                paths,
+                process_env={
+                    **paths.process_env,
+                    "MINDROOM_KUBERNETES_WORKER_ENVIRONMENTS_JSON": json.dumps(
+                        {"tools": {"image": "runner/tools@sha256:" + "b" * 64, "description": "Extra tools"}},
+                    ),
+                },
+            )
+            with pytest.raises(RuntimeError, match="no longer match the pending call"):
+                await execute(approval, changed_paths)
+            assert len(posts) == 1
+            return
+        assert isinstance(await execute(approval, paths), CompletedApprovalRun)
+        assert len(posts) == 2
+        second = backend.specs[1]
+        assert second.worker_key != first.worker_key
+        if follow_up == "conflict":
+            assert second.environment is not None
+            assert second.environment.alias == "other"
+            assert posts[-1][1]["kwargs"]["args"] == ["true"]
+            failure = next(msg for msg in model.requests[-1].messages if msg.tool_call_id == "inherited")
+            assert failure.tool_call_error
+            assert "locked to its first environment" in failure.get_content_string()
+        else:
+            assert (second.environment, second.sandbox) == (first.environment, first.sandbox)
+
     with idle_worker_cleanup_owner():
         with tool_runtime_context(context):
             paused = await _paused_turn(config, paths, identity, "Run the named command.")
+        assert [tool.tool_call_id for tool in paused.tools] == list(batch)
         assert posts == []
         continuation = approval_continuation(
             run_id=paused.run_id,
@@ -316,35 +441,46 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
             requester_id=identity.requester_id,
             state="claimed",
             turn_id=context.turn_id,
-            calls=(
+            calls=tuple(
                 ApprovalCall(
-                    "approved",
-                    "run_shell_command",
+                    call_id,
+                    "run_worker_command",
                     "general",
                     2**62,
                     decision=ApprovalDecision.APPROVED,
                     toolkit_name="shell",
-                    arguments_digest=approval_arguments_digest(args),
-                ),
+                    arguments_digest=_approval_tool_digest("run_worker_command", args, paths, toolkit_name="shell"),
+                )
+                for call_id, args in batch.items()
             ),
         )
-        result = await execution.continue_run(
-            continuation,
-            paused_answer=PausedAnswer(),
-            tool_context=context,
-            tool_trace_collector=[],
-            progress=None,
-            system_enrichment_items=(),
-            quiet=False,
+        # The replacement runner reads the saved pending run and its original approval under new runtime settings.
+        resumed_paths = (
+            replace(
+                paths,
+                process_env={**paths.process_env, "MINDROOM_KUBERNETES_WORKER_IMAGE": "runner/default:test-after"},
+            )
+            if rotate_default
+            else paths
         )
+        default_changed = rotate_default and second_environment is None
+        refusal = (
+            pytest.raises(RuntimeError, match="no longer match the pending call") if default_changed else nullcontext()
+        )
+        result = None
+        with refusal:
+            result = await execute(continuation, resumed_paths)
+        if follow_up:
+            assert isinstance(result, PausedAttempt)
+            await approve_follow_up(result, continuation)
+            return
+    if default_changed:
+        assert not backend.specs
+        assert not posts
+        return
     assert isinstance(result, CompletedApprovalRun)
     has_folded_wake.assert_not_called()
-    assert len(backend.specs) == 1, [msg.content for msg in model.requests[-1].messages if msg.role == "tool"]
-    [spec] = backend.specs
-    [(_, request)] = posts
-    assert request["worker_key"] == spec.worker_key
-    assert request["kwargs"]["worker"] == "build"
-    assert await _retired(backend) == [spec.worker_key]
+    await _assert_named_worker_resume(backend, model, posts, batch, second_environment)
 
 
 @pytest.mark.asyncio
@@ -558,11 +694,7 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
     )
     assert context is not None
     tool_context = replace(context, config=config, config_provider=None, runtime_paths=paths)
-    trace: list[ToolTraceEntry] = []
     run_ids: list[str] = []
-
-    async def note_attempt(run_id: str, _model_name: str) -> None:
-        run_ids.append(run_id)
 
     def stream_noting_attempts(
         ctx: ResponseTurnContext,
@@ -572,6 +704,10 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         sinks: TurnSinks,
         **kwargs: Any,  # noqa: ANN401
     ) -> AsyncIterator[object]:
+        async def note_attempt(run_id: str, _model_name: str) -> None:
+            if run_id != ctx.run_id:
+                run_ids.append(run_id)
+
         attempt_sinks = replace(sinks, on_attempt_start=note_attempt)
         return stream_agent_response(ctx, runtime_paths, config, sinks=attempt_sinks, **kwargs)
 
@@ -586,15 +722,14 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
                 continuation,
                 paused_answer=paused_answer,
                 tool_context=tool_context,
-                tool_trace_collector=trace,
                 quiet=False,
                 progress=None,
                 system_enrichment_items=(),
             )
 
     if outcome in {"error", "preparation_error"}:
-        # The fresh attempt's provider failure becomes the reply's error text, which the continuation raises.
-        with pytest.raises(RuntimeError):
+        # The continuation raises the fresh attempt's original failure.
+        with pytest.raises(ProviderError if outcome == "error" else RuntimeError):
             await resume()
         assert executed == ["calculate"]
         assert len(model.turns) == (2 if outcome == "preparation_error" else 0)
@@ -674,26 +809,11 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
     assert any(message.role == "tool" and message.tool_call_id == "approved" for message in last)
     assert any(message.role == "tool" and message.tool_call_id == "continue" for message in last)
     expected_tools = ["calculate", *(["thread_model"] if switch_when else []), "thread_model", "sleep"]
-    assert [entry.tool_name for entry in trace] == (expected_tools if show_tool_calls else [])
+    assert [entry.tool_name for entry in result.tool_trace] == expected_tools
     receipt_requests = [index for index, request in enumerate(model.requests) if carries_approval_receipt(request)]
     # Each resumed run's requests read its receipt; the first resumed run answers a next-turn switch in a second one.
     first, *later = resume_starts
     assert receipt_requests == [first, *([first + 1] if switch_when == "next-turn" else []), *later]
-
-
-def _finished(
-    *,
-    run_id: str = "run-saved",
-    status: RunStatus = RunStatus.completed,
-    content: str | None = None,
-    tools: list[ToolExecution] | None = None,
-) -> RunFinished:
-    return RunFinished(RunRecord(run_id=run_id, session_id="session", status=status, content=content, tools=tools))
-
-
-async def _events(*items: RunEvent) -> AsyncIterator[RunEvent]:
-    for item in items:
-        yield item
 
 
 @pytest.mark.asyncio
@@ -706,72 +826,60 @@ async def test_approval_settlement_preserves_tool_boundary(
     show_tool_calls: bool,
     boundary: str,
 ) -> None:
-    """Terminal-only approval text must cross the real driver handoff with its pending separator."""
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    config = bind_runtime_paths(
-        Config.model_validate(
-            {
-                "agents": {"general": {"display_name": "General", "tools": []}},
-                "models": {"default": {"provider": "synthetic", "id": "synthetic"}},
-            },
-        ),
-        paths,
+    """Terminal-only text stays separate from both restored and new tool calls."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools.append(ToolConfigEntry(name="sleep"))
+    identity = _identity("boundary")
+    steps = [calls(tool_call("calculate", "approved", action="add", a=2, b=3), content="Before approval.")]
+    if boundary == "new":
+        steps.append(_call("sleep", "new", seconds=0))
+    steps.append(
+        [
+            UsageReported(MessageMetrics()),
+            TurnCompleted(message=Message(role="assistant", content="After approval."), stop_reason="end"),
+        ],
     )
-    install_model_providers(monkeypatch, {"default": _CheckedModel([])})
-    identity = _identity("session")
-    continuation = approval_continuation(
-        approval_id="approval-boundary",
-        run_id="run-saved",
-        session_id="session",
-        room_id=identity.room_id,
-        thread_id=identity.thread_id,
-        requester_id=identity.requester_id,
-        state="claimed",
+    install_model_providers(monkeypatch, {"default": _CheckedModel(steps)})
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=show_tool_calls)
+    if boundary == "restored" and show_tool_calls:
+        paused = replace(paused, response_text=f"{paused.response_text}\n\n")
+    continuation = replace(
+        _approved_add_continuation(paused, identity, "approval-test"),
         show_tool_calls=show_tool_calls,
     )
-    tool = ToolExecution(tool_call_id="call-1", tool_name="inspect", result="done")
-    presentation = CollectedStreamPresentation(
-        show_tool_calls=show_tool_calls,
-        response_text="Before approval."
-        + ("\n\n🔧 `inspect` [1] ⏳" if boundary == "restored" and show_tool_calls else ""),
-        tool_trace=(
-            [ToolTraceEntry(type="tool_call_started", tool_name="inspect", tool_call_id="call-1")]
-            if boundary == "restored"
-            else []
-        ),
-        track_hidden_tools=True,
-    )
-    events = [ToolStarted(tool.call), ToolCompleted(tool.call)] if boundary == "new" else []
-    events.append(_finished(content="After approval.", tools=[tool]))
-
-    collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
-    trace: list[ToolTraceEntry] = []
-    result = await _stream_continuation_turn(
-        replace(
-            _continuation_turn_context(continuation, model_name="default", metadata=None),
-            prompt=continuation.request_body,
-            show_tool_calls=presentation.show_tool_calls,
-        ),
-        presentation,
-        resume=TurnResume(CompletedAttempt(response_text=collected.terminal_content)),
-        config=config,
-        runtime_paths=paths,
-        tool_trace_collector=trace,
-        progress=None,
-        subagent_cost=SubagentCost(),
-    )
+    result = await _approve_add(tmp_path, config, paths, identity, paused, "approved", continuation=continuation)
     assert isinstance(result, CompletedApprovalRun)
-    expected = "Before approval.\n\n" + ("🔧 `inspect` [1]\n\n" if show_tool_calls else "") + "After approval."
-    assert result.response_text == expected
-    assert len(trace) == (1 if show_tool_calls else 0)
+    expected = ["Before approval."]
+    if show_tool_calls:
+        expected.append("🔧 `calculate` [1]")
+        if boundary == "new":
+            expected.append("🔧 `sleep` [2]")
+    assert result.response_text == "\n\n".join([*expected, "After approval."])
+    assert [entry.tool_call_id for entry in result.tool_trace] == ["approved", *(["new"] if boundary == "new" else [])]
 
 
-def test_a_resumed_turn_runs_as_an_answer_to_the_event_its_paused_turn_answered() -> None:
-    """A routed turn's source is its hidden route, and its resumed run still answers the person's message."""
-    continuation = approval_continuation(reply_to_event_id="$person")
-    context = _continuation_turn_context(continuation, model_name="default", metadata=None)
-    assert context.reply_to_event_id == "$person"
-    assert context.active_event_ids == frozenset({"$source"})
+@pytest.mark.asyncio
+async def test_a_routed_approval_still_answers_the_persons_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route owns the source, but the turn still answers the person who sent the message."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("routed-approval")
+    install_model_providers(monkeypatch, {"default": _CheckedModel([_add("approved", 1, 1), answer("Five.")])})
+    paused = await _paused_turn(config, paths, identity, "Add them.", reply_to_event_id="$person")
+    continuation = replace(_approved_add_continuation(paused, identity, "approval-routed"), reply_to_event_id="$person")
+    captured: list[ResponseTurnContext] = []
+
+    def observe(ctx: ResponseTurnContext, *args: Any, **kwargs: Any) -> AsyncIterator[AIStreamChunk]:  # noqa: ANN401
+        captured.append(ctx)
+        return stream_agent_response(ctx, *args, **kwargs)
+
+    monkeypatch.setattr(approval_execution_module, "stream_agent_response", observe)
+    await _approve_add(tmp_path, config, paths, identity, paused, "approved", continuation=continuation)
+    [ctx] = captured
+    assert ctx.reply_to_event_id == "$person"
+    assert ctx.active_event_ids == frozenset({"$source"})
 
 
 async def _settle_scripted(
@@ -781,32 +889,19 @@ async def _settle_scripted(
     *,
     quiet: bool = False,
 ) -> CompletedApprovalRun | PausedAttempt:
-    """Settle a claimed approval of ``general`` whose fresh attempt plays ``stream``, as its continuation drives it."""
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    config = Config.model_validate({"agents": {"general": {"display_name": "General", "tools": []}}})
-    continuation = approval_continuation(
-        approval_id="approval-status",
-        run_id="run-saved",
-        session_id="session",
-        room_id="!room:example.org",
-        requester_id="@user:example.org",
-        state="claimed",
-    )
+    """Run approval settlement with the completion facts supplied by the response stream."""
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("typed-status")
+    install_model_providers(monkeypatch, {"default": _CheckedModel([_add("approved", 1, 1)])})
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
     monkeypatch.setattr("mindroom.approval.execution.stream_agent_response", stream)
-    return await _stream_continuation_turn(
-        replace(
-            _continuation_turn_context(continuation, model_name="default", metadata=None),
-            prompt=continuation.request_body,
-            show_tool_calls=False,
-            allow_no_report_response=quiet,
-        ),
-        CollectedStreamPresentation(show_tool_calls=False),
-        resume=TurnResume(CompletedAttempt()),
-        config=config,
-        runtime_paths=paths,
-        tool_trace_collector=[],
+    return await _approval_execution(tmp_path, config, paths).continue_run(
+        _approved_add_continuation(paused, identity, "approval-test"),
+        paused_answer=PausedAnswer(),
+        tool_context=turn_tool_context(config, paths, identity),
+        quiet=quiet,
         progress=None,
-        subagent_cost=SubagentCost(),
+        system_enrichment_items=(),
     )
 
 
@@ -863,151 +958,67 @@ async def test_an_empty_last_attempt_completes_an_approved_response_only_for_a_q
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["history", "projected_child"])
-async def test_old_or_child_tool_changes_keep_parent_terminal_content(source: str) -> None:
-    """Only newly completed parent tools can request another parent continuation attempt."""
-    tool = ToolExecution(
-        tool_call_id="old-continue",
-        tool_name="thread_model",
-        result=json.dumps(
-            {"action": "switch", "model": "large", "status": "ok", "tool": "thread_model", "when": "after-toolcall"},
-        ),
-    )
-    presentation = CollectedStreamPresentation(show_tool_calls=False)
-    parent_tools = [tool]
-    events: list[RunEvent] = []
-    if source == "projected_child":
-        events.append(ToolCompleted(replace(tool, tool_call_id="delegate:old-continue").call))
-        parent_tools = [ToolExecution(tool_call_id="delegate", tool_name="run_subagent", result="Child finished.")]
-    events.append(_finished(run_id="parent", content="Final parent answer.", tools=parent_tools))
-
-    collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
-
-    assert presentation.final_text() == ""
-    assert collected.terminal_content == "Final parent answer."
-    assert collected.tool_executions == ()
-
-
-@pytest.mark.asyncio
-async def test_the_calls_a_continuation_completed_are_its_runs_own_entries() -> None:
-    """The continuation reports the parent's calls it completed as the run's record holds them."""
-    earlier = ToolExecution(tool_call_id="earlier", tool_name="inspect", result="before")
-    current = ToolExecution(tool_call_id="current", tool_name="inspect", result="after")
-    finished = _finished(run_id="parent", content="Done.", tools=[earlier, current])
-    events = [ToolStarted(current.call), ToolCompleted(current.call), finished]
-
-    presentation = CollectedStreamPresentation(show_tool_calls=False)
-    collected = await _collect_agent_continuation(_events(*events), presentation, run_id="run", progress=None)
-
-    assert len(collected.tool_executions) == 1
-    assert collected.tool_executions[0] is current
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["finish", "pause"])
 async def test_approved_run_streams_progress_from_its_saved_presentation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
 ) -> None:
-    """Live progress resumes the saved reply, settles the approved tool, then follows the new work."""
-    paths = resolve_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / "storage",
-        process_env={"MATRIX_HOMESERVER": "https://matrix.example.org", "MINDROOM_NAMESPACE": ""},
-    )
-    config = bind_runtime_paths(
-        Config.model_validate(
-            {
-                "defaults": {"tools": []},
-                "memory": {"backend": "none"},
-                "agents": {"general": {"display_name": "General", "tools": ["calculator", "sleep"]}},
-                "models": {"default": {"provider": "synthetic", "id": "synthetic"}},
-                "tool_approval": {
-                    "default": "auto_approve",
-                    "rules": [
-                        {"match": "calculate", "action": "require_approval"},
-                    ],
-                },
-            },
-        ),
-        paths,
-    )
+    """Progress starts with the saved presentation, settles its tool, then follows the new work."""
+    paths, config = _usage_config(tmp_path)
+    config.agents["general"].tools.append(ToolConfigEntry(name="sleep"))
     identity = _identity("progress-session")
     model = _CheckedModel(
         [
-            _call("calculate", "approved", action="add", a=2, b=3),
+            calls(tool_call("calculate", "approved", action="add", a=2, b=3), content="Adding first."),
             *(
                 [_call("calculate", "gated", action="multiply", a=5, b=2)]
                 if outcome == "pause"
-                else [_call("sleep", "second", seconds=0), answer("Both results are ready.")]
+                else [
+                    _call("sleep", "second", seconds=0),
+                    answer("Both results are ready."),
+                ]
             ),
         ],
     )
     install_model_providers(monkeypatch, {"default": model})
-    paused = await _paused_turn(config, paths, identity, "Add, then keep going.")
-    saved = CollectedStreamPresentation(show_tool_calls=True, response_text="Adding first.")
-    saved.start_tool(paused.tools[0].call)
-    continuation = approval_continuation(
-        approval_id="approval-progress",
-        run_id=paused.run_id,
-        session_id=identity.session_id,
-        room_id=identity.room_id,
-        thread_id=identity.thread_id,
-        requester_id=identity.requester_id,
-        state="claimed",
-        calls=(
-            ApprovalCall(
-                "approved",
-                "calculate",
-                "general",
-                2**62,
-                decision=ApprovalDecision.APPROVED,
-                toolkit_name="calculator",
-                arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
-            ),
-        ),
-        request_body="Add, then keep going.",
-        show_tool_calls=True,
-    )
-    execution = _approval_execution(tmp_path, config, paths)
-    published: list[StructuredStreamChunk] = []
+    paused = await _paused_turn(config, paths, identity, "Add then continue.", show_tool_calls=True)
+    published: list[str] = []
 
     async def progress(chunk: StructuredStreamChunk) -> None:
-        published.append(chunk)
+        published.append(chunk.content)
 
-    result = await execution.continue_run(
-        continuation,
-        paused_answer=PausedAnswer(text=saved.response_text, tool_trace=tuple(saved.tool_trace)),
+    result = await _approval_execution(tmp_path, config, paths).continue_run(
+        replace(_approved_add_continuation(paused, identity, "approval-progress"), show_tool_calls=True),
+        paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=progress,
         system_enrichment_items=(),
     )
 
-    contents = [chunk.content for chunk in published]
-    assert contents[0] == saved.response_text
-    resumed = [content for content in contents if content != saved.response_text]
-    assert resumed[0] == "Adding first.\n\n🔧 `calculate` [1]"
-    assert all("🔧 `calculate` [1] ⏳" not in content for content in resumed)
+    assert published[0] == paused.response_text == "Adding first.\n\n🔧 `calculate` [1] ⏳"
+    later = [content for content in published if content != paused.response_text]
+    assert later[0] == "Adding first.\n\n🔧 `calculate` [1]"
+    assert all("🔧 `calculate` [1] ⏳" not in content for content in later)
     if outcome == "pause":
-        # The gated call is announced as it is planned, so the pending marker reaches the room before the pause.
         assert isinstance(result, PausedAttempt)
-        assert "🔧 `calculate` [2] ⏳" in resumed[1]
-        assert len(resumed) == 2
-        assert result.response_text == resumed[-1]
-        return
-    assert isinstance(result, CompletedApprovalRun)
-    assert "🔧 `sleep` [2] ⏳" in resumed[1]
-    assert contents[-1] == result.response_text
-    assert result.response_text.endswith("Both results are ready.")
+        assert len(later) == 2
+        assert later[-1].endswith("🔧 `calculate` [2] ⏳")
+    else:
+        assert isinstance(result, CompletedApprovalRun)
+        assert "🔧 `sleep` [2] ⏳" in later[1]
+        assert result.response_text.endswith("Both results are ready.")
+    assert result.response_text == published[-1]
 
 
 def _approved_add_continuation(
     paused: PausedAttempt,
     identity: ToolExecutionIdentity,
     approval_id: str,
+    *,
+    call_id: str = "approved",
+    request_body: str = "Add them.",
 ) -> ApprovalContinuation:
     """Return the claimed continuation of ``paused`` whose one call, the calculator's ``add`` of 2 and 3, is approved."""
     return approval_continuation(
@@ -1020,7 +1031,7 @@ def _approved_add_continuation(
         state="claimed",
         calls=(
             ApprovalCall(
-                "approved",
+                call_id,
                 "calculate",
                 "general",
                 2**62,
@@ -1029,8 +1040,9 @@ def _approved_add_continuation(
                 arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
             ),
         ),
-        request_body="Add them.",
+        request_body=request_body,
         show_tool_calls=False,
+        continuation_count=paused.continuation_count,
     )
 
 
@@ -1039,7 +1051,7 @@ def _approved_add_continuation(
     ("before", "reply"),
     [
         pytest.param("Adding first.", "Adding first.", id="wrote-before-the-pause"),
-        pytest.param(None, "Tool approval continuation completed", id="paused-without-text"),
+        pytest.param(None, "", id="paused-without-text"),
     ],
 )
 async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_once(
@@ -1052,7 +1064,7 @@ async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_
 
     Its run still holds what it carried over from the pause: the text it wrote before it, which the pause's saved
     reply already shows, or the paused notice, which no pause shows. A run that paused without text shows nothing,
-    so its reply ends with the completion note instead of the paused notice, which no longer holds once the call ran.
+    so its delivery ends the reply with the completion note, not the paused notice, which no longer holds.
     """
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     config = bind_runtime_paths(
@@ -1081,7 +1093,6 @@ async def test_an_approved_run_that_answers_without_text_shows_its_earlier_text_
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -1192,8 +1203,9 @@ async def test_a_stopped_attempt_after_an_approved_run_is_stored_as_its_own_mess
     async def redacted(event_ids: Collection[str]) -> dict[str, None]:
         return {"$reply": None} if "$reply" in event_ids else {}
 
+    # The approved run began the reply the stopped attempt continued, so deleting the reply removes both.
     assert await remove_history_of_redacted_events(storage, session, redacted) == ["$reply"]
-    assert [run.run_id for run in stored_runs(config, paths, identity.session_id)] == [paused.run_id]
+    assert stored_runs(config, paths, identity.session_id) == []
 
 
 @pytest.mark.asyncio
@@ -1293,34 +1305,17 @@ async def _approve_add(
 
     The runner reads the paused run from storage alone, and resumes with ``system_enrichment_items``.
     """
-    continuation = continuation or approval_continuation(
-        approval_id=f"approval-{call_id}",
-        run_id=paused.run_id,
-        session_id=identity.session_id,
-        room_id=identity.room_id,
-        thread_id=identity.thread_id,
-        requester_id=identity.requester_id,
-        state="claimed",
-        calls=(
-            ApprovalCall(
-                call_id,
-                "calculate",
-                "general",
-                2**62,
-                decision=ApprovalDecision.APPROVED,
-                toolkit_name="calculator",
-                arguments_digest=approval_arguments_digest({"action": "add", "a": 2, "b": 3}),
-            ),
-        ),
+    continuation = continuation or _approved_add_continuation(
+        paused,
+        identity,
+        f"approval-{call_id}",
+        call_id=call_id,
         request_body=request_body,
-        show_tool_calls=False,
-        continuation_count=paused.continuation_count,
     )
     return await _approval_execution(tmp_path / call_id, config, paths).continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=system_enrichment_items,
@@ -1333,7 +1328,7 @@ async def _approve_add(
     ("code", "recovered"),
     [pytest.param(None, True, id="unavailable"), pytest.param(QUOTA_EXHAUSTED, False, id="quota")],
 )
-async def test_approval_resume_replays_the_approved_tool_only_after_a_recoverable_failure(
+async def test_approval_resume_replays_the_approved_tool_natively_only_after_a_recoverable_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     code: str | None,
@@ -1358,26 +1353,32 @@ async def test_approval_resume_replays_the_approved_tool_only_after_a_recoverabl
     assert raised.value is error
     [run] = stored_runs(config, paths, identity.session_id)
     assert run.run_id == paused.run_id
-    assert run.status is (RunStatus.completed if recovered else RunStatus.error)
+    assert run.status is RunStatus.completed
     assert is_recovered_run(run) is recovered
-    [tool] = run.tools or ()
-    assert tool.tool_call_id == "approved"
-    assert isinstance(tool.result, str)
-    assert json.loads(tool.result) == {"operation": "addition", "result": 5}
+    assert (run.metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$waiting"
     if recovered:
-        assert (run.metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$waiting"
+        [tool] = run.tools or ()
+        assert tool.tool_call_id == "approved"
         assert run.messages[-1].content == FAILED_TURN_NOTE
+    else:
+        assert is_interrupted_replay_run(run)
+        assert not run.tools
+        assert str(error) not in (run.content or "")
 
     ctx = make_turn_context("general", session_id=identity.session_id, requester_id=identity.requester_id)
     await ai_response(replace(ctx, prompt="Continue.", execution_identity=identity), paths, config)
 
     _, resumed, follow_up = model.requests
     [result] = [message for message in resumed.messages if message.tool_call_id == "approved"]
-    assert result.content == tool.result
+    assert isinstance(result.content, str)
+    assert json.loads(result.content) == {"operation": "addition", "result": 5}
     assert request_call_ids(follow_up) == (["approved"] if recovered else [])
-    assert [message.content for message in follow_up.messages if message.role == "tool"] == (
-        [tool.result] if recovered else []
-    )
+    if recovered:
+        assert [message.content for message in follow_up.messages if message.role == "tool"] == [result.content]
+    else:
+        rendered_result = json.dumps(result.content)
+        assert rendered_result in (run.content or "")
+        assert any(rendered_result in message.get_content_string() for message in follow_up.messages)
 
 
 def _published_tokens(result: CompletedApprovalRun | PausedAttempt) -> tuple[int, int]:
@@ -1437,14 +1438,13 @@ async def test_an_approved_run_rebuilds_from_the_plugins_its_turn_captured(
         checked.append(kwargs["tools"])
         return await required_approval_tool_names(*args, **kwargs)
 
-    monkeypatch.setattr(approval_execution_module, "create_agent", recording_create_agent)
+    monkeypatch.setattr("mindroom.ai.create_agent", recording_create_agent)
     monkeypatch.setattr(approval_execution_module, "required_approval_tool_names", recording_required_tools)
 
     result = await execution.continue_run(
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=tool_context,
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -1666,8 +1666,12 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
     assert result.response_text.endswith("Done.")
     assert recorder.prompt_folded
     _, resumed, fresh = model.requests
-    fresh_prompt = fresh.messages[-1].get_content_string()
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in fresh_prompt
+    notice = fresh.messages[-1]
+    assert notice.meta.runtime_event == "attempt"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in notice.get_content_string()
+    [stand_in] = [m for m in fresh.messages if m.role == "user" and not m.from_history and not m.is_turn_context]
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert "<msg" not in stand_in.get_content_string()
     if not restarted:
         assert any(message.meta.compaction_summary == "run" for message in resumed.messages)
     for request in (resumed, fresh):
@@ -1729,8 +1733,12 @@ async def test_a_wake_across_a_model_switch_and_approval_is_folded_only_once(
     [summary] = summaries.inputs
     assert wake in summary
     if not fold_before_pause:
-        [prompt] = [m for m in second.requests[0].messages if "MODEL SWITCH" in m.get_content_string()]
-        assert prompt.meta.runtime_event == "wake"
+        [prompt] = [m for m in second.requests[0].messages if m.meta.runtime_event == "wake" and not m.from_history]
+        assert wake in prompt.get_content_string()
+        assert "MODEL SWITCH" not in prompt.get_content_string()
+        notice = second.requests[0].messages[-1]
+        assert notice.meta.runtime_event == "attempt"
+        assert "MODEL SWITCH" in notice.get_content_string()
     final = (first if fold_before_pause else second).requests[-1]
     assert all(wake not in message.get_content_string() for message in final.messages)
 
@@ -2070,7 +2078,6 @@ async def test_a_run_that_paused_without_text_shows_no_paused_notice_in_its_paus
         continuation,
         paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2135,7 +2142,6 @@ async def test_an_approved_run_settles_its_job_claims_once_it_ends(
         continuation,
         paused_answer=PausedAnswer(),
         tool_context=turn_tool_context(config, paths, identity),
-        tool_trace_collector=[],
         quiet=False,
         progress=None,
         system_enrichment_items=(),
@@ -2150,56 +2156,37 @@ async def test_fresh_attempt_pause_publishes_its_progress_before_returning_the_p
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A fresh model attempt after approval streams its text, then hands its pause back with that presentation."""
-    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    config = Config.model_validate({"agents": {"general": {"display_name": "General", "tools": []}}})
-    continuation = approval_continuation(
-        approval_id="approval-fresh-pause",
-        run_id="run-saved",
-        session_id="session",
-        room_id="!room:example.org",
-        requester_id="@user:example.org",
-        state="claimed",
-        show_tool_calls=True,
+    """The model switch's new attempt shows its text and gated call before suspending the approval again."""
+    paths, config = _usage_config(tmp_path)
+    config.models["alternate"] = ModelConfig(provider="synthetic", id="alternate")
+    model = _CheckedModel(
+        [
+            calls(tool_call("calculate", "approved", action="add", a=2, b=3), content="Checked."),
+            _call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
+            calls(tool_call("calculate", "next", action="add", a=2, b=3), content="Next, checking again."),
+        ],
     )
-    gated = ToolExecution(tool_call_id="call-2", tool_name="publish_report", tool_args={})
-
-    async def stream(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
-        yield TextDelta(" Next, publishing.")
-        yield ToolStarted(gated.call)
-        raise ResponsePausedForApproval(
-            PausedAttempt(
-                session_id="session",
-                run_id="run-fresh",
-                requirements=(RunRequirement(gated),),
-                toolkit_owners={},
-            ),
-        )
-
-    monkeypatch.setattr("mindroom.approval.execution.stream_agent_response", stream)
+    install_model_providers(monkeypatch, {"default": model, "alternate": model})
+    identity = _identity("fresh-pause")
+    paused = await _paused_turn(config, paths, identity, "Add them.")
     published: list[str] = []
 
     async def progress(chunk: StructuredStreamChunk) -> None:
         published.append(chunk.content)
 
-    result = await _stream_continuation_turn(
-        replace(
-            _continuation_turn_context(continuation, model_name="default", metadata=None),
-            prompt=continuation.request_body,
-            show_tool_calls=True,
-        ),
-        CollectedStreamPresentation(show_tool_calls=True, response_text="Checked."),
-        resume=TurnResume(CompletedAttempt()),
-        config=config,
-        runtime_paths=paths,
-        tool_trace_collector=[],
+    result = await _approval_execution(tmp_path, config, paths).continue_run(
+        replace(_approved_add_continuation(paused, identity, "approval-test"), show_tool_calls=True),
+        paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+        tool_context=turn_tool_context(config, paths, identity),
+        quiet=False,
         progress=progress,
-        subagent_cost=SubagentCost(),
+        system_enrichment_items=(),
     )
-
     assert isinstance(result, PausedAttempt)
-    assert result.run_id == "run-fresh"
-    assert published == ["Checked. Next, publishing.", "Checked. Next, publishing.\n\n🔧 `publish_report` [1] ⏳"]
+    assert result.run_id != paused.run_id
+    assert result.continuation_count == 1
+    assert any(content.endswith("Next, checking again.") for content in published)
+    assert published[-1].endswith("Next, checking again.\n\n🔧 `calculate` [3] ⏳")
     assert result.response_text == published[-1].rstrip()
 
 
@@ -2283,7 +2270,6 @@ async def test_a_call_made_before_an_approval_replays_whole_and_failed_when_the_
             continuation,
             paused_answer=PausedAnswer(text=segment.text, tool_trace=segment.tool_trace),
             tool_context=turn_tool_context(config, paths, identity),
-            tool_trace_collector=[],
             quiet=False,
             progress=None,
             system_enrichment_items=(),
@@ -2387,7 +2373,6 @@ async def test_an_approval_resume_answers_its_original_requester_s_steer(
                 continuation,
                 paused_answer=PausedAnswer(),
                 tool_context=tool_context,
-                tool_trace_collector=[],
                 quiet=False,
                 progress=None,
                 system_enrichment_items=(),
@@ -2411,3 +2396,44 @@ async def test_an_approval_resume_answers_its_original_requester_s_steer(
         assert any("newer message" in str(message.content) for message in model.requests[-1].messages)
         assert not notice.stopped_reply
     assert notice.active
+
+
+@pytest.mark.asyncio
+async def test_an_agent_continuation_whose_publication_fails_closes_its_run_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model request is closed before a failure in the approval's progress callback escapes."""
+    closed = asyncio.Event()
+
+    class Model(ScriptedModel):
+        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+            if not self.requests:
+                async for event in super().stream(request):
+                    yield event
+                return
+            try:
+                yield TextDelta("Working.")
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("publication-failure")
+    install_model_providers(monkeypatch, {"default": Model([_add("approved", 1, 1)])})
+    paused = await _paused_turn(config, paths, identity, "Add them.")
+
+    async def progress(chunk: StructuredStreamChunk) -> None:
+        if "Working." in chunk.content:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _approval_execution(tmp_path, config, paths).continue_run(
+            _approved_add_continuation(paused, identity, "approval-publication"),
+            paused_answer=PausedAnswer(text=paused.response_text, tool_trace=paused.tool_trace),
+            tool_context=turn_tool_context(config, paths, identity),
+            progress=progress,
+            quiet=False,
+            system_enrichment_items=(),
+        )
+    assert closed.is_set()

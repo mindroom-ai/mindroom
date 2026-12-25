@@ -16,6 +16,7 @@ import pytest
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
+from mindroom.hooks.decorators import hook
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -34,9 +35,12 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.support.plugins import publish_hook_plugin
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.hooks.context import AfterAnswerContext, BeforeRequestContext, RequestMessage
 
 pytestmark = pytest.mark.asyncio
 
@@ -161,3 +165,50 @@ async def test_a_team_approval_resume_carries_the_team_s_model_on_its_calls(
 
     assert isinstance(result, CompletedApprovalRun)
     assert seen_models == [("writer", "lead")]
+
+
+async def test_resume_rewrites_original_messages_and_keeps_the_continuation_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A folded request does not become the source of truth across a durable approval pause."""
+    config = _config(tmp_path)
+    paths = _runtime_paths(tmp_path)
+    identity = ToolExecutionIdentity("matrix", "code", REQUESTER, ROOM, THREAD, THREAD, "session")
+    model = ScriptedModel([answer("Progress"), calls(tool_call("write_report", "call-1")), answer("Written")])
+    ScriptedAgents({"code": model}).install(monkeypatch)
+    seen: list[tuple[str, ...]] = []
+    counts: list[int] = []
+
+    @hook("turn:before_request", agents=["code"], rooms=[ROOM])
+    async def fold(ctx: BeforeRequestContext) -> tuple[RequestMessage, ...]:
+        seen.append(tuple(m.text for m in ctx.messages))
+        return tuple(replace(m, text="Folded") if "Write the report" in m.text else m for m in ctx.messages)
+
+    @hook("turn:after_answer", agents=["code"])
+    async def continue_once(ctx: AfterAnswerContext) -> None:
+        counts.append(ctx.continuations)
+        if ctx.continuations == 0:
+            ctx.continue_with("Finish the report")
+        else:
+            ctx.stop()
+
+    plugins = publish_hook_plugin(config, paths, "fold", [fold, continue_once])
+    options = {"config": config, "runtime_paths": paths, "identity": identity, "hook_registry": plugins.hooks}
+    with registered_report_tool():
+        paused = await respond("code", "Write the report", **options)
+        assert isinstance(paused, PausedAttempt)
+        approvals = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
+        result = await resume(
+            approval_executor(config, paths),
+            paused,
+            approvals,
+            agent_name="code",
+            **options,
+            decisions={"call-1": True},
+        )
+    assert isinstance(result, CompletedApprovalRun)
+    assert counts == [0, 1]
+    assert len(seen) == len(model.requests) == 3
+    assert all(any("Write the report" in text for text in original) for original in seen), seen
+    assert all("Folded" in [m.authored_text() for m in request.messages] for request in model.requests)

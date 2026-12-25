@@ -57,6 +57,63 @@ def _hold_tool(stack: LocalWorkflowStack, *, line: str | None = None) -> tuple[a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "restart", "changed-wire"])
+async def test_caught_fork_refusal_rejoins_before_a_queued_amendment(
+    local_stack: LocalWorkflowStack,
+    mode: str,
+) -> None:
+    """A caught SDK refusal occupies its call key and replays the same error without registering a peer."""
+    stack = local_stack
+    source = """\
+from mindroom.workflow import WorkflowError, ask_user, spawn
+
+def main(args):
+    source = spawn(name="source")
+    spawn(name="taken")
+    try:
+        source.fork("taken")
+    except WorkflowError as error:
+        assert "needs its own peer name" in str(error)
+    else:
+        assert False, "fork unexpectedly registered"
+    return ["original", ask_user("Apply the review?")]
+"""
+    stack.show()
+    await _start_job(stack, source)
+    run_id = stack.run_id
+    question_key = "@3"
+
+    def waiting(attempt: int) -> bool:
+        q = stack.store.get_node(run_id, question_key)
+        return q is not None and q.attempt == attempt and q.state is WorkflowNodeState.WAITING and "event_id" in q.links
+
+    await stack.until(lambda: waiting(1))
+    candidate = source.replace('"original"', '"amended"')
+    if mode == "changed-wire":
+        candidate = candidate.replace('source.fork("taken")', 'source.fork("source")')
+    assert (await _amend(stack, run_id, source=candidate, reason="Review"))["status"] == "queued"
+    attempt = 1
+    if mode == "restart":
+        await stack.restart(kill=True)
+        await stack.next_primary()
+        attempt = 2
+        await stack.until(lambda: waiting(2) or stack.store.get_run(run_id).finished_at is not None)
+    assert waiting(attempt)
+    question = stack.store.get_node(run_id, question_key)
+    assert question is not None
+    assert await stack.engine.answer(run_id, question.key, question.generation, "Yes")
+    done = await stack.engine.wait(run_id)
+    [decision] = stack.store.amendments(run_id)
+    assert (done.result, decision.status) == (
+        (["original", "Yes"], "rejected") if mode == "changed-wire" else (["amended", "Yes"], "applied")
+    )
+    refused = stack.store.get_node(run_id, "@2")
+    assert refused is not None
+    assert (refused.state, refused.name, refused.handle) == (WorkflowNodeState.FAILED, None, None)
+    assert refused.wire_digest is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("matches", [False, True], ids=["reject-changed-write", "append-before-review"])
 async def test_amend_before_next_root_call(
     local_stack: LocalWorkflowStack,
@@ -101,6 +158,11 @@ def main(args):
             reason="Benchmark before review",
         )
         assert receipt["status"] == "queued"
+        assert receipt["run_id"] == run.run_id
+        assert set(receipt) == {"run_id", "id", "status", "message"}
+        assert "not applied" in receipt["message"]
+        assert "request it now" in receipt["message"]
+        assert "automatically" in receipt["message"]
     finally:
         release.set()
     done = await local_stack.engine.wait(run.run_id)
@@ -264,7 +326,10 @@ def main(args):
         if restart != "unamended":
             [receipt] = stack.store.amendments(run_id)
             assert receipt.status == "queued"
-    await stack.call("workflow_write", action="steer", run_id=run_id, message="steered")
+    steered = json.loads(await stack.call("workflow_write", action="steer", run_id=run_id, message="steered"))
+    assert steered["delivered"] == 1
+    assert "inbox" in steered["message"]
+    assert "not proof" in steered["message"]
     done = await stack.engine.wait(run_id)
     await wait_for_status(stack.jobs, handle["job_id"], "completed")
     if restart == "unamended":
@@ -1111,7 +1176,15 @@ def main(args):
             '    return "original"',
             '    try:\n        _gateway().source("sub", key="@1")\n    except Exception:\n        pass\n    raise RuntimeError("after prefetch")',
         )
-        await _amend(parity_stack, run.run_id, source=candidate, reason="Review")
+        proposal = {
+            "action": "amend",
+            "run_id": run.run_id,
+            "source": candidate,
+            "reason": "Review",
+            "call_id": "prefetch-edit",
+        }
+        queued = json.loads(await parity_stack.call("workflow_write", **proposal))
+        assert queued["status"] == "queued"
     finally:
         release.set()
     done = await parity_stack.engine.wait(run.run_id)
@@ -1121,6 +1194,12 @@ def main(args):
         "rejected",
         "Candidate changed or could not read an original saved workflow.",
     )
+    assert json.loads(await parity_stack.call("workflow_write", **proposal)) == {
+        "run_id": run.run_id,
+        "id": queued["id"],
+        "status": "rejected",
+        "detail": decision.detail,
+    }
     assert parity_stack.store.get_source(run.run_id, 1, "sub") is None
     assert parity_stack.store.get_node(run.run_id, "@1") is None
 

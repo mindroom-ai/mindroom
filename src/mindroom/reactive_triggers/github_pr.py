@@ -459,6 +459,7 @@ class GitHubPRPoller:
                     error_message=message,
                     expected_rule_uid=rule.rule_uid,
                     poll_started_at=base.next_poll_at if base.next_poll_at is not None else now,
+                    open_streak=errors >= rm.FAILURE_NOTICE_THRESHOLD,
                 )
                 if queued:
                     return "health_notice"

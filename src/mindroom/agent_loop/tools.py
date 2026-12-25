@@ -8,7 +8,8 @@ from dataclasses import dataclass, field, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.goal_mode import goal_start_error, is_goal_action, is_goal_start
+from mindroom.goal_mode import is_goal_action, is_goal_start
+from mindroom.goal_rules import goal_start_error
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.runs import FailingTool, ToolExecution
@@ -397,20 +398,9 @@ def plan_tool_batch(
         if is_goal_start(function) and (refusal := _goal_start_refusal(function, arguments or {}, len(tool_calls))):
             calls.append(_refused(call_id, function.name, refusal, arguments, counts=True))
             continue
-        calls.append(_plan_call(function, call_id, arguments, index))
+        execution = function.planned_execution(call_id, arguments)
+        calls.append(PlannedCall(function=function, execution=execution, index=index))
     return ToolBatch(calls=tuple(calls), refused_for_failures=tuple(refused_for_failures))
-
-
-def _plan_call(
-    function: ToolFunction,
-    call_id: str,
-    arguments: dict[str, Any] | None,
-    index: int,
-) -> PlannedCall | RefusedCall:
-    execution = function.planned_execution(call_id, arguments)
-    if execution.is_error:
-        return RefusedCall(execution=execution, answer=tool_result_message(execution), counts=True)
-    return PlannedCall(function=function, execution=execution, index=index)
 
 
 def answered_tool_batch(answers: Sequence[Message]) -> ToolBatch:
@@ -468,7 +458,6 @@ def skip_later_stages(planned: Sequence[PlannedCall], stage: int, reason: str) -
         execution.is_error = True
         execution.counts_as_tool_failure = False
         execution.requires_confirmation = False
-        execution.external_execution_required = False
         execution.approval_type = None
         execution.result = reason
     return skipped
@@ -485,7 +474,7 @@ def failed_answer(
     """Return the tool message that answers a call the loop did not run, marked failed so Claude and Gemini read it as one.
 
     The loop answers this way a call to a tool it does not offer, one whose arguments cannot be decoded, one past the
-    per-turn limit, one of a tool that keeps failing, one the output limit cut off, and one whose approval was denied.
+    per-turn limit, one of a tool that keeps failing, and one the output limit cut off.
     """
     return Message(
         role="tool",
@@ -539,7 +528,7 @@ async def _run_call(
 ) -> None:
     """Run one call, hand over its progress while it runs, record its outcome, and hand it over with its result."""
     execution = call.execution
-    context = run.call_context(execution.tool_call_id, human_approved=execution.human_approved)
+    context = run.call_context(execution.tool_call_id, execution=execution)
     read_only = call.function.is_read_only_call(execution.tool_args)
     async with display_progress(
         lambda text: emit(ToolProgress(execution.tool_call_id, text)),
@@ -576,7 +565,7 @@ def tool_result_content(result: str | None, *, is_error: bool | None) -> str | N
 
 
 def tool_result_message(execution: ToolExecution, media: ToolValue | None = None) -> Message:
-    """Return the tool message that answers ``execution`` with its recorded result.
+    """Return the tool message that answers ``execution`` with its recorded answer.
 
     ``media`` is the tool value whose media the message carries, including checked media on a failed outcome
     (exceptions and withheld results carry empty media). A success without text says so (``tool_result_content``).
@@ -589,7 +578,7 @@ def tool_result_message(execution: ToolExecution, media: ToolValue | None = None
         files = list(media.files) or None
     return Message(
         role="tool",
-        content=tool_result_content(execution.result, is_error=execution.is_error),
+        content=tool_result_content(execution.answer, is_error=execution.is_error),
         tool_call_id=execution.tool_call_id,
         tool_name=execution.tool_name,
         tool_args=execution.tool_args,

@@ -32,7 +32,6 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.api.workers import maintain_leased_workers
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
@@ -91,13 +90,15 @@ from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_STARTUP_MANIFEST_HASH,
     _ANNOTATION_STATE_SCOPE_WORKER_KEY,
     ANNOTATION_TEMPLATE_HASH,
+    ANNOTATION_WORKER_IMAGE,
     ANNOTATION_WORKER_KEY,
     parse_sandbox_annotation,
     worker_auth_token,
 )
-from mindroom.workers.in_flight import worker_call_in_flight
+from mindroom.workers.in_use import maintain_leased_workers, worker_call_in_flight
 from mindroom.workers.models import (
     LABEL_WORKER_SANDBOX,
+    WorkerEnvironment,
     WorkerHandle,
     WorkerLaunchConfig,
     WorkerReadyProgress,
@@ -333,7 +334,7 @@ class _FakeAppsApi:
                     **annotations,
                 }
         spec = body.get("spec")
-        if isinstance(spec, dict) and "replicas" in spec:
+        if isinstance(spec, dict) and "replicas" in spec and spec["replicas"] != deployment.spec.replicas:
             deployment.spec.replicas = spec["replicas"]
             deployment.status.ready_replicas = spec["replicas"]
         deployment.metadata.generation += 1
@@ -1189,24 +1190,32 @@ def test_kubernetes_worker_tmp_has_an_eviction_size_limit(tmp_path: Path) -> Non
     assert pod_spec["containers"][0]["securityContext"]["readOnlyRootFilesystem"] is True
 
 
-def test_kubernetes_worker_tmp_size_limit_also_sizes_container_ephemeral_storage(tmp_path: Path) -> None:
+@pytest.mark.parametrize("request_override", [None, "2Gi"])
+def test_kubernetes_worker_tmp_size_limit_also_sizes_container_ephemeral_storage(
+    tmp_path: Path,
+    request_override: str | None,
+) -> None:
     """A configured /tmp size must not be undercut by a cluster-default container ephemeral-storage limit."""
     backend, apps_api, _core_api = _backend(
         runtime_paths=resolve_primary_runtime_paths(
             config_path=Path("config.yaml"),
             storage_path=tmp_path / "mindroom-test-storage",
         ),
-        tmp_size_limit="8Gi",
+        tmp_size_limit="50G",
     )
+    if request_override is not None:
+        initial = backend.script_recovery_signature()
+        backend.config = backend._resources.config = replace(backend.config, ephemeral_storage_request=request_override)
+        assert backend.script_recovery_signature() == initial
 
     backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
 
     pod_spec = apps_api.created_bodies[0]["spec"]["template"]["spec"]
     volumes = {volume["name"]: volume for volume in pod_spec["volumes"]}
-    assert volumes["worker-tmp"] == {"name": "worker-tmp", "emptyDir": {"sizeLimit": "8Gi"}}
+    assert volumes["worker-tmp"] == {"name": "worker-tmp", "emptyDir": {"sizeLimit": "50G"}}
     resources = pod_spec["containers"][0]["resources"]
-    assert resources["requests"] == {"memory": "256Mi", "cpu": "100m", "ephemeral-storage": "8Gi"}
-    assert resources["limits"] == {"memory": "1Gi", "cpu": "500m", "ephemeral-storage": "8Gi"}
+    assert resources["requests"] == {"memory": "256Mi", "cpu": "100m", "ephemeral-storage": request_override or "50G"}
+    assert resources["limits"] == {"memory": "1Gi", "cpu": "500m", "ephemeral-storage": "50G"}
 
 
 def test_kubernetes_worker_exposes_container_resource_limits_via_downward_api(tmp_path: Path) -> None:
@@ -1385,6 +1394,49 @@ def test_kubernetes_worker_omits_runtime_class_when_unset(tmp_path: Path) -> Non
     backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
 
     assert "runtimeClassName" not in apps_api.created_bodies[0]["spec"]["template"]["spec"]
+
+
+def test_alternate_image_only_changes_the_selected_empty_worker(tmp_path: Path) -> None:
+    """Selecting software never changes the default worker or mounts its workspace in the selected pod."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps, _ = _backend(runtime_paths=paths)
+    image = "runner/tools@sha256:" + "a" * 64
+    environment = WorkerEnvironment("tools", image, "Extra tools")
+    named_key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    with pytest.raises(WorkerBackendError, match="empty isolated scratch"):
+        backend.ensure_worker(WorkerSpec(named_key, environment=environment))
+    backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A))
+    alternate = WorkerSpec(named_key, sandbox=WorkerSandboxConfig(), environment=environment)
+    backend.ensure_worker(alternate)
+    default, selected = [body["spec"]["template"]["spec"] for body in apps.created_bodies]
+    assert default["containers"][0]["image"] == backend.config.image
+    assert selected["containers"][0]["image"] == image
+    mounts = selected["containers"][0]["volumeMounts"]
+    assert not any("agents/" in mount.get("subPath", "") for mount in mounts)
+    assert all(mount["readOnly"] for mount in mounts if ".shared_credentials" in mount.get("subPath", ""))
+    backend.ensure_worker(alternate)
+    assert len(apps.created_bodies) == 2
+
+
+def test_idle_reconciliation_keeps_the_selected_isolated_worker_image(tmp_path: Path) -> None:
+    """A template rebuild at zero replicas must render the same isolated image that drift detection saw."""
+    paths = resolve_primary_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
+    backend, apps, _ = _backend(runtime_paths=paths, reconcile_pod_templates=True)
+    image = "runner/tools@sha256:" + "a" * 64
+    key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    spec = WorkerSpec(key, sandbox=WorkerSandboxConfig(), environment=WorkerEnvironment("tools", image, "Extra tools"))
+    handle = backend.ensure_worker(spec, now=10.0)
+    deployment = apps.deployments[handle.worker_id]
+    deployment.spec.replicas = 0
+    deployment.metadata.annotations["mindroom.ai/worker-status"] = "idle"
+    deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH] = "stale-hash"
+
+    idle = backend._handle_from_deployment(deployment, now=20.0)
+    assert backend._reconcile_worker_deployment(idle, now=20.0) is not None
+    rebuilt = apps.created_bodies[-1]
+    assert rebuilt["spec"]["replicas"] == 0
+    assert rebuilt["spec"]["template"]["spec"]["containers"][0]["image"] == image
+    assert rebuilt["metadata"]["annotations"][ANNOTATION_WORKER_IMAGE] == image
 
 
 def test_kubernetes_worker_pod_uses_image_pull_secrets_only_when_configured(tmp_path: Path) -> None:
@@ -4484,6 +4536,31 @@ def _expire(apps_api: _FakeAppsApi, worker_id: str, *, replicas: int) -> None:
     deployment.spec.replicas = replicas
 
 
+def test_kubernetes_cleanup_caps_only_subagent_worker_idle_timeout(tmp_path: Path) -> None:
+    """With a 24-hour general timeout, only the subagent worker expires after 30 minutes."""
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=Path("config.yaml"),
+        storage_path=tmp_path / "mindroom-test-storage",
+    )
+    backend, apps_api, _core_api = _backend(runtime_paths=runtime_paths, idle_timeout_seconds=24 * 60 * 60)
+    base_key = _TEST_SCOPED_WORKER_KEY_A
+    subagent_key = subagent_worker_key(base_key, "d" * 32)
+    thread_key = thread_worker_key(base_key, "!room:example.test", "$thread")
+    handles = {
+        key: backend.ensure_worker(_spec(key, state_scope_worker_key=None if key == base_key else base_key), now=0.0)
+        for key in (base_key, subagent_key, thread_key)
+    }
+
+    assert backend.cleanup_idle_workers(now=29 * 60) == []
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60)] == [subagent_key]
+    subagent_id = handles[subagent_key].worker_id
+    assert apps_api.deployments[subagent_id].spec.replicas == 0
+    assert [worker.worker_key for worker in backend.cleanup_idle_workers(now=31 * 60 + 1)] == [subagent_key]
+    assert subagent_id not in apps_api.deployments
+    assert (backend.storage_root / backend._state_subpath(subagent_key)).exists() is False
+    assert all(apps_api.deployments[handles[key].worker_id].spec.replicas == 1 for key in (base_key, thread_key))
+
+
 _PINNED_OWN_WORKERS = pytest.mark.parametrize(
     "pin",
     [
@@ -4697,6 +4774,17 @@ def _named_spec(name_digit: str = "e") -> WorkerSpec:
         named_worker_key(_TEST_SCOPED_WORKER_KEY_A, name_digit * 32),
         state_scope_worker_key=_TEST_SCOPED_WORKER_KEY_A,
     )
+
+
+def test_kubernetes_broken_answer_still_stops_a_named_worker(tmp_path: Path) -> None:
+    """A named worker must not silently resume on a replacement pod."""
+    backend, apps_api, _core_api = _named_backend(tmp_path)
+    handle = backend.ensure_worker(_named_spec(), now=10.0)
+
+    result = backend.record_failure(handle.worker_key, "answer broke off", now=11.0, stop=False)
+
+    assert result.status == "failed"
+    assert apps_api.deployments[handle.worker_id].spec.replicas == 0
 
 
 def test_kubernetes_cleanup_stops_then_removes_a_named_worker_no_call_ran_in(tmp_path: Path) -> None:
@@ -5738,6 +5826,54 @@ def test_kubernetes_backend_failure_invalidates_ready_cache() -> None:
     assert _kubernetes_api_call_counts(apps_api, core_api) != calls_after_failure
 
 
+@pytest.mark.parametrize("replacement_starting", [False, True])
+def test_kubernetes_broken_answer_rechecks_worker_without_stopping_it(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    replacement_starting: bool,
+) -> None:
+    """Recheck the existing Deployment, waiting for its pod if it is not yet ready."""
+    backend, apps_api, _core_api = _backend()
+    spec = _spec(_TEST_SCOPED_WORKER_KEY_A)
+    health_reads = _answer_worker_health(backend, lambda: WORKER_PROTOCOL_VERSION)
+    first = backend.ensure_worker(spec, now=10.0)
+    deployment = apps_api.deployments[first.worker_id]
+    if replacement_starting:
+        deployment.status.ready_replicas = 0
+    polls: list[float] = []
+
+    def finish_starting(delay: float) -> None:
+        assert deployment.spec.replicas == 1
+        polls.append(delay)
+        deployment.status.ready_replicas = 1
+
+    monkeypatch.setattr(kubernetes_resources_module, "time", SimpleNamespace(time=time.time, sleep=finish_starting))
+    apps_api.patched_bodies.clear()
+    result = backend.record_failure(
+        spec.worker_key,
+        "answer broke off",
+        now=11.0,
+        startup_count=first.startup_count,
+        stop=False,
+    )
+
+    assert apps_api.patched_bodies == []
+    assert deployment.spec.replicas == 1
+    assert result.status == ("starting" if replacement_starting else "ready")
+    assert health_reads == [first.worker_id]
+
+    verified = backend.ensure_worker(spec, now=12.0)
+
+    assert verified.status == "ready"
+    assert verified.startup_count == first.startup_count
+    assert verified.incarnation == first.incarnation
+    assert health_reads == [first.worker_id, first.worker_id]
+    assert len(polls) == int(replacement_starting)
+    assert all(
+        cast("dict[str, object]", body.get("spec", {})).get("replicas", 1) == 1 for _, body in apps_api.patched_bodies
+    )
+
+
 @pytest.mark.parametrize("crashed", [False, True])
 def test_kubernetes_backend_reconciles_drifted_idle_worker_template(tmp_path: Path, *, crashed: bool) -> None:
     """Reconciliation should recreate scaled-down workers whose pod template drifted from current config."""
@@ -6526,6 +6662,31 @@ def test_kubernetes_stale_worker_refusal_under_always_blames_no_cached_copy() ->
 
     assert str(exc.value).endswith("Use a worker image built for this MindRoom release.")
     assert len(apps_api.created_bodies) == 2
+
+
+@pytest.mark.parametrize("protocol_offset", [-1, 1], ids=["older", "newer"])
+def test_kubernetes_incompatible_alternate_worker_names_only_its_public_alias(protocol_offset: int) -> None:
+    """A digest-pinned environment's mismatch names its alias and gives no mutable-tag troubleshooting hint."""
+    backend, apps_api, _core_api = _backend()
+    image = "runner/tools@sha256:" + "a" * 64
+    environment = WorkerEnvironment("tools", image, "Extra tools")
+    key = named_worker_key(_TEST_SCOPED_WORKER_KEY_A, "a" * 32)
+    protocol = WORKER_PROTOCOL_VERSION + protocol_offset
+    _answer_worker_health(backend, lambda: protocol)
+
+    with pytest.raises(WorkerBackendError, match=f"got {protocol} ") as exc:
+        backend.ensure_worker(WorkerSpec(key, sandbox=WorkerSandboxConfig(), environment=environment), now=10.0)
+
+    reason = str(exc.value)
+    assert reason.startswith("Kubernetes worker environment 'tools' is incompatible")
+    assert "runner/tools" not in reason
+    assert "sha256:" not in reason
+    assert backend.config.image not in reason
+    assert "mutable tag" not in reason
+    assert "pull policy" not in reason
+    assert len(apps_api.created_bodies) == 2
+    deployment = next(iter(apps_api.deployments.values()))
+    assert deployment.metadata.annotations["mindroom.ai/failure-reason"] == reason
 
 
 @pytest.mark.parametrize("image_pull_policy", ["IfNotPresent", "Always"])
@@ -8932,6 +9093,10 @@ def test_kubernetes_sandbox_reconcile_preserves_sandbox_and_blocks_extra_label(
     deployment = apps_api.deployments[handle.worker_id]
     deployment.spec.replicas = 0
     deployment.metadata.annotations["mindroom.ai/worker-status"] = "idle"
+    deployment.metadata.annotations[ANNOTATION_WORKER_IMAGE] = "runner/tools@sha256:" + "a" * 64
+    idle = backend._handle_from_deployment(deployment, now=20.0)
+    assert backend._reconcile_worker_deployment(idle, now=20.0) is None
+
     deployment.metadata.annotations[ANNOTATION_TEMPLATE_HASH] = "stale-hash"
 
     assert (
@@ -8946,6 +9111,7 @@ def test_kubernetes_sandbox_reconcile_preserves_sandbox_and_blocks_extra_label(
     reconciled = backend._reconcile_worker_deployment(backend._handle_from_deployment(deployment, now=20.0), now=20.0)
     assert reconciled is not None
     reconciled_body = apps_api.created_bodies[-1]
+    assert reconciled_body["spec"]["template"]["spec"]["containers"][0]["image"] == backend.config.image
     assert reconciled_body["metadata"]["labels"][LABEL_WORKER_SANDBOX] == "true"
     assert parse_sandbox_annotation(reconciled_body["metadata"]["annotations"]) == sandbox
     workspace_mounts = [
@@ -9472,6 +9638,7 @@ def test_off_cluster_scratch_launch_has_no_primary_storage(
         storage_mount_path="/app/private-mount-sentinel",
         storage_subpath_prefix="private-prefix-sentinel",
         tmp_size_limit="512Mi",
+        ephemeral_storage_request="128Mi",
         user_resources={"@identity-requester:example.org": {"limits": {"memory": "3Gi"}}},
     )
     normal_key = "v1:identity-tenant:user_agent:~@identity-requester:example.org:identity-agent"
@@ -9577,7 +9744,7 @@ def _assert_scratch_manifests(
     [container] = pod["spec"]["containers"]
     limits = container["resources"]["limits"]
     assert limits["memory"] == (config.resources_for_profile("large")[1]["memory"] if spec.resource_profile else "3Gi")
-    assert limits["ephemeral-storage"] == "512Mi"
+    assert container["resources"]["requests"]["ephemeral-storage"] == limits["ephemeral-storage"] == "512Mi"
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
     assert all("persistentVolumeClaim" not in volume for volume in pod["spec"]["volumes"])
     assert [v["emptyDir"] for v in pod["spec"]["volumes"] if "emptyDir" in v] == [
