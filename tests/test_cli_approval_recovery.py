@@ -9,6 +9,7 @@ import json
 import re
 import time
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, Mock
@@ -55,7 +56,7 @@ from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, Knowledge
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
 from mindroom.llm.message_meta import MessageMeta
-from mindroom.llm.messages import Message, is_continuation_notice, system_text
+from mindroom.llm.messages import Message, is_continuation_notice, render_transient_context, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import ProviderCall, RunMetrics
 from mindroom.matrix.users import AgentMatrixUser
@@ -1495,6 +1496,11 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
 
+_SAVED_SESSION_DATE = render_transient_context(
+    ("<mindroom_session_context>\nCurrent date: Friday, March 20, 2026 (UTC, UTC).\n</mindroom_session_context>",),
+)
+
+
 async def _checkpointed_batch(
     runtime: ToolRuntimeContext,
     store: ConversationStore,
@@ -1556,7 +1562,8 @@ async def _checkpointed_batch(
         content="recover actual request",
         images=[Image(url="https://example.test/request.png")],
     )
-    state = checkpoint_loop_state([prompt, assistant], catalog.run, record)
+    date = Message(role="user", content=_SAVED_SESSION_DATE, is_turn_context=True)
+    state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
     checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
     completed_receipt = None
@@ -1938,6 +1945,8 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     assert len(provider.requests) == (3 if goal == "active" else 2 if nested == "approval" else 1)
     # The follow-up run reads the receipt after its input and keeps it, unchanged, in its later request.
     first = provider.requests[0]
+    contents = [message.get_content_string() for message in first.messages]
+    assert [text for text in contents if "Current date:" in text] == [_SAVED_SESSION_DATE]
     assert (first.messages[-1].role, first.messages[-1].content) == ("user", RECEIPT_TEXT)
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
@@ -2470,6 +2479,9 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
             origin=replace(request.response_envelope.origin, intent=TurnIntent.SCHEDULED_FIRE),
         ),
     )
+    clock = Mock()
+    clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 23, 59, tzinfo=tz)
+    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
     with tool_runtime_context(runtime), pytest.raises(ResponsePausedForApproval) as raised:
         await ai.ai_response(
             replace(
@@ -2486,6 +2498,7 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
             config,
         )
     pause = raised.value.paused
+    clock.now.side_effect = lambda tz: datetime(2026, 3, 21, 0, 1, tzinfo=tz)
 
     async def publish_cards(continuation, *_args, **_kwargs):
         await approvals.activate_approval_continuation(
@@ -2531,6 +2544,12 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     assert isinstance(result, CompletedApprovalRun)
     assert result.response_text.endswith("Done.")
     assert cli_recovery_reads == ([[]] if mode == "minimal" else [])
+    if mode == "minimal":
+        for model_request in (*default.requests, *alternate.requests):
+            contents = [message.get_content_string() for message in model_request.messages]
+            assert [text for text in contents if "Current date:" in text] == [_SAVED_SESSION_DATE]
+            prompt_index = next(index for index, text in enumerate(contents) if prompt in text)
+            assert contents[prompt_index + 1] == _SAVED_SESSION_DATE
     for provider, expected in ((default, 2), (alternate, 1)):
         recalls = {
             message.id: message.content

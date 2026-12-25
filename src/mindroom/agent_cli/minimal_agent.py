@@ -148,6 +148,7 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
+    include_session_context: bool = True,
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
@@ -156,7 +157,7 @@ def minimal_turn(
     Sandboxed minimal turns send the allowlisted sandbox prompt and the date, but drop other ambient context.
     """
     surface = build.surface
-    session_context = build.prompt.turn_context or ""
+    session_context = (build.prompt.turn_context or "") if include_session_context else ""
     if surface.worker_sandbox is not None:
         bootstrap = minimal_system_message(
             agent_name=build.spec.id,
