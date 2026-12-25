@@ -930,7 +930,7 @@ class WorkflowEngine:
                 raise
             return False
         if changed:
-            self.wake_node(n.run_id, f"n{n.seq}")
+            self.wake_node(n.run_id, n.public_id)
         return changed
 
     @property
@@ -1853,7 +1853,7 @@ class WorkflowEngine:
             return text
         all_nodes = await asyncio.to_thread(self.store.nodes, run.run_id, light=True)
         bad = (WorkflowNodeState.FAILED, WorkflowNodeState.INDETERMINATE)
-        failed = [f"n{node.seq}" for node in all_nodes if node.kind != "group" and node.state in bad]
+        failed = [node.public_id for node in all_nodes if node.kind != "group" and node.state in bad]
         if not failed:
             return text
         named = ", ".join(failed[:_MAX_FAILED_NAMED]) + (", ..." if len(failed) > _MAX_FAILED_NAMED else "")

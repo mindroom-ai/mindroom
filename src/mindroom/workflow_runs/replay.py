@@ -449,7 +449,7 @@ def indeterminate(node: WorkflowNode, said: object = None, *, cause: str | None 
     """Return the end of a call that may have run, with what its tool *said* when it failed after it was invoked."""
     message = (
         f"This call may already have run (attempt {node.attempt}). Check its effect; "
-        f'to run it again call workflow_write(action="resume", run_id=..., rerun=["n{node.seq}"]).'
+        f'to run it again call workflow_write(action="resume", run_id=..., rerun=["{node.public_id}"]).'
     )
     message = f"{said}\n\n{message}" if said else message
     error: dict[str, object] = {"kind": "indeterminate", "message": message}
@@ -497,7 +497,7 @@ def call_outcome(node: WorkflowNode, call: ScriptCallRecord) -> tuple[Outcome, b
 
 def receipt(node: WorkflowNode) -> NodeReceipt:
     """Return what the script is told about *node*; a result too large for the row is named, not inlined."""
-    node_id = f"n{node.seq}"
+    node_id = node.public_id
     spilled = node.result_file is not None
     raw = node.links.get("stop_reason")
     return NodeReceipt(
