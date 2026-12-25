@@ -10049,7 +10049,7 @@ def test_lookalike_separator_refusal_names_no_url(separator: str) -> None:
 
 
 @pytest.mark.parametrize("separator", _LOOKALIKE_SEPARATORS)
-def test_git_auth_env_refuses_a_lookalike_separator_without_raising(separator: str, tmp_path: Path) -> None:
+def test_git_auth_env_refuses_a_lookalike_separator_without_raising(separator: str) -> None:
     """``_git_auth_env`` must be safe on its own, not because of when it is called.
 
     Every caller reaches it only after ``_persistable_remote_url`` has refused
@@ -10060,7 +10060,7 @@ def test_git_auth_env_refuses_a_lookalike_separator_without_raising(separator: s
     secret = "S3CR3T-CANARY"  # noqa: S105
     repo_url = f"https://user:{secret}{separator}example.com/org/repo.git"
 
-    assert knowledge_git_source_module._git_auth_env(repo_url, None, test_runtime_paths(tmp_path)) is None
+    assert knowledge_git_source_module._git_auth_env(repo_url, {}) is None
 
 
 @pytest.mark.parametrize("separator", ["\uff20", "\uff1a"])
