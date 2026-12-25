@@ -23423,6 +23423,7 @@ visibility = ["mindroom.api.client_api"]
 path = "mindroom.goal_admission"
 depends_on = [
     "mindroom.llm",
+    "mindroom.matrix_content_keys",
     "mindroom.reply_lifecycle",
     "mindroom.commands.parsing",
     "mindroom.goal_rules",

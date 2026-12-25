@@ -345,10 +345,11 @@ class CancelSpan:
 
 @dataclass(frozen=True, slots=True)
 class SettleGoal:
-    """In the transaction: settle active work still bound to this reply."""
+    """In the transaction: settle work still bound to this reply."""
 
     action: Literal["pause", "empty", "progress"]
     reason: str = ""
+    has_answer: bool = False
 
 
 type Effect = SettleSources | FenceApproval | CancelSpan | SettleGoal

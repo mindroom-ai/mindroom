@@ -4985,7 +4985,7 @@ async def test_editing_a_goal_status_command_does_not_authorize_a_task(
         assert await other.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
-async def _send_goal(turn: _Turn, number: int, body: str) -> None:
+async def _send_goal(turn: _Turn, number: int, body: str, *, timestamp: int | None = None) -> None:
     if number == 0:
         assert turn.bot.client is not None
         room = turn.bot.client.rooms[_ROOM]
@@ -4994,7 +4994,12 @@ async def _send_goal(turn: _Turn, number: int, body: str) -> None:
     content: dict[str, object] = {"msgtype": "m.text", "body": body}
     if number:
         content["m.relates_to"] = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
-    await _dispatch_room_message(turn, f"$msg{number}" if number else _SOURCE, number + 2, content)
+    await _dispatch_room_message(
+        turn,
+        f"$msg{number}" if number else _SOURCE,
+        timestamp if timestamp is not None else number + 2,
+        content,
+    )
     await drain_coalescing(turn.bot)
 
 

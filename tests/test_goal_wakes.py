@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -51,8 +52,6 @@ async def _admit(
     request: ResponseRequest,
     reply_id: str,
     entity: str = "general",
-    *,
-    replaying: bool = False,
 ) -> tuple[ResponseRequest, FixedReply | None]:
     return await admit_goal(
         store.goals,
@@ -61,7 +60,6 @@ async def _admit(
         entity=entity,
         kind="agent",
         max_wakes=1,
-        replaying=replaying,
     )
 
 
@@ -206,6 +204,8 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
     assert waiting
     assert (waiting.status, waiting.reason) == ("waiting", None)
     assert await store.change(waiting, "wake", reply_id="check", max_wakes=1) is None
+    waiting_at_ms = datetime.fromisoformat(waiting.updated_at).timestamp() * 1000
+    request = replace(request, current_timestamp_ms=waiting_at_ms + 1000)
 
     wrong_author = replace(author, transport_sender_id="@other:test", requester_id="@other:test")
     restricted = replace(author, restrictions=replace(DENY_ALL, no_tools=True))
@@ -225,7 +225,8 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
         assert notice is None
         assert waiting == await store.get(request.room_id, request.thread_id)
 
-    replay, notice = await _admit(journal_store, request, "old-reply", replaying=True)
+    stale = replace(request, current_timestamp_ms=waiting_at_ms - 1000)
+    replay, notice = await _admit(journal_store, stale, "old-reply")
     assert replay.owner_run is None
     assert notice is None
     assert waiting == await store.get(request.room_id, request.thread_id)

@@ -150,11 +150,17 @@ def halt(tx: Transaction, goal: Goal, *, clear: bool) -> bool:
 def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
     """Commit the model outcome with its reply, never against a replaced, paused or fulfilled goal."""
     goal = _read(tx, reply.room_id, encode_thread_id(reply.thread_id))
-    if not goal or goal.bound_reply_id != reply.reply_id or goal.status != "active":
+    if not goal or goal.bound_reply_id != reply.reply_id:
         return
-    if effect.action == "progress" and not goal.consecutive_empty_replies:
+    action, reason = effect.action, effect.reason
+    if goal.waiting_for_requester:
+        # Keep the wait only if this turn durably answered, not for a tools-only or budget-ended reply.
+        if action != "pause" and effect.has_answer:
+            return
+        action, reason = "pause", reason or "empty_replies"
+    elif goal.status != "active" or (action == "progress" and not goal.consecutive_empty_replies):
         return
-    new = goal.transition(effect.action, effect.reason, outcome=None, reply_id=None, max_wakes=0)
+    new = goal.transition(action, reason, outcome=None, reply_id=None, max_wakes=0)
     if new is not None:
         _save(tx, goal, new)
 

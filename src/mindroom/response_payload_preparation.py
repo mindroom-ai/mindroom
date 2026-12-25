@@ -36,7 +36,7 @@ from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
 from mindroom.timing import elapsed_ms_between, emit_elapsed_timing
 from mindroom.turn_restrictions import TurnRestrictions
-from mindroom.turns.facts import source_disposition_for
+from mindroom.turns.facts import command_for, source_disposition_for
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -164,6 +164,9 @@ class ResponsePayloadPreparer:
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
         return replace(
             request,
+            routed_requester_reply_at_ms=(
+                self._routed_requester_reply_at(request, sources) if preparation.human_route else None
+            ),
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(
@@ -172,6 +175,28 @@ class ResponsePayloadPreparer:
                 ),
             ),
         )
+
+    def _routed_requester_reply_at(
+        self,
+        request: ResponseRequest,
+        sources: Mapping[str, ResolvedVisibleMessage],
+    ) -> int | None:
+        # The hidden event authenticates the handoff, not the authorship or age of its prompt.
+        if not sources or len(sources) != len(request.prompt_source_event_ids):
+            return None
+        for source in sources.values():
+            if not source.original_timestamp_known or carries_agent_authored_marker(source.content):
+                return None
+            facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
+            if (
+                not facts.origin._human_authored
+                or facts.run_requester_id != request.response_envelope.requester_id
+                or facts.aimed_at_owner
+                or command_for(facts, source.body) is not None
+                or source_disposition_for(facts, source.body) is not None
+            ):
+                return None
+        return max(source.timestamp for source in sources.values())
 
     async def _with_routed_edit(
         self,

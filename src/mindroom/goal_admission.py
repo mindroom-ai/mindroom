@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.commands.parsing import command_input, parse_goal_text
 from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.goal_rules import objective_error
 from mindroom.llm.runs import RUN_LOOP_STOP_REASON
+from mindroom.matrix_content_keys import is_standalone_no_reply
 from mindroom.owner_run_options import OwnerRun
 from mindroom.reply_lifecycle import SettleGoal
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import FixedReply, SourceDisposition
 
 if TYPE_CHECKING:
-    from mindroom.event_journal.goals import GoalStore
+    from mindroom.event_journal.goals import Goal, GoalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.reply_turn.request import ResponseRequest
@@ -61,11 +63,14 @@ def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int
     )
 
 
-def _ordinary_requester_reply(request: ResponseRequest) -> bool:
+def _fresh_requester_reply(request: ResponseRequest, goal: Goal) -> bool:
     origin = request.response_envelope.origin
-    # Ingress sets authored proof only for a direct USER_MESSAGE; selection answers also carry that proof.
+    authored_at = request.current_timestamp_ms if origin._human_authored else request.routed_requester_reply_at_ms
+    # Recovery keeps the original source time. A turn from before this wait (including a previously
+    # consumed answer) cannot wake it just because it gets a new span or its source was edited.
     return (
-        origin._human_authored
+        authored_at is not None
+        and authored_at > datetime.fromisoformat(goal.updated_at).timestamp() * 1000
         and origin.automation_origin is None
         and request.disposition is None
         and not request.edit_regeneration
@@ -82,7 +87,6 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     kind: Literal["agent", "team"],
     reply_id: str,
     max_wakes: int,
-    replaying: bool = False,
 ) -> tuple[ResponseRequest, FixedReply | None]:
     """Return an authorized projection or a zero-model refusal; never trust a checkpoint by itself."""
     origin = request.response_envelope.origin
@@ -137,9 +141,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             return request, FixedReply("No paused or waiting goal to resume.")
     if goal.status not in {"active", "waiting"}:
         return request, None
-    if goal.waiting_for_requester and (
-        replaying or goal.bound_reply_id == reply_id or not _ordinary_requester_reply(request)
-    ):
+    if goal.waiting_for_requester and (goal.bound_reply_id == reply_id or not _fresh_requester_reply(request, goal)):
         return request, None
     if goal.bound_reply_id != reply_id:
         action = "bind" if origin.may_answer_interactive_prompt else "wake"
@@ -178,4 +180,9 @@ def finish_goal_turn(
         return SettleGoal("empty") if human else SettleGoal("pause", "empty_replies")
     if isinstance(ending, Failed) or ending == Suppressed(Suppression.PARTICIPATION_FAILED):
         return SettleGoal("pause", "turn_error")
-    return SettleGoal("progress")
+    return SettleGoal(
+        "progress",
+        has_answer=isinstance(ending, Completed | Owed)
+        and bool(recorder.assistant_text.strip())
+        and not is_standalone_no_reply(recorder.assistant_text),
+    )

@@ -142,6 +142,8 @@ class ResponseRequest:
     history_boundary_event_id: str | None = None
     # The person's messages a route names, which the prompt holds: the thread's copy of each is no history beside it.
     prompt_source_event_ids: tuple[str, ...] = ()
+    # The newest original source time, only if the locked refresh proves a wholly ordinary human route.
+    routed_requester_reply_at_ms: int | None = None
     scheduled_model: str | None = None
     # Audit attribution for a silent wake or an eligible visible automation's no-report answer.
     silent_schedule: dict[str, str] | None = None
