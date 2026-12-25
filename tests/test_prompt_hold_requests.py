@@ -26,6 +26,7 @@ from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.media_inputs import MediaInputs
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state
 from mindroom.participation import ParticipationGate
@@ -377,11 +378,24 @@ async def test_voice_replay_extends_the_last_request_and_keeps_its_usage_anchor(
     assert (marker in json.dumps(initial)) is claude
     assert marker in json.dumps(final)
     assert "input_audio" not in json.dumps(final)
+    hold = conversation.hold.read_bytes() if claude else None
+    if not claude:
+        first_model, first_answered = seen[0]
+        first_request = replace(first_answered, messages=first_answered.messages[:-1])
+        different = replace(clip, filepath=None, content=b"RIFF different WAVE")
+        changed = replace(
+            first_request,
+            messages=[
+                replace(message, audio=[different]) if message.audio else message for message in first_request.messages
+            ],
+        )
+        assert request_prefixes(first_model, first_request)[-1] != request_prefixes(first_model, changed)[-1]
     if file_disappears:
         path.unlink()
     [replayed] = await conversation.turn("Now explain your answer.")
     if claude:
         assert _plain(replayed["system"]) == _plain(final["system"])
+        assert conversation.hold.read_bytes() == hold
     _extends(replayed, final, _assistant() if claude else {"role": "assistant", "content": "ok"})
     model, answered = seen[-1]
     request = replace(answered, messages=answered.messages[:-1])

@@ -48,7 +48,12 @@ from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
-from mindroom.llm.request_identity import matching_answer_indices, message_digest, request_prefixes
+from mindroom.llm.request_identity import (
+    audio_omission_boundary,
+    matching_answer_indices,
+    message_digest,
+    request_prefixes,
+)
 from mindroom.native_compaction import native_replay
 from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.tool_system.context_bound_streams import closing_async_stream
@@ -129,7 +134,7 @@ def _update_text(held: tuple[str, ...], fresh: tuple[str, ...]) -> str | None:
     return text if len(text) <= _MAX_UPDATE_CHARS else None
 
 
-def _anchors(messages: Sequence[Message], lengths: Sequence[int]) -> list[str | None]:
+def _anchors(messages: Sequence[Message], lengths: Sequence[int], *, audio_boundary: int) -> list[str | None]:
     """Return, for each of the ascending ``lengths``, the digest of what the first that many ``messages`` send.
 
     None for a length they do not reach, or one whose messages hold content unknown here (``message_digest``). A
@@ -140,7 +145,7 @@ def _anchors(messages: Sequence[Message], lengths: Sequence[int]) -> list[str | 
     done = 0
     for length in lengths:
         while done < min(length, len(messages)):
-            piece = message_digest(messages[done], count_queued_notices=True)
+            piece = message_digest(messages[done], count_queued_notices=True, omit_audio=done < audio_boundary)
             if piece is None:
                 break
             digest.update(piece)
@@ -174,7 +179,14 @@ def _read(inner: ModelProvider, request: ModelRequest, path: Path, now: float) -
     return None
 
 
-def _continued(state: _State, route: str, system: Sequence[Message], rest: Sequence[Message]) -> _Plan | None:
+def _continued(
+    state: _State,
+    route: str,
+    system: Sequence[Message],
+    rest: Sequence[Message],
+    *,
+    audio_boundary: int,
+) -> _Plan | None:
     """Return the plan of a request that continues the hold ``state``, or None when the hold must start over."""
     if state["route"] != route:
         return None
@@ -183,7 +195,7 @@ def _continued(state: _State, route: str, system: Sequence[Message], rest: Seque
     # A hold main wrote kept only the first text it was last told, and held the others as they were.
     current = [current, *held[1:]] if isinstance(current, str) else current
     lengths = [length for length, _, _ in updates]
-    first, *anchors = _anchors(rest, [1, *lengths])
+    first, *anchors = _anchors(rest, [1, *lengths], audio_boundary=audio_boundary)
     if (
         len(held) != len(system)
         # A route leaves an empty text out, where an update could not say its lines go.
@@ -200,7 +212,7 @@ def _continued(state: _State, route: str, system: Sequence[Message], rest: Seque
         # It is told after the newest user message, which no earlier update follows, or not at all.
         # `_holds` admits only text system messages.
         text = _update_text(tuple(held), cast("tuple[str, ...]", tuple(fresh)))
-        anchor = _anchors(rest, [len(rest)])[0]
+        anchor = _anchors(rest, [len(rest)], audio_boundary=audio_boundary)[0]
         if text is None or anchor is None or not _may_stand(rest, len(rest)) or len(rest) <= max(lengths, default=0):
             return None
         new_update: list[Any] = [len(rest), anchor, text]
@@ -251,9 +263,10 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     replay = request.native_compaction
     boundary = max(0, native_replay(rest, replay.route).boundary) if replay is not None else 0
     prefix, rest = rest[:boundary], rest[boundary:]
+    audio_boundary = audio_omission_boundary(inner, rest)
     if state is not None:
         with suppress(KeyError, TypeError, ValueError, IndexError):
-            continued = _continued(state, route, system, rest)
+            continued = _continued(state, route, system, rest, audio_boundary=audio_boundary)
             # A read-only request continues the hold only as it is, without an update it would have to add.
             if continued is not None and (continued[1] is state or request.prompt_hold_pin is None):
                 sent, recorded = continued
@@ -261,7 +274,7 @@ def _plan(inner: ModelProvider, request: ModelRequest, state: _State | None) -> 
     if request.prompt_hold_pin is not None:
         return None
     texts = [message.content for message in system]
-    first = _anchors(rest, [1])[0]
+    first = _anchors(rest, [1], audio_boundary=audio_boundary)[0]
     return request.messages, {"route": route, "system": texts, "current": texts, "first": first, "updates": []}
 
 
