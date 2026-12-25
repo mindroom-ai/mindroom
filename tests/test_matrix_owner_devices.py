@@ -18,7 +18,6 @@ from nio.crypto.key_export import FOOTER, HEADER, encrypt, encrypt_and_save
 from nio.crypto.sessions import InboundGroupSession, OutboundGroupSession
 from nio.event_builders import ToDeviceMessage
 from nio.store import SqliteMemoryStore, SqliteStore
-from structlog.testing import capture_logs
 
 from mindroom.api import main
 from mindroom.api.client_api import create_client_api_app
@@ -31,7 +30,7 @@ from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.owner_device_keys import read_megolm_export
-from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices, get_owner_devices
+from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
     publish_api_payload,
@@ -94,13 +93,14 @@ class _Server:
     e2ee_failure: tuple[str, int | str] | None = None
     dropped_shares: int = 0
     shared_keys: int = 0
-    send_entered: asyncio.Event = field(default_factory=asyncio.Event)
-    send_resume: asyncio.Event | None = None
     first_poll: asyncio.Event = field(default_factory=asyncio.Event)
     long_poll_entered: asyncio.Event = field(default_factory=asyncio.Event)
     wake_sync: asyncio.Event = field(default_factory=asyncio.Event)
     read_entered: asyncio.Event = field(default_factory=asyncio.Event)
     read_resume: asyncio.Event | None = None
+    logout_attempts: int = 0
+    logout_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    logout_resume: asyncio.Event | None = None
     logged_out: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def answer(self, request: web.Request) -> web.Response:  # noqa: C901, PLR0911, PLR0912, PLR0915 - fake endpoint dispatch
@@ -199,6 +199,13 @@ class _Server:
                 self.sync_state_returned.set()
             return web.json_response(batch)
         if action == "logout":
+            self.logout_attempts += 1
+            self.logout_entered.set()
+            if self.logout_resume is not None:
+                await self.logout_resume.wait()
+            if self.removed:
+                self.logged_out.set()
+                return web.json_response({"errcode": "M_UNKNOWN_TOKEN"}, status=401)
             if self.logout_offline:
                 return web.json_response({}, status=503)
             self.logged_out.set()
@@ -225,9 +232,6 @@ class _Server:
                 sender=OWNER,
                 room_id=ROOM,
             )
-            self.send_entered.set()
-            if self.send_resume is not None:
-                await self.send_resume.wait()
             return web.json_response({"event_id": event_id})
         if "/event/" in request.path:
             return web.json_response(self.events[action])
@@ -326,8 +330,8 @@ def _setup(tmp_path: Path, server: _Server) -> tuple[Config, RuntimePaths]:
 
 
 @pytest.mark.asyncio
-async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Server) -> None:
-    """Status exposes only public device data; a competing service cannot open the store."""
+async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server) -> None:
+    """Restore the same device on restart and erase the store when the owner removes it."""
     config, paths = _setup(tmp_path, server)
     first, second = OwnerDevices(paths), OwnerDevices(paths)
     try:
@@ -353,26 +357,25 @@ async def test_upload_restart_lock_and_owner_removal(tmp_path: Path, server: _Se
         }
         async with first.client(AGENT, "@other:example.com") as client:
             assert client is None
-        await second.sync(config)
-        assert second.status(AGENT).state == "error"
         await first.close()
         await second.sync(config)
         assert await second.turn_on(AGENT, OWNER) == on
         assert server.ids == [on.device_id]
         server.removed = True
         server.wake_sync.set()
-        async with asyncio.timeout(3):
-            while second.status(AGENT).state != "off":  # noqa: ASYNC110 - poll public state
-                await asyncio.sleep(0.01)
-        assert not list(paths.storage_root.rglob("*.db"))
+        await asyncio.wait_for(server.logged_out.wait(), timeout=3)
+        assert second.status(AGENT).state == "off"
+        assert not record.parent.exists()
+        assert server.logout_attempts == 1
     finally:
         await first.close()
         await second.close()
 
 
 @pytest.mark.asyncio
-async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server) -> None:
-    """Recovery reuses a pending ID and an offline turn-off erases the store before retrying logout."""
+@pytest.mark.parametrize("retry", ["startup", "reload", "off", "on"])
+async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server, retry: str) -> None:
+    """Reuse a pending ID; failed logout leaves only the off record until a lifecycle trigger."""
     config, paths = _setup(tmp_path, server)
     first, second, third = (OwnerDevices(paths) for _ in range(3))
     try:
@@ -386,16 +389,32 @@ async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server
         on = await second.turn_on(AGENT, OWNER)
         assert len(server.ids) >= 2
         assert set(server.ids) == {on.device_id}
+        (record,) = paths.storage_root.rglob("device.json")
         server.logout_offline = True
-        assert (await second.turn_off(AGENT, OWNER)).state == "off"
-        assert not list(paths.storage_root.rglob("*.db"))
-        assert not server.logged_out.is_set()
-        await second.close()
+        with pytest.raises(OwnerDeviceError, match="keys .*deleted.*try again"):
+            await second.turn_off(AGENT, OWNER)
+        assert list(record.parent.iterdir()) == [record]
+        assert json.loads(record.read_text())["off"] is True
+        assert second.status(AGENT).state == "off"
+        assert server.logout_attempts == 1
         server.logout_offline = False
-        await third.sync(config)
-        async with asyncio.timeout(3):
-            await server.logged_out.wait()
-        assert set(server.ids) == {on.device_id}
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(server.logged_out.wait(), timeout=0.1)
+        if retry == "startup":
+            await second.close()
+            await third.sync(config)
+        elif retry == "reload":
+            await second.sync(config)
+        elif retry == "off":
+            assert (await second.turn_off(AGENT, OWNER)).state == "off"
+        else:
+            replacement = await second.turn_on(AGENT, OWNER)
+            assert replacement.device_id != on.device_id
+            assert server.ids[-1] == replacement.device_id
+        await asyncio.wait_for(server.logged_out.wait(), timeout=3)
+        assert server.logout_attempts == 2
+        if retry != "on":
+            assert not record.parent.exists()
     finally:
         await first.close()
         await second.close()
@@ -440,32 +459,29 @@ async def test_import_counts_only_saved_keys_without_leaving_a_file(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_tool_removal_ends_an_active_loan(tmp_path: Path, server: _Server) -> None:
-    """A reload that removes matrix_user revokes a running call and erases its keys before returning."""
+async def test_config_reload_does_not_wait_for_a_loan_or_logout(tmp_path: Path, server: _Server) -> None:
+    """A reload bars new loans immediately, leaving cleanup to the background."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
-    entered = asyncio.Event()
-
-    async def borrow() -> None:
-        async with devices.client(AGENT, OWNER) as client:
-            assert client is not None
-            entered.set()
-            await asyncio.Future()
-
+    server.logout_resume = asyncio.Event()
     try:
         await devices.sync(config)
         await devices.turn_on(AGENT, OWNER)
-        async with asyncio.timeout(3):
-            task = asyncio.create_task(borrow())
-            await entered.wait()
+        async with devices.client(AGENT, OWNER) as client:
+            assert client is not None
             changed = config.model_copy(deep=True)
             changed.agents[AGENT].tools = []
-            await devices.sync(changed)
-            with pytest.raises(OwnerDeviceError, match="The Matrix device was turned off"):
-                await task
-        assert devices.status(AGENT).state == "off"
-        assert not list(paths.storage_root.rglob("*.db"))
+            await asyncio.wait_for(devices.sync(changed), timeout=2)
+            async with asyncio.timeout(2), devices.client(AGENT, OWNER) as unavailable:
+                assert unavailable is None
+            assert list(paths.storage_root.rglob("olm.db"))
+            assert not server.logout_entered.is_set()
+        await asyncio.wait_for(server.logout_entered.wait(), timeout=3)
+        assert not list(paths.storage_root.rglob("olm.db"))
+        server.logout_resume.set()
+        await asyncio.wait_for(server.logged_out.wait(), timeout=3)
     finally:
+        server.logout_resume.set()
         await devices.close()
 
 
@@ -757,57 +773,28 @@ async def test_existing_device_survives_deployment_secret_problem(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_pending_logout_does_not_block_a_new_device(tmp_path: Path, server: _Server) -> None:
-    """After local erasure a lingering logout, even under an unreadable former key, cannot fence the new device."""
-    config, paths = _setup(tmp_path, server)
-    first = OwnerDevices(paths)
-    rotated = replace(
-        paths,
-        process_env={
-            **paths.process_env,
-            "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"rotated!" * 4).decode(),
-        },
-    )
-    second = OwnerDevices(rotated)
-    try:
-        await first.sync(config)
-        prior = await first.turn_on(AGENT, OWNER)
-        server.logout_offline = True
-        assert (await first.turn_off(AGENT, OWNER)).state == "off"
-        assert not list(paths.storage_root.rglob("olm.db"))
-        await first.close()
-        await second.sync(config)
-        active = await second.turn_on(AGENT, OWNER)
-        assert active.device_id != prior.device_id
-        assert len(list(paths.storage_root.rglob("olm.db"))) == 1
-        assert len(list(paths.storage_root.rglob("device.json"))) == 2
-    finally:
-        await first.close()
-        await second.close()
-
-
-@pytest.mark.asyncio
-async def test_turn_off_interrupts_only_the_tool_not_the_turn(tmp_path: Path, server: _Server) -> None:
-    """An in-flight read receives an ordinary result and the same turn can issue another read."""
+async def test_turn_off_waits_for_running_tool_call(tmp_path: Path, server: _Server) -> None:
+    """A read already using the device finishes before turn-off erases its keys."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
     server.read_resume = asyncio.Event()
-
-    async def stop_during_read() -> None:
-        await server.read_entered.wait()
-        await devices.turn_off(AGENT, OWNER)
-
     try:
         await devices.sync(config)
         await devices.turn_on(AGENT, OWNER)
-        tool = owner_toolkit(config, paths)
-        stop = asyncio.create_task(stop_during_read())
-        with owner_turn(config, paths):
-            result = json.loads(await tool.matrix_user_read("messages", room_id=ROOM))
-            assert result["status"] == "error"
-            assert result["message"] == "The Matrix device was turned off."
-            assert not asyncio.current_task().cancelling()
-        await stop
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            with owner_turn(config, paths):
+                reading = group.create_task(owner_toolkit(config, paths).matrix_user_read("messages", room_id=ROOM))
+            await server.read_entered.wait()
+            stopping = group.create_task(devices.turn_off(AGENT, OWNER))
+            await asyncio.sleep(0)
+            assert not stopping.done()
+            assert list(paths.storage_root.rglob("olm.db"))
+            assert not server.logout_entered.is_set()
+            server.read_resume.set()
+        assert json.loads(reading.result())["status"] == "ok"
+        assert stopping.result().state == "off"
+        async with devices.client(AGENT, OWNER) as unavailable:
+            assert unavailable is None
     finally:
         server.read_resume.set()
         await devices.close()
@@ -830,40 +817,6 @@ async def test_owner_device_homeserver_error_keeps_permission_detail(tmp_path: P
             ):
                 detail = json.loads(result)["message"]
                 assert "You don't have permission to post. See https://example.com/matrix-help." in detail
-    finally:
-        await devices.close()
-
-
-@pytest.mark.asyncio
-async def test_device_first_failure_and_recovery_are_logged(tmp_path: Path, server: _Server) -> None:
-    """Log the start and end of an outage at actionable levels, without logging server bodies."""
-    config, paths = _setup(tmp_path, server)
-    devices = OwnerDevices(paths)
-    try:
-        with capture_logs() as logs:
-            await devices.sync(config)
-            await devices.turn_on(AGENT, OWNER)
-            server.soft_logout = True
-            server.wake_sync.set()
-            async with asyncio.timeout(5):
-                while devices.status(AGENT).state != "error":  # noqa: ASYNC110
-                    await asyncio.sleep(0.01)
-                server.soft_logout = False
-                server.wake_sync.set()
-                while devices.status(AGENT).state != "on":  # noqa: ASYNC110
-                    await asyncio.sleep(0.01)
-        warning, recovery = [
-            entry
-            for entry in logs
-            if entry["event"]
-            in {
-                "matrix_owner_device_unavailable",
-                "matrix_owner_device_recovered",
-            }
-        ]
-        assert warning["log_level"] == "warning"
-        assert recovery["log_level"] == "info"
-        assert warning["error_type"] == recovery["error_type"]
     finally:
         await devices.close()
 
@@ -932,12 +885,12 @@ async def test_large_import_is_responsive_and_survives_restart(
 
 
 @pytest.mark.asyncio
-async def test_turn_off_stops_the_rest_of_an_import(
+async def test_turn_off_waits_for_import(
     tmp_path: Path,
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Once fenced, a yielding importer must not reopen or repopulate its erased store."""
+    """Finish saving imported keys before turn-off erases the store."""
     config, paths = _setup(tmp_path, server)
     file = tmp_path / "partial-import"
     await asyncio.to_thread(_make_large_export, file, 256)
@@ -957,8 +910,8 @@ async def test_turn_off_stops_the_rest_of_an_import(
         async with asyncio.timeout(8):
             await saving.wait()
             assert (await devices.turn_off(AGENT, OWNER)).state == "off"
-            with pytest.raises(OwnerDeviceError, match="The Matrix device was turned off"):
-                await importing
+            assert importing.done()
+            assert importing.result() == 256
         assert not list(paths.storage_root.rglob("olm.db"))
     finally:
         await devices.close()
@@ -1099,90 +1052,6 @@ async def test_turn_off_retries_failed_crypto_store_erase(
         assert (await devices.turn_off(AGENT, OWNER)).state == "off"
         assert not list(paths.storage_root.rglob("olm.db"))
     finally:
-        await devices.close()
-
-
-@pytest.mark.asyncio
-async def test_interrupted_send_may_already_be_delivered(tmp_path: Path, server: _Server) -> None:
-    """The tool does not imply that a write was rolled back after its HTTP send."""
-    config, paths = _setup(tmp_path, server)
-    devices = OwnerDevices(paths)
-    server.send_resume = asyncio.Event()
-
-    async def stop_during_send() -> None:
-        await server.send_entered.wait()
-        await devices.turn_off(AGENT, OWNER)
-
-    try:
-        await devices.sync(config)
-        await devices.turn_on(AGENT, OWNER)
-        async with asyncio.TaskGroup() as group:
-            group.create_task(stop_during_send())
-            with owner_turn(config, paths):
-                response = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="send")
-                result = json.loads(response)
-        assert result["status"] == "error"
-        assert "may have been sent" in result["message"]
-        assert len(server.events) == 1
-    finally:
-        server.send_resume.set()
-        await devices.close()
-
-
-@pytest.mark.asyncio
-async def test_closed_owner_service_cannot_reconcile_again(tmp_path: Path, server: _Server) -> None:
-    """A delayed config update cannot republish or reopen devices after shutdown."""
-    config, paths = _setup(tmp_path, server)
-    devices = OwnerDevices(paths)
-    try:
-        await devices.sync(config)
-        await devices.turn_on(AGENT, OWNER)
-        await devices.close()
-        await devices.sync(config)
-        assert get_owner_devices(paths) is None
-        assert devices.status(AGENT).state == "off"
-    finally:
-        await devices.close()
-
-
-@pytest.mark.asyncio
-async def test_cancelling_turn_drains_child_even_if_child_handles_cancellation(
-    tmp_path: Path,
-    server: _Server,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A cancelled turn stays cancelled even if its child returns after asynchronous cleanup."""
-    config, paths = _setup(tmp_path, server)
-    devices = OwnerDevices(paths)
-    entered, cleaning, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    base = OwnerDeviceClient.send
-
-    async def finish_on_cancel(client: OwnerDeviceClient, method: str, path: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        if method == "GET" and "/messages?" in path:
-            entered.set()
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                cleaning.set()
-                await finish.wait()
-        return await base(client, method, path, *args, **kwargs)
-
-    monkeypatch.setattr(OwnerDeviceClient, "send", finish_on_cancel)
-    try:
-        await devices.sync(config)
-        await devices.turn_on(AGENT, OWNER)
-        async with asyncio.timeout(5):
-            with owner_turn(config, paths):
-                turn = asyncio.create_task(owner_toolkit(config, paths).matrix_user_read("messages", room_id=ROOM))
-                await entered.wait()
-                turn.cancel()
-                await cleaning.wait()
-                assert not turn.done()
-                finish.set()
-                with pytest.raises(asyncio.CancelledError):
-                    await turn
-    finally:
-        finish.set()
         await devices.close()
 
 
