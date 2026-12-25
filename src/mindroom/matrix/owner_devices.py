@@ -269,16 +269,14 @@ class OwnerDevices:
                 msg = "The keys were deleted, but the homeserver couldn't sign the Matrix device out; try again."
                 raise OwnerDeviceError(msg) from None
             shutil.rmtree(device.directory)
-            fsync_directory_durable(self._root)
             self._devices.pop(agent, None)
+            fsync_directory_durable(self._root)
 
     async def import_keys(self, agent: str, owner: str, file_text: str, passphrase: str) -> int:
         """Import keys for the signed-in owner and report only the number newly stored."""
         async with self.client(agent, owner) as client:
-            if reason := self._allowed_reason(agent, owner):
-                raise OwnerDeviceError(reason)
             if client is None:
-                msg = "Turn on the Matrix device before importing keys."
+                msg = self._allowed_reason(agent, owner) or "Turn on the Matrix device before importing keys."
                 raise OwnerDeviceError(msg)
             try:
                 sessions = await run_blocking_until_complete(partial(read_megolm_export, file_text, passphrase))
@@ -378,7 +376,8 @@ class OwnerDevices:
         finally:
             device.attempted.set()
         # Don't let the supervisor log transport/validation exceptions or their chains.
-        raise OwnerDeviceError(device.failure_reason) from None
+        msg = "Matrix owner device sync failed."
+        raise OwnerDeviceError(msg) from None
 
     async def _open(self, device: _Device) -> OwnerDeviceClient:
         if reason := self._prerequisite_reason():

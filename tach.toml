@@ -13350,7 +13350,12 @@ visibility = [
 expose = ["single_attempt_transport"]
 from = ["mindroom.matrix.client_session"]
 visibility = [
-    "mindroom.matrix.owner_device_client","mindroom.legacy_thread_tags", "mindroom.matrix.large_messages", "mindroom.matrix.personal_rooms"]
+    "mindroom.legacy_thread_tags",
+    "mindroom.matrix.large_messages",
+    "mindroom.matrix.owner_device_client",
+    "mindroom.matrix.owner_devices",
+    "mindroom.matrix.personal_rooms",
+]
 
 [[interfaces]]
 expose = ["MatrixRoomSendAbortedError"]
