@@ -325,6 +325,12 @@ _.controller_session_id  # serialized TypedDict field (src/mindroom/worker_compu
 
 
 _.config_identity  # ComputerTarget dataclass equality field (src/mindroom/worker_computer/sessions.py)
+_.repo_identity  # dataclass field compared by equality (src/mindroom/knowledge/indexing_config.py)
+_.git_branch  # dataclass field compared by equality (src/mindroom/knowledge/indexing_config.py, src/mindroom/config/main.py)
+_.git_lfs  # dataclass field compared by equality (src/mindroom/knowledge/indexing_config.py, src/mindroom/config/main.py)
+_.git_skip_hidden  # dataclass field compared by equality (src/mindroom/knowledge/indexing_config.py)
+_.git_include_patterns  # dataclass field compared by equality (src/mindroom/knowledge/indexing_config.py)
+_.git_exclude_patterns  # dataclass field compared by equality (src/mindroom/knowledge/indexing_config.py)
 _.require_adoption_room_id  # Pydantic model validator for explicit personal-room adoption (src/mindroom/matrix/personal_room_store.py)
 _.validate_additional_user_ids  # Pydantic field validator for imported room membership attestations (src/mindroom/matrix/personal_room_store.py)
 
