@@ -593,7 +593,7 @@ source = "vcs"
 version_scheme = "no-guess-dev"
 
 [tool.uv.sources]
-mindroom-nio = { git = "https://github.com/mindroom-ai/mindroom-nio", rev = "466169484288e8f50ed6d47e1eda9286ea48e95b" }
+mindroom-nio = { git = "https://github.com/mindroom-ai/mindroom-nio", rev = "22b5bad7abef785378af57db3463cd6e7a751f86" }
 
 [tool.uv]
 override-dependencies = [

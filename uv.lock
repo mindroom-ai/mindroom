@@ -4439,7 +4439,7 @@ requires-dist = [
     { name = "mdit-py-plugins", specifier = ">=0.5" },
     { name = "mem0ai", marker = "extra == 'mem0'", specifier = ">=2.2.1" },
     { name = "microsoft-copilot-sdk", marker = "extra == 'github-copilot'", specifier = "~=2.0.4" },
-    { name = "mindroom-nio", extras = ["e2e"], git = "https://github.com/mindroom-ai/mindroom-nio?rev=466169484288e8f50ed6d47e1eda9286ea48e95b" },
+    { name = "mindroom-nio", extras = ["e2e"], git = "https://github.com/mindroom-ai/mindroom-nio?rev=22b5bad7abef785378af57db3463cd6e7a751f86" },
     { name = "moviepy", marker = "extra == 'moviepy-video-tools'" },
     { name = "neo4j", marker = "extra == 'neo4j'" },
     { name = "newspaper4k", marker = "extra == 'newspaper'" },
@@ -4540,7 +4540,7 @@ desktop-helper = [
     { name = "certifi" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", extras = ["cli"], specifier = ">=2.3,<3" },
-    { name = "mindroom-nio", extras = ["e2e"], git = "https://github.com/mindroom-ai/mindroom-nio?rev=466169484288e8f50ed6d47e1eda9286ea48e95b" },
+    { name = "mindroom-nio", extras = ["e2e"], git = "https://github.com/mindroom-ai/mindroom-nio?rev=22b5bad7abef785378af57db3463cd6e7a751f86" },
     { name = "pillow", specifier = ">=10.2" },
     { name = "playwright" },
     { name = "pyinstaller", specifier = "==6.22.3" },
@@ -4581,7 +4581,7 @@ dev = [
 [[package]]
 name = "mindroom-nio"
 version = "1.5.0"
-source = { git = "https://github.com/mindroom-ai/mindroom-nio?rev=466169484288e8f50ed6d47e1eda9286ea48e95b#466169484288e8f50ed6d47e1eda9286ea48e95b" }
+source = { git = "https://github.com/mindroom-ai/mindroom-nio?rev=22b5bad7abef785378af57db3463cd6e7a751f86#22b5bad7abef785378af57db3463cd6e7a751f86" }
 dependencies = [
     { name = "aiofiles" },
     { name = "aiohttp" },
