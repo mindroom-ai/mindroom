@@ -27,9 +27,6 @@ class _WorkerStatePathsLike(Protocol):
     """Filesystem paths required for worker metadata persistence."""
 
     @property
-    def root(self) -> Path: ...
-
-    @property
     def metadata_dir(self) -> Path: ...
 
     @property
@@ -88,13 +85,10 @@ def save_worker_metadata(
     paths: _WorkerStatePathsLike,
     metadata: _WorkerRecord,
     *,
-    ensure_root: bool = False,
     create_only: bool = False,
     lock: Lock | None = None,
 ) -> None:
     """Persist one worker metadata dataclass to JSON as one flat object."""
-    if ensure_root:
-        paths.root.mkdir(parents=True, exist_ok=True)
     paths.metadata_dir.mkdir(parents=True, exist_ok=True)
 
     document = vars(metadata) | asdict(metadata.lifecycle)

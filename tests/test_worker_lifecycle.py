@@ -203,7 +203,7 @@ def test_worker_metadata_stores_its_lifecycle_flat_beside_its_other_fields(tmp_p
     paths = docker_module._docker_worker_paths(tmp_path / "workers", "worker-a")
     metadata = docker_module._new_worker_metadata("v1:t:shared:a", "container-a", 1.0)
     metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=2.0, failure_reason="boom")
-    save_worker_metadata(paths, metadata, ensure_root=True)
+    save_worker_metadata(paths, metadata)
 
     document = json.loads(paths.metadata_file.read_text(encoding="utf-8"))
     assert list(document) == sorted(document)
@@ -232,7 +232,7 @@ def test_worker_metadata_replace_preserves_previous_document_when_serialization_
     """A failed keepalive write must not truncate the identity used for worker retirement."""
     paths = docker_module._docker_worker_paths(tmp_path / "workers", "worker-a")
     metadata = docker_module._new_worker_metadata("v1:t:shared:a", "container-a", 1.0)
-    save_worker_metadata(paths, metadata, ensure_root=True)
+    save_worker_metadata(paths, metadata)
     original_bytes = paths.metadata_file.read_bytes()
 
     def fail_after_partial_write(_payload: object, stream: TextIO, **_kwargs: object) -> None:

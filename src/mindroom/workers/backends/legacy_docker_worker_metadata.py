@@ -28,7 +28,8 @@ _LEGACY_METADATA_PATH = ("metadata", "worker.json")
 # Last legacy release: v2026.9.284; replacement: v2026.9.285, which keeps the record in the unmounted control
 # directory.
 # Handling: Read the untrusted record through bounded no-follow descriptors. A Docker-shaped record must have a
-# container name (unlike local worker records) and its `worker_key` must name the directory holding it.
+# container name (unlike the records the shared sandbox runner left in the same place) and its `worker_key` must name
+# the directory holding it.
 # The digest-bound directory name cannot be claimed for another worker's key.
 # Every other field is discarded and the owner writes a fresh idle control record, so the worker is listed,
 # idle-stopped, shut down, and retired again while its container is only addressed by the name derived from the key.

@@ -401,7 +401,7 @@ def _migrate_worker_metadata(workers_root: Path, *, prefix: str, blockers: list[
         name = _container_name_for_worker(worker_key, prefix=prefix, runtime_namespace=namespace)
         metadata = _new_worker_metadata(worker_key, name, time.time())
         metadata.lifecycle = mark_worker_idle(metadata.lifecycle)
-        save_worker_metadata(paths, metadata, ensure_root=True, create_only=True)
+        save_worker_metadata(paths, metadata, create_only=True)
 
     namespace = _runtime_namespace_for_workers_root(workers_root)
     migrate_legacy_docker_worker_records(
@@ -987,7 +987,6 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         save_worker_metadata(
             paths,
             metadata,
-            ensure_root=True,
             lock=self._metadata_lock,
         )
 
