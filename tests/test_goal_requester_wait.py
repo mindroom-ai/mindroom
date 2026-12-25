@@ -10,6 +10,7 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
+from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.goals import GoalStore
@@ -93,6 +94,53 @@ async def test_goal_waits_for_requesters_next_message(tmp_path: Path, monkeypatc
     assert "check deployment" in goal_context(continued.messages)
     assert "Europe" in " ".join(message.get_content_string() for message in continued.messages)
     assert system_text(first.messages) == system_text(continued.messages)
+
+
+@pytest.mark.asyncio
+async def test_requester_wait_survives_declined_participation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ambient remark leaves the wait intact, but an answer approved by the judge continues it."""
+    turn, waiting = await _start_requester_wait(
+        tmp_path,
+        monkeypatch,
+        answer('{"action":"stay_silent","reason":"The requester is talking to the other human."}'),
+        answer('{"action":"respond","reason":"The requester answered the question."}'),
+    )
+    bot = turn.bot
+    bot.config.defaults.participation = ParticipationConfig(debounce_seconds=0)
+    assert bot.client is not None
+    other = "@second:localhost"
+    bot.client.rooms[_ROOM].add_member(other, "Second human", None)
+    thread = {"rel_type": "m.thread", "event_id": _SOURCE, "m.in_reply_to": {"event_id": _SOURCE}}
+    # Include a prior agent message distinct from the fake homeserver's delivery observations.
+    for event_id, sender, body in (
+        ("$prior-agent", bot.matrix_id.full_id, "Which region should I check?"),
+        ("$other", other, "Lunch is ready."),
+    ):
+        await _dispatch_room_message(
+            turn,
+            event_id,
+            3,
+            {"msgtype": "m.text", "body": body, "m.relates_to": thread},
+            sender=sender,
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+
+    writes = len(turn.homeserver.writes)
+    await _send_goal(turn, 2, "Thanks, be right there.")
+    model = turn.models["default"]
+    assert [request.tool_choice for request in model.requests[2:]] == ["none"]
+    assert len(turn.homeserver.writes) == writes
+    goals = bot.journal_principal().goals
+    assert await goals.get(_ROOM, _SOURCE) == waiting
+    assert await goals.change(waiting, "wake", reply_id="scheduled-check") is None
+
+    await _send_goal(turn, 3, "Europe is the region to check.")
+    judgment, continued, _ = model.requests[3:]
+    assert judgment.tool_choice == "none"
+    assert "check deployment" in goal_context(continued.messages)
+    completed = await goals.get(_ROOM, _SOURCE)
+    assert completed is not None
+    assert (completed.goal_id, completed.status, completed.auto_wake_count) == (waiting.goal_id, "completed", 0)
 
 
 @pytest.mark.asyncio
@@ -415,7 +463,7 @@ async def test_permanently_refused_question_pauses_requester_wait(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("edited", ["Use the staging deployment", "/goal", ""])
+@pytest.mark.parametrize("edited", ["Use the staging deployment", "/goal", "", "/goal another task"])
 async def test_edit_of_live_requester_wait_pauses_lost_question(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -462,6 +510,7 @@ async def test_edit_of_live_requester_wait_pauses_lost_question(
         "paused",
         "turn_error",
     )
+    assert paused.requester_wait_after_receipt is None
     assert "Use /goal resume" in turn.homeserver.bodies[-1]
     assert len(turn.models["default"].requests) == 4
 

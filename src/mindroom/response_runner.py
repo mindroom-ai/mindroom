@@ -1843,8 +1843,7 @@ class ResponseRunner:
         )
         if not isinstance(prepared, ResponseRequest):
             return prepared
-        if notice := await self._discard_edited_question(prepared, response_kind=response_kind):
-            await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
+        if await self._settle_fixed_reply(prepared, None, response_kind=response_kind):
             return Owned()
         await self._end_unanswered(
             prepared,
@@ -2109,8 +2108,7 @@ class ResponseRunner:
             )
         if reply is not None:
             activate_run(None)
-            notice = await self._discard_edited_question(request, response_kind=response_kind)
-            await self._settle_fixed_reply(request, notice or reply, response_kind=response_kind)
+            await self._settle_fixed_reply(request, reply, response_kind=response_kind)
             return Owned()
         if route_refreshed:
             self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))
@@ -2190,6 +2188,7 @@ class ResponseRunner:
                         kind="team" if response_kind == "team" else "agent",
                         reply_id=handle.reply_id,
                         max_wakes=self.deps.runtime.config.defaults.max_automatic_wakes,
+                        participation=participation,
                     )
                     if notice is not None:
                         await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
@@ -2266,8 +2265,17 @@ class ResponseRunner:
             return replace(team, team_mode=mode.value)
         return team
 
-    async def _settle_fixed_reply(self, request: ResponseRequest, reply: FixedReply, *, response_kind: str) -> None:
-        """Settle a claimed turn with one final delivery and no model preparation."""
+    async def _settle_fixed_reply(
+        self,
+        request: ResponseRequest,
+        reply: FixedReply | None,
+        *,
+        response_kind: str,
+    ) -> bool:
+        """Deliver the fixed reply, pausing any requester question this no-model edit discards."""
+        reply = await self._discard_edited_question(request, response_kind=response_kind) or reply
+        if reply is None:
+            return False
         target = request.response_envelope.target
         lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind)
         progress = TurnProgress()
@@ -2295,6 +2303,7 @@ class ResponseRunner:
             build_post_response_outcome=lambda _final_outcome: ResponseOutcome(),
             post_response_deps=lambda: self.locked.post_response_deps(request),
         )
+        return True
 
     async def _prepare_team_turn(
         self,

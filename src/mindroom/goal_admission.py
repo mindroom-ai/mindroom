@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.goals import Goal, GoalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.history.turn_recorder import TurnRecorder
+    from mindroom.participation import ParticipationGate
     from mindroom.reply_turn.request import ResponseRequest
 
 __all__ = ["admit_goal", "finish_goal_turn", "goal_eligible", "goal_start_refusal", "pause_interrupted_question"]
@@ -102,6 +103,24 @@ async def pause_interrupted_question(
     return None
 
 
+def _bind_after_participation(
+    store: GoalStore,
+    goal: Goal,
+    reply_id: str,
+    participation: ParticipationGate,
+) -> None:
+    """Publish any pending input, then bind the exact wait before allowing a reply or its tools."""
+    publish = participation.on_approved
+
+    async def bind() -> None:
+        if publish is not None:
+            await publish()
+        if participation.decision is None and await store.change(goal, "bind", reply_id=reply_id) is None:
+            participation.decline("goal_changed")
+
+    participation.on_approved = bind
+
+
 async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume and implicit wake share one ownership check
     store: GoalStore,
     request: ResponseRequest,
@@ -110,6 +129,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     kind: Literal["agent", "team"],
     reply_id: str,
     max_wakes: int,
+    participation: ParticipationGate | None = None,
 ) -> tuple[ResponseRequest, FixedReply | None]:
     """Return an authorized projection or a zero-model refusal; never trust a checkpoint by itself."""
     origin = request.response_envelope.origin
@@ -146,7 +166,12 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     ):
         return request, notice
     if recovered is not None:
-        if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
+        if not goal or goal.goal_id != recovered.goal_id:
+            return request, _STALE
+        # A cancelled participation turn may checkpoint its projection without ever acquiring the goal.
+        if not (goal.status == "active" and goal.bound_reply_id == reply_id) and not (
+            goal.waiting_for_requester and participation is not None and goal.bound_reply_id != reply_id
+        ):
             return request, _STALE
     elif start:
         # LEGACY_COMPAT: v2026.12.404 reply presentations lacked the original mention names.
@@ -186,6 +211,9 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         return request, None
     if goal.bound_reply_id != reply_id:
         action = "bind" if origin.may_answer_interactive_prompt else "wake"
+        if action == "bind" and goal.waiting_for_requester and participation is not None and not participation.approved:
+            _bind_after_participation(store, goal, reply_id, participation)
+            return replace(request, recovered_owner_run=OwnerRun.project(invocation, goal)), None
         goal = await store.change(goal, action, reply_id=reply_id, max_wakes=max_wakes)
         if not goal:
             return request, FixedReply("Goal changed. Check /goal.")
