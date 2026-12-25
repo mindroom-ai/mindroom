@@ -3751,6 +3751,9 @@ expose = ["CLIENT_API_ROUTERS", "create_client_api_app", "install_client_api_rou
 [[modules]]
 path = "mindroom.api.client_agents"
 depends_on = [
+    "mindroom.api.client_sessions",
+    "mindroom.matrix.http_protocol",
+    "mindroom.room_steward",
     "mindroom.access_policy",
     "mindroom.agent_reply_membership",
     "mindroom.api.app_state",
@@ -3763,7 +3766,7 @@ depends_on = [
     "mindroom.plugin_http",
     "mindroom.requester_identity",
 ]
-visibility = ["mindroom.api.client_api", "mindroom.api.client_codex_usage"]
+visibility = ["mindroom.api.client_api", "mindroom.api.client_codex_usage", "mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.api.client_codex_usage"
@@ -3782,6 +3785,8 @@ visibility = ["mindroom.api.client_api"]
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
+    "mindroom.api.secret_requests",
+    "mindroom.matrix.http_asgi",
     "mindroom.api.personal_status",
     "mindroom.api.agent_activity",
     "mindroom.api.agent_profiles",
@@ -3808,6 +3813,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.main"
 depends_on = [
+    "mindroom.api.client_agents",
     "mindroom.api.connections_matrix_device",
     "mindroom.usage.codex_connections",
     "mindroom.api.shared_model_accounts",
@@ -3996,6 +4002,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.secret_requests"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.matrix.authenticated_user",
+    "mindroom.matrix.http_asgi",
     "mindroom.api.config_lifecycle",
     "mindroom.api.egress_status",
     "mindroom.egress_broker.secrets",
@@ -8844,12 +8853,18 @@ depends_on = [
 
 [[interfaces]]
 from = ["mindroom.matrix.authenticated_user"]
-expose = ["AUTHENTICATED_USER_SCOPE_KEY", "AuthenticatedMatrixUser"]
+expose = ["AUTHENTICATED_USER_SCOPE_KEY", "AuthenticatedMatrixUser", "MatrixDeviceAddress"]
 
 [[modules]]
 path = "mindroom.matrix.authenticated_user"
 depends_on = []
-visibility = ["mindroom.api.client_sessions", "mindroom.matrix.http_asgi", "mindroom.matrix.http_receiver"]
+visibility = [
+    "mindroom.api.client_sessions",
+    "mindroom.api.secret_requests",
+    "mindroom.matrix.http_asgi",
+    "mindroom.matrix.http_receiver",
+    "mindroom.secret_request_cards",
+]
 
 [[modules]]
 path = "mindroom.matrix.http_asgi"
@@ -11335,6 +11350,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.secret_request_cards"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.matrix.authenticated_user",
     "mindroom.active_runs",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.message_builder",

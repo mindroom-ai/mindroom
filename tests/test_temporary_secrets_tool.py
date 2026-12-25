@@ -19,6 +19,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.temporary_secrets import TemporarySecretsTools
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
 from mindroom.message_target import MessageTarget
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.secret_requests import (
@@ -143,6 +144,7 @@ async def test_asks_with_a_card_and_says_how_long_the_secret_is_kept(
     request_id = _request_id(card)
     pending = secret_request_registry().claim(request_id, room_id=_ROOM, now=time.time())
     assert pending is not None
+    assert pending.asking_device == MatrixDeviceAddress(context.client.user_id, context.client.device_id)
     # The route records the requester's choice before it tells the tool.
     pending.kept = keep
     secret_request_registry().resolve(request_id, "saved")

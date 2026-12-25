@@ -14,6 +14,7 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from starlette.routing import Mount, Route
 
 from mindroom.api.client_api import create_client_api_app
+from mindroom.matrix.http_asgi import SECRET_ANSWER_PATH
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -45,10 +46,14 @@ def build_matrix_http_routes_contract(main_app: FastAPI) -> dict[str, object]:
     """Inspect the apps without starting their lifespans or resolving the live plugins behind the mount."""
     client_app = create_client_api_app(main_app)
     client_operations = _operations(client_app)
+    pinned_operations = client_operations & {("POST", SECRET_ANSWER_PATH)}
+    generic_operations = client_operations - pinned_operations
     return {
         "version": 1,
-        "client_api_routes": _group_operations(client_operations),
-        "direct_only_routes": _group_operations(_operations(main_app) - client_operations),
+        "client_api_routes": _group_operations(generic_operations),
+        "pinned_device_routes": _group_operations(pinned_operations),
+        # Also exclude device-pinned operations from generic dispatch on older consumers.
+        "direct_only_routes": _group_operations(_operations(main_app) - generic_operations),
         "client_api_mounts": sorted(
             route.path
             for route in iter_route_contexts(client_app.routes)

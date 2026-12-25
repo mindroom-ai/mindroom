@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.egress_broker import EgressService
+    from mindroom.matrix.authenticated_user import MatrixDeviceAddress
+    from mindroom.tool_jobs.control import JobControl
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
 __all__ = [
@@ -91,11 +93,16 @@ class PendingSecretRequest:
     target: KeyTarget | TemporaryTarget
     expires_at: float
     outcome: asyncio.Future[SecretRequestOutcome]
+    asking_device: MatrixDeviceAddress | None = None
+    accepting_answers: bool = True
     # How the requester keeps a temporary secret, set by the answer that gave it.
     kept: SecretKeep | None = None
     claimed: bool = False
     # Set while no answer is being saved, so the waiting tool stops waiting for one whose save failed.
     claim_released: asyncio.Event = field(default_factory=asyncio.Event)
+    job_control: JobControl | None = field(default=None, repr=False)
+    # Direct task cancellation can precede the card wait's asynchronous teardown.
+    asking_task: asyncio.Task[object] | None = field(default=None, repr=False)
 
 
 class _SecretRequestRegistry:
@@ -112,6 +119,8 @@ class _SecretRequestRegistry:
         agent_name: str,
         target: KeyTarget | TemporaryTarget,
         now: float,
+        asking_device: MatrixDeviceAddress | None = None,
+        job_control: JobControl | None = None,
     ) -> PendingSecretRequest:
         """Create and store a pending request that expires after the TTL."""
         request = PendingSecretRequest(
@@ -120,22 +129,40 @@ class _SecretRequestRegistry:
             requester_id=requester_id,
             agent_name=agent_name,
             target=target,
+            asking_device=asking_device,
+            job_control=job_control,
+            asking_task=asyncio.current_task(),
             expires_at=now + SECRET_REQUEST_TTL_SECONDS,
             outcome=asyncio.get_running_loop().create_future(),
         )
         self._requests[request.request_id] = request
         return request
 
-    def claim(self, request_id: str, *, room_id: str, now: float) -> PendingSecretRequest | None:
+    def claim(
+        self,
+        request_id: str,
+        *,
+        room_id: str,
+        now: float,
+        recipient: MatrixDeviceAddress | None = None,
+    ) -> PendingSecretRequest | None:
         """Take the request for answering, or None when it cannot be answered now."""
         request = self._requests.get(request_id)
         if (
             request is None
             or request.room_id != room_id
+            or (recipient is not None and request.asking_device != recipient)
+            or not request.accepting_answers
+            or (request.asking_task is not None and request.asking_task.cancelling())
             or request.claimed
             or request.outcome.done()
             or now >= request.expires_at
         ):
+            return None
+        try:
+            if request.job_control is not None:
+                request.job_control.checkpoint(approval=True)
+        except asyncio.CancelledError:
             return None
         request.claimed = True
         request.claim_released.clear()

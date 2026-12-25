@@ -2,9 +2,9 @@
 
 An agent that needs a secret no Agent Keys service holds, such as a password, a token for a host without a service,
 or a pairing code, calls ``request_temporary_secret``. It posts a card in the conversation; the requester types the
-value into MindRoom Chat and chooses how long MindRoom keeps it. The value goes from Chat to the backend and from
-there into the environment of this agent's shell commands in this conversation. It never passes through the tool,
-Matrix, or the model.
+value into MindRoom Chat and chooses how long MindRoom keeps it. The value goes from Chat to the backend over HTTPS
+or inline Matrix Olm and from there into the environment of this agent's shell commands in this conversation.
+It never passes through a room event, the tool, or the model.
 """
 
 from __future__ import annotations

@@ -83,6 +83,15 @@ class _NioValidationFilter(logging.Filter):
         return True
 
 
+def _scrub_olm_validation_record(record: logging.LogRecord) -> bool:
+    """Never log NIO's raw JSON or schema errors for decrypted Olm payloads."""
+    message = record.getMessage()
+    if message.startswith(("Error validating decrypted Olm event", "Failed to parse Olm message payload")):
+        record.msg = "Invalid decrypted Olm payload"
+        record.args = ()
+    return True
+
+
 class _Mem0KeywordSearchFilter(logging.Filter):
     """Drop Mem0's advice to leave Chroma, which it logs for every memory MindRoom builds."""
 
@@ -633,3 +642,4 @@ if not structlog.is_configured():
 # so every server in a process that imports this module keeps these.
 logging.getLogger("uvicorn.access").addFilter(_scrub_request_record)
 logging.getLogger("uvicorn.error").addFilter(_scrub_request_record)
+logging.getLogger("nio.crypto.log").addFilter(_scrub_olm_validation_record)
