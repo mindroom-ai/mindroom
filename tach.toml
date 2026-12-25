@@ -6901,7 +6901,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.response_runner",
-    "mindroom.approval.continuation_runner",
     "mindroom.response_payload_preparation",
     "mindroom.edit_regenerator",
 ]
