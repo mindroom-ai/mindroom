@@ -2775,7 +2775,11 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     assert all(wake not in text for text in texts)
     notice_key = '<item key="cli_approval_recovery"'
     assert any(notice_key in text for text in texts)
-    stand_in, recovery_note, switch_note, summary, *_ = [m for m in compacted.messages if m.role != "system"]
+    stand_in, session_context, recovery_note, switch_note, summary, *_ = [
+        m for m in compacted.messages if m.role != "system"
+    ]
+    assert session_context.is_turn_context
+    assert "<mindroom_session_context>" in session_context.get_content_string()
     assert notice_key in recovery_note.get_content_string()
     assert "MODEL SWITCH TOOL CALL COMPLETED" in switch_note.get_content_string()
     assert summary_follows(recovery_note)
@@ -2845,12 +2849,12 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     _, _, recovered = alternate.requests
     assert instruction.text in system_text(recovered.messages)
     replay = [message for message in recovered.messages if message.role != "system"]
-    assert replay[0].content == stand_in.content
-    assert [m.content for m in replay[1:3]] == [recovery_note.content, switch_note.content]
-    assert is_scope_summary(replay[3])
-    assert replay[3].content == summary.content
+    assert [m.content for m in replay[:5]] == [
+        m.content for m in (stand_in, session_context, recovery_note, switch_note, summary)
+    ]
+    assert is_scope_summary(replay[4])
     assert any(
-        not m.from_history and "[SYSTEM NOTICE - HISTORY COMPACTED]" in m.get_content_string() for m in replay[4:]
+        not m.from_history and "[SYSTEM NOTICE - HISTORY COMPACTED]" in m.get_content_string() for m in replay[5:]
     )
     assert sum(notice_key in m.get_content_string() for m in replay if not m.from_history) == 1
     assert all(wake not in message.get_content_string() for message in recovered.messages)
