@@ -22,7 +22,7 @@ from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import activity as activity_module
@@ -485,12 +485,15 @@ def test_a_call_resumed_after_the_cap_removed_its_row_is_counted_once() -> None:
     assert usage["tool_calls"] == 21
 
 
-def test_task_and_result_are_cut_to_1000_characters() -> None:
-    """Both previews are capped."""
-    a = _activity(task="t" * 3_000)
+def test_task_is_cut_by_json_size_after_redaction_and_result_by_characters() -> None:
+    """A credential spanning the display cut is masked before the task gets its ellipsis."""
+    lead = '"\n\\日😀' * 416 + "\nX "
+    token = "mrb1." + "Ab3_" * 40 + "." + "Z9y-" * 10 + "abc"
+    a = _activity(task=f"{lead}{token} please")
     a.set_status("completed", 5, result="r" * 3_000)
     snapshot = a.snapshot()
-    assert len(snapshot.task) == 1_000
+    assert snapshot.task == f"{lead}{REDACTED[:4]}…"
+    assert len(json.dumps(snapshot.task)) == 10_000
     assert snapshot.result_preview == "r" * 1_000
 
 
@@ -509,20 +512,15 @@ def test_tool_previews_are_cut_to_300_characters_and_marked_truncated() -> None:
     assert (short_row.args_preview, short_row.result_preview, short_row.truncated) == ("path=a.txt", None, False)
 
 
-def test_the_task_is_redacted_once_from_a_capped_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Starting redacts the task's head, capped with a margin past the preview, and snapshots reuse that preview."""
-    redacted: list[str] = []
-
-    def recording(text: str) -> str:
-        redacted.append(text)
-        return redact_sensitive_text(text)
-
-    monkeypatch.setattr(activity_module, "redact_sensitive_text", recording)
-    a = _activity(task="t" * 50_000)
-    a.snapshot()
-    a.snapshot()
-    assert [len(text) for text in redacted] == [5_000]
-    assert a.snapshot().task == "t" * 1_000
+def test_the_task_drops_a_partial_url_after_a_large_redaction() -> None:
+    """A redacted PEM block must not pull a credential at the scan boundary into view."""
+    scan_length = 20_000 + REDACTION_LOOKAHEAD_CHARS
+    url_head = "http://user:fake-"
+    pem = "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n"
+    head = pem.format("x" * (scan_length - len(pem.format("")) - len(url_head)))
+    # The password crosses the nominal scan boundary; the URL has no word break within the hard scan limit.
+    task = f"{head}{url_head}password@example.test/" + "x" * REDACTION_MAX_TEXT_INPUT_CHARS
+    assert _activity(task=task).snapshot().task == f"{REDACTED}\n... [truncated]"
 
 
 def test_a_restored_child_s_title_is_redacted_whole_then_cut_to_one_line_of_80() -> None:
@@ -794,6 +792,7 @@ def _delegating_turn(
     *,
     grandchild_turns: list[Sequence[ScriptStep]] | None = None,
     child_model: ModelConfig | None = None,
+    task: str = "Add one and two",
 ) -> tuple[ResponseTurnContext, ToolRuntimeContext, RuntimePaths, Config]:
     """Return a `leader` turn that delegates one task to `child`, whose model plays ``child_turns``.
 
@@ -823,7 +822,7 @@ def _delegating_turn(
                     "run_subagent",
                     "delegate",
                     agent_name="child",
-                    task="Add one and two",
+                    task=task,
                     title=" Add\n numbers ",
                 ),
             ),
@@ -860,10 +859,10 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     masked = f"password={REDACTED}\nready\n"
     large_scans: list[tuple[str, int]] = []
 
-    def scan(text: str) -> str:
+    def scan(text: str, *, max_length: int | None = None) -> str:
         if len(text) >= len(raw):
             large_scans.append((text, threading.get_ident()))
-        return redact_sensitive_text(text)
+        return redact_sensitive_text(text, max_length=max_length)
 
     async def wait_for_live_text() -> None:
         count = 1
@@ -1078,7 +1077,8 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     """
     room = FrameRoom(encrypted=encrypted)
     child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
-    turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
+    task = "Invent an example. " * 231 + "Finish."
+    turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns, task=task)
     config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-6", display_name="Opus 5.6")
     context, _bot = _in_room(runtime, room)
 
@@ -1092,6 +1092,7 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     assert all(frame["meta"]["model"] == model for frame in frames)
     assert {frame["run"] for frame in frames} == {first["run"]}
     assert "snapshot" in first
+    assert first["meta"]["task"] == last["meta"]["task"] == task
     assert (first["meta"]["status"], first["meta"]["caller"], first["meta"]["root"]) == ("running", "leader", "leader")
     assert "snapshot" in last
     assert (last["meta"]["status"], last["meta"]["result"]) == ("completed", "Three")
