@@ -32,7 +32,6 @@ from pydantic import ValidationError
 from mindroom import constants, frontend_assets
 from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integration, main
-from mindroom.api import sandbox_runner as sandbox_runner_api
 from mindroom.api import tools as tools_api
 from mindroom.api import workers as workers_api
 from mindroom.api.app_state import app_state as get_app_state
@@ -96,16 +95,15 @@ from tests.test_personal_agents_config import _entry as personal_agent_entry
 TEST_WORKER_AUTH = "token"
 
 
-def test_worker_api_modules_share_response_dtos_and_serializer() -> None:
-    """Primary and sandbox worker APIs should share the worker response contract."""
-    for router in (sandbox_runner_api.router, workers_api.router):
-        response_models = {
-            route.name: route.response_model
-            for route in iter_route_contexts(router.routes)
-            if isinstance(route.original_route, APIRoute)
-        }
-        assert response_models["list_workers"] is SandboxWorkerListResponse
-        assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
+def test_worker_api_declares_response_models_and_hides_the_auth_token() -> None:
+    """The worker routes declare their response models, and the serializer leaves the auth token out."""
+    response_models = {
+        route.name: route.response_model
+        for route in iter_route_contexts(workers_api.router.routes)
+        if isinstance(route.original_route, APIRoute)
+    }
+    assert response_models["list_workers"] is SandboxWorkerListResponse
+    assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
 
     serialized_worker = serialize_sandbox_worker_response(
         WorkerHandle(

@@ -4208,7 +4208,6 @@ depends_on = [
     "mindroom.api.sandbox_protocol",
     "mindroom.api.sandbox_request_cancellation",
     "mindroom.api.sandbox_worker_prep",
-    "mindroom.api.worker_responses",
     "mindroom.config.main",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
@@ -4297,11 +4296,9 @@ path = "mindroom.api.sandbox_worker_prep"
 depends_on = [
     "mindroom.path_confinement",
     "mindroom.api.sandbox_exec",
-    "mindroom.tool_system.placement",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.worker_backend",
     "mindroom.workers.backends.local",
-    "mindroom.workers.models",
     "mindroom.logging_config",
 ]
 
@@ -14370,7 +14367,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.path_confinement",
 ]
-visibility = ["mindroom.workers.backends.docker", "mindroom.workers.backends.local"]
+visibility = ["mindroom.workers.backends.docker"]
 
 [[modules]]
 path = "mindroom.workers.backends.dedicated_launch"
@@ -14528,12 +14525,7 @@ visibility = ["mindroom.workers.backends.docker"]
 path = "mindroom.workers.backends.local"
 depends_on = [
     "mindroom.config.worker_backend",
-    "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
     "mindroom.workers.backends._lifecycle",
-    "mindroom.workers.backends._metadata_store",
-    "mindroom.workers.models",
-    "mindroom.runtime_env_policy",
 ]
 
 [[modules]]

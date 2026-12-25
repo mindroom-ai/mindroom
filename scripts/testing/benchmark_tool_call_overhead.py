@@ -319,7 +319,6 @@ def _run_sandbox_dispatch_case(mode: str, iterations: int, warmup: int) -> dict[
             request,
             runtime_paths=runtime_paths,
             config=config,
-            runner_token=None,
         )
         if isinstance(route, WorkerFailure):
             msg = f"sandbox dispatch route failed: {route.error}"
