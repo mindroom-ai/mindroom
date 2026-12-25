@@ -24,7 +24,7 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.events import body_with_tool_tags
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
@@ -90,29 +90,23 @@ def _verdict_outcome(verdict: bool | None) -> MidTurnOutcome:
     return MidTurnOutcome.PAUSE
 
 
-def mid_turn_mode(content: object) -> MidTurnMode | None:
-    """Read the mode named in the content, leaving absent and unrecognized choices unspecified."""
+def mid_turn_mode(content: object, default: MidTurnMode) -> MidTurnMode:
+    """Read this message's explicit mode or use its own default."""
     value = content.get(MID_TURN_MODE_KEY) if isinstance(content, Mapping) else None
     if isinstance(value, str):
         try:
             return MidTurnMode(value)
         except ValueError:
             pass
-    return None
+    return default
 
 
-def coalesced_mid_turn_mode(
-    modes: Sequence[MidTurnMode | None],
-    *,
-    default: MidTurnMode,
-) -> MidTurnMode:
-    """Combine explicit choices: any Steer steers, all Queue queues, else Auto; no choices uses the default."""
-    explicit = set(modes) - {None}
-    if MidTurnMode.STEER in explicit:
+def coalesced_mid_turn_mode(modes: Iterable[MidTurnMode]) -> MidTurnMode:
+    """Combine resolved modes: any Steer steers, all Queue queues, else Auto."""
+    resolved = set(modes)
+    if MidTurnMode.STEER in resolved:
         return MidTurnMode.STEER
-    if explicit == {MidTurnMode.QUEUE}:
-        return MidTurnMode.QUEUE
-    return MidTurnMode.AUTO if explicit else default
+    return MidTurnMode.QUEUE if resolved == {MidTurnMode.QUEUE} else MidTurnMode.AUTO
 
 
 def _is_plain_text(text: str | None) -> TypeGuard[str]:

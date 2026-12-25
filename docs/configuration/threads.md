@@ -223,7 +223,7 @@ A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, 
 
 ## Mid-Turn Coalescing
 
-A message from the person an agent is answering [steers the reply by default](#steer-queue-and-auto).
+A message from the person an agent is answering [steers the reply by default](#steer-queue-and-auto), except in contact rooms.
 In Auto, a message that cannot be judged can instead send a wrap-up notice asking the agent to stop making new tool calls and summarize its progress.
 These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no joined agent or team (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
@@ -299,7 +299,8 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
 When a person sends a message without a recognized mode, as in Element, it defaults to Steer.
 Messages written by agents and automations still default to Auto.
-When messages are combined into one turn, an explicit mode takes precedence over the default.
+Messages in [contact rooms](../agent-contacts.md) also default to Auto because a reply runs as the agent's owner even when it answers someone else.
+When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
 ```json

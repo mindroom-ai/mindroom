@@ -18,7 +18,6 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.mid_turn import mid_turn_mode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -180,7 +179,7 @@ class VoiceIngress:
                         response_envelope=envelope,
                         mentions_nobody=transcribed and for_another_participant is None,
                         transcript=normalized_event.body if transcribed else None,
-                        mode=mid_turn_mode(normalized_event.source.get("content")) or facts.default_mid_turn_mode,
+                        mode=facts.mid_turn_mode(normalized_event.source.get("content")),
                     )
                 ready = ReadyPendingEvent(
                     pending_event=PendingEvent(

@@ -26,7 +26,7 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_DISPOSITION_KEY, ROUTE_REVISION_KEY
-from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode, mid_turn_mode
+from mindroom.mid_turn import MidTurnMode, coalesced_mid_turn_mode
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY, parse_thread_model_choice
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.timestamp_formatting import normalize_timestamp_ms
@@ -589,7 +589,6 @@ def build_prepared_turn(
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
-            tuple(mid_turn_mode(pending.event.source.get("content")) for pending in ordered_pending_events),
-            default=facts.default_mid_turn_mode,
+            pending.facts.mid_turn_mode(pending.event.source.get("content")) for pending in ordered_pending_events
         ),
     )

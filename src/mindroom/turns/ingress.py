@@ -60,7 +60,6 @@ from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
-from mindroom.mid_turn import mid_turn_mode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
@@ -283,7 +282,7 @@ class TurnIngress:
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=mid_turn_mode(event.source.get("content")) or facts.default_mid_turn_mode,
+                mode=facts.mid_turn_mode(event.source.get("content")),
                 visible_event_ids=facts.routed_event_ids or None,
             )
         await self._enqueue_for_dispatch(
@@ -510,7 +509,7 @@ class TurnIngress:
                 response_envelope=envelope,
                 mentions_nobody=mentions_nobody,
                 # The gate kept the mode the message was sent with on its edited content.
-                mode=mid_turn_mode(event.source.get("content")) or pending_event.facts.default_mid_turn_mode,
+                mode=pending_event.facts.mid_turn_mode(event.source.get("content")),
                 visible_event_ids=pending_event.facts.routed_event_ids or None,
             )
         else:

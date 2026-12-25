@@ -338,8 +338,9 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
     assert len(old.requests) == len(new.requests) == 1
 
 
+@pytest.mark.parametrize("default", [MidTurnMode.AUTO, MidTurnMode.STEER])
 @pytest.mark.parametrize(
-    ("content", "mode"),
+    ("content", "explicit"),
     [
         pytest.param(None, None, id="no-content"),
         pytest.param("steer", None, id="content-not-a-mapping"),
@@ -358,10 +359,11 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
 )
 def test_mid_turn_mode_reads_known_values_and_rejects_malformed_content(
     content: object,
-    mode: MidTurnMode | None,
+    explicit: MidTurnMode | None,
+    default: MidTurnMode,
 ) -> None:
     """Only an exact known value overrides the ingress default."""
-    assert mid_turn_mode(content) is mode
+    assert mid_turn_mode(content, default) is (explicit or default)
     # Internal callers that do not go through Matrix ingress still default to Auto.
     assert QueuedMessage("$event", "hi").mode is MidTurnMode.AUTO
 
@@ -2186,9 +2188,9 @@ def test_job_follow_up_binds_human_requester_on_gate_without_interactive_prompt_
 @pytest.mark.parametrize(
     ("modes", "expected"),
     [
-        ((None, None), MidTurnMode.STEER),
-        ((None, MidTurnMode.AUTO), MidTurnMode.AUTO),
-        ((MidTurnMode.QUEUE, None), MidTurnMode.QUEUE),
+        ((), MidTurnMode.AUTO),
+        ((MidTurnMode.AUTO, MidTurnMode.AUTO), MidTurnMode.AUTO),
+        ((MidTurnMode.STEER, MidTurnMode.STEER), MidTurnMode.STEER),
         ((MidTurnMode.QUEUE,), MidTurnMode.QUEUE),
         ((MidTurnMode.QUEUE, MidTurnMode.QUEUE), MidTurnMode.QUEUE),
         ((MidTurnMode.QUEUE, MidTurnMode.AUTO), MidTurnMode.AUTO),
@@ -2197,11 +2199,11 @@ def test_job_follow_up_binds_human_requester_on_gate_without_interactive_prompt_
     ],
 )
 def test_coalesced_mid_turn_mode_combines_batch_modes(
-    modes: tuple[MidTurnMode | None, ...],
+    modes: tuple[MidTurnMode, ...],
     expected: MidTurnMode,
 ) -> None:
-    """An unspecified mode cannot override an explicit choice in a coalesced turn."""
-    assert coalesced_mid_turn_mode(modes, default=MidTurnMode.STEER) is expected
+    """Combine each message's mode the same way whether it was explicit or defaulted."""
+    assert coalesced_mid_turn_mode(modes) is expected
 
 
 _QUESTION = "What is the capital of France?"

@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.coalescing.batch import PreparedTurn
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.reply_turn.request import ResponseRequest
@@ -372,6 +373,48 @@ async def test_keyless_message_during_a_reply(
         await _assert_settled(turn, _STEER)
     else:
         assert QUEUED_MESSAGE_NOTICE_TEXT not in _contents(model.requests[1])
+
+
+@pytest.mark.usefixtures("tools")
+async def test_explicit_auto_then_keyless_in_one_tool_batch_steers_live_and_coalesced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A requester's explicit Auto does not undo a later message's default Steer."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    assert turn.bot.client is not None
+    turn.bot.client.rooms[_ROOM] = _room()
+    gate = turn.bot._coalescing_gate
+    dispatch = gate._dispatch_turn
+    batches: list[PreparedTurn] = []
+
+    async def record_batch(batch: PreparedTurn) -> None:
+        batches.append(batch)
+        await dispatch(batch)
+
+    monkeypatch.setattr(gate, "_dispatch_turn", record_batch)
+
+    async def arrive() -> None:
+        await _dispatch_room_message(
+            turn,
+            "$auto",
+            2,
+            {"msgtype": "m.text", "body": "Keep going", MID_TURN_MODE_KEY: "auto"},
+        )
+        await _dispatch_room_message(turn, _STEER, 3, {"msgtype": "m.text", "body": _STEER_TEXT})
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        old_reply = await _reply(turn, _SOURCE)
+        _assert_steered(_last_edit(turn, old_reply.event_id))
+        await drain_coalescing(turn.bot)
+
+    [batch] = batches
+    assert batch.handled_turn.source_event_ids == ("$auto", _STEER)
+    assert batch.mid_turn_mode is MidTurnMode.STEER
+    assert _answered_sources(turn) == [_SOURCE, _STEER]
 
 
 @pytest.mark.parametrize("post_tool", [False, True], ids=["first request", "after tool"])

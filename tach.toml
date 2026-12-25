@@ -12369,7 +12369,6 @@ depends_on = [
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
     "mindroom.matrix.provenance",
-    "mindroom.mid_turn",
     "mindroom.turns.queued_notice",
     "mindroom.coalescing.batch",
     "mindroom.coalescing.ingress_lanes",
@@ -12399,7 +12398,6 @@ depends_on = [
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",
-    "mindroom.mid_turn",
     "mindroom.model_selection",
     "mindroom.turn_record",
     "mindroom.turns.queued_notice",
@@ -17872,8 +17870,6 @@ visibility = [
     "mindroom.router.relay",
     "mindroom.turn_policy",
     "mindroom.turns.facts",
-    "mindroom.turns.ingress",
-    "mindroom.voice.ingress",
     "mindroom.coalescing.batch",
 ]
 

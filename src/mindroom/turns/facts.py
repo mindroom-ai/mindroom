@@ -16,7 +16,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
-from mindroom.mid_turn import MidTurnMode
+from mindroom.mid_turn import MidTurnMode, mid_turn_mode
 from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
@@ -79,6 +79,7 @@ class IngressFacts:
     contact_refused: bool = False
     # The contact room assigned its local owner as requester, not an authenticated managed reply delegating to them.
     contact_owner_substituted: bool = False
+    in_contact_room: bool = False
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
@@ -160,10 +161,10 @@ class IngressFacts:
             and (self.original_sender is not None)
         )
 
-    @property
-    def default_mid_turn_mode(self) -> MidTurnMode:
-        """Only a person's own message defaults to Steer; a relay must carry any choice it forwards."""
-        return MidTurnMode.STEER if self.origin._human_authored else MidTurnMode.AUTO
+    def mid_turn_mode(self, content: object) -> MidTurnMode:
+        """Default to Steer only for direct human messages outside contact rooms, where turns run as the owner."""
+        default = MidTurnMode.STEER if not self.in_contact_room and self.origin._human_authored else MidTurnMode.AUTO
+        return mid_turn_mode(content, default)
 
     @property
     def origin(self) -> TurnOrigin:

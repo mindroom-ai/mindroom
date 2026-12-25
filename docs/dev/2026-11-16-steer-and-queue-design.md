@@ -7,7 +7,9 @@ It spans the backend (`mindroom`) and MindRoom Chat (`mindroom-chat`).
 
 A message a person sends without a recognized mode now defaults to Steer rather than Auto, matching MindRoom Chat.
 Automation and managed senders still default to Auto, and stewards forward the resolved mode.
-In a batch, unspecified modes are ignored when any recognized explicit mode is present.
+Each message resolves to its explicit mode or its own default before batching, so any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
+In particular, a keyless human message still steers if it is batched with an earlier explicit Auto.
+Contact rooms keep Auto as the default for everyone because their turns run as the agent's owner even when they answer someone else.
 
 ## Goal
 
