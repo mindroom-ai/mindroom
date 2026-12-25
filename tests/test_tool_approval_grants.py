@@ -563,10 +563,9 @@ async def test_republished_receipt_aliases_remain_terminal(
     tmp_path: Path,
     retire_before_reply: bool,
 ) -> None:
-    """Both physical copies remain approval actions after a changed-device resend."""
+    """Both physical copies remain approval actions when the homeserver no longer deduplicates a resend."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    manager.transport.sender_device_id = AsyncMock(return_value="original-device")
     owner = journal.principal("router@shared")
     try:
         first = await _card(journal, manager, "first")
@@ -578,8 +577,6 @@ async def test_republished_receipt_aliases_remain_terminal(
 
         manager.transport.send_approval_delivery = lose_acknowledgement
         old_event_id = await _card(journal, manager, "subsequent")
-        manager.transport.sender_device_id = AsyncMock(return_value="replacement-device")
-        manager.transport.resolve_approval_delivery = AsyncMock(return_value=None)
         manager.transport.send_approval_delivery = AsyncMock(return_value="$replacement-receipt")
         assert (
             await (await manager._worker("card-subsequent")).flush(
@@ -713,16 +710,13 @@ async def test_approval_receipts_preserve_scope_and_original_timed_decision(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery_device", ["test-device", "replacement-device"])
 async def test_automatic_receipt_recovery_retires_only_acknowledged_payload(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    recovery_device: str,
 ) -> None:
     """A failed receipt send survives recovery and leaves an approval-only tombstone."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
-    manager.transport.sender_device_id = AsyncMock(return_value="test-device")
     delivered: list[MatrixDelivery] = []
     try:
         first = await _card(journal, manager, "first")
@@ -748,12 +742,6 @@ async def test_automatic_receipt_recovery_retires_only_acknowledged_payload(
         return "$receipt-deferred"
 
     manager.transport.send_approval_delivery = recover_send
-    manager.transport.sender_device_id = AsyncMock(side_effect=lambda _delivery_id: recovery_device)
-
-    async def no_receipt_in_history(_delivery: MatrixDelivery) -> str | None:
-        return None
-
-    manager.transport.resolve_approval_delivery = no_receipt_in_history
     try:
         await manager.recover_cards_on_startup()
         assert len(delivered) == 1
@@ -2809,7 +2797,6 @@ async def test_revocation_edit_goes_out_after_restart_through_the_account_that_s
         return await fake_send(delivery)
 
     manager.transport.send_approval_delivery = send
-    manager.transport.sender_device_id = AsyncMock(return_value="agent-device")
     try:
         card = await _card(journal, manager, "first")
         await _approve(manager, card)

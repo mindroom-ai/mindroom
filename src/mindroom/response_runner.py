@@ -921,7 +921,6 @@ class ResponseRunner:
             self.inbox.track_inbox_response(
                 resume,
                 name=f"approval_resume:{continuation.approval_id}:{continuation.generation}",
-                recovery_proof_ready=lambda: True,
                 room_id=continuation.room_id,
                 source_event_ids=continuation.source_event_ids,
             )
@@ -971,7 +970,6 @@ class ResponseRunner:
             name=f"{event.kind}:{event.event_id}",
             room_id=event.room_id,
             source_event_ids=(event.event_id,),
-            recovery_proof_ready=lambda: True,
         )
 
     def runtime_source_parked(self, event: JournalEvent) -> bool:

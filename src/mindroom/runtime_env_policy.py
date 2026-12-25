@@ -253,8 +253,6 @@ SANDBOX_RUNTIME_ENV_BY_KEY: Mapping[str, str] = MappingProxyType(
         "runner_subprocess_timeout_seconds": "MINDROOM_SANDBOX_RUNNER_SUBPROCESS_TIMEOUT_SECONDS",
         "shared_storage_root": "MINDROOM_SANDBOX_SHARED_STORAGE_ROOT",
         "unsafe_allow_local_execution_tools": "MINDROOM_UNSAFE_ALLOW_LOCAL_EXECUTION_TOOLS",
-        "worker_endpoint": "MINDROOM_SANDBOX_WORKER_ENDPOINT",
-        "worker_idle_timeout_seconds": "MINDROOM_SANDBOX_WORKER_IDLE_TIMEOUT_SECONDS",
     },
 )
 _SANDBOX_RUNTIME_ENV_PREFIX = "MINDROOM_SANDBOX_"
@@ -336,8 +334,6 @@ _SANDBOX_RUNNER_STARTUP_ENV_NAMES = frozenset(
         SANDBOX_RUNTIME_ENV_BY_KEY["runner_port"],
         SANDBOX_RUNTIME_ENV_BY_KEY["runner_subprocess_timeout_seconds"],
         SANDBOX_RUNTIME_ENV_BY_KEY["shared_storage_root"],
-        SANDBOX_RUNTIME_ENV_BY_KEY["worker_endpoint"],
-        SANDBOX_RUNTIME_ENV_BY_KEY["worker_idle_timeout_seconds"],
     },
 )
 _SANDBOX_RUNNER_RUNTIME_STATE_ENV_NAMES = _SANDBOX_RUNNER_STARTUP_ENV_NAMES | _WORKER_RUNTIME_STATE_ENV_NAMES

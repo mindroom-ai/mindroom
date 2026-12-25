@@ -23,7 +23,6 @@ from mindroom.tool_system.media_transport import decode_media_result
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_key
 from mindroom.workers.backends.local import local_worker_state_paths_for_root
-from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteResponse
 from tests.browser_lifecycle_helpers import LifecycleBrowser
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -94,7 +93,6 @@ async def headless_client(
     sandbox_runner.initialize_sandbox_runner_app(app, paths, config=config, runner_token="runner")  # noqa: S106
     app.include_router(sandbox_runner.router)
     prepared = sandbox_worker_prep.PreparedWorkerRequest(
-        handle=WorkerHandle("test", key, "http://worker/execute", "test", "ready", "docker", 0, 0),
         paths=local_worker_state_paths_for_root(root),
         base_dir=root / "workspace",
     )
@@ -437,7 +435,6 @@ async def test_generic_and_unscoped_runners_keep_subprocess_isolation(
     sandbox_runner.initialize_sandbox_runner_app(app, paths, config=Config(), runner_token="runner")  # noqa: S106
     app.include_router(sandbox_runner.router)
     prepared = sandbox_worker_prep.PreparedWorkerRequest(
-        handle=WorkerHandle("test", worker_key or "generic", "http://worker/execute", "test", "ready", "docker", 0, 0),
         paths=local_worker_state_paths_for_root(tmp_path),
         base_dir=tmp_path / "workspace",
     )

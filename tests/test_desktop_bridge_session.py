@@ -193,7 +193,6 @@ async def test_saved_capabilities_define_the_bridge_without_a_gui_provider(
         assert bridge.policy.control_lease_expires_at_ms is not None
         assert 590 < bridge.policy.control_lease_expires_at_ms / 1000 - time.time() <= 600
         assert bridge.journal_path == tmp_path / "desktop_bridge" / "commands.sqlite3"
-        assert bridge.legacy_journal_path == tmp_path / "desktop_bridge" / "command_journal.json"
         login_environment.assert_awaited_once()
         assert bridge.shell is not None
         bridge.shell.grant(60)

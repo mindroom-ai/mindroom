@@ -5,14 +5,12 @@ would check out the pre-journal revision, run it against a homeserver, and boot
 this revision on what it left behind; that is too heavy for the suite, so the
 fixture here constructs the same directory instead. Every byte it writes was
 captured from a real pre-journal run against a local Synapse -- the ledger
-payload, the ``mindroom-sync-continuity-v2`` record, and the two databases this
-revision deleted the readers for -- so what is modelled is the shape of a real
-installation, not an invented one.
+payload and the two databases this revision deleted the readers for -- so what
+is modelled is the shape of a real installation, not an invented one.
 
 The independent handled-turn importer still preserves response identities from
 the old ledger. Initial-sync history suppression belongs to Nio and is covered
-by the durable-ingestion runtime tests; old continuity records now require
-the explicit cutover described in docs/deployment/upgrades.md.
+by the durable-ingestion runtime tests.
 """
 
 from __future__ import annotations
@@ -72,16 +70,6 @@ PRE_JOURNAL_LEDGER: dict[str, object] = {
     },
 }
 
-# The continuity record that revision wrote, whose checkpoint is certified
-# against the event cache this revision replaced rather than against a journal.
-PRE_JOURNAL_CONTINUITY_BYTES = (
-    '{"checkpoint": {"cache_generation": '
-    '"a5f02d35d4cbb74a43cb0c5792124f08ef6a32c8fa5b6a3ff9dc3fb6d3446a66", '
-    '"token": "s34_16_4_1_1_1_1_19_0_1_2_1_1"}, '
-    '"pending_join_decrypt_fences": [], '
-    '"revision": 20, "version": "mindroom-sync-continuity-v2"}\n'
-)
-
 # Databases whose reader modules this revision deleted. Named exactly as that
 # revision named them, because "left alone" is only a meaningful claim about
 # files something could plausibly have gone looking for.
@@ -123,14 +111,9 @@ def pre_journal_storage(tmp_path: Path) -> tuple[Path, RuntimePaths]:
     )
     storage = tmp_path / "mindroom_data"
     (storage / "tracking").mkdir(parents=True)
-    (storage / "sync_continuity").mkdir(parents=True)
 
     (storage / PRE_JOURNAL_LEDGER_RELATIVE_PATH).write_text(
         json.dumps(PRE_JOURNAL_LEDGER),
-        encoding="utf-8",
-    )
-    (storage / "sync_continuity" / f"{AGENT}.json").write_text(
-        PRE_JOURNAL_CONTINUITY_BYTES,
         encoding="utf-8",
     )
     _write_sqlite_file(storage / ORPHANED_EVENT_CACHE)

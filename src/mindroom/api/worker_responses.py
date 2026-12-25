@@ -1,4 +1,4 @@
-"""Shared worker observability response models."""
+"""Worker observability response models."""
 
 from __future__ import annotations
 

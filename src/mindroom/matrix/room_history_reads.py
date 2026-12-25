@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 import nio
@@ -16,7 +14,7 @@ from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, SILENT_SCHEDULE_EVENT
 from mindroom.tool_system.events import tool_markers_in_text
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+    from collections.abc import AsyncIterator, Callable, Collection, Mapping
 
 _MAX_EXACT_DELIVERY_SCAN_PAGES = 10
 
@@ -250,126 +248,10 @@ async def find_outbox_delivery_event_id_via_room_messages(
     return next(iter(delivered), None)
 
 
-def _canonical_content_key(content: Mapping[str, Any]) -> str:
-    """Return the canonical form exact-content matching groups payloads by."""
-    return json.dumps(dict(content), sort_keys=True, separators=(",", ":"))
-
-
-def _matched_delivery_copy_key(
-    event: object,
-    *,
-    room_id: str,
-    delivery_sender: str,
-    delivery_event_type: str,
-    expected: Mapping[str, int],
-) -> str | None:
-    """Return the expected key one scanned event is an exact copy of, if any."""
-    if not isinstance(event, nio.Event):
-        return None
-    event_source = event.source if isinstance(event.source, dict) else {}
-    _refuse_opaque_exact_delivery_candidate(
-        room_id=room_id,
-        event_source=event_source,
-        response_sender=delivery_sender,
-        exact_content_required=True,
-    )
-    if event_source.get("sender") != delivery_sender or event_source.get("type") != delivery_event_type:
-        return None
-    content = event_source.get("content")
-    if not isinstance(content, dict):
-        return None
-    key = _canonical_content_key(tool_markers_in_text(content))
-    return key if key in expected else None
-
-
-async def _count_delivery_copies_via_room_messages(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    delivery_sender: str,
-    expected: Mapping[str, int],
-    delivery_event_type: str,
-) -> Counter[str]:
-    """Count exact-content copies per canonical key, stopping when all are found."""
-    found: Counter[str] = Counter()
-    from_token: str | None = None
-    seen_pagination_tokens: set[str] = set()
-    pages_fetched = 0
-
-    def all_found() -> bool:
-        return all(found[key] >= count for key, count in expected.items())
-
-    while not all_found():
-        response = await _backward_page(
-            client,
-            room_id,
-            from_token,
-            (delivery_event_type, "m.room.encrypted"),
-            "delivery copy count",
-        )
-        pages_fetched += 1
-        for event in response.chunk:
-            key = _matched_delivery_copy_key(
-                event,
-                room_id=room_id,
-                delivery_sender=delivery_sender,
-                delivery_event_type=delivery_event_type,
-                expected=expected,
-            )
-            if key is not None:
-                found[key] += 1
-        if all_found() or not response.end:
-            break
-        if response.end in seen_pagination_tokens:
-            msg = f"delivery copy count room scan repeated pagination token for {room_id}"
-            raise RuntimeError(msg)
-        # A copy is still missing, so the bound can only raise.
-        _finish_exact_delivery_scan_at_bound(room_id=room_id, pages_fetched=pages_fetched, delivery_found=False)
-        seen_pagination_tokens.add(response.end)
-        from_token = response.end
-
-    return found
-
-
-async def missing_outbox_delivery_copy_indices_via_room_messages(
-    client: nio.AsyncClient,
-    room_id: str,
-    *,
-    delivery_sender: str,
-    delivery_contents: Sequence[Mapping[str, Any]],
-    delivery_event_type: str,
-) -> list[int]:
-    """Return which expected payloads the room does not hold enough copies of.
-
-    One frozen payload can legitimately appear several times -- segmented
-    responses repeat byte-identical continuation events -- so reconciliation
-    needs multiplicities, not existence. Each room copy satisfies exactly one
-    expected position, consumed in order; the result lists the indices left
-    unsatisfied. The scan stops as soon as every position is accounted for,
-    and fails closed at the page bound while an absence stays unproven.
-    """
-    keys = [_canonical_content_key(content) for content in delivery_contents]
-    found = await _count_delivery_copies_via_room_messages(
-        client,
-        room_id,
-        delivery_sender=delivery_sender,
-        expected=Counter(keys),
-        delivery_event_type=delivery_event_type,
-    )
-    missing: list[int] = []
-    for index, key in enumerate(keys):
-        if found[key] > 0:
-            found[key] -= 1
-        else:
-            missing.append(index)
-    return missing
-
-
 __all__ = [
     "UnresolvedOpaqueRoomHistoryError",
     "find_outbox_delivery_event_id_via_room_messages",
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
-    "missing_outbox_delivery_copy_indices_via_room_messages",
     "recent_sender_messages",
 ]

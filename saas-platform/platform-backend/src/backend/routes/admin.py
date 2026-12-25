@@ -16,13 +16,10 @@ from backend.deps import (
 from backend.models import (
     ActionResult,
     AdminAccountDetailsResponse,
-    AdminCreateResponse,
     AdminDashboardMetricsResponse,
     AdminDeleteResponse,
-    AdminGetOneResponse,
     AdminInstanceLifecycleResponse,
     AdminListResponse,
-    AdminUpdateResponse,
     ProvisionResponse,
     SyncResult,
     UpdateAccountStatusResponse,
@@ -348,7 +345,6 @@ async def get_dashboard_metrics(
     }
 
 
-# === Generic admin resources ===
 # Admin lists embed the account each row belongs to.
 _LIST_COLUMNS = {
     "instances": "*, accounts(email, full_name)",
@@ -386,102 +382,6 @@ async def admin_get_list(
         return {"data": rows, "total": len(rows)}
     result = build_query("exact").limit(limit).execute()
     return {"data": result.data, "total": result.count}
-
-
-@router.get("/admin/{resource}/{resource_id}", response_model=AdminGetOneResponse)
-@limiter.limit("60/minute")
-async def admin_get_one(
-    request: Request,  # noqa: ARG001
-    resource: str,
-    resource_id: str,
-    admin: Annotated[dict, Depends(verify_admin)],  # noqa: FAST002, B008
-) -> dict[str, Any]:
-    """Get single record for React Admin."""
-    if resource not in ALLOWED_RESOURCES:
-        raise HTTPException(status_code=400, detail="Invalid resource")
-    sb = ensure_supabase()
-
-    audit_log_entry(account_id=admin["user_id"], action="read", resource_type=resource, resource_id=resource_id)
-
-    try:
-        result = sb.table(resource).select("*").eq("id", resource_id).single().execute()
-    except Exception:
-        logger.exception("Error fetching single resource")
-        raise HTTPException(status_code=404, detail="Not found") from None
-    else:
-        return {"data": result.data}
-
-
-@router.post("/admin/{resource}", response_model=AdminCreateResponse)
-@limiter.limit("15/minute")
-async def admin_create(
-    request: Request,  # noqa: ARG001
-    resource: str,
-    data: dict,
-    admin: Annotated[dict, Depends(verify_admin)],  # noqa: FAST002, B008
-) -> dict[str, Any]:
-    """Create record for React Admin."""
-    if resource not in ALLOWED_RESOURCES:
-        raise HTTPException(status_code=400, detail="Invalid resource")
-    sb = ensure_supabase()
-
-    try:
-        result = sb.table(resource).insert(data).execute()
-
-        # Log admin creation
-        if result.data:
-            new_id = result.data[0].get("id") if result.data[0] else None
-            audit_log_entry(
-                account_id=admin["user_id"],
-                action="create",
-                resource_type=resource,
-                resource_id=str(new_id) if new_id else None,
-                details={"data": data},
-            )
-
-        return {"data": result.data[0] if result.data else None}
-    except Exception:
-        logger.exception("Error creating resource")
-        raise HTTPException(status_code=400, detail="Invalid request") from None
-
-
-@router.put("/admin/{resource}/{resource_id}", response_model=AdminUpdateResponse)
-@limiter.limit("15/minute")
-async def admin_update(
-    request: Request,  # noqa: ARG001
-    resource: str,
-    resource_id: str,
-    data: dict,
-    admin: Annotated[dict, Depends(verify_admin)],  # noqa: FAST002, B008
-) -> dict[str, Any]:
-    """Update record for React Admin."""
-    if resource not in ALLOWED_RESOURCES:
-        raise HTTPException(status_code=400, detail="Invalid resource")
-    sb = ensure_supabase()
-
-    try:
-        data.pop("id", None)
-        result = sb.table(resource).update(data).eq("id", resource_id).execute()
-
-        # Log admin update
-        audit_log_entry(
-            account_id=admin["user_id"],
-            action="update",
-            resource_type=resource,
-            resource_id=resource_id,
-            details={"data": data},
-        )
-        if resource == "accounts" and result.data:
-            invalidate_account_auth_cache(result.data[0]["id"])
-            if data.keys() & {"status", "deleted_at"}:
-                _update_account_auth_ban(sb, result.data[0])
-
-        return {"data": result.data[0] if result.data else None}
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Error updating resource")
-        raise HTTPException(status_code=400, detail="Invalid request") from None
 
 
 @router.delete("/admin/accounts/{account_id}/complete", response_model=AdminDeleteResponse)
@@ -566,38 +466,3 @@ async def admin_delete_account_complete(
     logger.info(f"Successfully deleted account {account_id} and all associated resources")
 
     return {"data": {"id": account_id}}
-
-
-@router.delete("/admin/{resource}/{resource_id}", response_model=AdminDeleteResponse)
-@limiter.limit("10/minute")
-async def admin_delete(
-    request: Request,  # noqa: ARG001
-    resource: str,
-    resource_id: str,
-    admin: Annotated[dict, Depends(verify_admin)],  # noqa: FAST002, B008
-) -> dict[str, Any]:
-    """Delete record for React Admin (generic endpoint - use with caution for accounts)."""
-    if resource not in ALLOWED_RESOURCES:
-        raise HTTPException(status_code=400, detail="Invalid resource")
-
-    # For accounts, redirect to the complete deletion endpoint
-    if resource == "accounts":
-        logger.warning(
-            f"Generic delete called for account {resource_id}, use /admin/accounts/{resource_id}/complete instead"
-        )
-        raise HTTPException(
-            status_code=400, detail="Use DELETE /admin/accounts/{account_id}/complete for proper account deletion"
-        )
-
-    sb = ensure_supabase()
-
-    try:
-        sb.table(resource).delete().eq("id", resource_id).execute()
-
-        # Log admin deletion
-        audit_log_entry(account_id=admin["user_id"], action="delete", resource_type=resource, resource_id=resource_id)
-    except Exception:
-        logger.exception("Error deleting resource")
-        raise HTTPException(status_code=400, detail="Invalid request") from None
-    else:
-        return {"data": {"id": resource_id}}

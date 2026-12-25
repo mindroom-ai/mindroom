@@ -485,7 +485,6 @@ async def test_durable_intent_keeps_inline_media_across_registry_loss(
         response_hooks=SimpleNamespace(),
         outbox=outbox,
         turn_handoff=None,
-        sending_device_id=lambda: "DEV1",
     )
     intent = await DeliveryGateway(deps)._capture_response_intent(
         MessageTarget.resolve(room_id, None, None),

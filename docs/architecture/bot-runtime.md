@@ -145,7 +145,7 @@ Every outbox delivery freezes the room membership epoch that authorized it, exce
 ### Invites
 
 Invites have no stable event ID for a journal row, so the pending room and inviter are persisted before background handling starts.
-That record only wakes unfinished work and never grants inviter authority: agents and teams re-read Nio's current inviter after the join fence is durable and immediately before requesting the join.
+That record only wakes unfinished work and never grants inviter authority: agents and teams re-read Nio's current inviter immediately before requesting the join.
 
 ### Best-effort inputs
 
@@ -206,7 +206,7 @@ Clients consume approval events under these rules, which this repository's code 
   The field names the reply, not the call: an edit regenerates a reply in place, so a job its earlier generation started can still hold a pending card naming the same event as the new generation's cards, and a client prefers the job that the call's job handle names when the call has one.
 - Clients render compact history from the original event plus its latest same-sender terminal edit, taking complete argument evidence from the original, inline or as its Matrix attachment, because terminal edits omit it.
 - Only the originating grant card carries mutable auto-approval controls, and revocation or expiry never changes the historical authorization of calls the grant covered.
-- After a device change, a missing terminal receipt may be republished because it offers no action, so clients deduplicate receipts by exact approval and tool-call identity, scoped to the event sender.
+- A retried terminal receipt can appear twice once the homeserver has forgotten its transaction ID, so clients deduplicate receipts by exact approval and tool-call identity, scoped to the event sender.
 
 ## Simplifications Still Planned
 

@@ -53,11 +53,11 @@ _CODE = "code@@mindroom_code:example.org"
 _BOOKS = "router@@mindroom_router:example.org"
 
 
-def _bot(name: str, *, device: str | None = None) -> MagicMock:
+def _bot(name: str) -> MagicMock:
     """Return a running bot of one entity whose own client is joined to the room, which it was never invited to."""
     client = MagicMock(spec=nio.AsyncClient)
     client.user_id = f"@mindroom_{name}:example.org"
-    client.device_id = device or f"{name}-device"
+    client.device_id = f"{name}-device"
     client.rooms = {_ROOM: MagicMock()}
     return MagicMock(
         agent_name=name,
@@ -121,26 +121,25 @@ async def test_card_is_sent_by_asking_agent(sending_clients: list[nio.AsyncClien
     """The bot of the account a card records sends the card and its terminal edit, with another bot in the room."""
     bots = {"other": _bot("other"), "code": _bot("code")}
 
-    send, _resolve, device_id = await _transport(bots).pinned_delivery("card-1")
+    send, _resolve = await _transport(bots).pinned_delivery("card-1")
     await send(_delivery(edits_event_id=edits_event_id))
 
     assert sending_clients == [bots["code"].client]
-    assert device_id == "code-device"
 
 
 @pytest.mark.asyncio
-async def test_delivery_goes_out_through_the_client_pinned_with_its_device(
+async def test_delivery_goes_out_through_the_client_pinned_before_its_claim(
     sending_clients: list[nio.AsyncClient],
 ) -> None:
-    """A client that replaces the sender's after the device was named for the claim does not send the delivery."""
-    bots = {"code": _bot("code", device="device-a")}
+    """A client that replaces the sender's after the delivery was pinned does not send it."""
+    bots = {"code": _bot("code")}
     pinned = bots["code"].client
 
-    send, _resolve, device_id = await _transport(bots).pinned_delivery("card-1")
-    bots["code"] = _bot("code", device="device-b")
+    send, _resolve = await _transport(bots).pinned_delivery("card-1")
+    bots["code"] = _bot("code")
     await send(_delivery())
 
-    assert (device_id, sending_clients) == ("device-a", [pinned])
+    assert sending_clients == [pinned]
 
 
 @pytest.mark.asyncio
@@ -235,7 +234,7 @@ async def journal(tmp_path: Path) -> AsyncIterator[EventJournalStore]:
 
 
 @pytest.mark.asyncio
-async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_device_change(
+async def test_stale_approval_sent_in_a_restricted_turn_is_adopted_without_a_resend(
     journal: EventJournalStore,
 ) -> None:
     """Reconcile the actual wire payload against the frozen card after a lost acknowledgement."""
@@ -249,15 +248,10 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_devic
     sender = "@mindroom_code:example.org"
     bots = {"code": _bot("code")}
     transport = _transport(bots, cards=cards)
-    original = MindRoomAsyncClient("https://example.org", sender, device_id="original")
+    original = MindRoomAsyncClient("https://example.org", sender, device_id="code-device")
     original.rooms[_ROOM] = nio.MatrixRoom(_ROOM, sender)
     bots["code"].client = original
-    send, _, device = await transport.pinned_delivery(card.delivery_id)
-    await cards.record_matrix_delivery_device(
-        delivery_id=card.delivery_id,
-        stage=DeliveryStage.INITIAL,
-        device_id=device,
-    )
+    send, _ = await transport.pinned_delivery(card.delivery_id)
 
     with (
         patch.object(nio.AsyncClient, "room_send", return_value=nio.RoomSendResponse("$card", _ROOM)) as room_send,
@@ -285,25 +279,32 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_adopted_after_devic
     )
     assert isinstance(wire_event, nio.Event)
 
-    bots["code"] = _bot("code", device="replacement")
-    replacement = bots["code"].client
-    replacement.room_messages.return_value = nio.RoomMessagesResponse(
+    # Leaving a room does not advance this account's epoch, so the test ends the card's membership itself.
+    await journal.backend.write(
+        lambda transaction: transaction.execute(
+            "UPDATE room_membership SET membership_epoch = membership_epoch + 1 WHERE principal_id = ? AND room_id = ?",
+            (cards.principal_id, _ROOM),
+        ),
+    )
+    assert await cards.membership_epoch(_ROOM) == claimed.membership_epoch + 1
+    bots["code"] = _bot("code")
+    recovering = bots["code"].client
+    recovering.room_messages.return_value = nio.RoomMessagesResponse(
         room_id=_ROOM,
         chunk=[wire_event],
         start="start",
         end=None,
     )
-    send, resolve, device = await transport.pinned_delivery(card.delivery_id)
-    worker = MatrixDeliveryWorker(
-        store=cards,
-        send=send,
-        event_type=_CARD_TYPE,
-        sending_device_id=device,
-        resolve_delivered=resolve,
-    )
+    send, resolve = await transport.pinned_delivery(card.delivery_id)
+    worker = MatrixDeliveryWorker(store=cards, send=send, event_type=_CARD_TYPE, resolve_delivered=resolve)
     assert await worker.flush(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL) == "$card"
-    replacement.room_messages.assert_awaited_once()
-    replacement.room_send.assert_not_awaited()
+
+    stored = await cards.load_matrix_delivery(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL)
+    assert stored is not None
+    assert stored.acknowledged_event_id == "$card"
+    assert not stored.retired
+    recovering.room_messages.assert_awaited_once()
+    recovering.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -421,7 +422,7 @@ async def test_approval_works_in_room_with_one_agent_and_no_owner(sending_client
     content = {"approval_id": "card-1", "body": "Approval required"}
 
     assert await transport.prepare_approval_event(_ROOM, None, content, "code") == content
-    send, _resolve, _device_id = await transport.pinned_delivery("card-1")
+    send, _resolve = await transport.pinned_delivery("card-1")
     assert await send(_delivery()) == "$event-1"
     assert sending_clients == [bots["code"].client]
 
@@ -474,7 +475,7 @@ async def test_restart_edits_card_through_its_recorded_sender(
     """After a restart the terminal edit of a decided card goes out through the account that sent the card."""
     cards = journal.principal(_BOOKS)
     before = {"other": _bot("other"), "code": _bot("code")}
-    after = {"other": _bot("other"), "code": _bot("code", device="code-device-2")}
+    after = {"other": _bot("other"), "code": _bot("code")}
     managers = [_manager(tmp_path, bots, cards) for bots in (before, after)]
     try:
         call = await _reserve_card(cards)

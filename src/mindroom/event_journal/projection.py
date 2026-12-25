@@ -38,7 +38,6 @@ __all__ = [
     "drop_refetched_message",
     "install_refetched_revision",
     "is_newer_revision",
-    "is_redacted",
     "project",
     "replacement_target",
     "scrub_redacted_projection",
@@ -148,7 +147,7 @@ def _loads(content_json: str) -> Mapping[str, object]:
     return cast("Mapping[str, object]", decoded)
 
 
-def is_redacted(
+def _is_redacted(
     transaction: Transaction,
     principal_id: str,
     room_id: str,
@@ -189,7 +188,7 @@ def project(
         return None
     if event.redacts_event_id is not None:
         return event.redacts_event_id
-    if is_redacted(transaction, principal_id, event.room_id, event.event_id):
+    if _is_redacted(transaction, principal_id, event.room_id, event.event_id):
         return event.event_id
     replaces = event.replaces_event_id
     if replaces is None:
@@ -299,7 +298,7 @@ def _apply_unresolved_edit(
     )
     if held is None:
         return
-    if is_redacted(transaction, principal_id, event.room_id, held["edit_event_id"]):
+    if _is_redacted(transaction, principal_id, event.room_id, held["edit_event_id"]):
         # Earlier surviving edits were discarded when this held revision won.
         # The original cannot stand in for them: ask the server for its winner.
         transaction.execute(
@@ -352,7 +351,7 @@ def _project_edit(
         (principal_id, event.room_id, target_event_id),
     )
     if current is None:
-        if is_redacted(transaction, principal_id, event.room_id, target_event_id):
+        if _is_redacted(transaction, principal_id, event.room_id, target_event_id):
             return
         _hold_unresolved_edit(transaction, principal_id, event, target_event_id=target_event_id)
         return
@@ -668,7 +667,7 @@ def install_refetched_revision(
         return 0 if dropped else None
     if holds_unresolved_sidecar(content):
         return None
-    if is_redacted(transaction, principal_id, request.room_id, revision_event_id):
+    if _is_redacted(transaction, principal_id, request.room_id, revision_event_id):
         return None
     content_json = _dumps(content)
     row = transaction.fetchone(
