@@ -38,6 +38,7 @@ from mindroom.llm.errors import (
     SAFEGUARD_REFUSAL,
     TOKENS_PER_MINUTE,
     AuthenticationFailed,
+    CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
@@ -373,6 +374,63 @@ async def test_terminal_fallback_error_names_the_fallback_and_keeps_primary_refu
     assert record.metrics.tokens == billed.tokens
     [detail] = (record.metrics.details or {})["model"]
     assert (detail.provider, detail.id, detail.tokens) == ("Anthropic", "primary-id", billed.tokens)
+
+
+@pytest.mark.asyncio
+async def test_cooling_codex_routes_do_not_take_over_from_a_billed_refusal() -> None:
+    billed = MessageMetrics(tokens=TokenCounts(input_tokens=12, output_tokens=3).with_totals())
+    router = _Model("router", [[ModelSafeguardRefusal(provider="OpenRouter", usage=billed)]])
+    router.identity = ModelIdentity(id="router-id", provider="OpenRouter")
+    codex = [
+        _Model(name, [[CodexIncludedUsageExhausted("Included usage exhausted; request not sent", provider="Codex")]])
+        for name in ("codex-a", "codex-b", "codex-c")
+    ]
+    until = time.monotonic() + 60
+    fallback_stage._COOLDOWN_UNTIL.update({route.name: until for route in codex})
+
+    record = await _persisted_run(_with_fallbacks(codex[0], *codex[1:], router), raises=ModelSafeguardRefusal)
+
+    assert (record.model, record.model_provider, record.model_name) == ("router-id", "OpenRouter", "router")
+    assert record.metrics is not None
+    assert record.metrics.tokens == billed.tokens
+    [detail] = (record.metrics.details or {})["model"]
+    assert (detail.provider, detail.id, detail.tokens) == ("OpenRouter", "router-id", billed.tokens)
+    assert fallback_stage._COOLDOWN_UNTIL.keys() == {route.name for route in codex}
+    assert all(reset > until for reset in fallback_stage._COOLDOWN_UNTIL.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [None, ProviderUnavailable("upstream unavailable", provider="P"), _quota(), "refusal"],
+    ids=["success", "unavailable", "sent-quota", "terminal-refusal"],
+)
+async def test_codex_exhaustion_after_a_refusal_resets_reasoning_once(
+    outcome: ProviderError | Literal["refusal"] | None,
+) -> None:
+    thought = ReasoningDelta("Abandoned thought.")
+    refusal = ModelSafeguardRefusal(provider="primary-provider")
+    primary = _Model("primary", [[thought, refusal]])
+    exhausted = CodexIncludedUsageExhausted("Included usage exhausted; request not sent", provider="Codex")
+    fallbacks = [_Model("codex", [[exhausted]])]
+    transitions = [ModelSelected(primary.identity, primary.name, primary.capabilities), thought, ReasoningReset()]
+    if outcome == "refusal":
+        outcome = refusal
+    else:
+        last = _Model("last", [[outcome] if outcome is not None else _answer("last")])
+        fallbacks.append(last)
+        transitions.append(ModelSelected(last.identity, last.name, last.capabilities))
+    events: list[StreamEvent] = []
+
+    with pytest.raises(type(outcome)) if outcome is not None else nullcontext() as raised:
+        await drain_into(events, _with_fallbacks(primary, *fallbacks), _request())
+
+    if raised is not None:
+        assert raised.value is outcome
+    assert [
+        event for event in events if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)
+    ] == transitions
+    assert _text(events) == ("answer" if outcome is None else "")
 
 
 @pytest.mark.parametrize(

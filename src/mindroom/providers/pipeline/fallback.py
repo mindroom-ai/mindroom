@@ -8,6 +8,7 @@ failure without a reset hint cools that route down for a short default window if
 Codex's included usage was verified exhausted. Repeating model output does not need to affect the next request.
 A safeguard refusal never starts a cooldown. Within the same model loop, later requests prefer routes that have
 not refused, while keeping routes that have refused available as a last resort within their cooldown tier.
+Pre-send Codex exhaustion does not replace a pending safeguard refusal.
 """
 
 from __future__ import annotations
@@ -376,6 +377,18 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             # A fallback denied before its first event never took over from the preceding route.
             if isinstance(error, AIPolicyError) and is_fallback and selection:
                 continue
+            # A pre-send Codex denial can also come from the cooling primary.
+            if (
+                selection
+                and isinstance(error, CodexIncludedUsageExhausted)
+                and failure is not None
+                and _is_refusal(failure[1])
+            ):
+                _remember_reset(member.cooldown_key, error)
+                if saw_reasoning:
+                    yield ReasoningReset()
+                    saw_reasoning = False
+                continue
             if selection:
                 _log_fallback(failure, to_model=member.name)
                 for transition in selection:
@@ -413,9 +426,11 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
             return
         if (report := usage.settle()) is not None:
             yield report
-    # The request's own model is never skipped, so a failure ends the chain.
+    # The request's own model is skipped only after another route failed, so a failure ends the chain.
     assert failure is not None
     if request.requires_optional_tail and excluded_by_size:
+        if saw_reasoning:
+            yield ReasoningReset()
         msg = "No model route could serve the continuation with its required input."
         raise RequiredInputUnavailableError(msg) from failure[1]
     raise failure[1]
