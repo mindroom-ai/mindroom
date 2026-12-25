@@ -768,6 +768,7 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
     assert "No new Matrix thread." in description
     assert "Waits inline" not in description
     assert "background_after" not in description
+    assert "Subagents that run at the same time can message each other." in description
     assert "Matrix approvals pause the child." in description
     assert "stable subagent ID and audit ref" in description
     assert "Available models" not in description

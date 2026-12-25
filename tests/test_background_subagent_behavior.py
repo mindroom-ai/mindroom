@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import ai
 from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
@@ -47,6 +48,8 @@ from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.live_frames.subagents import _run_meta
+from mindroom.llm.events import RunFinished
+from mindroom.llm.messages import is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
@@ -110,6 +113,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.delegation.targets import _FollowUpLookup
     from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.llm.events import RunEvent
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
     from tests.tool_job_helpers import ProcessRuntime
@@ -210,17 +214,22 @@ class _Conversation:
             await asyncio.gather(*tasks, return_exceptions=True)
             await crashed.close_journal()
 
-    async def reply(self, *steps: list, **source_turn: str | int | None) -> RunRecord:
+    async def reply(
+        self,
+        *steps: list,
+        owner: ToolExecutionIdentity = _IDENTITY,
+        **source_turn: str | int | None,
+    ) -> RunRecord:
         """Run one leader reply whose model takes ``steps``; its subagents run as the leader's real children."""
         self.turns += 1
-        context = _delegate_runtime_context(self.config, self.paths, execution_identity=_IDENTITY)
+        context = _delegate_runtime_context(self.config, self.paths, execution_identity=owner)
         context = replace(
             context,
             hooks=HookBindings(registry=context.plugins.hooks),
             membership_turn_id=f"$turn{self.turns}",
             **source_turn,
         )
-        leader = DelegatingLeader(self.config, self.paths, _IDENTITY, self.agents)
+        leader = DelegatingLeader(self.config, self.paths, owner, self.agents)
         with tool_runtime_context(context):
             return await asyncio.wait_for(
                 leader.reply(*steps, run_id=f"reply{self.turns}"),
@@ -2165,6 +2174,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
     both_resolved, release, started = asyncio.Barrier(2), asyncio.Event(), asyncio.Event()
+    second_waiting = asyncio.Event()
     resolve = lookup_follow_up_target
     reserve = reserve_child_turn
 
@@ -2185,6 +2195,7 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 
     async def reserve_new(child: DelegationChild, *, owner: ToolExecutionIdentity, runtime_paths: RuntimePaths) -> None:
         if child.task == "Second continuation":
+            second_waiting.set()
             await started.wait()
         try:
             await reserve(child, owner=owner, runtime_paths=runtime_paths)
@@ -2196,9 +2207,27 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         started.set()
         await release.wait()
 
+    def peer_agents(agent: str) -> list[str]:
+        request = conversation.agents.models[agent].requests[-1]
+        result = next(message for message in request.messages if message.tool_call_id == "list")
+        return [peer["agent"] for peer in json.loads(str(result.content))["peers"]]
+
     conversation = _Conversation(tmp_path, monkeypatch, _swarm_config())
-    await conversation.open(answer("First answer"), calls(_spawn("research")), answer("Follow-up answer"))
-    _script(conversation, research=ScriptedModel([[Await(hold_nested), *answer("Kept running")]]))
+    await conversation.open(
+        answer("First answer"),
+        [Await(second_waiting.wait), *calls(tool_call("list_peers", "list"))],
+        calls(_spawn("research")),
+        answer("Follow-up answer"),
+    )
+    _script(
+        conversation,
+        research=ScriptedModel(
+            [
+                calls(tool_call("list_peers", "list")),
+                [Await(hold_nested), *answer("Kept running")],
+            ],
+        ),
+    )
     try:
         reply = await conversation.reply(_delegate("first"), answer("Done"))
         subagent_id = subagent_id_from_result(answer_of(reply, "first").content)
@@ -2214,8 +2243,10 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
         answers = [json.loads(str(answer_of(record, call_id).content))["result"] for call_id in ("again", "twice")]
         assert answers.count("Follow-up answer") == 1
         assert sum(answer.startswith(f"Delegation to 'code' failed: {SUBAGENT_BUSY}") for answer in answers) == 1
-        assert len(conversation.agents.models["code"].requests) == 3
+        assert len(conversation.agents.models["code"].requests) == 4
         assert _child_job(conversation, "research").status == "completed"
+        assert peer_agents("code") == []
+        assert peer_agents("research") == ["code"]
         assert "Kept running" in _request_text(conversation, "code")
     finally:
         release.set()
@@ -2283,6 +2314,12 @@ def _spawn(agent: str, *, background_after: float | None = None) -> dict:
 
 def _request_text(conversation: _Conversation, agent: str, index: int = -1) -> str:
     return "\n".join(str(message.content) for message in conversation.agents.models[agent].requests[index].messages)
+
+
+def _runtime_text(conversation: _Conversation, agent: str) -> str:
+    """The notices and notes in the last request, which must not count as the requester's words."""
+    messages = conversation.agents.models[agent].requests[-1].messages
+    return "\n".join(str(message.content) for message in messages if is_parent_steering_message(message))
 
 
 @pytest.mark.asyncio
@@ -2387,7 +2424,7 @@ async def _wait_until_awaited(conversation: _Conversation, name: str, *, request
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["ending", "blocker", "steer"])
+@pytest.mark.parametrize("reason", ["ending", "blocker", "steer", "peer"])
 async def test_a_nested_wait_wakes_only_its_lead(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2413,6 +2450,15 @@ async def test_a_nested_wait_wakes_only_its_lead(
             [Await(wake.wait), *calls(tool_call("notify_parent", "block", kind="blocker", message="Review blocked"))],
             _held_child()[1],
         ]
+    elif reason == "peer":
+        send = tool_call("send_peer_message", "peer")
+
+        async def address_lead() -> None:
+            await wake.wait()
+            child = delegation_child(_child_job(conversation, "code"))
+            send["function"]["arguments"] = json.dumps({"to": child.subagent_id, "text": "Peer plan"})
+
+        review = [[Await(address_lead), *calls(send)], _held_child()[1]]
     else:
         review = [[Await(wake.wait), *answer("Review ended")]]
     _script(conversation, research=ScriptedModel([_held_child()[1]]), review=ScriptedModel(review))
@@ -2435,9 +2481,10 @@ async def test_a_nested_wait_wakes_only_its_lead(
             "ending": delegation_child(review_job).subagent_id,
             "blocker": "Review blocked",
             "steer": "Change plan",
+            "peer": "Peer plan",
         }[reason]
         assert expected in text
-        if reason == "steer":
+        if reason in {"steer", "peer"}:
             assert '"wake_reason": "released"' in text
         key = ConversationKey("leader", _IDENTITY.room_id, None, DELEGATING_REQUESTER, False)
         assert not await conversation.runtime.active_blocker_jobs(key)
@@ -2516,7 +2563,7 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
     try:
         record = await conversation.reply(_delegate("lead"), answer("Done"))
         assert json.loads(str(answer_of(record, "lead").content))["result"] == "Final"
-        assert "Subagents still running: 1. Unread results: 2." in _request_text(conversation, "code")
+        assert "Subagents still running: 1. Unread results: 2." in _runtime_text(conversation, "code")
         assert len(conversation.agents.models["code"].requests) == 3
         assert _child_job(conversation, "research").status == "cancelled"
         lead = delegation_child(_child_job(conversation, "code"))
@@ -3051,5 +3098,304 @@ async def test_a_steered_lead_can_steer_its_own_running_subagent(
         await wait_for_status(conversation.runtime, handle["job_id"], "completed")
         assert "Work on the revision" in _request_text(conversation, "research")
         assert "Revised plan" in _request_text(conversation, "code")
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_workers_of_different_leads_exchange_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker can discover, message and hear back from a worker its lead did not start."""
+    config = _swarm_config()
+    config.agents["leader"].delegate_to = ["code", "research"]
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    await conversation.open(calls(_spawn("review")), answer("Code done"))
+    started, listed = asyncio.Barrier(2), asyncio.Barrier(2)
+    outbound = tool_call("send_peer_message", "ping")
+    inbound = tool_call("send_peer_message", "pong")
+
+    def list_step() -> list:
+        return [Await(started.wait), *calls(tool_call("list_peers", "list"))]
+
+    def check_listing(agent: str, other: str, parent: str, call: dict, text: str) -> None:
+        request = conversation.agents.models[agent].requests[1]
+        result = next(message for message in request.messages if message.role == "tool")
+        listing = json.loads(str(result.content))
+        peer = next(peer for peer in listing["peers"] if peer["agent"] == other)
+        assert peer == {
+            "id": delegation_child(_child_job(conversation, other)).subagent_id,
+            "agent": other,
+            "title": "",
+            "started_by": delegation_child(_child_job(conversation, parent)).subagent_id,
+            "state": "running",
+        }
+        assert {tool.name for tool in request.tools} >= {"list_peers", "send_peer_message", "wait_for_peer_message"}
+        own = delegation_child(_child_job(conversation, agent)).subagent_id
+        own_parent = delegation_child(_child_job(conversation, "code" if agent == "review" else "research"))
+        assert listing["you"] == {"id": own, "started_by": own_parent.subagent_id}
+        assert all(
+            own not in str(message.content) for message in conversation.agents.models[agent].requests[0].messages
+        )
+        call["function"]["arguments"] = json.dumps({"to": peer["id"][:8], "text": text})
+
+    async def review_list() -> None:
+        check_listing("review", "reader", "research", outbound, "Is the report ready?")
+        await listed.wait()
+
+    async def reader_list() -> None:
+        check_listing("reader", "review", "code", inbound, "The report is ready.")
+        await listed.wait()
+
+    async def read_ping() -> None:
+        sender = delegation_child(_child_job(conversation, "review")).subagent_id
+        assert f'[MESSAGE from review {sender}, ""]\nIs the report ready?' in _request_text(conversation, "reader")
+
+    _script(
+        conversation,
+        research=ScriptedModel([calls(_spawn("reader")), answer("Research done")]),
+        review=ScriptedModel(
+            [
+                list_step(),
+                [Await(review_list), *calls(outbound)],
+                calls(tool_call("wait_for_peer_message", "wait", wait_seconds=2)),
+                answer("Review done"),
+                answer("Review done"),
+            ],
+        ),
+        reader=ScriptedModel(
+            [
+                list_step(),
+                [Await(reader_list), *calls(tool_call("wait_for_peer_message", "wait", wait_seconds=2))],
+                [Await(read_ping), *calls(inbound)],
+                answer("Reader done"),
+            ],
+        ),
+    )
+    try:
+        await conversation.reply(
+            calls(_spawn("code", background_after=0), _spawn("research", background_after=0)),
+            answer("Chat free"),
+        )
+        await wait_for_status(conversation.runtime, _child_job(conversation, "research").job_id, "completed")
+        await wait_for_status(conversation.runtime, _child_job(conversation, "code").job_id, "completed")
+        assert _child_job(conversation, "review").status == _child_job(conversation, "reader").status == "completed"
+        sender = delegation_child(_child_job(conversation, "reader")).subagent_id
+        assert f'[MESSAGE from reader {sender}, ""]\nThe report is ready.' in _request_text(conversation, "review")
+        assert '"status": "queued"' in _request_text(conversation, "reader")
+        assert not {"list_peers", "send_peer_message", "wait_for_peer_message"} & {
+            tool.name for tool in conversation.agents.models["leader"].requests[0].tools
+        }
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["message", "timeout", "stop"])
+async def test_peer_wait_ends_without_polling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    """A waiting worker makes no model calls until a message or timeout, and can be stopped."""
+    config = _swarm_config()
+    config.agents["leader"].delegate_to = ["code", "review"]
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    first_request = asyncio.Event()
+    wait = tool_call("wait_for_peer_message", "wait", wait_seconds=0.01 if reason == "timeout" else JOB_TEST_TIMEOUT)
+
+    async def announce() -> None:
+        first_request.set()
+
+    await conversation.open([Await(announce), *calls(wait)], answer("Done"))
+    send = tool_call("send_peer_message", "send")
+
+    async def address_waiting_peer() -> None:
+        assert len(conversation.agents.models["code"].requests) == 1
+        child = delegation_child(_child_job(conversation, "code"))
+        send["function"]["arguments"] = json.dumps({"to": child.subagent_id, "text": "Peer wakes coder"})
+
+    _script(
+        conversation,
+        review=ScriptedModel(
+            [
+                [Await(address_waiting_peer), *calls(send)],
+                answer("Sent"),
+            ],
+        ),
+    )
+    try:
+        await conversation.reply(calls(_spawn("code", background_after=0)), answer("Chat free"))
+        await asyncio.wait_for(first_request.wait(), JOB_TEST_TIMEOUT)
+        job = _child_job(conversation, "code")
+        if reason == "stop":
+            await conversation.reply(
+                calls(tool_call("job", "stop", action="cancel", job_id=job.job_id)),
+                answer("Stopped"),
+            )
+            await wait_for_status(conversation.runtime, job.job_id, "cancelled")
+            assert len(conversation.agents.models["code"].requests) == 1
+        else:
+            if reason == "message":
+                await conversation.reply(calls(_spawn("review")), answer("Chat done"))
+            await wait_for_status(conversation.runtime, job.job_id, "completed")
+            assert len(conversation.agents.models["code"].requests) == 2
+            assert {"message": "Peer wakes coder", "timeout": "No message arrived before the timeout."}[reason] in (
+                _request_text(conversation, "code")
+            )
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope",
+    ["thread", "requester", "silent", "workflow", "sandbox", "ended", "finishing", "revoked"],
+)
+async def test_peer_lookup_respects_conversation_and_live_grants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+) -> None:
+    """A real turn cannot list or message an unavailable peer even with its exact ID."""
+    config = _swarm_config()
+    config.agents["leader"].delegate_to = ["code", "review"]
+    other = "@other:example.org"
+    with_responder_access(config, "code", users=[DELEGATING_REQUESTER, other])
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    held, entered = asyncio.Event(), asyncio.Event()
+    revoked = False
+
+    def grant(job: BackgroundJob) -> JobGrant:
+        return "denied" if revoked and job.tool_name == "code" else "allowed"
+
+    async def block() -> None:
+        entered.set()
+        await held.wait()
+
+    conversation.grant = grant
+    if scope == "finishing":
+
+        async def hold_finished(event: RunEvent) -> None:
+            if isinstance(event, RunFinished) and event.record.agent_id == "code":
+                await block()
+            await delegation_lifecycle.observe_child_event(event)
+
+        monkeypatch.setattr(ai, "observe_child_event", hold_finished)
+        await conversation.open(answer("Done"))
+    else:
+        await conversation.open([Await(block), *answer("Done")])
+    owner = {
+        "thread": replace(_IDENTITY, thread_id="$other", resolved_thread_id="$other"),
+        "requester": replace(_IDENTITY, requester_id=other),
+    }.get(scope, _IDENTITY)
+    try:
+        await conversation.reply(
+            calls(_spawn("code", background_after=0)),
+            answer("Chat free"),
+            owner=owner,
+            silent=scope == "silent",
+        )
+        await asyncio.wait_for(entered.wait(), JOB_TEST_TIMEOUT)
+        job = _child_job(conversation, "code")
+        child = delegation_child(job)
+        if scope == "ended":
+            held.set()
+            await wait_for_status(conversation.runtime, job.job_id, "completed")
+        elif scope == "revoked":
+            revoked = True
+        elif scope in {"workflow", "sandbox"}:
+            # Keep a live mailbox to prove the lookup also checks the job's isolation mode.
+            field = {"workflow": "workflow_run_id", "sandbox": "worker_sandbox"}[scope]
+            await conversation.runtime.save_adapter(job.job_id, child=job.adapter["child"] | {field: "isolated"})
+        _script(
+            conversation,
+            review=ScriptedModel(
+                [
+                    calls(
+                        tool_call("list_peers", "list"),
+                        tool_call("send_peer_message", "send", to=child.subagent_id, text="Do not deliver"),
+                    ),
+                    answer("Review done"),
+                ],
+            ),
+        )
+        await conversation.reply(calls(_spawn("review")), answer("Chat done"))
+        text = _request_text(conversation, "review")
+        assert '"peers": []' in text
+        assert "No running subagent here has that ID. Use list_peers." in text
+        assert '"status": "queued"' not in text
+    finally:
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_peer_pending_limits_are_per_sender(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delivered: bool,
+) -> None:
+    """One full sender cannot stop a second worker from writing to the same receiver."""
+    config = _swarm_config()
+    config.agents["leader"].delegate_to = ["code", "review", "research"]
+    if not delivered:
+        config.agents["code"].max_tool_calls_per_turn = 1
+    conversation = _Conversation(tmp_path, monkeypatch, config)
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> None:
+        ready.set()
+        await release.wait()
+
+    draft = answer("First answer")
+    prefix = [] if delivered else [calls(tool_call("unavailable_tool", str(i))) for i in range(2)]
+    await conversation.open(*prefix, [draft[0], Await(hold), *draft[1:]], answer("Second complete answer"))
+    try:
+        await conversation.reply(calls(_spawn("code", background_after=0)), answer("Chat free"))
+        await asyncio.wait_for(ready.wait(), JOB_TEST_TIMEOUT)
+        receiver = _child_job(conversation, "code")
+        to = delegation_child(receiver).subagent_id
+        _script(
+            conversation,
+            review=ScriptedModel(
+                [
+                    calls(*(tool_call("send_peer_message", str(i), to=to, text=f"Review note {i}.") for i in range(6))),
+                    answer("Done"),
+                ],
+            ),
+            research=ScriptedModel(
+                [
+                    calls(tool_call("send_peer_message", "research", to=to, text="Research note.")),
+                    answer("Done"),
+                ],
+            ),
+        )
+        await conversation.reply(calls(_spawn("review"), _spawn("research")), answer("Chat done"))
+        assert _request_text(conversation, "review").count('"status": "queued"') == 5
+        assert "already have 5 pending messages" in _request_text(conversation, "review")
+        assert '"status": "queued"' in _request_text(conversation, "research")
+        if not delivered:
+            steer = tool_call("steer_subagent", "steer", subagent_id=to, message="Parent note.")
+            receipt = await conversation.reply(calls(steer), answer("Steered"))
+            assert json.loads(str(answer_of(receipt, "steer").content))["status"] == "queued"
+        release.set()
+        await wait_for_status(conversation.runtime, receiver.job_id, "completed")
+        read = await conversation.reply(
+            calls(tool_call("job", "read", action="wait", job_id=receiver.job_id)),
+            answer("Read"),
+        )
+        report = json.loads(str(answer_of(read, "read").content))
+        if delivered:
+            text = _runtime_text(conversation, "code")
+            assert "give the complete final answer again" in text
+            assert "Research note." in text
+            assert report["result"] == "Second complete answer"
+        else:
+            assert report["result"] == "First answer"
+            assert report["runtime"]["undelivered_steers"] == 1
+        events = [
+            json.loads(line)
+            for log in tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl")
+            for line in log.read_text(encoding="utf-8").splitlines()
+        ]
+        notes = [event["data"] for event in events if event["kind"] == "peer_message"]
+        assert len(notes) == 6
+        assert all(note["delivered"] == delivered for note in notes)
+        assert {note["caller_agent_name"] for note in notes} == {"review", "research"}
     finally:
         await conversation.close()

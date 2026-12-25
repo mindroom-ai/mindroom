@@ -237,7 +237,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A steer that alone puts the next request over-budget must survive the fold it triggers."""
-    budget = 4_000
+    budget = 4_200
     config = delegating_config(child_tools=["report"])
     config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=budget)
     config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
@@ -576,11 +576,14 @@ async def test_steering_bounds_and_history(tmp_path: Path, monkeypatch: pytest.M
             steering_channel(
                 storage_root=conversation.paths.storage_root,
                 subagent_id=subagent_id,
+                job_id=subagent_id,
                 child_agent_name="code",
                 caller_agent_name="leader",
                 owner=context.execution_identity,
                 caller_depth=0,
                 storage_bindings={},
+                title="Report",
+                peers=lambda _prefix: (),
             ) as channel,
         ):
             assert "must not be empty" in await toolkit.steer_subagent(subagent_id, "  ")

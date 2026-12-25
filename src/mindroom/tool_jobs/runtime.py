@@ -38,6 +38,7 @@ from mindroom.delegation.parent_updates import (
     undelivered_updates,
 )
 from mindroom.delegation.state import PARENT_DELEGATION_ID_KEY
+from mindroom.delegation.steering import find_steering_channel
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
 from mindroom.event_journal.models import FOLLOW_UP_ID_PREFIX, WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX
@@ -78,9 +79,11 @@ from mindroom.workflow_constants import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
+    from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.store import EventJournalStore, ToolJobStore
     from mindroom.event_journal.tool_jobs import SavedToolJob
     from mindroom.tool_jobs.execution_authority import JobTool
@@ -2095,6 +2098,32 @@ class ToolJobRuntime:
                 if (-after_updated_at_us, after_job_id) >= (-cutoff_us, cutoff_job.job_id):
                     break
         return list(cold.values())
+
+    def peer_channels(self, job_id: str, storage_root: Path, prefix: str) -> Iterator[SteeringChannel]:
+        """Yield allowed, live peers in the same conversation, newest first."""
+        sender = self.retained_job(job_id)
+        if sender is None or sender.status not in _RUNNING_STATUSES or self._grant(sender) != "allowed":
+            return
+        root = storage_root.resolve()
+        group = self._by_conversation.get(_conversation_key(sender.owner), {})
+        for entry in reversed(group.values()):
+            job = entry.job
+            if job.job_id == job_id or job.kind != "delegation" or job.silent != sender.silent:
+                continue
+            if job.status not in _RUNNING_STATUSES or entry.cancel_in_flight or is_workflow_node_job(job):
+                continue
+            child = job.adapter["child"]
+            subagent_id = child["subagent_id"]
+            if not subagent_id.startswith(prefix) or child.get("worker_sandbox") is not None:
+                continue
+            channel = find_steering_channel(root, subagent_id)
+            if (
+                channel is not None
+                and channel.job_id == job.job_id
+                and not channel.closed
+                and self._grant(job) == "allowed"
+            ):
+                yield channel
 
     async def list_jobs(
         self,

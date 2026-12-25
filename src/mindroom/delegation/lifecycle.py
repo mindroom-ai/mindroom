@@ -988,6 +988,7 @@ async def remind_lead_about_jobs(state: LoopState) -> TextContinuation:
                 'Use job(action="wait") or job(action="collect") if you need them, '
                 "or answer again to stop any remaining jobs."
             ),
+            meta=MessageMeta(parent_steering=True),
         ),
     )
 
@@ -1002,7 +1003,21 @@ def child_steering_continue_hook() -> ContinueAfterTextHook:
         if not state.can_request:
             observation.steering.seal()
             return StopText()
-        return StopText() if observation.steering.try_close_if_empty() else ContinueText()
+        notes = observation.steering.pending_or_close()
+        if not notes:
+            return StopText()
+        if any(note.sender_id for note in notes):
+            return ContinueText(
+                Message(
+                    role="user",
+                    content=(
+                        "A message from another subagent arrived. Read it, then give the complete final answer again. "
+                        "Only your last answer is returned."
+                    ),
+                    meta=MessageMeta(parent_steering=True),
+                ),
+            )
+        return ContinueText()
 
     return continue_after_text
 
@@ -1211,7 +1226,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
                         response,
                         config=config,
                         runtime_paths=runtime_paths,
-                        undelivered_steers=len(undelivered),
+                        undelivered_steers=sum(not note.sender_id for note in undelivered),
                         paused_tools=_paused_child_tools(observation, context)
                         if response.status == RunStatus.paused
                         else None,
