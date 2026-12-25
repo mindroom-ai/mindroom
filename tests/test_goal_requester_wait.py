@@ -35,7 +35,6 @@ from tests.test_reply_endings_characterization import (
     _new_bot,
     _send_goal,
     _turn,
-    _wait_stop_button,
 )
 
 if TYPE_CHECKING:
@@ -444,13 +443,14 @@ async def test_halt_overrides_wait_for_requester(
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
             tasks.create_task(_send_goal(turn, 0, "/goal check deployment"))
             await asking.wait()
-            reply = await _wait_stop_button(turn)
+            reply = await turn.reply()
             waiting = await goals.get(_ROOM, _SOURCE)
             assert waiting is not None
             assert waiting.waiting_for_requester
             assert waiting.bound_reply_id == reply.reply_id
             assert reply.running
             assert reply.event_id is not None
+            assert await turn.bot._delivery_gateway.accepts_reply_stop(reply.event_id, _ROOM)
             assert turn.bot.client is not None
             stop = nio.ReactionEvent.from_dict(
                 {

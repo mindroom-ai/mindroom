@@ -105,14 +105,18 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         recovered.goal_id is None or (recovered.fulfilled and (goal is None or goal.goal_id == recovered.goal_id))
     ):
         return replace(request, recovered_owner_run=recovered), None
-    # The wait belongs to this interrupted reply, even if no model checkpoint survived.
+    # A reused reply ID is not enough to identify an interrupted start; edits change its invocation.
     if (
         goal is not None
         and goal.waiting_for_requester
         and goal.bound_reply_id == reply_id
         and (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) == owner
         and (recovered is None or recovered.goal_id == goal.goal_id)
+        and (not start or invocation == goal.origin_invocation)
     ):
+        # A regeneration is not an answer or an explicit resume of the wait on this reply.
+        if not start and (request.edit_regeneration or request.rerun_of_event_id is not None):
+            return request, _STALE if resume or recovered is not None else None
         if await store.change(goal, "pause", "turn_error", reply_id=reply_id) is not None:
             return request, FixedReply("Goal paused after an interruption before its question. Use /goal resume.")
         return request, _STALE

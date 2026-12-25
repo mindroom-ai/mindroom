@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -215,14 +215,20 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
         (replace(request, response_envelope=replace(envelope, origin=restricted)), "asked", "general"),
         (request, "asked", "writer"),
         (_request(TurnIntent.SCHEDULED_FIRE), "check", "general"),
-        (replace(request, rerun_of_event_id="$old-answer"), "rerun", "general"),
-        (replace(request, edit_regeneration=True), "edit", "general"),
+        (replace(request, rerun_of_event_id="$old-answer"), "asked", "general"),
+        (replace(request, edit_regeneration=True), "asked", "general"),
+        (replace(request, disposition=SourceDisposition.GOAL_RESUME, edit_regeneration=True), "asked", "general"),
+        (
+            replace(request, disposition=SourceDisposition.GOAL_RESUME, rerun_of_event_id="$old-answer"),
+            "asked",
+            "general",
+        ),
         (replace(request, disposition=SourceDisposition.GOAL_USAGE), "usage", "general"),
     ):
         denied, notice = await _admit(journal_store, candidate, reply_id, entity)
         assert denied.owner_run is None
         assert denied.goal_open
-        assert notice is None
+        assert (notice is not None) is (candidate.disposition is SourceDisposition.GOAL_RESUME)
         assert waiting == await store.get(request.room_id, request.thread_id)
 
     owner = OwnerRun.project(request.owner_run_invocation, waiting)
@@ -532,8 +538,11 @@ async def test_redacting_a_queued_edit_invalidates_the_goal(journal_store: Event
     assert await journal_store.goals.get(request.room_id, request.thread_id) is None
 
 
-@pytest.mark.parametrize("waiting", [False, True])
-async def test_edit_replaces_only_the_same_open_goal(journal_store: EventJournalStore, *, waiting: bool) -> None:
+@pytest.mark.parametrize("wait_action", [None, "wait", "wait_requester"])
+async def test_edit_replaces_only_the_same_open_goal(
+    journal_store: EventJournalStore,
+    wait_action: Literal["wait", "wait_requester"] | None,
+) -> None:
     """An edit has a new pending Matrix event, but still answers the original logical source."""
     request = replace(
         _plain_request(_target(thread_id="$thread"), source_event_id="$original:test"),
@@ -544,8 +553,8 @@ async def test_edit_replaces_only_the_same_open_goal(journal_store: EventJournal
     store = journal_store.goals
     old = await store.get(request.room_id, request.thread_id)
     assert old
-    if waiting:
-        old = await store.change(old, "wait", "pending")
+    if wait_action is not None:
+        old = await store.change(old, wait_action, "pending")
         assert old
     edited = replace(
         request,
@@ -558,6 +567,7 @@ async def test_edit_replaces_only_the_same_open_goal(journal_store: EventJournal
     unrelated = replace(edited, sources=replace(edited.sources, logical_source_event_ids=("$other:test",)))
     assert (await _admit(journal_store, unrelated, "reply"))[1] is not None
     assert (await _admit(journal_store, edited, "other"))[1] is not None
+    assert await store.get(request.room_id, request.thread_id) == old
     admitted, refusal = await _admit(journal_store, edited, "reply")
     assert refusal is None
     new = await store.get(request.room_id, request.thread_id)
@@ -567,6 +577,23 @@ async def test_edit_replaces_only_the_same_open_goal(journal_store: EventJournal
     assert (new.status, new.objective) == ("active", "review the draft")
     assert not await store.change(old, "complete", outcome="achieved")
     assert (await _admit(journal_store, edited, "reply"))[0].owner_run == admitted.owner_run
+
+    if wait_action == "wait_requester":
+        # If the edited start itself waited and crashed, its own invocation still requires a pause.
+        waiting = await store.change(new, "wait_requester", "Need a region")
+        assert waiting is not None
+        replay, notice = await _admit(journal_store, edited, "reply")
+        assert replay.owner_run is None
+        assert notice is not None
+        assert "/goal resume" in notice.text
+        paused = await store.get(request.room_id, request.thread_id)
+        assert paused is not None
+        assert (paused.goal_id, paused.revision, paused.status, paused.reason) == (
+            new.goal_id,
+            waiting.revision + 1,
+            "paused",
+            "turn_error",
+        )
 
 
 @pytest.mark.parametrize("racing_stop", [False, True])
