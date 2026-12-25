@@ -19,6 +19,7 @@ from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
 from mindroom.owner_run_options import restore_owner_run
 from tests import test_event_journal_store as journal_tests
+from tests.bot_helpers import dispatch_reaction_durably
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
@@ -29,11 +30,12 @@ from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
     _SOURCE,
+    _blocks,
     _dispatch_room_message,
     _new_bot,
     _send_goal,
-    _stop,
     _turn,
+    _wait_stop_button,
 )
 
 if TYPE_CHECKING:
@@ -421,11 +423,50 @@ async def test_halt_overrides_wait_for_requester(
     control: str,
 ) -> None:
     """Manual pause and the reply's Stop both leave a hard pause, even after the answer arrives."""
-    turn, waiting = await _start_requester_wait(tmp_path, monkeypatch, answer("Noted."))
-    goals = turn.bot.journal_principal().goals
     if control == "Stop":
-        assert await _stop(turn)
+        asking = asyncio.Event()
+        turn = await _turn(
+            tmp_path,
+            monkeypatch,
+            streaming=False,
+            seed_source=False,
+            scripts={
+                "default": [
+                    calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True)),
+                    [_blocks(asking)],
+                    answer("Noted."),
+                    calls(tool_call("complete_goal", "done", status="achieved")),
+                    answer("Checked Europe."),
+                ],
+            },
+        )
+        goals = turn.bot.journal_principal().goals
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            tasks.create_task(_send_goal(turn, 0, "/goal check deployment"))
+            await asking.wait()
+            reply = await _wait_stop_button(turn)
+            waiting = await goals.get(_ROOM, _SOURCE)
+            assert waiting is not None
+            assert waiting.waiting_for_requester
+            assert waiting.bound_reply_id == reply.reply_id
+            assert reply.running
+            assert reply.event_id is not None
+            assert turn.bot.client is not None
+            stop = nio.ReactionEvent.from_dict(
+                {
+                    "type": "m.reaction",
+                    "sender": _REQUESTER,
+                    "event_id": "$stop",
+                    "room_id": _ROOM,
+                    "origin_server_ts": 3,
+                    "content": {"m.relates_to": {"event_id": reply.event_id, "rel_type": "m.annotation", "key": "🛑"}},
+                },
+            )
+            await dispatch_reaction_durably(turn.bot, turn.bot.client.rooms[_ROOM], stop)
+        assert (await turn.reply()).state is rl.ReplyState.CANCELLED
     else:
+        turn, waiting = await _start_requester_wait(tmp_path, monkeypatch, answer("Noted."))
+        goals = turn.bot.journal_principal().goals
         await _send_goal(turn, 1, control)
     paused = await goals.get(_ROOM, _SOURCE)
     assert paused
