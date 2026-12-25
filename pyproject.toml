@@ -592,6 +592,9 @@ source = "vcs"
 [tool.hatch.version.raw-options]
 version_scheme = "no-guess-dev"
 
+[tool.uv.sources]
+mindroom-nio = { git = "https://github.com/mindroom-ai/mindroom-nio", rev = "466169484288e8f50ed6d47e1eda9286ea48e95b" }
+
 [tool.uv]
 override-dependencies = [
   # composio-core 0.7.21 declares Pillow<11,>=10.2.0.
