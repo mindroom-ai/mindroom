@@ -29,8 +29,7 @@ _LEGACY_METADATA_PATH = ("metadata", "worker.json")
 # directory.
 # Handling: Read the untrusted record through bounded no-follow descriptors. A Docker-shaped record must have a
 # container name (unlike the records the shared sandbox runner left in the same place) and its `worker_key` must name
-# the directory holding it.
-# The digest-bound directory name cannot be claimed for another worker's key.
+# the directory holding it. The digest-bound directory name cannot be claimed for another worker's key.
 # Every other field is discarded and the owner writes a fresh idle control record, so the worker is listed,
 # idle-stopped, shut down, and retired again while its container is only addressed by the name derived from the key.
 # Unverifiable records are skipped with a warning and the old file stays inert inside the worker's own root.
