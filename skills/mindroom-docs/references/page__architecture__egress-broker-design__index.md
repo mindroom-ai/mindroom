@@ -135,7 +135,7 @@ The Connections page and the dashboard therefore ask for confirmation before con
 Whoever can write the `egress_broker` config, including agents with `config_manager`, can point a service at another host and so send its key there.
 Users cannot do the same: their services can never take a config service's name, and a new one never inherits a key stored under its name.
 A user service whose name a config service later takes is ignored, and becomes active again, with the key stored under that name, when the config service is removed.
-That is accepted because the entry and the key both come from people who may change each other's keys, because credential managers of one key scope trust each other (below).
+That is accepted because the entry and the key both come from people who may change each other's keys (see "Credential managers of the same key scope trust each other" below).
 
 **Credential managers of the same key scope trust each other.**
 A shared agent's credential managers and the administrators act for one team, and the managers of every unscoped agent form one group, because those agents share one key store.
