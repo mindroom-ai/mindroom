@@ -68,6 +68,7 @@ __all__ = [
     "lock_paused_reply",
     "lock_reply_and_span",
     "retired",
+    "retired_final",
     "settled_event_ids",
     "with_ended_span",
 ]
@@ -888,6 +889,26 @@ def acknowledge_row(
         current = None
     stopped = _apply_stop(transaction, principal_id, bound, current, receipt_order=receipt_order, now_ns=now_ns)
     return AppliedTransition(transition=stopped.transition, post_commit=(*applied.post_commit, *stopped.post_commit))
+
+
+def retired_final(
+    transaction: Transaction,
+    principal_id: str,
+    reply_id: str | None,
+    span_id: str | None,
+    sequence: int | None,
+) -> None:
+    """Settle a requester wait whose current completed answer can no longer be sent."""
+    if reply_id is None or span_id is None:
+        return
+    reply = reply_messages.lock(transaction, principal_id, reply_id)
+    if (
+        reply is not None
+        and reply.state is rl.ReplyState.COMPLETED
+        and reply.last_span_id == span_id
+        and reply.reply_sequence == sequence
+    ):
+        goals.pause_bound(transaction, reply, "turn_error", requester_only=True)
 
 
 def fail_row(

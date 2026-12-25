@@ -349,6 +349,14 @@ def retire_delivery(
     )
     if delivery is None:
         return None
+    if delivery.retired and delivery.stage is DeliveryStage.FINAL and delivery.acknowledged_event_id is None:
+        replies.retired_final(
+            transaction,
+            principal_id,
+            delivery.reply_id,
+            delivery.span_id,
+            delivery.reply_sequence,
+        )
     if delivery.retired and delivery.edits_event_id is not None:
         discard_delivery_event(
             transaction,

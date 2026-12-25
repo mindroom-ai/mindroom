@@ -12,13 +12,15 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.models import DepartureSource, EventKind
+from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.goal_admission import admit_goal, finish_goal_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.owner_run_options import OwnerRun, owner_run_metadata, restore_owner_run, resume_owner_run
-from mindroom.reply_scope import suppress_decision
+from mindroom.reply_presentation import Presentation, Segment
+from mindroom.reply_scope import suppress_decision, terminal_write
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
@@ -336,6 +338,86 @@ async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
     assert paused is not None
     assert (paused.goal_id, paused.bound_reply_id) == (waiting.goal_id, second.reply_id)
     assert (paused.status, paused.reason, paused.requester_wait_after_receipt) == ("paused", "turn_error", None)
+
+
+@pytest.mark.parametrize("delivery", ["queued", "attempted", "acknowledged"])
+@pytest.mark.parametrize("journal_database", ["sqlite", "postgres"], indirect=True)
+async def test_departure_pauses_only_the_requester_wait_with_a_retired_final(
+    journal_database: Callable[[], EventJournalStore],
+    delivery: Literal["queued", "attempted", "acknowledged"],
+) -> None:
+    """A frozen question only loses its wait when departure makes its FINAL unsendable."""
+    journal_store = journal_database()
+    principal = journal_store.principal("general@alice")
+    request = replace(
+        _plain_request(_target(thread_id="$thread")),
+        disposition=SourceDisposition.GOAL,
+        prompt="/goal check deployment",
+    )
+    room_id, thread_id = request.room_id, request.thread_id
+    await admit_room_membership(principal, room_id, "join")
+    async with reply_span(
+        principal,
+        source_event_id="$event",
+        room_id=room_id,
+        thread_id=thread_id,
+        entity_name="general",
+    ) as handle:
+        assert (await _admit(journal_store, request, handle.reply_id))[0].owner_run is not None
+        active = await journal_store.goals.get(room_id, thread_id)
+        assert active is not None
+        waiting = await journal_store.goals.change(active, "wait_requester", "Need the region")
+        assert waiting is not None
+        assert waiting.waiting_for_requester
+        question = "Which region?"
+        shown = Presentation(segments=(Segment(kind="answer", text=question, span_id=handle.span_id),))
+        write = terminal_write(handle, shown, state=rl.ReplyState.COMPLETED)
+        assert await principal.enqueue_reply_row(
+            ReplyRowRequest(handle.reply_id, handle.span_id, write.decide, stage=rl.WriteStage.FINAL),
+            PreparedReplyRow(payload={"msgtype": "m.text", "body": question}),
+        )
+    if delivery != "queued":
+        assert await principal.claim_matrix_delivery(delivery_id="$event", stage=rl.WriteStage.FINAL)
+    if delivery == "acknowledged":
+        await principal.acknowledge_matrix_delivery(
+            delivery_id="$event",
+            stage=rl.WriteStage.FINAL,
+            event_id="$question",
+            delivered_projections=(),
+        )
+    completed = await principal.replies.load(handle.reply_id)
+    assert completed is not None
+    assert completed.state is rl.ReplyState.COMPLETED
+
+    await admit_room_membership(principal, room_id, "leave", source=DepartureSource.LOCAL)
+
+    final = await principal.load_matrix_delivery(delivery_id="$event", stage=rl.WriteStage.FINAL)
+    assert final is not None
+    assert final.retired is (delivery == "queued")
+    assert final.attempted is (delivery != "queued")
+    assert final.acknowledged_event_id == ("$question" if delivery == "acknowledged" else None)
+    goal = await journal_store.goals.get(room_id, thread_id)
+    assert goal is not None
+    if delivery != "queued":
+        assert goal == waiting
+    if delivery == "acknowledged":
+        return
+    if delivery == "attempted":
+        assert (
+            await principal.retire_matrix_delivery(
+                delivery_id=final.delivery_id,
+                stage=rl.WriteStage.FINAL,
+                room_id=room_id,
+                membership_epoch=final.membership_epoch,
+            )
+            is None
+        )
+        retired = await principal.load_matrix_delivery(delivery_id=final.delivery_id, stage=rl.WriteStage.FINAL)
+        assert retired is not None
+        assert retired.retired
+        goal = await journal_store.goals.get(room_id, thread_id)
+        assert goal is not None
+    assert (goal.status, goal.reason, goal.requester_wait_after_receipt) == ("paused", "turn_error", None)
 
 
 @pytest.mark.parametrize(
