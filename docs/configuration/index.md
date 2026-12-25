@@ -92,6 +92,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `personal_agents` | Templates that give each onboarded user their own agent | [Personal Agents](../personal-agents.md#personal-agents) |
 | `budgets` | Default monthly spending cap per user and the fallback model | [Budgets](../budgets.md) |
 | `prompts` | Built-in prompt overrides | [Built-In Prompt Overrides](#built-in-prompt-overrides) |
+| `matrix_user` | Encrypted rooms for personal agents acting as their owners | [Matrix user tools](../tools/matrix-and-attachments.md#encrypted-rooms) |
 | `matrix_sync` | Matrix sync transport and limits | [Matrix Sync](../matrix.md#matrix-sync) |
 | `event_journal` | Storage for the Matrix event journal | [Event Journal](../deployment/storage.md#event-journal) |
 | `database` | Shared PostgreSQL defaults for session history and workflow runs | [PostgreSQL for sessions and workflows](../deployment/storage.md#postgresql-for-sessions-and-workflows) |

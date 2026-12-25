@@ -1,1 +1,1 @@
-"""Bounded boolean judgments via LLM, System One, or OpenAI Decisions, and probability-backend choice judgments."""
+"""Bounded boolean and choice judgments via LLMs or probability backends."""

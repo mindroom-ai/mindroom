@@ -1546,6 +1546,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `personal_agents` | Templates that give each onboarded user their own agent | [Personal Agents](https://docs.mindroom.chat/personal-agents/#personal-agents) |
 | `budgets` | Default monthly spending cap per user and the fallback model | [Budgets](https://docs.mindroom.chat/budgets/) |
 | `prompts` | Built-in prompt overrides | [Built-In Prompt Overrides](#built-in-prompt-overrides) |
+| `matrix_user` | Encrypted rooms for personal agents acting as their owners | [Matrix user tools](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) |
 | `matrix_sync` | Matrix sync transport and limits | [Matrix Sync](https://docs.mindroom.chat/matrix/#matrix-sync) |
 | `event_journal` | Storage for the Matrix event journal | [Event Journal](https://docs.mindroom.chat/deployment/storage/#event-journal) |
 | `database` | Shared PostgreSQL defaults for session history and workflow runs | [PostgreSQL for sessions and workflows](https://docs.mindroom.chat/deployment/storage/#postgresql-for-sessions-and-workflows) |
@@ -2277,7 +2278,7 @@ models:
   # Google Gemini (both 'google' and 'gemini' work as provider names)
   gemini:
     provider: google
-    id: gemini-4-hydrogen
+    id: gemini-helium
     context_window: 1048576
 
   # Anthropic Claude on Vertex AI
@@ -2945,7 +2946,7 @@ The `replay_reasoning_content` boolean sends stored assistant `reasoning_content
 It defaults to `true` on `llama_cpp` and `false` on `openai` Chat Completions; omit it or set it to `null` to use the route's default.
 On `deepseek`, `use_thinking`, a boolean that defaults to `true`, runs requests in DeepSeek's thinking mode, where the model reasons before it answers; set it to `false` to answer without thinking.
 An `ollama` model's `think` turns a thinking model's reasoning on (`true`) or off (`false`), or sets its effort (`low`, `medium`, or `high`) on models that take a level; unset leaves the choice to Ollama.
-A `google` or `gemini` model's `search: true` grounds its answers with Google Search, and search with tools needs a Gemini 3 or later model name on the Gemini API, such as `gemini-4-hydrogen`: there the agent keeps its tools beside search, while other models, aliases such as `gemini-flash-latest`, and every Vertex AI model use search alone, in place of the agent's tools.
+A `google` or `gemini` model's `search: true` grounds its answers with Google Search, and search with tools needs a Gemini 3 or later model name on the Gemini API, such as `gemini-helium`: there the agent keeps its tools beside search, while other models, aliases such as `gemini-flash-latest`, and every Vertex AI model use search alone, in place of the agent's tools.
 On the Gemini API, `google` and `gemini` models and the `gemini` tool send to API version `v1beta`, which serves the `-latest` aliases and preview models; set `extra_kwargs.client_params.http_options.api_version` to choose another version for a model.
 
 When a response reaches the model's output limit (`max_tokens` or the route's equivalent), its text is kept, but none of its tool calls run: the agent is asked to split the work into smaller tool calls, and a third such response ends the reply with an error.
@@ -3248,13 +3249,13 @@ Overrides set by the tool follow the same entity scope and team rules as [`!mode
 # Judgments & Decisions
 
 MindRoom's judgment layer answers fast, tool-less yes/no and multiple-choice questions without running a full agent turn.
-It checks inputs for sensitive data and can use TypeSafe / System One (`jev-*`), the OpenAI Decisions API, or a configured [LLM model alias](https://docs.mindroom.chat/configuration/models/).
+It checks inputs for sensitive data and can use TypeSafe / System One (`jev-*`), the OpenAI Decisions API, the Gemini Decisions API, or a configured [LLM model alias](https://docs.mindroom.chat/configuration/models/).
 Routing, thread behavior, model switching, contacts, triggers, search reranking, and plugins all use this layer.
 
 ## Where Judgments Are Used
 
 The thresholds below are the defaults at each use site.
-For single decisions, thresholds apply to probability backends (`typesafe` and `openai_decisions`), not to `llm`.
+For single decisions, thresholds apply to probability backends (`typesafe`, `openai_decisions`, and `gemini_decisions`), not to `llm`.
 
 | Use site | Settings | Default threshold | Backend selection and fallback |
 | --- | --- | --- | --- |
@@ -3264,7 +3265,7 @@ For single decisions, thresholds apply to probability backends (`typesafe` and `
 | [Cold-cache model switching](https://docs.mindroom.chat/configuration/models/#cold-cache-model) | `defaults.cold_cache` or `agents.<id>.cold_cache` | `0.8` | Opt-in block and compatible `cheap_model`; inherits `judgments.default` when enabled. `"disabled"` is allowed. Without a judge, `cheap_model` itself decides. |
 | [Agent contact rule checks](https://docs.mindroom.chat/agent-contacts/) | `contacts.judgment`, `contacts.threshold` | `0.8` | Active when `contacts` is configured; inherits `judgments.default`. `"disabled"` is allowed. Without a judge, skips the check and warns at startup or reload if `rules` exist, unless explicitly disabled. A judged check fails closed. |
 | [Reactive trigger triage](https://docs.mindroom.chat/external-triggers/#cheap-tool-less-triage) | `triage_judgment`, `triage_threshold` | `0.8` | Runs when `triage_instructions` is set; inherits `judgments.default` and rejects `"disabled"`. `False`, `None`, `unknown_judgment`, or a permanent error prevents firing (`triaged_no`). A transient error defers the firing and retries with backoff; the firing is marked `failed` if retries are exhausted. |
-| [Memory & knowledge reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers) | `reranker:` | `0.3` for `typesafe` and `openai_decisions`; `0.5` for other rerankers | Separate from `judgments:`; never inherits `judgments.default` and does not accept `llm`. Judgment reranking has its own eight-slot limit. |
+| [Memory & knowledge reranking](https://docs.mindroom.chat/knowledge/#judgment-rerankers) | `reranker:` | `0.3` for `typesafe` and `openai_decisions`; `0.5` for other rerankers | Separate from `judgments:`; never inherits `judgments.default` and does not accept `llm` or `gemini_decisions`. Judgment reranking has its own eight-slot limit. |
 | [Plugins & hooks](https://docs.mindroom.chat/plugins/) | Plugin-specific settings; [`judgment:completed`](https://docs.mindroom.chat/hooks/#built-in-events) | Plugin-specific | Plugins choose how to judge; the observer hook reports completed evaluations and does not select a backend. |
 
 - **Routing** asks who should answer an untagged room message or an OpenAI-compatible [`model="auto"`](https://docs.mindroom.chat/openai-api/#auto-routing) request, and which responder should take a follow-up in a thread with multiple eligible responders.
@@ -3292,10 +3293,10 @@ Set `threshold` at the use site, not in a registry entry.
 
 | Field | Backend | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | All | Required | `typesafe` for System One, `openai_decisions` for the OpenAI Decisions API, or `llm` for a configured model alias |
+| `provider` | All | Required | `typesafe` for System One, `openai_decisions` for the OpenAI Decisions API, `gemini_decisions` for the Gemini Decisions API, or `llm` for a configured model alias |
 | `model` | `llm` | Required | Existing alias under `models`, which can be cheaper than the reply model |
-| `tags` | `typesafe`, `openai_decisions` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations); `llm` uses the referenced model's tags instead |
-| `credentials_service` | `openai_decisions` | `null` | Credential service holding the OpenAI API key instead of the OpenAI model credential |
+| `tags` | `typesafe`, `openai_decisions`, `gemini_decisions` | `[]` | List of [AI policy tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations); `llm` uses the referenced model's tags instead |
+| `credentials_service` | `openai_decisions`, `gemini_decisions` | `null` | Credential service holding an API key instead of the provider credential; a missing key skips the backend without fallback |
 | `timeout_seconds` | All | `5` for `llm`, otherwise `1.5` | Positive deadline of at most `30` seconds; for participation, it starts after `debounce_seconds` |
 
 - **`default`** is selected when an active site's `judgment` is unset or `null` (or `triage_judgment` is omitted).
@@ -3310,10 +3311,12 @@ Set `threshold` at the use site, not in a registry entry.
 - **OpenAI Decisions:** This backend uses `gpt-6-luna` and the same key as OpenAI models, from `OPENAI_API_KEY` or the dashboard.
   It always calls `api.openai.com`, regardless of a model's `base_url`.
   If the model credential holds a proxy key, set `credentials_service` to a service holding a real OpenAI key.
-  If that named service has no key, MindRoom skips the backend rather than falling back to the OpenAI model credential.
-  Custom service names have no environment variable; add the service's `api_key` in the dashboard or via [credential seeds](https://docs.mindroom.chat/oauth-framework/#credential-seeds).
+- **Gemini Decisions:** This backend calls Google's v1beta Decisions API with `gemini-decision-2` and the same key as `google` models, from `GOOGLE_API_KEY` or the dashboard.
+  Judgments include message text; Google uses inputs to improve its products on the Gemini free tier but not on the paid tier.
 - **LLM:** MindRoom uses the alias's normal provider credentials but sends no tools, agent system prompt, or agent memory.
   It refuses model aliases whose providers add native tools that cannot be disabled.
+
+For both OpenAI Decisions and Gemini Decisions, custom service names have no environment variable; add the service's `api_key` in the dashboard or via [credential seeds](https://docs.mindroom.chat/oauth-framework/#credential-seeds).
 
 All registry backends receive the same question and context, but their decisions can differ.
 
@@ -3395,7 +3398,7 @@ The agent editor previews inherited defaults before you override them.
 - **Inputs:** Single-question judgment inputs are capped at 16,000 bytes before provider encoding; rerank batches are capped at 128,000 bytes (including the encoded batch request).
   MindRoom checks for credential-like text, skipping decisions with unsafe essential inputs and redacting sensitive values in rerank inputs.
   These checks are not a guarantee that ordinary message text or tool previews contain no private information; see each use site's context rules.
-- **Logs:** `Judgment evaluated` records the backend, model, decision, latency, token usage when available, input size, and failure category, plus probability and threshold for TypeSafe and OpenAI Decisions.
+- **Logs:** `Judgment evaluated` records the backend, model, decision, latency, token usage when available, input size, and failure category, plus probability and threshold for probability backends.
   It does not log request text or credentials.
   Use-site logs such as `Participation judged` and `Mid-turn judgment skipped` explain local outcomes and fallbacks.
 - **Hook:** [`judgment:completed`](https://docs.mindroom.chat/hooks/#event-notes) runs in the background after an evaluation answers, abstains, fails, or is cancelled.
@@ -3576,7 +3579,7 @@ router:
   threshold: 0.65
 ```
 
-For TypeSafe and OpenAI Decisions responder selection, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
+When probability backends select a responder, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
 
 For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.
@@ -3919,7 +3922,7 @@ The exception is a steered reply resuming after a [tool approval](https://docs.m
 It gets the agent's `defer_reaction`, if set, and is answered as its own turn after the reply finishes.
 
 **Auto** lets the mid-turn judge decide, as described above.
-When the judge explicitly says a message cannot wait, which includes a TypeSafe or OpenAI Decisions probability below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
+When the judge explicitly says a message cannot wait, including when a probability backend puts the chance that the task may continue below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
 A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, still sends the wrap-up notice.
 
 ## Activity in Other Threads
@@ -15931,7 +15934,7 @@ matrix_api_read(
 
 ## [`matrix_user`]
 
-`matrix_user` lets a [personal agent](https://docs.mindroom.chat/personal-agents/) use Matrix as its owner, with no sign-in: it reads the owner's own rooms and DMs, including rooms the agent is not in, and writes as the owner when they ask.
+`matrix_user` lets a [personal agent](https://docs.mindroom.chat/personal-agents/) use Matrix as its owner: it reads the owner's own rooms and DMs, including rooms the agent is not in, and writes as the owner when they ask.
 It acts only for the agent's owner, in any turn that runs for them, such as a chat with the agent or one of their scheduled tasks, or, for reads, through the [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/), and refuses, saying why, anyone else, any other agent, and a [contact conversation](https://docs.mindroom.chat/agent-contacts/).
 
 `matrix_user_read(action, room_id=None, event_id=None, thread_id=None, query=None, page_token=None, limit=None)` reads as the owner and changes nothing.
@@ -15945,7 +15948,7 @@ It acts only for the agent's owner, in any turn that runs for them, such as a ch
 | `people` | With a full Matrix ID as `query`, that person's profile; otherwise people the user directory finds, `limit` defaulting to 10 (at most 50) |
 | `download` | The file, at most 64 MiB, of the message `event_id` in `room_id`, as an `attachment_id` the agent's other tools accept in the current conversation, so not through the MCP gateway |
 
-Messages in encrypted rooms are not readable: each shows as `[encrypted, not readable]`, several in a row as one line such as `[3 encrypted messages, not readable]`, and search does not find them.
+Without an owner device, encrypted messages cannot be read, and the homeserver search cannot find them even with a device.
 
 `matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the owner in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
 Whether a call asks the owner first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the owner too.
@@ -15972,7 +15975,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 | `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the owner's marked-unread flag |
 
 What it sends shows as the owner's to everyone, but MindRoom never takes it as the owner speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
-Nothing is sent, reacted, or edited into an encrypted room.
+Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
 To set it up, register an application service on the homeserver whose non-exclusive `users` namespace covers its people, and give MindRoom its `as_token` as `MATRIX_USER_APPSERVICE_TOKEN`, or the path of a file holding it as `MATRIX_USER_APPSERVICE_TOKEN_FILE`.
 That token can act as every account the `users` pattern covers, administrators included.
@@ -15998,6 +16001,24 @@ personal_agents:
       tools:
         - matrix_user
 ```
+
+### Encrypted rooms
+
+Set `matrix_user.encrypted_rooms: true` (boolean, default `false`) to let owners opt in for each personal agent that has `matrix_user`.
+This requires the application-service token configured above and a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`.
+Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
+
+If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
+Import a Matrix room-key export (up to 15 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
+The Connections import endpoint is not available over Matrix HTTP.
+Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
+The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
+People who are invited but have not joined cannot read messages the tool sends before they join, and a first send into a room with hundreds of devices can be slow enough to briefly delay other work.
+
+Only enable this for an agent you trust with your encrypted rooms: instructions embedded in messages or other content can steer the agent to read them, and these reads do not ask for approval.
+Decrypted text can leave its room through the agent’s ordinary replies or other tools, even if `matrix_user_write` requires approval.
+Use an approval rule for `matrix_user_write` if you want a confirmation before the agent sends as you.
+You can turn the device off or remove it from your Matrix account, and after restoring a MindRoom backup, turn the device off and back on and verify its new fingerprint.
 
 ## Related Matrix Runtime Features
 
@@ -16042,7 +16063,7 @@ room_thread_summary_models:
 ```
 
 `defaults.thread_summary_temperature` (default `0.2`, `null` for provider defaults) applies when the provider supports a temperature override.
-These models always use their provider's default: Vertex AI Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, and every Claude 5 and 5.x model, OpenAI GPT-5 and GPT-6 models, and direct Gemini API Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite.
+These models always use their provider's default: Vertex AI Claude, Claude Opus 4.7, Opus 4.8, Mythos Preview, and every Claude 5 and 5.x model, OpenAI GPT-5 and GPT-6 models, and direct Gemini API Gemini Helium, Gemini 4 Neon, Carbon, Argon, and Hydrogen, Gemini 3.8 Flash, 3.6 Flash, and 3.5 Flash-Lite.
 
 A room's admins can add their own title rules for that room, such as "Use at most 4 words", without editing `config.yaml`.
 They are the room's `thread_summary_instructions` [room setting](https://docs.mindroom.chat/configuration/threads/#room-settings), which moderators and admins change and agent tools cannot write.
@@ -19972,7 +19993,7 @@ Duplicates are rejected, and `"any"` is reserved for allowlists, not a tag.
 | `models.<name>.tags` | Depends on use | Any configured model alias, including reply models, LLM judgments, and `voice.intelligence.model` |
 | `memory.embedder.tags` | `embedding` | Embeddings for Mem0, semantic file memory, and semantic knowledge bases |
 | `memory.llm.tags` | `memory` | Mem0 extraction model; when `memory.llm` is omitted, the implicit Ollama `gemma4` has `tags: []` |
-| `judgments.<name>.tags` | `judgment` | `typesafe` and `openai_decisions`; `provider: llm` uses the referenced model's tags instead |
+| `judgments.<name>.tags` | `judgment` | `typesafe`, `openai_decisions`, and `gemini_decisions`; `provider: llm` uses the referenced model's tags instead |
 | `reranker.tags` | `rerank` | Memory and knowledge reranker, including judgment-based rerankers |
 | `voice.stt.tags` | `speech` | Voice-message STT, composer dictation, and call transcription via `voice.stt` |
 | `calls.profiles.<name>.tags` | `speech` | `realtime` and `live` call transport |
@@ -21141,6 +21162,11 @@ Neither Docker nor Kubernetes backend settings reach a dedicated worker's startu
 Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, credential seeds) are read only by the primary, under the credentials saved in its store, and never stored; every runner establishes runner mode at startup and never reads them, and a worker receives one only as a granted mirror copy or in a per-call credential lease.
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the owner of the personal agent making the call.
+Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
+Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
+Turning it off waits for an active call or import, deletes the device and its local keys, then tries to sign out once.
+If sign-out fails, remove the device in your Matrix client. Older backups may still hold keys.
+The tool returns decrypted content to the owner's turn, so ordinary model, history, and attachment handling can retain that content even after the device is removed.
 OAuth app client configurations (`*_oauth_client`) live in the primary's own store for every worker scope, so a worker's store never supplies one.
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.
@@ -21732,142 +21758,161 @@ When a maintainer rejects a finding as intended behavior, add it to the list abo
 
 # Egress Broker Design Decisions
 
-This page records the decisions behind the [Agent Keys](https://docs.mindroom.chat/deployment/egress-broker/) feature (the egress broker) that the code does not explain on its own, and why each was made.
-How to configure and run the broker is in the deployment guide; the trust model is in the [Security Model](https://docs.mindroom.chat/architecture/security-posture/).
+Worker code can use a credential through the egress broker but can never read it.
+[What the broker cannot protect against](https://docs.mindroom.chat/deployment/egress-broker/#what-the-broker-cannot-protect-against) lists where it ends, such as a host that echoes requests or code that runs in the primary process.
 
-The guarantee everything below serves: worker code can use a credential through the broker but can never read it.
+This page records why the broker behind [Agent Keys](https://docs.mindroom.chat/deployment/egress-broker/) is built the way it is.
+The deployment guide says how to configure and run it, and the [Security Model](https://docs.mindroom.chat/architecture/security-posture/) holds the trust model.
 
 ## Architecture
 
-**Native broker in the primary process, not Agent Vault, mitmproxy, or Envoy.**
-The broker needs the credential store, the encryption key, the config, worker identity, and the existing Connections and dashboard UIs, which all live in the primary.
-Keeping Agent Vault meant a second service, a second credential store, and its own accounts and roles; mitmproxy brings a heavy, strictly pinned dependency tree and a separate process that would fetch secrets over an API.
-The cost is that MindRoom owns a TLS-intercepting proxy: TLS, HTTP parsing, and certificates are delegated to `ssl`, `h11`, and `cryptography`, and the roughly 1,700 lines of transport glue are hardened with a request-smuggling corpus, property-based fuzzing, and dial-guard cases.
-A human penetration test is still recommended before wide exposure.
+**The broker runs in the primary process, instead of Agent Vault, mitmproxy, or Envoy.**
+The credential store, the encryption key, the config, worker identity, and the Connections and dashboard UIs it needs all live there.
+Agent Vault meant a second service, a second credential store, and its own accounts and roles.
+mitmproxy brings a heavy, strictly pinned dependency tree and a separate process that would fetch secrets over an API.
+The cost is that MindRoom owns a TLS-intercepting proxy, although `ssl`, `h11`, and `cryptography` do the TLS, HTTP parsing, and certificates.
+The Security Model says [how the rest is tested and which review is missing](https://docs.mindroom.chat/architecture/security-posture/#testing-and-review-of-the-egress-broker).
 
-**Own thread and event loop.**
+**It has its own thread and event loop.**
 Large brokered transfers, such as a git clone through a matched host, must not stall the bot's event loop.
 
-**TLS is intercepted only for hosts that have rules; every other host is tunneled blind.**
-Intercepting everything breaks clients that pin certificates and means decrypting traffic the broker has no reason to see.
-Blind tunnels keep the upstream's real certificate, so workers get a combined trust bundle (system roots plus the broker CA) instead of the broker CA alone.
-The broker CA is trusted only inside the worker's execution environment, never system-wide on the host.
+**It intercepts TLS only for hosts that have rules.**
+Every other host is tunneled blind, or refused under `unmatched_hosts: deny`.
+Intercepting everything would break clients that pin certificates and decrypt traffic the broker has no reason to see.
+Blind tunnels keep the upstream's real certificate, so commands get a combined trust bundle (system roots plus the broker CA) instead of the broker CA alone.
+The broker CA is trusted only in the environment of brokered commands, never system-wide on the host.
 
 ## Where a secret may go
 
-**The CONNECT target alone decides which credential is used.**
-The TLS server name and the `Host` header must match it, plain `http://` to a matched host is refused, and redirects are returned to the client instead of followed.
-Any of those would otherwise let a request carry one host's secret to another host.
+**The CONNECT target alone decides which host a credential is for.**
+A TLS server name or `Host` header that names another host is refused, and redirects are returned to the client instead of followed.
+Otherwise a request could carry one host's secret to another host.
+A plain `http://` request that matches a rule is refused too, because its secret would travel unencrypted.
 
 **A request only gets the credential of the service definition that routed it.**
-A service changed while the request waited for its secret, by a user-service save or a config change, may hold a key or account meant for other hosts, so the request gets a retryable 502 instead, and worker code cannot catch a key or account in the moment a service changes.
+A user-service save or a config change can alter the service while the request waits for its secret, and the new key or account may be meant for other hosts.
+Such a request gets a retryable 502, so worker code cannot catch a key or account in the moment a service changes.
 
 **Ambiguous paths are refused, not normalized.**
-Path limits only hold if the broker and the upstream agree on what a path means.
-Dot segments at any decoding layer (including Unicode look-alikes), NUL, invalid UTF-8, raw `//`, and `\` are refused because servers normalize them differently.
+Path limits only hold if the broker and the upstream agree on what a path means, and servers normalize dot segments, `//`, `\`, and odd encodings differently.
 
 **Requests are rebuilt from what `h11` parsed, never copied byte for byte.**
 This stops bytes that another parser would read as a second request from reaching an upstream.
-Bodies are streamed rather than buffered, because buffering every body would cost memory and latency.
+Bodies are streamed, because buffering every body would cost memory and latency.
 
 **`TRACE` and `TRACK` are refused on hosts with rules.**
 They ask the server to echo the request, which would return the injected credential.
 
 **A user service's connected account only goes to its provider's hosts.**
-An OAuth token only works at its provider, so sending a GitHub or Google token anywhere else can only help someone who tricked the user into it.
-The allowed hosts come from the presets bound to each provider.
+An OAuth token only works at its provider, so sending it anywhere else could only help someone who tricked the user into it.
+The built-in presets bound to a provider define its hosts.
 
 **Every party's path limit must pass.**
-An operator's `restrict_to_rules` and a user's limit both apply to a request; a user can narrow the operator's services for their own scope but never widen them, and a `restrict_only` limit never selects a credential.
-This lets users restrict what an agent may do with an operator's key without gaining anything the operator did not grant.
+An operator's limit and a user's limit both apply to a request, so a user can narrow the operator's services for their own scope but never widen them.
+A user's `restrict_only` limit never selects a credential, so it restricts what an agent may do with an operator's key without gaining anything the operator did not grant.
 
 ## Secrets and identity
 
 **Secrets are write-only.**
 No API, page, log, audit record, refusal, or agent tool ever returns a stored key or token.
-Anyone who could read a value back, including an agent with access to some API, would break the guarantee; credential managers can set and replace keys but not read them.
+Anyone who could read a value back, including an agent with access to some API, would break the guarantee.
 
-**Worker tokens are stateless HMAC tokens minted per call, valid for 7 days by default.**
+**Worker tokens are stateless HMAC tokens, minted per call and valid for 7 days by default.**
 There is no session table to store or clean up, long-running background commands keep working, and a leaked token stops working on its own.
 The trade-off is that a single token cannot be revoked, only all of them at once; see [Resetting broker state](https://docs.mindroom.chat/deployment/egress-broker/#resetting-broker-state).
 
-**The proxy password is the fixed text `mindroom`.**
+**The proxy password is the fixed text `mindroom`, which is not a secret.**
 Python `urllib` and Node `fetch` only send `Proxy-Authorization` when both the user name (the token) and the password are non-empty.
-The password is not a secret.
 
 **Agents opt in with the `egress_credentials` tool, not by having a shell.**
-Services with an `oauth_provider` reuse the scope's native OAuth connections with their full scopes, so if every `shell` agent used the broker, an agent whose native tools are read-only or ask for approval would get full access from its commands as soon as an account was connected.
-The tool already tells the agent about the broker, so listing it is the opt-in instead of a separate config field, and one rule decides for the sandbox proxy, the pages, and the request log, so they cannot disagree.
+If every agent with a `shell` used the broker, its commands would get its scope's stored keys and allowed accounts, even where its native tools are read-only or ask for approval.
+The tool already tells the agent about the broker, so listing it is the opt-in instead of a separate config field.
+One rule decides which agents use the broker, for their commands, the pages, and the request log alike, so these cannot disagree.
 A call without a configured agent gets no broker environment, because nothing shows that it opted in.
 
 **A shell that runs in the primary process gets the broker environment too.**
-Operators who trust an agent with the primary, such as one with `worker_tools: []`, wanted its commands to use a stored key, for example a GitHub key to act as the owner, without copying it into the agent's environment.
-The guarantee above holds only for workers: a primary shell is already unconfined and can read the credential store and the primary's environment, so the broker adds convenience there and no new exposure.
-Each primary shell call gets a fresh token like a worker call, from the tool-call policy instead of the sandbox proxy, so the two never both apply to one call.
-It dials the bound listener on loopback, because the worker-facing URL, such as `host.docker.internal`, does not resolve on every host, and trusts the broker CA through files in the primary's storage, never through the primary's own process environment or system trust.
-Those files keep the certificates of the CA files the primary's own variables name, because they replace those variables for the command.
+Operators who trust an agent with the primary, such as one with `worker_tools: []`, wanted its commands to use a stored key without copying it into the agent's environment.
+The guarantee does not hold there: such a shell can already read the credential store and the primary's environment, so the broker adds convenience and no new exposure.
+Its commands dial the listener's own address, or loopback for a wildcard bind, because the worker-facing URL, such as `host.docker.internal`, does not resolve on every host.
+They trust the broker CA through files in the primary's storage, never through the primary's own process environment or system trust.
+Those files replace the ones the primary's own CA variables name, so they keep the certificates of those files.
 
-**A connected account is used only after an explicit, per-service opt-in that states the approval bypass.**
-The tool opt-in says an agent may use Agent Keys, not that a user wants a connected account to work without the approvals of its native tools.
-Without a second opt-in, connecting a tool whose writes ask for approval silently gave the agent's commands the same account with its full scopes.
-So the broker reads a connection for a service only while an opt-in names that service and the connection's provider, for its token and for the status behind placeholders and the agent tool alike, and enabling one requires acknowledging that commands skip the tools' approvals.
-The egress pages still show whether an account is connected, through the Connections portal's own status reader, so a user can see what allowing it would use.
-The opt-in lives in the store of the connection it unlocks, and the broker and both APIs resolve that store through one function, so an opt-in cannot unlock another requester's or scope's account; a round-trip test per scope kind guards this.
-Requester-scoped providers get one opt-in per requester and service name, covering all of that requester's agents, because the account itself is the requester's.
-It names the provider, not the account: it covers whatever account of that provider the scope connects, a later connection made for the tools included, until someone stops it, and it does not apply while the service's `oauth_provider` names another provider.
-It does name the connection, the tools' or the service's own, so switching a service between the two never carries it across, even for a request routed while the switch is saved.
-Rejected: keeping connections already in use working after the upgrade, because that would silently keep the bypass this removes.
+**A connected account is used only after an explicit opt-in per service.**
+Listing the tool says an agent may use Agent Keys, not that a user wants a connected account to work without the approvals of its native tools.
+Without the second opt-in, connecting a tool whose writes ask for approval would silently give the agent's commands the same account with its full scopes.
+Allowing an account therefore requires acknowledging that commands skip those approvals.
+Until then the broker never reads the connection; the egress pages still show whether an account is connected, so a user can see what allowing it would use.
 
-**An opt-in carries an access level, read or read and write, and only a service that declares how its API reads offers read.**
-An opt-in otherwise hands the agent's commands the connection's full access, so a routine that only reads had to be granted writes or nothing.
-HTTP methods map onto reads and writes only for APIs that follow REST conventions, so a service offers read-only access only through its `read_only` declaration, whose `post_paths` name the endpoints that read with `POST`; `github` declares none, because git clone and fetch read with `POST` to `git-upload-pack`, which a path prefix cannot name.
-The broker checks the level right after the opt-in and before reading the connection, and refuses a WebSocket upgrade and any method-override header under read, since either can write whatever the method says; an entry stored as read on a service that later drops `read_only` gets no token at all, so it never fails open.
-An entry without a level reads as read and write, so existing opt-ins keep working unmigrated, and a stored API key is never limited, since a key is scoped where it is issued.
+- The opt-in lives in the store of the connection it unlocks, and the broker and both APIs resolve that store through one function, so it cannot unlock another requester's or scope's account.
+- For a requester-scoped provider it covers the service of that name on all of the requester's agents, because the account itself is the requester's.
+- It names the provider, not the account, so until someone stops it, it covers whatever account of that provider the scope connects, a later one included.
+  It does not apply while the service's `oauth_provider` names another provider.
+- It names the connection, the tools' or the service's own, so switching a service between the two never carries it across, even for a request routed while the switch is saved.
+- Rejected: keeping connections already in use working after the upgrade, because that would silently keep the bypass this removes.
+
+**An account can be allowed to read only, if the service declares how its API reads.**
+A routine that only reads would otherwise have to be granted writes or nothing.
+HTTP methods map onto reads and writes only for APIs that follow REST conventions, so a service offers this only through a `read_only` declaration, whose `post_paths` list the path prefixes of endpoints that read with `POST`.
+`github` declares none, because git clone and fetch read with `POST` to `git-upload-pack`, which a path prefix cannot name.
+WebSocket upgrades and method-override headers are refused under read, since either can write whatever the method says.
+A read opt-in gets no token once its service drops `read_only`, so it never fails open.
+An existing opt-in without an access level stays read and write.
+A stored API key is never limited this way, since a key is scoped where it is issued.
 The record is [Read-Only Access for Agent Keys Account Opt-Ins](https://docs.mindroom.chat/dev/2026-10-27-agent-keys-read-only-access-design/).
 
-**A service of a user's own can have its own account, and a request picks such a service by naming it.**
-Agent Keys hands commands the scope's one connection per provider, the one the tools use, so a second account of a provider, such as a shared mailbox, had no place.
-The service's connection is the provider with only its stored name changed, so connecting, refreshing, allowing, and removing it reuse the per-service paths and the tools never see it; the broker offers no connect link for it, since the provider's link connects the tools' account.
-Such a service usually ties with an operator's service on host and path, and the operator's wins a tie, so a request picks it with `X-Agent-Keys-Service` rather than by a changed tie-break, which would move other requests onto a user's service unasked.
+**A user's own service can have its own account, and a request picks such a service by naming it.**
+Commands otherwise use the scope's one connection per provider, the one the tools use, which leaves no place for a second account such as a shared mailbox.
+The service's connection is the provider with only its stored name changed, so connecting, refreshing, allowing, and removing it reuse the per-service paths, and the tools never see it.
+The broker offers no connect link for it, since the provider's link connects the tools' account.
+Such a service usually ties with an operator's service on host and path, and the operator's wins a tie.
+A request therefore picks it with the `X-Agent-Keys-Service` header; changing the tie-break would move other requests onto a user's service unasked.
 Rejected: labelled accounts beside each provider connection, which made each account a second kind of thing to list, connect, allow, and remove.
 The record is [Separate Accounts for Agent Keys Services](https://docs.mindroom.chat/dev/2026-10-27-agent-keys-separate-accounts-design/).
 
-**An administrator key is one key in the global store, and an agent list refuses other agents instead of hiding the service from them.**
-An administrator wanted to give every agent, personal agents included, one key that users can see is set but never change, so the dashboard writes it whichever scope is selected and the Connections page refuses it; a fallback key that a scope's own key overrides was rejected because users could then change which key their agent uses.
-An `agents` list keeps the service in every agent's routing and refuses the others with `agent_not_allowed`, because a per-agent operator config would reach every check that reads it and would send unlisted agents' requests out without a key under `passthrough`.
-Routing prefers a service that serves the requesting agent before rule specificity, so per-team services on the same hosts (one GitHub App service per team, replacing per-person tokens) each serve their own agents; the refusal remains for an agent no matching service serves.
-The record is [Administrator Keys and Agent Lists for Agent Keys Services](https://docs.mindroom.chat/dev/2026-10-29-agent-keys-admin-keys-design/).
+**An administrator key is one key for every agent the service serves, personal agents included.**
+Users can see that it is set but never change it, so only the dashboard writes it and the Connections page refuses it.
+Rejected: a fallback key that a scope's own key overrides, because users could then change which key their agent uses.
 
-**Requester-scoped accounts (GitHub, built-in Atlassian) are used only in a requester's own sandbox.**
-In a shared sandbox, every requester's commands run together, so one user's code could act with another's account.
-A shared sandbox can opt in with `oauth_on_shared_workers`, which only administrators can set.
+**A service's `agents` list keeps the service in every agent's routing and refuses the agents it leaves out.**
+The Connections page, the agent tool, and placeholders do leave the service out for those agents.
+Leaving it out of routing too would need a per-agent operator config in every check that reads that config, and would send unlisted agents' requests out without a key under `passthrough`.
+Routing prefers a service that serves the requesting agent before rule specificity, so per-team services on the same hosts, such as one GitHub App service per team, each serve their own agents.
+Only an agent that no matching service serves is refused, with `agent_not_allowed`.
+The record for administrator keys and agent lists is [Administrator Keys and Agent Lists for Agent Keys Services](https://docs.mindroom.chat/dev/2026-10-29-agent-keys-admin-keys-design/).
+
+**Requester-scoped accounts, such as GitHub and built-in Atlassian, are used only in a requester's own sandbox.**
+In a [shared sandbox](https://docs.mindroom.chat/deployment/egress-broker/#personal-accounts-and-shared-sandboxes), every requester's commands run together, so one user's code could act with another's account.
+Only administrators can lift this for a service, with `oauth_on_shared_workers`.
 Even a personal worker shares the workspace folder on a non-private agent, so personal accounts and keys are only isolated on `private` agents.
 
-**A shared agent has one Google account, confirmed and visible to everyone who uses it.**
-Everyone acts as that account, so connecting it asks for confirmation and every user sees which account it is.
+**Everyone who uses a shared agent sees which account it acts as.**
+Connections of providers that are not requester-scoped, such as Google, belong to the agent, so everyone acts as the connected account.
+The Connections page and the dashboard therefore ask for confirmation before connecting one; the API does not enforce that.
 
 **Configuration is trusted.**
 Whoever can write the `egress_broker` config, including agents with `config_manager`, can point a service at another host and so send its key there.
-User services can never take a config service's name, and a new one never inherits a key stored under its name, so users cannot do the same.
-An entry saved while no config service had its name is ignored once one does, and becomes active again with the key stored under that name when the config service is removed; under the trust model below, the entry and the key both come from people who may change each other's keys.
+Users cannot do the same: their services can never take a config service's name, and a new one never inherits a key stored under its name.
+A user service whose name a config service later takes is ignored, and becomes active again, with the key stored under that name, when the config service is removed.
+That is accepted because the entry and the key both come from people who may change each other's keys (see "Credential managers of the same key scope trust each other" below).
 
 **Credential managers of the same key scope trust each other.**
-A shared agent's credential managers and the administrators act for one team.
-Unscoped agents share one key store, so the managers of every unscoped agent form one group.
+A shared agent's credential managers and the administrators act for one team, and the managers of every unscoped agent form one group, because those agents share one key store.
 They can set, replace, and redirect each other's keys and services, for example by pointing a user service with a key at another host.
-The boundary is elsewhere: agents and worker code never read a stored key, and users who are not credential managers or administrators cannot change keys or services.
-Protecting managers from each other cost recurring complexity, such as deleting a key when its service's rules changed or an entry when a config service's key was saved, for a threat the deployment does not have.
-Keys stay write-only in the UI for simplicity, not as a boundary between managers.
+Protecting them from each other cost recurring complexity, such as deleting a key when its service's rules changed, for a threat the deployment does not have.
+That they cannot read each other's keys either is for simplicity, not a boundary between them.
+The boundary is elsewhere: agents and worker code never read a stored key, and other users of a shared or unscoped agent cannot change its keys or services.
 
 ## Visibility
 
 **Refusals carry a message the agent can relay, in several forms.**
 Different clients surface different parts of a response: JSON clients read the body, Python `urllib` shows the reason phrase, and git prints only a pkt-line `ERR`.
-Every form names who can fix the problem and where, and never includes a secret, token, query string, or connect link.
+A message about a missing key or account, or a path outside a limit, names who can fix it and, where a page can, which one.
+No message includes a secret, token, query string, or connect link; a connect link travels only in the JSON body's `connect_url`.
 
 **The request log stores metadata only.**
-Method, host, path without its query string, status, and refusal code are kept for 30 days.
-Users see their own requests; on shared or unscoped agents, credential managers and administrators see everyone's, because they are responsible for that agent's keys.
+Header values, bodies, and query strings can hold secrets, so none is logged, except the service name a request picks with `X-Agent-Keys-Service`.
+Users see their own requests, and administrators see everyone's.
+The credential managers of a shared or unscoped agent see every user's requests in its current scope, because they are responsible for its keys.
 
 # Plugins
 
@@ -26942,7 +26987,7 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, ...)` starts a new conversation with a configured agent and returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, ...)` runs a configured agent and returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
@@ -26950,6 +26995,7 @@ print(result.text)
 | `agent` | The configured agent that answers. |
 | `prompt` | The message it answers. |
 | `storage` | Directory for history, outputs, and workspaces. Omit it or pass `None` to use temporary storage. |
+| `key` | Reopen a conversation and continue or reuse its send. Requires explicit `storage`. |
 | `config_dir` | The directory for relative plugin paths and `.env`, defaulting to `storage`; no `config.yaml` is needed unless a tool reads or edits it. |
 | `toolkits`, `hooks` | In-process [toolkit grants and hook callbacks](#in-process-tools-and-hooks) for this invocation only. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
@@ -27072,7 +27118,8 @@ Pass `on_approval` to `HeadlessSession`, `from_agent()`, `run_turn()`, `run_agen
 The sync or async callback receives a `HeadlessApprovalRequest` containing the tool, its detached arguments, and the current agent and requester.
 Return `True` to approve that call only, `False` to deny, or `HeadlessApprovalDecision(False, "Reason for denying")` to give the agent a reason.
 The callback applies only to foreground native tool calls from a standard agent or configured team member; it does not grant approvals inside Code Mode, delegated subagents, or workflow jobs.
-It cannot be used with `minimal=True`, and there is no pause and resume across processes.
+It cannot be used with `minimal=True`.
+A [keyed send](#continue-after-a-crash) asks again if the script died while waiting for approval.
 Without a callback gated calls remain hidden or refused.
 
 Set `approval_timeout` in positive seconds to cap the wait; a shorter rule timeout takes precedence, and if neither is set, `tool_approval.timeout_days` applies.
@@ -27105,7 +27152,7 @@ async def summarize_readme(config):
 
 ## Keep a conversation open
 
-`HeadlessSession(config, *, agent, storage=None, ...)` takes the connection, approval, and turn-default options from `run_turn()`, plus an optional `session_id`.
+`HeadlessSession(config, *, agent, storage=None, ...)` takes the connection, approval, and turn-default options from `run_turn()`, plus an optional `session_id` or `key`.
 It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
 Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
 
@@ -27120,7 +27167,7 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
+`send(prompt, *, key=None, goal=None, max_model_calls=None, max_cost_usd=None, child_budget_fraction=None, request_headers=None, schema=None, on_event=None, include_reasoning=False)` returns a `HeadlessResult`.
 `goal=None` inherits the session default; `goal=True` or `goal=False` overrides it for that send only.
 Passing `max_model_calls` or `request_headers` overrides the session default for that send only.
 The model-call limit uses the send override first, then the session default, then the agent's configured limit.
@@ -27134,13 +27181,53 @@ It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an 
 Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
 The next `send()` starts a new turn with a fresh budget.
 Close the original session before reopening it: only one session for a given session database and ID can be open in a process.
-Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
+Omit `session_id` and `key` for a fresh conversation.
+`run_turn()` starts fresh unless you pass `key`.
 
 `HeadlessSession` and `run_team()` accept `config_path` to tell tools which file the mapping came from and default `config_dir` to the resolved config file's parent.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
 Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Calling `await session.close()` or exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
+
+## Continue after a crash
+
+Pass a `key` and explicit `storage`, then run the same script again after a crash.
+`run_turn()` and `run_agent()` use the key for both the conversation and the send.
+For several steps, open a keyed `HeadlessSession` and give each send its own key.
+
+```python
+from mindroom.headless import HeadlessSession, run_turn
+
+
+async def fix_tests(config):
+    return await run_turn(config, agent="coder", prompt="Fix the failing tests", storage="runs", key="fix-tests")
+
+
+async def release(config):
+    async with HeadlessSession(config, agent="coder", storage="runs", key="release-42") as session:
+        plan = await session.send("Plan the release", key="plan")
+        done = await session.send("Carry out the plan", key="carry-out")
+        return plan, done
+```
+
+| If the script crashed… | Running it again… |
+|---|---|
+| Before any prose or tool calls were saved | Starts the send over. |
+| Between tool calls | Continues without repeating finished calls. |
+| During a tool call | Tells the agent the call may have taken effect, so it can check before repeating it. |
+| While waiting for `on_approval` | Asks again. |
+| After the answer | Returns it without calling the model or emitting events. |
+| Between two steps | Returns the first answer, then runs the second step. |
+
+A key belongs to one prompt, and sending it with another is an error.
+A second script cannot open the same conversation while the first runs.
+A cost limit also counts what was spent before the crash, except for the model request or subagent that was cut off.
+A failed answer is not saved, so running the script again tries again.
+An answer that stopped at a limit or was interrupted is saved like any other, and a new key goes on from there.
+`max_model_calls` counts from zero each time you run the script.
+A send that was cut short stays out of the conversation until you send it again.
+With PostgreSQL, always use the same `storage` for the same key, and do not share one schema between projects.
 
 ## Let an agent run a workflow
 

@@ -1320,6 +1320,7 @@ async def test_gemini_resumes_its_own_signed_history_after_a_gemini_fallback(
         ("gemini-3.5-flash-lite", True),
         ("models/gemini-3.5-flash-lite-001", True),
         ("gemini-3.5-flash-lite-preview-12-05", True),
+        ("gemini-helium", True),
         ("gemini-4-neon-preview", True),
         ("gemini-5-pro", True),
         ("publishers/google/models/gemini-4-pro", True),
@@ -1493,6 +1494,7 @@ _SEARCH_ALONE = ([{"googleSearch": {}}], None)
     [
         (GEMINI, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-3.8-flash"}, [WEATHER], _COMBINED_SEARCH),
+        ({**GEMINI, "id": "gemini-helium"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "models/gemini-4-pro"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-5-pro"}, [WEATHER], _COMBINED_SEARCH),
         ({**GEMINI, "id": "gemini-2.5-flash"}, [WEATHER], _SEARCH_ALONE),
@@ -1504,6 +1506,7 @@ _SEARCH_ALONE = ([{"googleSearch": {}}], None)
     ids=[
         "gemini-3-1-with-tools",
         "gemini-3-8-with-tools",
+        "gemini-helium-with-tools",
         "gemini-4-with-tools",
         "gemini-5-with-tools",
         "gemini-2-5-with-tools",

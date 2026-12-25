@@ -26,7 +26,7 @@ _CLAUDE_VERSION = re.compile(
 _GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?+(?=[-:@]|$)")
 _GEMINI_VERSION = re.compile(
     r"(?:(?:projects/[^/]+/locations/[^/]+/)?publishers/google/models/|models/|google/)?"
-    r"gemini-(\d+)(?:\.(\d+))?+(?:[.-]|$)",
+    r"gemini-(?:(\d+)(?:\.(\d+))?+|(?P<helium>helium))(?:[.-]|$)",
 )
 
 
@@ -103,4 +103,8 @@ def parse_gemini_version(model_id: str) -> tuple[int, int] | None:
     """Read the Gemini generation from a model ID or Vertex resource path, not a floating alias."""
     if (folded := _fold_fixed_model_id(model_id)) is None:
         return None
-    return _version(_GEMINI_VERSION.match(folded))
+    match = _GEMINI_VERSION.match(folded)
+    # Helium succeeds Hydrogen and uses the Gemini 4 request schema.
+    if match is not None and match["helium"]:
+        return (4, 0)
+    return _version(match)
