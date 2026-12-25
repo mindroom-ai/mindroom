@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.commands.parsing import command_input, parse_goal_text
@@ -17,7 +16,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import FixedReply, SourceDisposition
 
 if TYPE_CHECKING:
-    from mindroom.event_journal.goals import Goal, GoalStore
+    from mindroom.event_journal.goals import GoalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.reply_turn.request import ResponseRequest
@@ -63,20 +62,19 @@ def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int
     )
 
 
-def _fresh_requester_reply(request: ResponseRequest, goal: Goal) -> bool:
+def _requester_reply_sources(request: ResponseRequest) -> tuple[str, ...]:
     origin = request.response_envelope.origin
-    authored_at = request.current_timestamp_ms if origin._human_authored else request.routed_requester_reply_at_ms
-    # Recovery keeps the original source time. A turn from before this wait (including a previously
-    # consumed answer) cannot wake it just because it gets a new span or its source was edited.
-    return (
-        authored_at is not None
-        and authored_at > datetime.fromisoformat(goal.updated_at).timestamp() * 1000
-        and origin.automation_origin is None
-        and request.disposition is None
-        and not request.edit_regeneration
-        and request.rerun_of_event_id is None
-        and request.interactive_span_id is None
-    )
+    if (
+        origin.automation_origin is not None
+        or request.disposition is not None
+        or request.edit_regeneration
+        or request.rerun_of_event_id is not None
+        or request.interactive_span_id is not None
+    ):
+        return ()
+    if request.routed_requester_reply:
+        return request.prompt_source_event_ids
+    return request.sources.logical_source_event_ids if origin._human_authored else ()
 
 
 async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume and implicit wake share one ownership check
@@ -141,7 +139,10 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
             return request, FixedReply("No paused or waiting goal to resume.")
     if goal.status not in {"active", "waiting"}:
         return request, None
-    if goal.waiting_for_requester and (goal.bound_reply_id == reply_id or not _fresh_requester_reply(request, goal)):
+    if goal.waiting_for_requester and (
+        goal.bound_reply_id == reply_id
+        or not await store.has_requester_reply_after_wait(goal, _requester_reply_sources(request))
+    ):
         return request, None
     if goal.bound_reply_id != reply_id:
         action = "bind" if origin.may_answer_interactive_prompt else "wake"

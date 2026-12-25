@@ -55,6 +55,7 @@ class Goal:
     consecutive_empty_replies: int = 0
     last_wake_at: str | None = None
     completed_at: str | None = None
+    requester_wait_after_receipt: int | None = None
 
     @property
     def waiting_for_requester(self) -> bool:
@@ -74,7 +75,13 @@ class Goal:
         if self.status == "completed":
             return None
         now = datetime.now(UTC).isoformat()
-        new = replace(self, revision=self.revision + 1, updated_at=now, bound_reply_id=reply_id or self.bound_reply_id)
+        new = replace(
+            self,
+            revision=self.revision + 1,
+            updated_at=now,
+            bound_reply_id=reply_id or self.bound_reply_id,
+            requester_wait_after_receipt=None,
+        )
         text = text.strip()
         match action:
             case "resume" if self.status in {"paused", "waiting"}:
@@ -168,7 +175,8 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
 def pause_bound(tx: Transaction, reply: Reply, reason: Literal["stopped_by_user", "turn_error"]) -> None:
     """Only a user Stop can interrupt a parked goal; failures settle active work on this reply."""
     tx.execute(
-        """UPDATE conversation_goals SET status='paused', reason=?, revision=revision+1, updated_at=?
+        """UPDATE conversation_goals SET status='paused', reason=?, revision=revision+1, updated_at=?,
+            requester_wait_after_receipt=NULL
         WHERE room_id=? AND thread_id=? AND bound_reply_id=?
           AND (status='active' OR (status='waiting' AND ?='stopped_by_user'))""",
         (
@@ -191,6 +199,23 @@ class GoalStore:
     async def get(self, room_id: str, thread_id: str | None) -> Goal | None:
         """Read the open or last completed goal."""
         return await self.backend.read(lambda tx: _read(tx, room_id, encode_thread_id(thread_id)))
+
+    async def has_requester_reply_after_wait(self, goal: Goal, sources: tuple[str, ...]) -> bool:
+        """Use the original events' first journal receipts, not the route, edit or replay receipt."""
+        if goal.requester_wait_after_receipt is None or not sources:
+            return False
+        # Any room principal may have seen the source first, including the steward that routed it.
+        placeholders = ", ".join("?" for _ in sources)
+        return await self.backend.read(
+            lambda tx: (
+                tx.fetchone(
+                    f"""SELECT 1 FROM journal_events WHERE room_id=? AND event_id IN ({placeholders})
+                GROUP BY event_id HAVING MIN(receipt_order)>? LIMIT 1""",  # noqa: S608
+                    (goal.room_id, *sources, goal.requester_wait_after_receipt),
+                )
+                is not None
+            ),
+        )
 
     async def can_show(self, goal: Goal, principal_id: str) -> bool:
         """Only the owner or a principal that read every source may publish the goal text."""
@@ -307,6 +332,10 @@ class GoalStore:
         def write(tx: Transaction) -> Goal | None:
             if reply_id is not None and _reply_stopped(tx, reply_id):
                 return None
+            if action == "wait_requester":
+                row = tx.fetchone("SELECT COALESCE(MAX(receipt_order), 0) AS receipt FROM journal_events")
+                assert row is not None  # The aggregate returns one row even in an empty journal.
+                return _save(tx, goal, replace(new, requester_wait_after_receipt=row["receipt"]))
             return _save(tx, goal, new)
 
         return await self.backend.write(write)

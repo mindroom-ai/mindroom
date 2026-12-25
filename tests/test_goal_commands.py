@@ -333,7 +333,7 @@ async def test_goal_waits_for_requesters_next_message(tmp_path: Path, monkeypatc
     await _send_goal(turn, 1, "/goal")
     assert "waiting for requester reply" in turn.homeserver.bodies[-1]
     assert await goals.get(_ROOM, _SOURCE) == waiting
-    await _send_goal(turn, 2, "Europe", timestamp=time.time_ns() // 1_000_000 + 1)
+    await _send_goal(turn, 2, "Europe")
     completed = await goals.get(_ROOM, _SOURCE)
     assert completed
     assert completed.goal_id == waiting.goal_id
@@ -372,7 +372,6 @@ async def test_routed_room_reply_to_requester_wait(
     for user in (_REQUESTER, owner, "@mindroom_writer:localhost", "@mindroom_checker:localhost"):
         room.add_member(user, user, None)
     goals = bot.journal_principal().goals
-    source_ts = (time.time_ns() // 1_000_000) - 1000
     goal = await goals.start(
         _ROOM,
         None,
@@ -384,17 +383,34 @@ async def test_routed_room_reply_to_requester_wait(
         reply_id="asking",
     )
     assert goal is not None
-    waiting = await goals.change(goal, "wait_requester", "Need the region")
-    assert waiting is not None
-    route_ts = (time.time_ns() // 1_000_000) + 1000
+    route_ts = time.time_ns() // 1_000_000 + 60_000 if scenario == "stale" else 10
     original = {
         "type": "m.room.message",
         "sender": "@other:localhost" if scenario == "other-author" else _REQUESTER,
         "room_id": _ROOM,
         "event_id": "$europe",
-        "origin_server_ts": source_ts if scenario == "stale" else route_ts - 1,
+        "origin_server_ts": route_ts - 1,
         "content": {"msgtype": "m.text", "body": "Europe"},
     }
+    dispatcher = bot._journal_dispatcher
+    if scenario == "stale":
+        await journal_tests.admit(
+            bot.orchestrator.event_journal_store().principal("writer@@mindroom_writer:localhost"),
+            "$europe",
+            room_id=_ROOM,
+            ts=route_ts - 1,
+            sender=_REQUESTER,
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+    waiting = await goals.change(goal, "wait_requester", "Need the region")
+    assert waiting is not None
+    await admit_dispatch_event(
+        dispatcher,
+        room,
+        nio.Event.parse_event(original),
+        EventKind.MESSAGE,
+        EventClass.CONTEXT_ONLY,
+    )
     bot.client._send.return_value = RawRoomEventResponse.from_dict(original, _ROOM)
     route = nio.Event.parse_event(
         {
@@ -411,7 +427,6 @@ async def test_routed_room_reply_to_requester_wait(
             },
         },
     )
-    dispatcher = bot._journal_dispatcher
     await admit_dispatch_event(dispatcher, room, route, EventKind.ROUTE, EventClass.ACTIONABLE)
     await dispatcher.drain_once()
     await drain_coalescing(bot)
@@ -422,12 +437,15 @@ async def test_routed_room_reply_to_requester_wait(
 
 
 @pytest.mark.asyncio
-async def test_restart_recovers_fresh_answer_before_goal_admission(
+@pytest.mark.parametrize("stale", [False, True])
+async def test_restart_uses_original_answer_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    stale: bool,
 ) -> None:
-    """The claimed answer remains ordinary when a replacement runtime replays it."""
-    turn, waiting = await _start_requester_wait(tmp_path, monkeypatch)
+    """Restart preserves a fresh answer but cannot freshen a pre-wait source."""
+    turn, waiting = await _start_requester_wait(tmp_path, monkeypatch, *([answer("Noted.")] if stale else []))
     goals = turn.bot.journal_principal().goals
     reached = asyncio.Event()
 
@@ -440,7 +458,7 @@ async def test_restart_recovers_fresh_answer_before_goal_admission(
         await _dispatch_room_message(
             turn,
             "$europe",
-            time.time_ns() // 1_000_000 + 1,
+            time.time_ns() // 1_000_000 + 60_000 if stale else 10,
             {"msgtype": "m.text", "body": "Europe", "m.relates_to": {"rel_type": "m.thread", "event_id": _SOURCE}},
         )
         # Flush the gate without draining the blocked runner.
@@ -449,6 +467,12 @@ async def test_restart_recovers_fresh_answer_before_goal_admission(
         turn.runner.inbox.begin_process_shutdown()
         assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
     assert await goals.get(_ROOM, _SOURCE) == waiting
+    if stale:
+        # The reply was interrupted before a later wait and still owes an ordinary answer on replay.
+        active = await goals.change(waiting, "resume")
+        assert active is not None
+        waiting = await goals.change(active, "wait_requester", "Ask again")
+        assert waiting is not None
 
     replacement = _new_bot(tmp_path, direct_response_admission=False)
     replacement.client = turn.bot.client
@@ -462,7 +486,7 @@ async def test_restart_recovers_fresh_answer_before_goal_admission(
     assert [span.kind for span in await replies.spans(reply.reply_id)] == [rl.SpanKind.TURN, rl.SpanKind.REPLAY]
     saved = await goals.get(_ROOM, _SOURCE)
     assert saved is not None
-    assert (saved.goal_id, saved.status) == (waiting.goal_id, "completed")
+    assert (saved.goal_id, saved.status) == (waiting.goal_id, "waiting" if stale else "completed")
 
 
 @pytest.mark.asyncio

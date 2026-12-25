@@ -164,9 +164,7 @@ class ResponsePayloadPreparer:
         unjoined = unjoined_mentions_in_sources(sources.values(), preparation.room, runtime.config, deps.runtime_paths)
         return replace(
             request,
-            routed_requester_reply_at_ms=(
-                self._routed_requester_reply_at(request, sources) if preparation.human_route else None
-            ),
+            routed_requester_reply=preparation.human_route and self._is_routed_requester_reply(request, sources),
             payload_preparation=replace(
                 preparation,
                 dispatch=replace(
@@ -176,17 +174,17 @@ class ResponsePayloadPreparer:
             ),
         )
 
-    def _routed_requester_reply_at(
+    def _is_routed_requester_reply(
         self,
         request: ResponseRequest,
         sources: Mapping[str, ResolvedVisibleMessage],
-    ) -> int | None:
-        # The hidden event authenticates the handoff, not the authorship or age of its prompt.
+    ) -> bool:
+        # The hidden event authenticates the handoff, not the authorship of its prompt.
         if not sources or len(sources) != len(request.prompt_source_event_ids):
-            return None
+            return False
         for source in sources.values():
-            if not source.original_timestamp_known or carries_agent_authored_marker(source.content):
-                return None
+            if carries_agent_authored_marker(source.content):
+                return False
             facts = self.ingress.classify_source(source.sender, {"content": source.content}, room_id=request.room_id)
             if (
                 not facts.origin._human_authored
@@ -195,8 +193,8 @@ class ResponsePayloadPreparer:
                 or command_for(facts, source.body) is not None
                 or source_disposition_for(facts, source.body) is not None
             ):
-                return None
-        return max(source.timestamp for source in sources.values())
+                return False
+        return True
 
     async def _with_routed_edit(
         self,
