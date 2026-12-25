@@ -561,6 +561,9 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         "folded": BACKGROUND_JOBS_FOLLOW_UP_PROMPT,
         "restarted": "[SYSTEM NOTICE - INTERRUPTED TURN RESUMED] Continue from the compacted history.",
     }[prompt_state]
+    clock = Mock()
+    clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 12, tzinfo=tz)
+    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
     _saved(
         store,
         runtime.session_id,
@@ -577,6 +580,11 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
                     role="user",
                     content=prompt,
                     meta=MessageMeta(runtime_event="wake" if prompt_state == "unfolded" else None),
+                ),
+                *(
+                    [Message(role="user", content="Saved turn context without a date.", is_turn_context=True)]
+                    if prompt_state == "ordinary"
+                    else []
                 ),
             ],
         ),
@@ -663,6 +671,9 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
         assert carries_approval_receipt(model.requests[0])
         contents = [message.get_content_string() for message in model.requests[0].messages]
         assert any(BACKGROUND_JOBS_FOLLOW_UP_PROMPT in text for text in contents) == (prompt_state == "unfolded")
+        if prompt_state == "ordinary":
+            saved_context = contents.index("Saved turn context without a date.")
+            assert contents[saved_context + 1] == _SAVED_SESSION_DATE
         if prompt_state == "unfolded":
             assert any(m.meta.runtime_event == "wake" for m in model.requests[0].messages if not m.from_history)
         [notice] = [m for m in model.requests[0].messages if '<item key="model_switch"' in m.get_content_string()]
@@ -1496,9 +1507,12 @@ async def test_a_recovered_approval_saves_no_tool_call_its_fold_already_summariz
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in follow_up.ctx.prompt
 
 
-_SAVED_SESSION_DATE = render_transient_context(
-    ("<mindroom_session_context>\nCurrent date: Friday, March 20, 2026 (UTC, UTC).\n</mindroom_session_context>",),
+_SAVED_SESSION_CONTEXT = (
+    "<mindroom_session_context>\nCurrent date: Friday, March 20, 2026 (UTC, UTC).\n</mindroom_session_context>"
 )
+_SAVED_SESSION_DATE = render_transient_context((_SAVED_SESSION_CONTEXT,))
+_SAVED_SESSION_DATE_WITH_ENRICHMENT = render_transient_context((_SAVED_SESSION_CONTEXT, "Saved turn context."))
+_NEXT_SESSION_DATE = _SAVED_SESSION_DATE.replace("Friday, March 20", "Saturday, March 21")
 
 
 async def _checkpointed_batch(
@@ -1562,7 +1576,7 @@ async def _checkpointed_batch(
         content="recover actual request",
         images=[Image(url="https://example.test/request.png")],
     )
-    date = Message(role="user", content=_SAVED_SESSION_DATE, is_turn_context=True)
+    date = Message(role="user", content=_SAVED_SESSION_DATE_WITH_ENRICHMENT, is_turn_context=True)
     state = checkpoint_loop_state([prompt, date, assistant], catalog.run, record)
     await checkpoint.capture(state, planned)
     checkpoint.complete("call_completed", ToolOutcome(content="completed sibling result", images=(sibling_image,)))
@@ -1657,6 +1671,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     requests. A shell that ``openclaw_compat`` brings in is approved under the preset and still runs as the agent's
     shell.
     """
+    clock = Mock()
+    clock.now.side_effect = lambda tz: datetime(2026, 3, 20, 12, tzinfo=tz)
+    monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
     registry = TurnToolRegistry()
     runtime = _helper_runtime(tmp_path, cli_registry=registry, tools=["openclaw_compat"] if preset else ["shell"])
     runtime = replace(runtime, storage_path=tmp_path / "attachments")
@@ -1946,7 +1963,7 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
     # The follow-up run reads the receipt after its input and keeps it, unchanged, in its later request.
     first = provider.requests[0]
     contents = [message.get_content_string() for message in first.messages]
-    assert [text for text in contents if "Current date:" in text] == [_SAVED_SESSION_DATE]
+    assert [text for text in contents if "Current date:" in text] == [_SAVED_SESSION_DATE_WITH_ENRICHMENT]
     assert (first.messages[-1].role, first.messages[-1].content) == ("user", RECEIPT_TEXT)
     assert all(request.messages[: len(first.messages)] == first.messages for request in provider.requests[1:])
     assert [len(receipts(request)) for request in provider.requests] == [1] * len(provider.requests)
@@ -2350,11 +2367,12 @@ async def test_minimal_cli_approves_the_delegation_call_itself(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("mode", ["standard", "minimal"])
+@pytest.mark.parametrize(("mode", "crossed_midnight"), [("standard", False), ("minimal", False), ("minimal", True)])
 async def test_scheduled_zero_history_stays_local_through_saved_approval_and_model_switch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: Literal["standard", "minimal"],
+    crossed_midnight: bool,
 ) -> None:
     """Journal the real pause; neither the resumed call nor any replacement attempt may read old pruned outputs."""
     registry = TurnToolRegistry()
@@ -2498,7 +2516,9 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
             config,
         )
     pause = raised.value.paused
-    clock.now.side_effect = lambda tz: datetime(2026, 3, 21, 0, 1, tzinfo=tz)
+    before_recovery = len(default.requests)
+    resumed_at = (21, 0, 1) if crossed_midnight else (20, 23, 59)
+    clock.now.side_effect = lambda tz: datetime(2026, 3, *resumed_at, tzinfo=tz)
 
     async def publish_cards(continuation, *_args, **_kwargs):
         await approvals.activate_approval_continuation(
@@ -2545,11 +2565,15 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     assert result.response_text.endswith("Done.")
     assert cli_recovery_reads == ([[]] if mode == "minimal" else [])
     if mode == "minimal":
-        for model_request in (*default.requests, *alternate.requests):
-            contents = [message.get_content_string() for message in model_request.messages]
-            assert [text for text in contents if "Current date:" in text] == [_SAVED_SESSION_DATE]
-            prompt_index = next(index for index, text in enumerate(contents) if prompt in text)
-            assert contents[prompt_index + 1] == _SAVED_SESSION_DATE
+        original = [(message.role, message.get_content_string()) for message in default.requests[0].messages]
+        start = next(index for index, (_, text) in enumerate(original) if prompt in text)
+        assert original[start + 1] == ("user", _SAVED_SESSION_DATE)
+        for index, model_request in enumerate((*default.requests, *alternate.requests)):
+            today = [_NEXT_SESSION_DATE] if crossed_midnight and index >= before_recovery else []
+            contents = [(message.role, message.get_content_string()) for message in model_request.messages]
+            assert contents[: start + 2] == original[: start + 2]
+            assert [text for _, text in contents if "Current date:" in text] == [_SAVED_SESSION_DATE, *today]
+            assert contents[start + 2 : start + 2 + len(today)] == [("user", text) for text in today]
     for provider, expected in ((default, 2), (alternate, 1)):
         recalls = {
             message.id: message.content

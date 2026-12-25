@@ -23,7 +23,7 @@ from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
-from mindroom.llm.messages import Message, render_transient_context, system_text
+from mindroom.llm.messages import Message, is_transient_context, render_transient_context, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
@@ -148,16 +148,22 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
-    include_session_context: bool = True,
+    stored_turn_context: Sequence[Message] = (),
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
     System enrichment marked ``minimal_required`` goes in the system prompt; transient items marked the same way
-    go in the transient context alongside the date. Everything else, memory included, is a context document.
+    go in the transient context alongside the date, unless that exact session context already stands on replay.
+    Everything else, memory included, is a context document.
     Sandboxed minimal turns send the allowlisted sandbox prompt and the date, but drop other ambient context.
     """
     surface = build.surface
-    session_context = (build.prompt.turn_context or "") if include_session_context else ""
+    session_context = build.prompt.turn_context or ""
+    if session_context and any(
+        is_transient_context(text := message.get_content_string()) and f"\n{session_context}\n" in text
+        for message in stored_turn_context
+    ):
+        session_context = ""
     if surface.worker_sandbox is not None:
         bootstrap = minimal_system_message(
             agent_name=build.spec.id,

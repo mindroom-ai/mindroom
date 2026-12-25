@@ -1140,8 +1140,7 @@ async def _prepare_agent_and_prompt(
             transient_memory=prompt_parts.transient_turn_context,
             system_enrichment=ctx.system_enrichment_items,
             transient_enrichment=ctx.transient_enrichment_items,
-            # The restored standing context already carries the session date as originally sent.
-            include_session_context=not ctx.stored_turn_context,
+            stored_turn_context=ctx.stored_turn_context or (),
         )
         system_messages, transient_turn_context, cli_context = (
             minimal.system_messages,
