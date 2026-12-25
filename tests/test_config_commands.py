@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 from weakref import WeakValueDictionary
 
@@ -32,7 +31,7 @@ from mindroom.commands.config_confirmation import (
     _add_confirmation_reactions,
     handle_confirmation_reaction,
 )
-from mindroom.commands.handler import handle_command
+from mindroom.commands.handler import CommandHandlerContext, handle_command
 from mindroom.commands.parsing import Command, CommandType, _CommandParser
 from mindroom.config.auth import AuthorizationConfig
 from mindroom.config.main import Config
@@ -55,9 +54,49 @@ from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.config_reload import assert_refused_for_concurrent_edit, write_concurrent_edit_while_validating
 from tests.support.plugins import write_config_yaml
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
 
 def _runtime_paths_for_config(config_path: Path) -> constants_mod.RuntimePaths:
     return resolve_runtime_paths(config_path=config_path)
+
+
+def _runtime_paths_with_config(tmp_path: Path, data: dict[str, object]) -> constants_mod.RuntimePaths:
+    """Write raw config data, which may be incomplete, and return the runtime paths that read it."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.dump(data), encoding="utf-8")
+    return _runtime_paths_for_config(config_path)
+
+
+def _command_context(tmp_path: Path, config: Config, **overrides: object) -> CommandHandlerContext:
+    """Build the context of a command sent as `$event` in `!room:example.org`."""
+    fields = {
+        "client": AsyncMock(),
+        "runtime_paths": resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
+        "logger": MagicMock(),
+        "stable_target": MessageTarget.resolve("!room:example.org", None, "$event"),
+        "record_handled_turn": AsyncMock(),
+        "record_command_result": AsyncMock(),
+        "send_response": AsyncMock(return_value="$reply"),
+        **overrides,
+    }
+    return make_test_command_handler_context(config=config, **fields)
+
+
+async def _run_command(context: CommandHandlerContext, command: Command, *, sender: str) -> None:
+    """Handle a command whose sender is also its requester."""
+    await handle_command(
+        context=context,
+        room=SimpleNamespace(room_id="!room:example.org"),
+        event=SimpleNamespace(
+            sender=sender,
+            event_id="$event",
+            source={"content": {"body": command.raw_text}},
+        ),
+        command=command,
+        requester_user_id=sender,
+    )
 
 
 def _handler_config_fields(
@@ -436,27 +475,16 @@ class TestValueFormatting:
 @pytest.mark.asyncio
 async def test_handle_command_threads_config_path_to_config_commands(tmp_path: Path) -> None:
     """`!config` dispatch should use the orchestrator-owned config file path."""
-    config_path = tmp_path / "custom-config.yaml"
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(
+    context = _command_context(
+        tmp_path,
+        Config(
             **_handler_config_fields(
                 config_command_enabled=True,
                 administrators=["@alice:example.org"],
             ),
         ),
-        runtime_paths=resolve_runtime_paths(config_path=config_path, storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
+        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "custom-config.yaml", storage_path=tmp_path),
         send_response=AsyncMock(return_value="$response"),
-    )
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@alice:example.org",
-        event_id="$event",
-        source={"content": {"body": "!config show"}},
     )
     command = Command(type=CommandType.CONFIG, args={"args_text": "show"}, raw_text="!config show")
 
@@ -464,13 +492,7 @@ async def test_handle_command_threads_config_path_to_config_commands(tmp_path: P
         "mindroom.commands.handler.handle_config_command",
         AsyncMock(return_value=("ok", None)),
     ) as mock_handle_config_command:
-        await handle_command(
-            context=context,
-            room=room,
-            event=event,
-            command=command,
-            requester_user_id="@alice:example.org",
-        )
+        await _run_command(context, command, sender="@alice:example.org")
 
     mock_handle_config_command.assert_awaited_once_with("show", runtime_paths=context.runtime_paths)
 
@@ -478,26 +500,14 @@ async def test_handle_command_threads_config_path_to_config_commands(tmp_path: P
 @pytest.mark.asyncio
 async def test_handle_command_config_disabled_by_default(tmp_path: Path) -> None:
     """Disabled config commands should reject before loading or previewing config."""
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(
+    context = _command_context(
+        tmp_path,
+        Config(
             **_handler_config_fields(
                 config_command_enabled=False,
                 administrators=["@admin:example.org"],
             ),
         ),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
-    )
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@admin:example.org",
-        event_id="$event",
-        source={"content": {"body": "!config show"}},
     )
     command = Command(type=CommandType.CONFIG, args={"args_text": "show"}, raw_text="!config show")
 
@@ -505,13 +515,7 @@ async def test_handle_command_config_disabled_by_default(tmp_path: Path) -> None
         "mindroom.commands.handler.handle_config_command",
         AsyncMock(return_value=("ok", None)),
     ) as mock_handle_config_command:
-        await handle_command(
-            context=context,
-            room=room,
-            event=event,
-            command=command,
-            requester_user_id="@admin:example.org",
-        )
+        await _run_command(context, command, sender="@admin:example.org")
 
     mock_handle_config_command.assert_not_awaited()
     assert context.send_response.await_args.args[0] == "❌ Config command disabled."
@@ -520,26 +524,14 @@ async def test_handle_command_config_disabled_by_default(tmp_path: Path) -> None
 @pytest.mark.asyncio
 async def test_handle_command_config_enabled_requires_admin(tmp_path: Path) -> None:
     """Enabled config commands should still require a global admin."""
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(
+    context = _command_context(
+        tmp_path,
+        Config(
             **_handler_config_fields(
                 config_command_enabled=True,
                 administrators=["@admin:example.org"],
             ),
         ),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
-    )
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@alice:example.org",
-        event_id="$event",
-        source={"content": {"body": "!config show"}},
     )
     command = Command(type=CommandType.CONFIG, args={"args_text": "show"}, raw_text="!config show")
 
@@ -547,13 +539,7 @@ async def test_handle_command_config_enabled_requires_admin(tmp_path: Path) -> N
         "mindroom.commands.handler.handle_config_command",
         AsyncMock(return_value=("ok", None)),
     ) as mock_handle_config_command:
-        await handle_command(
-            context=context,
-            room=room,
-            event=event,
-            command=command,
-            requester_user_id="@alice:example.org",
-        )
+        await _run_command(context, command, sender="@alice:example.org")
 
     mock_handle_config_command.assert_not_awaited()
     assert context.send_response.await_args.args[0] == "❌ Admin only."
@@ -562,31 +548,10 @@ async def test_handle_command_config_enabled_requires_admin(tmp_path: Path) -> N
 @pytest.mark.asyncio
 async def test_handle_command_records_response_event_id_for_standard_reply(tmp_path: Path) -> None:
     """Standard command replies should record the emitted Matrix response event ID."""
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=MagicMock(),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
-    )
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@alice:example.org",
-        event_id="$event",
-        source={"content": {"body": "!help"}},
-    )
+    context = _command_context(tmp_path, MagicMock())
     command = Command(type=CommandType.HELP, args={"topic": None}, raw_text="!help")
 
-    await handle_command(
-        context=context,
-        room=room,
-        event=event,
-        command=command,
-        requester_user_id="@alice:example.org",
-    )
+    await _run_command(context, command, sender="@alice:example.org")
 
     context.record_handled_turn.assert_called_once_with("$reply")
 
@@ -595,34 +560,16 @@ async def test_handle_command_records_response_event_id_for_standard_reply(tmp_p
 async def test_handle_command_reload_plugins_requires_admin_and_uses_callback(tmp_path: Path) -> None:
     """Reload-plugins should be admin-only and call the injected reload callback once."""
     command = Command(type=CommandType.RELOAD_PLUGINS, args={}, raw_text="!reload-plugins")
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@admin:example.org",
-        event_id="$event",
-        source={"content": {"body": "!reload-plugins"}},
-    )
     reload_plugins = AsyncMock(
         return_value=PluginReloadResult(("demo-plugin",), 1),
     )
 
-    admin_context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(administrators=["@admin:example.org"]),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
+    admin_context = _command_context(
+        tmp_path,
+        Config(administrators=["@admin:example.org"]),
         reload_plugins=reload_plugins,
     )
-    await handle_command(
-        context=admin_context,
-        room=room,
-        event=event,
-        command=command,
-        requester_user_id="@admin:example.org",
-    )
+    await _run_command(admin_context, command, sender="@admin:example.org")
 
     reload_plugins.assert_awaited_once()
     assert "demo-plugin" in admin_context.send_response.await_args.args[0]
@@ -630,8 +577,12 @@ async def test_handle_command_reload_plugins_requires_admin_and_uses_callback(tm
     user_context = replace(admin_context, config=Config(administrators=[]))
     await handle_command(
         context=user_context,
-        room=room,
-        event=event,
+        room=SimpleNamespace(room_id="!room:example.org"),
+        event=SimpleNamespace(
+            sender="@admin:example.org",
+            event_id="$event",
+            source={"content": {"body": "!reload-plugins"}},
+        ),
         command=command,
         requester_user_id="@user:example.org",
     )
@@ -644,32 +595,14 @@ async def test_handle_command_reload_plugins_requires_admin_and_uses_callback(tm
 async def test_handle_command_reload_plugins_lists_skipped_plugins(tmp_path: Path) -> None:
     """A reload that skipped a broken plugin says which one and why, beside the plugins it made active."""
     command = Command(type=CommandType.RELOAD_PLUGINS, args={}, raw_text="!reload-plugins")
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@admin:example.org",
-        event_id="$event",
-        source={"content": {"body": "!reload-plugins"}},
-    )
     skipped = SkippedPlugin("./plugins/broken", ValueError("Plugin tools module execution failed: boom"))
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(administrators=["@admin:example.org"]),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
+    context = _command_context(
+        tmp_path,
+        Config(administrators=["@admin:example.org"]),
         reload_plugins=AsyncMock(return_value=PluginReloadResult(("demo-plugin",), 0, (skipped,))),
     )
 
-    await handle_command(
-        context=context,
-        room=room,
-        event=event,
-        command=command,
-        requester_user_id="@admin:example.org",
-    )
+    await _run_command(context, command, sender="@admin:example.org")
 
     assert context.send_response.await_args.args[0] == (
         "✅ Reloaded 1 plugin; cancelled 0 tasks; active: demo-plugin; "
@@ -681,39 +614,21 @@ async def test_handle_command_reload_plugins_lists_skipped_plugins(tmp_path: Pat
 async def test_handle_command_reload_plugins_allows_alias_mapped_admin(tmp_path: Path) -> None:
     """Reload-plugins should treat alias-backed global admins as admins."""
     command = Command(type=CommandType.RELOAD_PLUGINS, args={}, raw_text="!reload-plugins")
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@telegram_admin:example.org",
-        event_id="$event",
-        source={"content": {"body": "!reload-plugins"}},
-    )
     reload_plugins = AsyncMock(
         return_value=PluginReloadResult(("demo-plugin",), 0),
     )
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(
+    context = _command_context(
+        tmp_path,
+        Config(
             administrators=["@admin:example.org"],
             authorization=AuthorizationConfig(
                 aliases={"@admin:example.org": ["@telegram_admin:example.org"]},
             ),
         ),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
         reload_plugins=reload_plugins,
     )
 
-    await handle_command(
-        context=context,
-        room=room,
-        event=event,
-        command=command,
-        requester_user_id="@telegram_admin:example.org",
-    )
+    await _run_command(context, command, sender="@telegram_admin:example.org")
 
     reload_plugins.assert_awaited_once()
     assert context.send_response.await_args.args[0] == "✅ Reloaded 1 plugin; cancelled 0 tasks; active: demo-plugin"
@@ -723,32 +638,14 @@ async def test_handle_command_reload_plugins_allows_alias_mapped_admin(tmp_path:
 async def test_handle_command_reload_plugins_surfaces_reload_failure(tmp_path: Path) -> None:
     """Reload-plugins should report reload failures instead of a success summary."""
     command = Command(type=CommandType.RELOAD_PLUGINS, args={}, raw_text="!reload-plugins")
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@admin:example.org",
-        event_id="$event",
-        source={"content": {"body": "!reload-plugins"}},
-    )
     reload_plugins = AsyncMock(side_effect=RuntimeError("Plugin hooks module not found: /tmp/demo/hooks.py"))
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(administrators=["@admin:example.org"]),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
-        send_response=AsyncMock(return_value="$reply"),
+    context = _command_context(
+        tmp_path,
+        Config(administrators=["@admin:example.org"]),
         reload_plugins=reload_plugins,
     )
 
-    await handle_command(
-        context=context,
-        room=room,
-        event=event,
-        command=command,
-        requester_user_id="@admin:example.org",
-    )
+    await _run_command(context, command, sender="@admin:example.org")
 
     assert (
         context.send_response.await_args.args[0]
@@ -768,37 +665,24 @@ async def test_config_preview_is_kept_locally_and_writes_no_room_state(
     client = make_matrix_client_mock(user_id="@agent:example.org")
     client.room_send.return_value = nio.RoomSendResponse("$reaction", "!room:example.org")
     client.room_messages.return_value = nio.RoomMessagesResponse("!room:example.org", [], "", None)
-    context = make_test_command_handler_context(
-        client=client,
-        config=Config(
+    context = _command_context(
+        tmp_path,
+        Config(
             **_handler_config_fields(
                 config_command_enabled=True,
                 administrators=["@alice:example.org"],
                 aliases={"@alice:example.org": ["@telegram_alice:example.org"]},
             ),
         ),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
+        client=client,
         send_response=AsyncMock(return_value="$preview"),
     )
     body = "!config set defaults.markdown false"
+    command = Command(type=CommandType.CONFIG, args={"args_text": body[8:]}, raw_text=body)
     change_info = {"config_path": "defaults.markdown", "new_value": False, "new_value_withheld": False}
     monkeypatch.setattr(config_confirmation, "_pending_changes", {})
     with patch("mindroom.commands.handler.handle_config_command", AsyncMock(return_value=("preview", change_info))):
-        await handle_command(
-            context=context,
-            room=SimpleNamespace(room_id="!room:example.org"),
-            event=SimpleNamespace(
-                sender="@telegram_alice:example.org",
-                event_id="$event",
-                source={"content": {"body": body}},
-            ),
-            command=Command(type=CommandType.CONFIG, args={"args_text": body[8:]}, raw_text=body),
-            requester_user_id="@telegram_alice:example.org",
-        )
+        await _run_command(context, command, sender="@telegram_alice:example.org")
     # A restart forgets the process memory; the local store still holds the preview.
     monkeypatch.setattr(config_confirmation, "_pending_changes", {})
     reaction = MagicMock(spec=nio.ReactionEvent, key="✅", reacts_to="$preview")
@@ -831,26 +715,15 @@ async def test_config_preview_is_kept_locally_and_writes_no_room_state(
 @pytest.mark.asyncio
 async def test_handle_command_config_set_stays_retryable_after_post_send_failure(tmp_path: Path) -> None:
     """Confirmation setup failures should leave the command retryable."""
-    context = make_test_command_handler_context(
-        client=AsyncMock(),
-        config=Config(
+    context = _command_context(
+        tmp_path,
+        Config(
             **_handler_config_fields(
                 config_command_enabled=True,
                 administrators=["@alice:example.org"],
             ),
         ),
-        runtime_paths=resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path),
-        logger=MagicMock(),
-        stable_target=MessageTarget.resolve("!room:example.org", None, "$event"),
-        record_handled_turn=AsyncMock(),
-        record_command_result=AsyncMock(),
         send_response=AsyncMock(return_value="$preview"),
-    )
-    room = SimpleNamespace(room_id="!room:example.org")
-    event = SimpleNamespace(
-        sender="@alice:example.org",
-        event_id="$event",
-        source={"content": {"body": "!config set defaults.markdown false"}},
     )
     command = Command(
         type=CommandType.CONFIG,
@@ -875,13 +748,7 @@ async def test_handle_command_config_set_stays_retryable_after_post_send_failure
         ),
         pytest.raises(RuntimeError, match="reaction failure"),
     ):
-        await handle_command(
-            context=context,
-            room=room,
-            event=event,
-            command=command,
-            requester_user_id="@alice:example.org",
-        )
+        await _run_command(context, command, sender="@alice:example.org")
 
     context.record_handled_turn.assert_not_called()
 
@@ -2381,92 +2248,72 @@ async def test_a_saved_journal_edit_survives_a_later_unrelated_write(tmp_path: P
 class TestConfigCommandHandling:
     """Test the config command handler."""
 
-    async def test_handle_config_show(self) -> None:
+    async def test_handle_config_show(self, tmp_path: Path) -> None:
         """Test handling config show command."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "agents": {"test_agent": {"display_name": "Test Agent", "role": "Testing"}},
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            response, change_info = await handle_config_command("show", _runtime_paths_for_config(config_path))
-            assert change_info is None  # show command should not return change info
-            assert "Current Configuration:" in response
-            assert "test_agent" in response
-            assert "Test Agent" in response
-        finally:
-            config_path.unlink()
+        response, change_info = await handle_config_command("show", runtime_paths)
+        assert change_info is None  # show command should not return change info
+        assert "Current Configuration:" in response
+        assert "test_agent" in response
+        assert "Test Agent" in response
 
-    async def test_handle_config_get(self) -> None:
+    async def test_handle_config_get(self, tmp_path: Path) -> None:
         """Test handling config get command."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "agents": {"test_agent": {"display_name": "Test Agent", "role": "Testing"}},
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            response, change_info = await handle_config_command(
-                "get agents.test_agent.display_name",
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is None  # get command should not return change info
-            assert "Configuration value for `agents.test_agent.display_name`:" in response
-            assert "Test Agent" in response
-        finally:
-            config_path.unlink()
+        response, change_info = await handle_config_command("get agents.test_agent.display_name", runtime_paths)
+        assert change_info is None  # get command should not return change info
+        assert "Configuration value for `agents.test_agent.display_name`:" in response
+        assert "Test Agent" in response
 
-    async def test_handle_config_set(self) -> None:
+    async def test_handle_config_set(self, tmp_path: Path) -> None:
         """Test handling config set command."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "agents": {"test_agent": {"display_name": "Old Name", "role": "Testing"}},
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            response, change_info = await handle_config_command(
-                'set agents.test_agent.display_name "New Name"',
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is not None  # set command should return change info for confirmation
-            assert "Configuration Change Preview" in response
-            assert "New Name" in response
-            # Verify the change_info carries the new value but never the current one
-            assert change_info["new_value"] == "New Name"
-            assert "old_value" not in change_info
-        finally:
-            config_path.unlink()
+        response, change_info = await handle_config_command(
+            'set agents.test_agent.display_name "New Name"',
+            runtime_paths,
+        )
+        assert change_info is not None  # set command should return change info for confirmation
+        assert "Configuration Change Preview" in response
+        assert "New Name" in response
+        # Verify the change_info carries the new value but never the current one
+        assert change_info["new_value"] == "New Name"
+        assert "old_value" not in change_info
 
-    async def test_handle_config_get_nonexistent(self) -> None:
+    async def test_handle_config_get_nonexistent(self, tmp_path: Path) -> None:
         """Test handling config get with nonexistent path."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {"agents": {}}
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+        runtime_paths = _runtime_paths_with_config(tmp_path, {"agents": {}})
 
-        try:
-            response, change_info = await handle_config_command(
-                "get agents.nonexistent",
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is None
-            assert "❌" in response
-            assert "not found" in response
-        finally:
-            config_path.unlink()
+        response, change_info = await handle_config_command("get agents.nonexistent", runtime_paths)
+        assert change_info is None
+        assert "❌" in response
+        assert "not found" in response
 
-    async def test_handle_config_get_index_out_of_range(self) -> None:
+    async def test_handle_config_get_index_out_of_range(self, tmp_path: Path) -> None:
         """Test handling config get with out of range array index."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "agents": {
                     "test_agent": {
                         "display_name": "Test Agent",
@@ -2475,80 +2322,58 @@ class TestConfigCommandHandling:
                     },
                 },
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            response, change_info = await handle_config_command(
-                "get agents.test_agent.tools.5",
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is None
-            assert "❌" in response
-            assert "not found" in response
-        finally:
-            config_path.unlink()
+        response, change_info = await handle_config_command("get agents.test_agent.tools.5", runtime_paths)
+        assert change_info is None
+        assert "❌" in response
+        assert "not found" in response
 
-    async def test_handle_config_set_invalid(self) -> None:
+    async def test_handle_config_set_invalid(self, tmp_path: Path) -> None:
         """Test handling config set with invalid value."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "defaults": {"markdown": True},
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            # Try to set a bool field to a non-boolean string value
-            response, change_info = await handle_config_command(
-                "set defaults.markdown not_a_bool",
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is None  # Invalid config should not return change info
-            assert "❌" in response
-            # The validation error should indicate the issue
-        finally:
-            config_path.unlink()
+        # Try to set a bool field to a non-boolean string value
+        response, change_info = await handle_config_command("set defaults.markdown not_a_bool", runtime_paths)
+        assert change_info is None  # Invalid config should not return change info
+        assert "❌" in response
+        # The validation error should indicate the issue
 
-    async def test_handle_config_unknown_operation(self) -> None:
+    async def test_handle_config_unknown_operation(self, tmp_path: Path) -> None:
         """Test handling unknown config operation."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            yaml.dump({}, f)
-            config_path = Path(f.name)
+        runtime_paths = _runtime_paths_with_config(tmp_path, {})
 
-        try:
-            response, change_info = await handle_config_command("unknown_op", _runtime_paths_for_config(config_path))
-            assert change_info is None
-            assert "❌ Unknown operation" in response
-            assert "unknown_op" in response
-        finally:
-            config_path.unlink()
+        response, change_info = await handle_config_command("unknown_op", runtime_paths)
+        assert change_info is None
+        assert "❌ Unknown operation" in response
+        assert "unknown_op" in response
 
-    async def test_handle_config_parse_error(self) -> None:
+    async def test_handle_config_parse_error(self, tmp_path: Path) -> None:
         """Test handling config command with parse error."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            yaml.dump({"models": {"default": {"provider": "openai", "id": "gpt-6-astra"}}}, f)
-            config_path = Path(f.name)
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {"models": {"default": {"provider": "openai", "id": "gpt-6-astra"}}},
+        )
 
-        try:
-            # Command with unmatched quotes
-            response, change_info = await handle_config_command(
-                'set test.value "unmatched',
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is None
-            assert "❌" in response
-            assert "parsing error" in response.lower()
-            assert "unmatched quotes" in response.lower()
-        finally:
-            config_path.unlink()
+        # Command with unmatched quotes
+        response, change_info = await handle_config_command('set test.value "unmatched', runtime_paths)
+        assert change_info is None
+        assert "❌" in response
+        assert "parsing error" in response.lower()
+        assert "unmatched quotes" in response.lower()
 
-    async def test_handle_config_set_unquoted_array(self) -> None:
+    async def test_handle_config_set_unquoted_array(self, tmp_path: Path) -> None:
         """Test handling config set with unquoted JSON array."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "agents": {
                     "test_agent": {
                         "display_name": "Test Agent",
@@ -2557,28 +2382,25 @@ class TestConfigCommandHandling:
                     },
                 },
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            # This simulates what happens when user types: !config set path ["item1", "item2"]
-            # shlex turns it into: [item1, item2] (quotes consumed)
-            response, change_info = await handle_config_command(
-                "set agents.test_agent.tools [matrix_message, scheduler]",
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is not None  # set command should return change info
-            assert "Configuration Change Preview" in response
-            # Check that the change_info contains the correct new value
-            assert change_info["new_value"] == ["matrix_message", "scheduler"]
-        finally:
-            config_path.unlink()
+        # This simulates what happens when user types: !config set path ["item1", "item2"]
+        # shlex turns it into: [item1, item2] (quotes consumed)
+        response, change_info = await handle_config_command(
+            "set agents.test_agent.tools [matrix_message, scheduler]",
+            runtime_paths,
+        )
+        assert change_info is not None  # set command should return change info
+        assert "Configuration Change Preview" in response
+        # Check that the change_info contains the correct new value
+        assert change_info["new_value"] == ["matrix_message", "scheduler"]
 
-    async def test_handle_config_set_quoted_array(self) -> None:
+    async def test_handle_config_set_quoted_array(self, tmp_path: Path) -> None:
         """Test handling config set with properly quoted JSON array."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
-            config_data = {
+        runtime_paths = _runtime_paths_with_config(
+            tmp_path,
+            {
                 "agents": {
                     "test_agent": {
                         "display_name": "Test Agent",
@@ -2587,19 +2409,15 @@ class TestConfigCommandHandling:
                     },
                 },
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
-            }
-            yaml.dump(config_data, f)
-            config_path = Path(f.name)
+            },
+        )
 
-        try:
-            # User properly quotes the entire JSON array
-            response, change_info = await handle_config_command(
-                'set agents.test_agent.tools ["shell", "coding"]',
-                _runtime_paths_for_config(config_path),
-            )
-            assert change_info is not None  # set command should return change info
-            assert "Configuration Change Preview" in response
-            # Check that the change_info contains the correct new value
-            assert change_info["new_value"] == ["shell", "coding"]
-        finally:
-            config_path.unlink()
+        # User properly quotes the entire JSON array
+        response, change_info = await handle_config_command(
+            'set agents.test_agent.tools ["shell", "coding"]',
+            runtime_paths,
+        )
+        assert change_info is not None  # set command should return change info
+        assert "Configuration Change Preview" in response
+        # Check that the change_info contains the correct new value
+        assert change_info["new_value"] == ["shell", "coding"]

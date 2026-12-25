@@ -429,6 +429,8 @@ async def _size_scope_replay(
     )
     if native_route is not None and sizer.model.capabilities.native_compaction_client_triggered:
         trigger = execution_plan.trigger_tokens
+        if trigger is not None:
+            request_size, _ = await _sized_without_held_updates(sizer, probe_request, request_size, decide, trigger)
         # Native gets first use of the original prefix, even if the reply would exceed the limit.
         if defer_client_compaction or trigger is None or request_size.tokens <= trigger:
             return _SizedScopeReplay(
