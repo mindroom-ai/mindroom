@@ -237,6 +237,14 @@ async def test_invalid_body_is_not_echoed_or_dispatched(api: _Api, overrides: di
     assert not api.requests
 
 
+def test_submitted_text_does_not_outlive_its_request() -> None:
+    """Parsing the same text twice yields two strings, not one from Pydantic's process-wide cache."""
+    raw = json.dumps({"purpose": "query", "texts": [_TEXT], "expectedSignature": "signature"})
+    first, second = (recall._EmbedRequest.model_validate_json(raw).texts[0] for _ in range(2))
+    assert first == second == _TEXT
+    assert first is not second
+
+
 async def test_body_is_bounded_before_parsing_and_config_is_rechecked_after_stream(api: _Api) -> None:
     """Do not wait for the rest of an oversized upload or send text under a config changed during upload."""
     signature = (await api.status()).json()["signature"]

@@ -60,7 +60,8 @@ router = APIRouter(prefix="/api/recall/v1", tags=["recall"])
 
 
 class _EmbedRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    # Pydantic otherwise keeps short submitted strings in a process-wide cache.
+    model_config = ConfigDict(extra="forbid", strict=True, cache_strings=False)
 
     purpose: EmbeddingPurpose
     texts: list[Annotated[str, Field(min_length=1, max_length=_MAX_CHARS)]] = Field(min_length=1, max_length=_MAX_TEXTS)
