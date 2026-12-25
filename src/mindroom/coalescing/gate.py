@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
-from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
+from mindroom.dispatch_source import VOICE_SOURCE_KIND, is_automation_source_kind, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -218,9 +218,9 @@ class CoalescingGate:
     Ingress enters a per-(room, sender) lane in receipt order; lanes deliver
     only ready, conversation-assigned events to this gate. State machine per
     (room, thread, sender) key:
-    IDLE (absent) -> DEBOUNCE -> flush -> IN_FLIGHT, while all undispatched
-    work remains in one FIFO queue. Ordinary text completes a live utterance
-    and flushes immediately; adaptive text waits its configured quiet period.
+    IDLE (absent) -> DEBOUNCE -> flush -> IN_FLIGHT.
+    Waiting automation yields to people, preserving receipt order within each group and the place of interrupted replays.
+    Ordinary text completes a live utterance and flushes immediately; adaptive text waits its configured quiet period.
     A live batch ending in media waits the debounce window for more attachments or a trailing
     caption (a continuous attachment stream extends the window without
     bound). A composer submission marks its events instead: one that says
@@ -537,14 +537,14 @@ class CoalescingGate:
             return None
 
         start, end = burst
-        # Excise the burst in place without disturbing the receipt order around it.
+        # Excise the burst in place without disturbing the queue order around it.
         room_gate.queue.rotate(-start)
         for _ in range(start, end):
             room_gate.queue.popleft()
         room_gate.queue.rotate(start)
         thread_gate = self._get_or_create_gate(key)
         for item in queued[start:end]:
-            self._insert_queued_event(thread_gate, item)
+            self._insert_queued_event(key, thread_gate, item)
         self._schedule_drain(room_key, room_gate)
         return thread_gate
 
@@ -662,9 +662,18 @@ class CoalescingGate:
             gate.claimed_admissions = []
 
     @staticmethod
-    def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> None:
+    def _is_waiting_automation(key: CoalescingKey, queued: _QueuedEvent) -> bool:
+        pending = queued.pending_event
+        facts = pending.facts
+        return (is_automation_source_kind(facts.source_kind) or facts.automation_origin is not None) and not (
+            pending.claim is not None and pending.claim.prepares_replay(key.room_id, key.thread_id)
+        )
+
+    @staticmethod
+    def _insert_queued_event(key: CoalescingKey, gate: _GateEntry, admission: _QueuedEvent) -> None:
+        order = (CoalescingGate._is_waiting_automation(key, admission), admission.receipt_time)
         for index, queued in enumerate(gate.queue):
-            if admission.receipt_time < queued.receipt_time:
+            if order < (CoalescingGate._is_waiting_automation(key, queued), queued.receipt_time):
                 gate.queue.insert(index, admission)
                 return
         gate.queue.append(admission)
@@ -717,12 +726,15 @@ class CoalescingGate:
 
     @staticmethod
     def _has_barrier_after_front_normal_run(
+        key: CoalescingKey,
         gate: _GateEntry,
         *,
         run_limit: int | None,
     ) -> bool:
         normal_count = CoalescingGate._live_run_length(gate.queue, run_limit=run_limit)
-        return normal_count < len(gate.queue)
+        if normal_count == len(gate.queue):
+            return False
+        return not CoalescingGate._is_waiting_automation(key, gate.queue[normal_count])
 
     def _turn_length(
         self,
@@ -1008,7 +1020,7 @@ class CoalescingGate:
             ready_result=ready_result,
             lane_slot=lane_slot,
         )
-        self._insert_queued_event(gate, admission)
+        self._insert_queued_event(key, gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
         path = self._enqueue_path(kind, ready_result.pending_event)
@@ -1065,6 +1077,7 @@ class CoalescingGate:
 
     async def _wait_for_debounce(
         self,
+        key: CoalescingKey,
         gate: _GateEntry,
         *,
         run_limit: Callable[[], int | None],
@@ -1102,7 +1115,7 @@ class CoalescingGate:
             )
             + debounce_seconds
         )
-        if self._has_barrier_after_front_normal_run(gate, run_limit=limit):
+        if self._has_barrier_after_front_normal_run(key, gate, run_limit=limit):
             gate.deadline = time.monotonic()
             return _DebounceWaitResult(quiet_deadline=quiet_deadline)
         gate.deadline = quiet_deadline
@@ -1126,7 +1139,7 @@ class CoalescingGate:
             if (
                 self._is_shutting_down()
                 or gate.drain_all_requested
-                or self._has_barrier_after_front_normal_run(gate, run_limit=limit)
+                or self._has_barrier_after_front_normal_run(key, gate, run_limit=limit)
             ):
                 return _DebounceWaitResult(quiet_deadline=quiet_deadline)
             quiet_deadline = (
@@ -1560,6 +1573,7 @@ class CoalescingGate:
             return
 
         debounce_result = await self._wait_for_debounce(
+            key,
             gate,
             run_limit=lambda key=key, entry=gate: self._run_limit(key, entry.queue),
         )

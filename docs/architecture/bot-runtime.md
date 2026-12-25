@@ -24,6 +24,7 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 
 The gate-to-dispatch seam is one-way: the gate hands dispatch each turn together with what dispatch may know about the queue it left, so dispatch never holds the gate and the gate is built after the dispatcher it calls.
 The queued notices of follow-ups still waiting behind a flushed batch are a snapshot taken at the flush, but whether the queue holds another run stays a live read, because dispatch asks after awaiting the turn's context and a message admitted meanwhile must still keep a newer message from absorbing the turn out of receipt order.
+Within the same gate queue, people’s input goes before waiting automation, with receipt order preserved within each group and interrupted replies keeping their replay place.
 An interactive selection crosses the gate as a value its owner runs after the gate, not as a closure.
 
 The dispatch-to-execution seam is one-way too: dispatch hands the runner immutable values, and the runner assembles the final payload itself after it takes the lifecycle lock.
