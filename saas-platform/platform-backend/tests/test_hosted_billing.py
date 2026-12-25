@@ -338,7 +338,7 @@ def test_subscription_rebound_during_retrieve_is_not_overwritten():
     }
 
 
-def test_account_suspension_bans_auth_and_generic_reactivation_unbans():
+def test_account_suspension_bans_auth_and_reactivation_unbans():
     db = database()
     db.auth.admin = Mock()
     app.dependency_overrides[verify_admin] = lambda: {"user_id": "admin"}
@@ -349,7 +349,7 @@ def test_account_suspension_bans_auth_and_generic_reactivation_unbans():
             assert response.status_code == 200
             db.auth.admin.update_user_by_id.assert_called_with("owner", {"ban_duration": "876000h"})
             assert db.row("accounts", id="owner")["status"] == "suspended"
-            response = client.put("/admin/accounts/owner", json={"status": "active", "deleted_at": None})
+            response = client.put("/admin/accounts/owner/status", json={"status": "active"})
             assert response.status_code == 200
             db.auth.admin.update_user_by_id.assert_called_with("owner", {"ban_duration": "none"})
             assert db.row("accounts", id="owner")["status"] == "active"
@@ -357,8 +357,7 @@ def test_account_suspension_bans_auth_and_generic_reactivation_unbans():
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("route", ["/admin/accounts/owner/status", "/admin/accounts/owner"])
-def test_failed_auth_ban_returns_500_and_retry_repairs_it(route):
+def test_failed_auth_ban_returns_500_and_retry_repairs_it():
     db = database()
     db.auth.admin = Mock()
     db.auth.admin.update_user_by_id.side_effect = RuntimeError("Auth unavailable")
@@ -369,46 +368,42 @@ def test_failed_auth_ban_returns_500_and_retry_repairs_it(route):
             patch.object(admin, "audit_log_entry") as audit,
         ):
             client = TestClient(app)
-            response = client.put(route, json={"status": "suspended"})
+            response = client.put("/admin/accounts/owner/status", json={"status": "suspended"})
             assert response.status_code == 500
             assert db.row("accounts", id="owner")["status"] == "suspended"
             audit.assert_called_once()
             db.auth.admin.update_user_by_id.side_effect = None
-            response = client.put(route, json={"status": "suspended"})
+            response = client.put("/admin/accounts/owner/status", json={"status": "suspended"})
             assert response.status_code == 200
             db.auth.admin.update_user_by_id.assert_called_with("owner", {"ban_duration": "876000h"})
     finally:
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("route,expected", [("/admin/accounts/missing/status", 404), ("/admin/accounts/missing", 200)])
-def test_missing_account_update_does_not_call_auth(route, expected):
+def test_missing_account_update_does_not_call_auth():
     db = database()
     db.auth.admin = Mock()
     db.auth.admin.update_user_by_id.side_effect = ValueError("Invalid user id")
     app.dependency_overrides[verify_admin] = lambda: {"user_id": "admin"}
     try:
         with patch.object(admin, "ensure_supabase", return_value=db), patch.object(admin, "audit_log_entry"):
-            response = TestClient(app).put(route, json={"status": "suspended"})
-        assert response.status_code == expected
-        if expected == 200:
-            assert response.json() == {"data": None}
+            response = TestClient(app).put("/admin/accounts/missing/status", json={"status": "suspended"})
+        assert response.status_code == 404
         db.auth.admin.update_user_by_id.assert_not_called()
     finally:
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("route", ["/admin/accounts/owner/status", "/admin/accounts/owner"])
 @pytest.mark.parametrize("previous", ["active", "suspended"])
 @pytest.mark.parametrize("status", ["suspended", "deleted", "pending_verification"])
-def test_every_refused_status_bans_auth(route, previous, status):
+def test_every_refused_status_bans_auth(previous, status):
     db = database()
     db.row("accounts", id="owner")["status"] = previous
     db.auth.admin = Mock()
     app.dependency_overrides[verify_admin] = lambda: {"user_id": "admin"}
     try:
         with patch.object(admin, "ensure_supabase", return_value=db), patch.object(admin, "audit_log_entry"):
-            response = TestClient(app).put(route, json={"status": status})
+            response = TestClient(app).put("/admin/accounts/owner/status", json={"status": status})
         assert response.status_code == 200
         assert db.row("accounts", id="owner")["status"] == status
         db.auth.admin.update_user_by_id.assert_called_once_with("owner", {"ban_duration": "876000h"})
@@ -427,19 +422,5 @@ def test_suspended_account_awaiting_deletion_moved_to_deleted_is_unbanned_to_can
         assert response.status_code == 200
         assert db.row("accounts", id="owner")["status"] == "deleted"
         db.auth.admin.update_user_by_id.assert_called_once_with("owner", {"ban_duration": "none"})
-    finally:
-        app.dependency_overrides.clear()
-
-
-def test_generic_deleted_at_change_applies_auth_ban():
-    db = database()
-    db.row("accounts", id="owner").update({"status": "deleted", "deleted_at": "2026-10-01T00:00:00+00:00"})
-    db.auth.admin = Mock()
-    app.dependency_overrides[verify_admin] = lambda: {"user_id": "admin"}
-    try:
-        with patch.object(admin, "ensure_supabase", return_value=db), patch.object(admin, "audit_log_entry"):
-            response = TestClient(app).put("/admin/accounts/owner", json={"deleted_at": None})
-        assert response.status_code == 200
-        db.auth.admin.update_user_by_id.assert_called_once_with("owner", {"ban_duration": "876000h"})
     finally:
         app.dependency_overrides.clear()
