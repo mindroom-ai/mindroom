@@ -168,10 +168,11 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
     action, reason = effect.action, effect.reason
     if effect.follow_up_sources is not None:
         # A clean yield leaves other goals alone. Only prose or a fresh requester can carry an open question.
+        sources = tuple(event_id for requester, event_id in effect.follow_up_sources if requester == goal.requester_id)
         if (
             not goal.waiting_for_requester
             or (reply.state is ReplyState.COMPLETED and effect.has_answer)
-            or _has_requester_reply_after_wait(tx, goal, effect.follow_up_sources, check_sender=True)
+            or _has_source_after_wait(tx, goal, sources)
         ):
             return
         action, reason = "pause", "turn_error"
@@ -187,13 +188,7 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
         _save(tx, goal, new)
 
 
-def _has_requester_reply_after_wait(
-    tx: Transaction,
-    goal: Goal,
-    sources: tuple[str, ...],
-    *,
-    check_sender: bool = False,
-) -> bool:
+def _has_source_after_wait(tx: Transaction, goal: Goal, sources: tuple[str, ...]) -> bool:
     if goal.requester_wait_after_receipt is None or not sources:
         return False
     # Any room principal may have seen the source first, including the steward that routed it.
@@ -201,9 +196,8 @@ def _has_requester_reply_after_wait(
     return (
         tx.fetchone(
             f"""SELECT 1 FROM journal_events WHERE room_id=? AND event_id IN ({placeholders})
-        GROUP BY event_id HAVING MIN(receipt_order)>? AND (?=0 OR MAX(CASE WHEN sender=? THEN 1 ELSE 0 END)=1)
-        LIMIT 1""",  # noqa: S608
-            (goal.room_id, *sources, goal.requester_wait_after_receipt, int(check_sender), goal.requester_id),
+        GROUP BY event_id HAVING MIN(receipt_order)>? LIMIT 1""",  # noqa: S608
+            (goal.room_id, *sources, goal.requester_wait_after_receipt),
         )
         is not None
     )
@@ -253,7 +247,7 @@ class GoalStore:
 
     async def has_requester_reply_after_wait(self, goal: Goal, sources: tuple[str, ...]) -> bool:
         """Use the original events' first journal receipts, not the route, edit or replay receipt."""
-        return await self.backend.read(lambda tx: _has_requester_reply_after_wait(tx, goal, sources))
+        return await self.backend.read(lambda tx: _has_source_after_wait(tx, goal, sources))
 
     async def can_show(self, goal: Goal, principal_id: str) -> bool:
         """Only the owner or a principal that read every source may publish the goal text."""

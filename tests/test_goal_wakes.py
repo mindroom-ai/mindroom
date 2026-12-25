@@ -665,7 +665,7 @@ async def test_clean_steer_then_empty_replies(journal_store: EventJournalStore) 
     assert initial.auto_wake_count == 0
     empty = Failed(FailureCause.NOTHING_TO_SHOW)
     assert finish_goal_turn(active, TurnRecorder(), Cancelled("sync_restart")) is None
-    assert finish_goal_turn(active, TurnRecorder(), empty, follow_up_sources=("$steer",)) is None
+    assert finish_goal_turn(active, TurnRecorder(), empty, follow_up_sources=(("@user:localhost", "$steer"),)) is None
     assert await store.get(request.room_id, request.thread_id) == initial
     for reply in ("second", "third"):
         await _settle(journal_store, request, reply, TurnRecorder(), empty)

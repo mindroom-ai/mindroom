@@ -84,6 +84,7 @@ _TOOL = "steer_flow_echo"
 _AGENT_ID = "@mindroom_general:localhost"
 _STEER = "$steer"
 _STEER_TEXT = "Also print the date"
+_BRIDGE_REQUESTER = "@bridge_123:localhost"
 _FIRST_BATCH = calls(tool_call("echo", "call-1", text="hi"), content="Looking. ")
 _THINKING = "Checking the result."
 # The judge's question is whether the reply should stop for the queue.
@@ -166,7 +167,7 @@ def _arrival(
         envelope = replace(
             _envelope(target, source_event_id=_STEER),
             body=_STEER_TEXT,
-            origin=message_origin(sender_id=sender, requester_id=sender),
+            origin=message_origin(sender_id=sender, requester_id=turn.bot.config.authorization.resolve_alias(sender)),
         )
         notice = turn.runner.lifecycle_coordinator.reserve_waiting_human_message(
             target=target,
@@ -227,10 +228,12 @@ async def _respond_person_approved(turn: _Turn, request: ResponseRequest) -> Non
         await shutdown_approval_runtime()
 
 
-def _room() -> nio.MatrixRoom:
+def _room(sender: str) -> nio.MatrixRoom:
     room = nio.MatrixRoom(_ROOM, _AGENT_ID)
     room.add_member(_REQUESTER, "User", None)
     room.add_member(_AGENT_ID, "General", None)
+    if sender != _REQUESTER:
+        room.add_member(sender, sender, None)
     return room
 
 
@@ -257,19 +260,27 @@ async def _dispatch(
     mode: MidTurnMode = MidTurnMode.STEER,
     event_id: str = _STEER,
     body: str = _STEER_TEXT,
+    sender: str = _REQUESTER,
 ) -> None:
     """Hand the requester's message to the turn dispatcher, as the gate does once the reply ends; wait for its reply."""
-    await _admit(turn, event_id)
+    await _admit(turn, event_id, sender=sender)
     content = {"msgtype": "m.text", "body": body, MID_TURN_MODE_KEY: mode.value}
     event = PreparedIngress(
-        sender=_REQUESTER,
+        sender=sender,
         event_id=event_id,
         body=body,
-        source={"type": "m.room.message", "event_id": event_id, "sender": _REQUESTER, "content": content},
+        source={"type": "m.room.message", "event_id": event_id, "sender": sender, "content": content},
         server_timestamp=2,
     )
-    facts = replace(make_ingress_facts(_REQUESTER), physical_sender_is_human=True)
-    await dispatch_test_turn(turn.bot._turn_dispatcher, _room(), event, facts=facts, queued_notice_reservation=notice)
+    requester = turn.bot.config.authorization.resolve_alias(sender)
+    facts = replace(make_ingress_facts(sender, requester_user_id=requester), physical_sender_is_human=True)
+    await dispatch_test_turn(
+        turn.bot._turn_dispatcher,
+        _room(sender),
+        event,
+        facts=facts,
+        queued_notice_reservation=notice,
+    )
     await turn.runner.inbox.drain_inbox_responses()
 
 
@@ -1112,7 +1123,14 @@ async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
     assert "start_goal" not in names
 
 
-@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-steer", "pre-wait-steer"])
+@pytest.mark.parametrize(
+    ("fresh", "sender"),
+    [
+        pytest.param(True, _REQUESTER, id="fresh-steer"),
+        pytest.param(False, _REQUESTER, id="pre-wait-steer"),
+        pytest.param(True, _BRIDGE_REQUESTER, id="fresh-bridge-steer"),
+    ],
+)
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["placeholder", "tool-trace"])
 @pytest.mark.usefixtures("tools")
 async def test_only_fresh_requester_steer_continues_goal_before_question_is_shown(
@@ -1120,6 +1138,7 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
     monkeypatch: pytest.MonkeyPatch,
     *,
     fresh: bool,
+    sender: str,
     show_tool_calls: bool,
 ) -> None:
     """A clean Steer can hand off an unanswered wait whether the old reply survives or not."""
@@ -1130,12 +1149,13 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         show_tool_calls=show_tool_calls,
         streaming=not show_tool_calls,
     )
+    turn.bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE_REQUESTER]}
     first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
     goals = turn.bot.journal_principal().goals
-    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER, sender=sender)
     waiting: Goal | None = None
     if not fresh:
-        await _admit(turn)
+        await _admit(turn, sender=sender)
 
     async def stall() -> None:
         nonlocal waiting
@@ -1143,7 +1163,7 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         assert waiting is not None
         assert waiting.waiting_for_requester
         if fresh:
-            await _admit(turn)
+            await _admit(turn, sender=sender)
         arrive()
         await asyncio.Future[None]()
 
@@ -1170,7 +1190,9 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         assert old_reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
     assert not await goals.has_requester_reply_after_wait(waiting, (_SOURCE,))
     assert await goals.has_requester_reply_after_wait(waiting, (_STEER,)) is fresh
-    await _dispatch(turn, notice)
+    if fresh:
+        assert await goals.get(first.room_id, first.thread_id) == waiting
+    await _dispatch(turn, notice, sender=sender)
 
     goal = await goals.get(first.room_id, first.thread_id)
     assert goal is not None
@@ -1188,6 +1210,7 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         pytest.param(False, _REQUESTER, id="pre-wait"),
         pytest.param(True, "@other:localhost", id="non-requester"),
         pytest.param(True, _REQUESTER, id="fresh-requester"),
+        pytest.param(True, _BRIDGE_REQUESTER, id="fresh-bridge-requester"),
     ],
 )
 @pytest.mark.usefixtures("tools")
@@ -1206,6 +1229,7 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
         judge=True,
         streaming=False,
     )
+    turn.bot.config.authorization.aliases = {_REQUESTER: [_BRIDGE_REQUESTER]}
     first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
     goals = turn.bot.journal_principal().goals
     notices, arrive = _arrival(turn, mode=MidTurnMode.AUTO, sender=sender)
@@ -1218,7 +1242,7 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     echo = calls(tool_call("echo", "echo", text="Still checking"))
     model = turn.models["default"]
     model.turns.extend([wait, [Await(queue), *echo]] if fresh else [[Await(queue), *wait]])
-    handoff = fresh and sender == _REQUESTER
+    handoff = fresh and sender in {_REQUESTER, _BRIDGE_REQUESTER}
     if handoff:
         model.turns.append(calls(tool_call("complete_goal", "done", status="achieved")))
     model.turns.append(answer("Checked deployment and printed the date."))
@@ -1235,8 +1259,7 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     assert goal is not None
     assert goal.bound_reply_id == old_reply.reply_id
     assert goal.waiting_for_requester is handoff
-    if sender == _REQUESTER:
-        await _dispatch(turn, notice, mode=MidTurnMode.AUTO)
+    await _dispatch(turn, notice, mode=MidTurnMode.AUTO, sender=sender)
     settled = await goals.get(first.room_id, first.thread_id)
     assert settled is not None
     assert settled.goal_id == goal.goal_id

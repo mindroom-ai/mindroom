@@ -63,8 +63,8 @@ class _QueuedMessageNoticeContext:
     mid_turn_gate: MidTurnGate | None = None
     response_turn_id: str = field(default_factory=lambda: str(uuid4()))
     notice_fired: bool = False
-    # None means the owning run has not yielded; an empty tuple still records a yield.
-    follow_up_sources: tuple[str, ...] | None = None
+    # Canonical requester and original event ID pairs, or None if the run has not yielded.
+    follow_up_sources: tuple[tuple[str | None, str], ...] | None = None
 
 
 _queued_message_notice_context: ContextVar[_QueuedMessageNoticeContext | None] = ContextVar(
@@ -220,7 +220,9 @@ def _end_for_follow_up(context: _QueuedMessageNoticeContext) -> Literal["end"]:
     """Record that the owning reply yielded to a waiting message."""
     pending = () if context.state is None else context.state.interrupting_snapshot()
     context.follow_up_sources = tuple(
-        event_id for message in pending for event_id in message.visible_event_ids or (message.event_id,)
+        (message.requester_id, event_id)
+        for message in pending
+        for event_id in message.visible_event_ids or (message.event_id,)
     )
     return "end"
 
@@ -230,8 +232,8 @@ def reply_ended_for_follow_up() -> bool:
     return follow_up_sources() is not None
 
 
-def follow_up_sources() -> tuple[str, ...] | None:
-    """Return the original interrupting sources at yield, or None if the reply did not yield."""
+def follow_up_sources() -> tuple[tuple[str | None, str], ...] | None:
+    """Return the interrupting sources and their requesters at yield, or None before yield."""
     context = _queued_message_notice_context.get()
     return None if context is None else context.follow_up_sources
 

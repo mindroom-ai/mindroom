@@ -229,7 +229,7 @@ def finish_goal_turn(
     recorder: TurnRecorder,
     ending: TurnEnding,
     *,
-    follow_up_sources: tuple[str, ...] | None = None,
+    follow_up_sources: tuple[tuple[str | None, str], ...] | None = None,
 ) -> SettleGoal | None:
     """Snapshot the model outcome for the reply transaction."""
     if not isinstance(ending, Completed | Failed | Owed | Suppressed):
