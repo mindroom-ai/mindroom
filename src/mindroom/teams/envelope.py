@@ -632,7 +632,7 @@ class _TeamTurn:
                 configured_team_name=self.configured_team_name,
                 timezone=self.timezone,
                 system_enrichment=render_system_enrichment_block(self.ctx.system_enrichment_items),
-                transient_enrichment_items=self.ctx.transient_enrichment_items,
+                member_enrichment_items=self.ctx.member_enrichment_items,
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )

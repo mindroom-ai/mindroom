@@ -26,7 +26,11 @@ from mindroom.inbound_turn_normalizer import (
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_visible_messages import latest_visible_sources
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
-from mindroom.reply_turn.enrichment import absent_mentioned_entities_items, personal_status_items
+from mindroom.reply_turn.enrichment import (
+    absent_mentioned_entities_items,
+    personal_status_items,
+    with_silent_schedule_delivery,
+)
 from mindroom.reply_turn.request import correlation_id_for_request
 from mindroom.room_settings import room_instructions_item
 from mindroom.thread_utils import unjoined_mentions_in_sources
@@ -333,9 +337,14 @@ class ResponsePayloadPreparer:
             )
         else:
             items, instructions_item = await hook_coro, None
-        filtered = tuple(item for item in (*items, *request.system_enrichment_items) if item.key != "room_instructions")
+        hook_items, caller_items = (
+            tuple(item for item in group if item.key != "room_instructions")
+            for group in (items, request.system_enrichment_items)
+        )
+        volatile = tuple(item for item in hook_items if item.cache_policy == "volatile")
+        system_items = (*(item for item in hook_items if item.cache_policy == "stable"), *caller_items)
         if instructions_item is not None:
-            filtered = (*filtered, instructions_item)
+            system_items = (*system_items, instructions_item)
         status_items = personal_status_items(
             request.response_envelope,
             entity_name=self.agent_name,
@@ -344,8 +353,13 @@ class ResponsePayloadPreparer:
         )
         return replace(
             request,
-            system_enrichment_items=filtered,
-            transient_enrichment_items=(*request.transient_enrichment_items, *status_items),
+            system_enrichment_items=system_items,
+            transient_enrichment_items=(*request.transient_enrichment_items, *status_items, *volatile),
+            member_enrichment_items=(
+                with_silent_schedule_delivery(volatile, request.response_envelope)
+                if target_member_names is not None
+                else ()
+            ),
         )
 
     async def _build_payload(
