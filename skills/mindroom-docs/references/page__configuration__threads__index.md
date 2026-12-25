@@ -303,7 +303,9 @@ There is no config setting for this; the mode travels on each message.
 {"msgtype": "m.text", "body": "Also print the date.", "io.mindroom.mid_turn": "steer"}
 ```
 
-**Steer** redirects the running reply, but only from the person that reply answers; a Steer from anyone else is handled as Auto.
+**Steer** redirects the running reply only when the person it answers sends a message that the same agent or team will answer next.
+A message can steer if it names that responder or if that responder is already answering in a thread without competing responders, or is the only visible responder in the room outside a thread.
+Other Steer messages are handled as Auto, including an upload without a mention or a voice message without a transcript.
 If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
 The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
 The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.

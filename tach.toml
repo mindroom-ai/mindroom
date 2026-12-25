@@ -7039,6 +7039,9 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.authorization",
+    "mindroom.matrix.thread_diagnostics",
+    "mindroom.thread_utils",
     "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
@@ -7050,7 +7053,6 @@ depends_on = [
     "mindroom.conversation_resolver",
     "mindroom.ai_runtime",
     "mindroom.automations.steps",
-    "mindroom.config.judgment_resolution",
     "mindroom.run_metadata_keys",
     "mindroom.contacts.turns",
     "mindroom.conversation_state_writer",

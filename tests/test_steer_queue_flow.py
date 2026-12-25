@@ -20,10 +20,12 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import MID_TURN_MODE_KEY
+from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
@@ -44,6 +46,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.usage.storage import run_usage_snapshot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_metadata_helpers import ai_run
@@ -415,6 +418,114 @@ async def test_explicit_auto_then_keyless_in_one_tool_batch_steers_live_and_coal
     assert batch.handled_turn.source_event_ids == ("$auto", _STEER)
     assert batch.mid_turn_mode is MidTurnMode.STEER
     assert _answered_sources(turn) == [_SOURCE, _STEER]
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize(
+    ("case", "steers"),
+    [
+        ("room", False),
+        ("shared-thread", False),
+        ("solo-thread", True),
+        ("team-thread", True),
+        ("image", False),
+        ("edit", False),
+    ],
+)
+async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - real ingress variants share one reply
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    *,
+    steers: bool,
+) -> None:
+    """Use real waiting notices and let the current tool batch finish before checking how the reply ended."""
+    team = case == "team-thread"
+    scripts = {"default": [], "judge": [answer(_WAIT)], "writer-model": [], "checker-model": []}
+    turn = (
+        await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts, tools=[_TOOL], team=True)
+        if team
+        else await _flow(tmp_path, monkeypatch, scripts=scripts, judge=True)
+    )
+    thread_id = "$thread" if case.endswith("thread") else None
+    if thread_id is not None and not team:
+        turn.bot.config.agents["general"].thread_mode = "thread"
+    assert turn.bot.client is not None
+    room = _room()
+    responder = turn.bot.matrix_id.full_id
+    if team:
+        room = nio.MatrixRoom(_ROOM, responder)
+        room.add_member(_REQUESTER, "User", None)
+        room.add_member(responder, "Team", None)
+    other = "@mindroom_research:localhost"
+    turn.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+    persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
+    if case != "image":
+        room.add_member(other, "Research", None)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+
+    request = _first_request(thread_id=thread_id)
+    if team:
+        request = replace(request, response_envelope=replace(request.response_envelope, agent_name="check_team"))
+    if thread_id is not None:
+        history = [make_visible_message(sender=responder, body="Earlier reply", thread_id=thread_id)]
+        if case == "shared-thread":
+            history.append(make_visible_message(sender=other, body="Another reply", thread_id=thread_id))
+        history.extend(request.thread_history)
+        refreshed = thread_history_result(history, is_full_history=True)
+        monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(return_value=refreshed))
+
+    async def arrive() -> None:
+        content: dict[str, object] = {"msgtype": "m.text", "body": _STEER_TEXT}
+        if thread_id is not None:
+            content["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
+        if case == "edit":
+            content["m.mentions"] = {"user_ids": [_AGENT_ID]}
+        if case == "image":
+            await _dispatch_room_message(
+                turn,
+                "$image",
+                2,
+                {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"},
+                kind=EventKind.MEDIA,
+            )
+            # A caption to someone else may arrive while the upload is still waiting.
+            room.add_member(other, "Research", None)
+            content["m.mentions"] = {"user_ids": [other]}
+        await _dispatch_room_message(turn, _STEER, 3, content)
+        if case == "edit":
+            await _dispatch_room_message(
+                turn,
+                "$edit",
+                4,
+                {
+                    "msgtype": "m.text",
+                    "body": "* research, " + _STEER_TEXT,
+                    "m.new_content": content | {"m.mentions": {"user_ids": [other]}},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": _STEER},
+                },
+            )
+
+    model = turn.models["default"]
+    first_batch = calls(tool_call("delegate_task_to_members", "call-all", task="One fact")) if team else _FIRST_BATCH
+    if team:
+        turn.models["writer-model"].turns.append(answer("Writer fact."))
+        turn.models["checker-model"].turns.append(answer("Checker fact."))
+    model.turns.extend([[*first_batch[:-1], Await(arrive), first_batch[-1]], answer("Done."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        if team:
+            await _team_reply(turn, request)
+        else:
+            await turn.runner.generate_response(request)
+        old_reply = await _reply(turn, _SOURCE)
+        final = _last_edit(turn, old_reply.event_id)
+        await drain_coalescing(turn.bot)
+
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+    if team:
+        await _assert_settled(turn, _STEER)
+        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
 
 
 @pytest.mark.parametrize("post_tool", [False, True], ids=["first request", "after tool"])

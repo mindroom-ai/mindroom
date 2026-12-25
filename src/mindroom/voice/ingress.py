@@ -179,6 +179,7 @@ class VoiceIngress:
                         response_envelope=envelope,
                         mentions_nobody=transcribed and for_another_participant is None,
                         transcript=normalized_event.body if transcribed else None,
+                        unknown_addressing=not transcribed,
                         mode=facts.mid_turn_mode(normalized_event.source.get("content")),
                     )
                 ready = ReadyPendingEvent(

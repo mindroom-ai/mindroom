@@ -2860,6 +2860,7 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     if active_requester_id is None:
         # Alice resumes the approval after both people queued messages; her requester was unbound on admission.
         conversation.bind_active_requester(alice)
+    conversation.bind_unmentioned_steer(True)
     judge = None
     if mode is MidTurnMode.AUTO and addressing is None and active_requester_id == bob:
         judge = MidTurnGate(

@@ -1915,7 +1915,8 @@ async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rea
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
         running.bind_active_requester(SENDER)
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
+        message = _in_thread(paths, "$follow-up", "look at this", "general", **{MID_TURN_MODE_KEY: "auto"})
+        await bot._turn_ingress.handle_text_event(room, message)
         await _queued(bot, "$follow-up")
         (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         notice = pending.notice

@@ -131,7 +131,11 @@ class VoiceReadiness:
             ):
                 raise IngressRetryError  # noqa: TRY301 - preserve expected retry without exception logging
             content = checkpoint.to_content()
-            # The original event, not its transcription checkpoint, owns the send choice.
+            # LEGACY_COMPAT: Prepared voice checkpoints without the original send choice.
+            # Legacy format: stored transcription content omitted io.mindroom.mid_turn even if the source carried it.
+            # Last legacy release: v2026.12.687; the unreleased writer carries the mode into prepared voice content.
+            # Handling: prefer the raw Matrix event's choice, including on replay of a checkpoint without it.
+            # Coverage: tests/test_turns_focused.py::test_voice_ingress_preserves_mid_turn_mode
             if MID_TURN_MODE_KEY in event.source["content"]:
                 content[MID_TURN_MODE_KEY] = event.source["content"][MID_TURN_MODE_KEY]
             prepared_event = replace(

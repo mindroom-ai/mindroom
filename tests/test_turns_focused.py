@@ -290,6 +290,7 @@ class _RecordingConversations:
         response_envelope: MessageEnvelope,
         mentions_nobody: bool = False,  # noqa: ARG002
         transcript: str | None = None,  # noqa: ARG002
+        unknown_addressing: bool = False,  # noqa: ARG002
         mode: MidTurnMode = MidTurnMode.AUTO,  # noqa: ARG002
         visible_event_ids: tuple[str, ...] | None = None,  # noqa: ARG002
     ) -> QueuedHumanNoticeReservation | None:
@@ -11002,6 +11003,7 @@ async def test_voice_ingress_preserves_mid_turn_mode(
     queue = lifecycle._conversation_for(active_target)
     queue.begin_response_turn()
     queue.bind_active_requester(_SENDER)
+    queue.bind_unmentioned_steer(True)
 
     event = _thread_upload_event("m.audio", event_id=f"$voice-{mode_value}:localhost", origin_server_ts=1_000_000)
     event.source["content"][constants.MID_TURN_MODE_KEY] = mode_value

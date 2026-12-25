@@ -255,12 +255,12 @@ class _WaitingEntry:
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
     retained_stop: bool = False  # Earlier signaling cycles affect the follow-up, not the live steering badge.
     admitted_for_active_requester: bool = False
-    explicit_steer: bool = False  # Latched even if an edit clears the badge's requester admission.
+    steered: bool = False
     hidden: bool = False
 
     @property
     def has_stopped_reply(self) -> bool:
-        return self.stopped_reply or self.explicit_steer or self.retained_stop
+        return self.stopped_reply or self.steered or self.retained_stop
 
 
 @dataclass
@@ -280,6 +280,7 @@ class _Conversation:
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
+    unmentioned_steers: bool = False
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
@@ -343,7 +344,12 @@ class _Conversation:
             message.mode is MidTurnMode.STEER
             and self.active_requester_id is not None
             and message.requester_id == self.active_requester_id
+            and (not message.mentions_nobody or (self.unmentioned_steers and message.text is not None))
         )
+
+    def bind_unmentioned_steer(self, allowed: bool) -> None:
+        self.unmentioned_steers = allowed
+        self.bind_active_requester(self.active_requester_id)
 
     def bind_active_requester(self, requester_id: str | None) -> None:
         """Bind the reply's requester and remember which of their messages were already waiting."""
@@ -351,12 +357,14 @@ class _Conversation:
         if requester_id is not None:
             for entry in self._waiting_entries.values():
                 self._remember_requester_message(entry)
+        else:
+            self.unmentioned_steers = False
 
     def _remember_requester_message(self, entry: _WaitingEntry) -> None:
         requester = self.active_requester_id
         if entry.signaling and requester is not None and entry.message.requester_id == requester:
             entry.admitted_for_active_requester = True
-            entry.explicit_steer = entry.message.mode is MidTurnMode.STEER
+            entry.steered = self._steers_directly(entry.message)
 
     @property
     def pending_human_messages(self) -> int:
@@ -443,6 +451,7 @@ class _Conversation:
         # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
         entry.stopped_reply = entry.hidden = False
         if entry.signaling:
+            self._remember_requester_message(entry)
             self._notify_changed()
 
     def mark_stopped_reply(self, judged: tuple[QueuedMessage, ...]) -> None:
@@ -821,6 +830,7 @@ class ResponseLifecycleCoordinator:
         response_envelope: MessageEnvelope,
         mentions_nobody: bool = False,
         transcript: str | None = None,
+        unknown_addressing: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
     ) -> QueuedHumanNoticeReservation | None:
@@ -836,7 +846,7 @@ class ResponseLifecycleCoordinator:
             text=transcript if transcript is not None else message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
             mentions_nobody=mentions_nobody,
-            mode=mode,
+            mode=MidTurnMode.AUTO if unknown_addressing and mode is MidTurnMode.STEER else mode,
             visible_event_ids=visible_event_ids,
         ):
             return None
