@@ -48,6 +48,7 @@ from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.live_frames.subagents import _run_meta
 from mindroom.llm.events import RunFinished
+from mindroom.llm.messages import is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
@@ -2314,6 +2315,12 @@ def _request_text(conversation: _Conversation, agent: str, index: int = -1) -> s
     return "\n".join(str(message.content) for message in conversation.agents.models[agent].requests[index].messages)
 
 
+def _runtime_text(conversation: _Conversation, agent: str) -> str:
+    """The notices and notes in the last request, which must not count as the requester's words."""
+    messages = conversation.agents.models[agent].requests[-1].messages
+    return "\n".join(str(message.content) for message in messages if is_parent_steering_message(message))
+
+
 @pytest.mark.asyncio
 async def test_subagent_jobs_overlap_and_only_their_starter_sees_their_results(
     tmp_path: Path,
@@ -2555,7 +2562,7 @@ async def test_answering_a_lead_warns_once_and_settles_read_unread_and_cancelled
     try:
         record = await conversation.reply(_delegate("lead"), answer("Done"))
         assert json.loads(str(answer_of(record, "lead").content))["result"] == "Final"
-        assert "Subagents still running: 1. Unread results: 2." in _request_text(conversation, "code")
+        assert "Subagents still running: 1. Unread results: 2." in _runtime_text(conversation, "code")
         assert len(conversation.agents.models["code"].requests) == 3
         assert _child_job(conversation, "research").status == "cancelled"
         lead = delegation_child(_child_job(conversation, "code"))
@@ -3373,7 +3380,7 @@ async def test_peer_pending_limits_are_per_sender(
         )
         report = json.loads(str(answer_of(read, "read").content))
         if delivered:
-            text = _request_text(conversation, "code")
+            text = _runtime_text(conversation, "code")
             assert "give the complete final answer again" in text
             assert "Research note." in text
             assert report["result"] == "Second complete answer"

@@ -988,6 +988,7 @@ async def remind_lead_about_jobs(state: LoopState) -> TextContinuation:
                 'Use job(action="wait") or job(action="collect") if you need them, '
                 "or answer again to stop any remaining jobs."
             ),
+            meta=MessageMeta(parent_steering=True),
         ),
     )
 
@@ -1013,6 +1014,7 @@ def child_steering_continue_hook() -> ContinueAfterTextHook:
                         "A message from another subagent arrived. Read it, then give the complete final answer again. "
                         "Only your last answer is returned."
                     ),
+                    meta=MessageMeta(parent_steering=True),
                 ),
             )
         return ContinueText()
