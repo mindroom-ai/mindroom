@@ -50,14 +50,9 @@ Codex keeps one turn; MindRoom starts a new one at that point (decision 3), beca
 4. **Who can steer.**
    Only the person the running reply answers (its requester) can end it, because a steer changes a task someone else started.
    A Steer message from anyone else is handled as Auto.
-   Stopping does not claim the next answer: ordinary reply rules win, and the steward still owns any turn it routes.
-   Do not infer that nobody else will answer just because the steward cannot route.
-   An eligible agent that stopped for an unmentioned Steer can answer only where the normal rules would leave the message unanswered:
-   - The room requires a mention, thread history is unavailable, or the thread has several people and does not route.
-   - The message would go to the steward to pick a responder, but the steward cannot route for this requester.
-   - Adaptive participation skips the stopped agent because it has not posted, and no other eligible agent has taken part.
-
-   The fallback must not override a different agent's turn, a team decision or explicit team request, a mention, a fixed reply, or a numbered answer to another agent's open question.
+   The agent that stopped answers an unaddressed Steer unless the steward routes it or the usual rules give the thread to another agent or team.
+   Do not try to predict who else will answer; an agent with adaptive participation may still join in.
+   The fallback does not override a mention, a fixed reply, or a team decision.
    When the steward routes a Steer, it can prefer an agent that has a visible stop for that message or is already answering this requester in the same conversation, but only if exactly one eligible agent matches.
    With no match or several matches, the steward chooses as usual.
    This preference must not skip sending or settling the route.
@@ -99,7 +94,6 @@ Two pull requests:
 - Backend unit tests cover each mode with and without a judge, Steer during a tool batch or final text, and Steer by someone other than the requester.
   Check that a cut-short reply sends no notice and that the same agent can use the earlier tool calls when continuing the task.
   Check that Queue never asks the judge or releases a waiting call, and that Auto steers on a "cannot wait" verdict but pauses on a failed judgment.
-- For explicit and default Steer, count completed replies across all agents to verify that the fallback answers only when the usual rules leave nobody to answer.
-  Include cases with another eligible participant, no eligible participant, routing unavailable to the requester, and a numbered answer to another agent's question.
+- For explicit and default Steer, count completed replies to verify that the stopped agent answers, that routing and known thread ownership still take precedence, and that adaptive participation still works.
 - In a disposable live deployment, test a long shell task steered with "also print the date", queued with "thanks", and Auto with a judge.
 - Chat: unit tests for the long-press menu, the content key, and the setting; a Playwright spec that holds Send while a stubbed reply streams; screenshots in the pull request.

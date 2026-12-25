@@ -3761,7 +3761,6 @@ If another agent answers, it receives a note when the message mentions an absent
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
-An eligible agent that stopped for an unmentioned [Steer](#steer-queue-and-auto) can answer if the usual rules leave the message to no agent, team, or steward.
 
 ### Bot accounts
 
@@ -3923,7 +3922,8 @@ The person being answered can steer without a mention, even when several agents 
 Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
-The ordinary [reply rules](#reply-mode) decide who answers, with a [fallback](#multi-human-thread-protection) only if they give the message to no one.
+If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.
+An agent with [adaptive participation](#adaptive-participation) can still join in.
 When routing a Steer, the room steward can prefer an eligible agent that stopped for it or is already answering you there, but only if exactly one eligible agent matches.
 If the same agent answers in the same conversation, it can carry on using earlier tool calls and results within your [history limits](https://docs.mindroom.chat/configuration/history/).
 If the running reply finishes before the Steer can stop it, the same reply rules apply after it ends.

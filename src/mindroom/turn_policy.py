@@ -796,8 +796,7 @@ class TurnPolicy:
             stopped = not is_router and self._unaddressed_stop(dispatch)
             if stopped and self.can_reply_to_sender_in_room(requester, room.room_id):
                 candidates = await self.responder_candidates_for_room(room, requester)
-                eligible = self.deps.matrix_id in candidates
-                if eligible and not await self._is_interactive_text_answer(dispatch, candidates):
+                if self.deps.matrix_id in candidates:
                     return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
             if dispatch.context.planning_thread_history_unavailable:
                 # As the routing skip does, say when an unread thread, not the message, decided it.
@@ -1002,7 +1001,7 @@ class TurnPolicy:
             pending=[responder for responder in candidates.pending if responder.full_id == answerer_id],
         )
 
-    async def _adaptive_response_action(
+    def _adaptive_response_action(
         self,
         dispatch: PreparedDispatch,
         available_responders: list[MatrixID],
@@ -1026,15 +1025,17 @@ class TurnPolicy:
             )
         ):
             return None
-        paths = self.deps.runtime_paths
-        participants = get_agents_in_thread(
-            dispatch.context.planning_thread_history,
-            config,
-            paths,
-            room_id=dispatch.target.room_id,
-        )
         if fixed_reply:
+            paths = self.deps.runtime_paths
             registry = entity_identity_registry(config, paths)
+            participants = set(
+                get_agents_in_thread(
+                    dispatch.context.planning_thread_history,
+                    config,
+                    paths,
+                    room_id=dispatch.target.room_id,
+                ),
+            )
             owner = self._select_response_owner(
                 [
                     responder
@@ -1048,15 +1049,11 @@ class TurnPolicy:
                 return ResponseAction(kind="individual" if owner == self.deps.matrix_id else "skip")
         if participation is None:
             return None
-        eligible = self.deps.matrix_id in available_responders
-        if not eligible or self.deps.matrix_id not in participants:
-            can_follow_stop = (
-                eligible
-                and self._unaddressed_stop(dispatch)
-                and not any(agent in participants for agent in available_responders)
-                and not await self._stop_answers_prompt(dispatch, available_responders)
-            )
-            return ResponseAction(kind="individual" if can_follow_stop else "skip")
+        if self.deps.matrix_id not in available_responders or (
+            not self._unaddressed_stop(dispatch)
+            and not self._is_participating_thread_agent(dispatch.context, room_id=dispatch.target.room_id)
+        ):
+            return ResponseAction(kind="skip")
         # The agent stopped its running response for this message, so it answers it and carries on.
         return ResponseAction(kind="individual", participation=None if dispatch.stopped_reply else participation)
 
@@ -1108,10 +1105,7 @@ class TurnPolicy:
             single_visible_self = (
                 len(available_responders_in_room) == 1 and available_responders_in_room[0] == agent_matrix_id
             )
-            if single_visible_self or (
-                should_continue_active_thread
-                and not await self._stop_answers_prompt(dispatch, available_responders_in_room)
-            ):
+            if should_continue_active_thread or single_visible_self:
                 return ResponseAction(kind="individual")
             self.deps.logger.info(
                 "Skipping individual response: thread history unavailable, needs a mention",
@@ -1120,7 +1114,7 @@ class TurnPolicy:
             )
             return ResponseAction(kind="skip")
         if (
-            participation_action := await self._adaptive_response_action(
+            participation_action := self._adaptive_response_action(
                 dispatch,
                 available_responders_in_room,
                 explicit_team=explicit_members is not None,
@@ -1184,7 +1178,7 @@ class TurnPolicy:
                     has_active_response_for_target=has_active_response_for_target,
                 )
             )
-            unrouted_stop = (
+            if active_follow_up or (
                 explicit_members is None
                 and self._unaddressed_stop(dispatch)
                 and (
@@ -1194,10 +1188,6 @@ class TurnPolicy:
                         and not self._routing_admits(requester_user_id, room.room_id, observed_room=room)
                     )
                 )
-            )
-            if (active_follow_up or unrouted_stop) and not await self._stop_answers_prompt(
-                dispatch,
-                available_responders_in_room,
             ):
                 return ResponseAction(kind="individual")
             self._log_multi_agent_thread_skip(context, agent_response_decision)
@@ -1209,10 +1199,6 @@ class TurnPolicy:
         ):
             return rejection
         return ResponseAction(kind="individual" if agent_response_decision.should_respond else "skip")
-
-    async def _stop_answers_prompt(self, dispatch: PreparedDispatch, candidates: list[MatrixID]) -> bool:
-        """An open question owns its numbered answer even if it also stops a reply."""
-        return dispatch.stopped_reply and await self._is_interactive_text_answer(dispatch, candidates)
 
     def _listed_for_room(self, room: nio.MatrixRoom) -> bool:
         configured = configured_responder_entities_for_room(room, self.deps.runtime.config, self.deps.runtime_paths)

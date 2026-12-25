@@ -155,7 +155,7 @@ class PreparedTurn:
     coalescing_key: CoalescingKey
     # Whether any of the batch's events queued behind its conversation's running response.
     active_follow_up: bool
-    # Whether the mid-turn judge said that response cannot wait for one of the batch's events.
+    # Whether a direct Steer or a mid-turn judgment stopped a reply for this batch.
     stopped_reply: bool
     payload: DispatchPayloadMetadata
     current_prompt_is_structured: bool

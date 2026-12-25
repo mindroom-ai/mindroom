@@ -76,6 +76,7 @@ from tests.support.delivery import parsed_route
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.test_media_delivery import image_bytes
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
@@ -1126,24 +1127,8 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         if case == "late":
             await receive(steward)
             await drain_coalescing(steward.bot)
-        routes = [
-            call.kwargs["content"]
-            for call in steward.bot.client.room_send.await_args_list
-            if call.kwargs["message_type"] == ROUTE_EVENT_TYPE
-        ]
-        for index, content in enumerate(routes):
-            entity = content[ROUTE_EVENT_TYPE]["entity"]
-            recipient = general if entity == _AGENT_ID else writer
-            dispatcher = recipient.bot._journal_dispatcher
-            room = recipient.bot.client.rooms[_ROOM]
-            event = parsed_route(
-                content,
-                sender=steward.bot.matrix_id.full_id,
-                event_id=f"$route{index}",
-                origin_server_ts=7 + index,
-            )
-            await admit_dispatch_event(dispatcher, room, event, EventKind.ROUTE, EventClass.ACTIONABLE)
-            await dispatcher.drain_once()
+        routes = _published_routes(steward)
+        await _deliver_routes(routes, steward, general, writer, timestamp=7)
         if case == "restart":
             await running.wait()
             partial = await _reply(general, "$route0")
@@ -1207,36 +1192,39 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
 @pytest.mark.usefixtures("tools", "enforce_turn_authorization")
 @pytest.mark.parametrize("explicit_steer", [False, True], ids=["keyless", "steer"])
 @pytest.mark.parametrize(
-    ("case", "expected"),
+    "case",
     [
-        pytest.param("adaptive-participant", "writer", id="adaptive-participant"),
-        pytest.param("adaptive-no-participant", "general", id="adaptive-no-participant"),
-        pytest.param("denied-dm-team", "general", id="denied-dm-team"),
-        pytest.param("numbered-adaptive-lag", "writer", id="numbered-adaptive-lag"),
-        pytest.param("numbered-answer", "writer", id="numbered-answer"),
-        pytest.param("denied-thread-route", "general", id="denied-thread-route"),
-        pytest.param("denied-empty-thread", "general", id="denied-empty-thread"),
-        pytest.param("numbered-denied", "writer", id="numbered-denied"),
-        pytest.param("unreadable-after-stop", "general", id="unreadable-after-stop"),
-        pytest.param("multi-human-after-stop", "general", id="multi-human-after-stop"),
-        pytest.param("steward-first", "general", id="steward-first"),
-        pytest.param("steward-after-stop", "writer", id="steward-after-stop"),
+        "adaptive-plain-writer",
+        "adaptive-writer-declines",
+        "adaptive-writer-joins",
+        "adaptive-no-participant",
+        "denied-dm-team",
+        "denied-thread-route",
+        "denied-empty-thread",
+        "numbered-answer",
+        "numbered-caption",
+        "numbered-edit",
+        "unreadable-after-stop",
+        "multi-human-after-stop",
+        "steward-first",
+        "steward-after-stop",
     ],
 )
 async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR0915 - scripted intake interleavings
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
-    expected: str,
     *,
     explicit_steer: bool,
 ) -> None:
     """Stop a real reply and count who completes the follow-up, including any steward relay."""
     dm = case == "denied-dm-team"
-    question_races_history = case == "numbered-adaptive-lag"
-    adaptive = case.startswith("adaptive-") or question_races_history
+    adaptive = case.startswith("adaptive-")
+    writer_judges = case in {"adaptive-writer-declines", "adaptive-writer-joins"}
     numbered = case.startswith("numbered-")
-    multi_human = adaptive or case == "multi-human-after-stop"
+    caption = case == "numbered-caption"
+    edited = case == "numbered-edit"
+    multi_human = adaptive or numbered or case == "multi-human-after-stop"
     general = await _turn(
         tmp_path,
         monkeypatch,
@@ -1256,18 +1244,14 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
     for name in ("general", "writer"):
         agent = config.agents[name]
         agent.access = ResponderAccessConfig(users=[_REQUESTER])
-        if adaptive:
+        if (adaptive and name == "general") or (writer_judges and name == "writer"):
             agent.participation = ParticipationConfig(debounce_seconds=0, judgment="disabled")
         if dm:
             agent.thread_mode = "room"
-    if case.startswith("denied-") or case == "numbered-denied":
+    if case.startswith("denied-"):
         config.router.access = ResponderAccessConfig(users=["@owner:localhost"], current_room_members=False)
     if dm:
         monkeypatch.setattr("mindroom.turn_policy.is_dm_room", AsyncMock(return_value=True))
-
-    question_delivered = False
-    receiving_follow_up = False
-    question: dict[str, object] = {}
 
     async def read_projection(
         resolver: ConversationResolver,
@@ -1275,25 +1259,7 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
         thread_id: str,
         **_kwargs: object,
     ) -> ThreadHistoryResult:
-        nonlocal question_delivered
         messages = await _projected_thread_messages(resolver, room_id, thread_id)
-        if (
-            question_races_history
-            and receiving_follow_up
-            and not question_delivered
-            and resolver.deps.agent_name == "general"
-        ):
-            # Writer's question reaches the journal after General reads its thread snapshot.
-            question_delivered = True
-            await _dispatch_room_message(
-                writer,
-                "$question",
-                3,
-                question,
-                sender=_RELAY_SENDER,
-                event_class=EventClass.CONTEXT_ONLY,
-            )
-            await receive(writer)
         return thread_history_result(messages, is_full_history=case != "unreadable-after-stop")
 
     monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
@@ -1311,19 +1277,16 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
         if not adaptive and case != "denied-empty-thread":
             context.append(("$earlier-general", _AGENT_ID, text | {"body": "Earlier General fact."}))
         if numbered:
-            ask_source = "$request" if question_races_history else thread
-            if question_races_history:
-                context.append((ask_source, _REQUESTER, text | {"body": "What are the options?"}))
+            context.append(("$request", _REQUESTER, text | {"body": "What are the options?"}))
             prompt = InteractivePrompt(
                 "writer",
                 "Which option?",
                 {"1": "Proceed with copper"},
                 {"1": "Copper"},
-                ask_source,
+                "$request",
             )
             question = text | {"body": prompt.question_text} | interactive_prompt_content(prompt)
-            if not question_races_history:
-                context.append(("$question", _RELAY_SENDER, question))
+            context.append(("$question", _RELAY_SENDER, question))
         elif case not in {"adaptive-no-participant", "denied-empty-thread"}:
             context.append(("$earlier-writer", _RELAY_SENDER, text | {"body": "Earlier Writer fact."}))
     for observer in observers:
@@ -1360,32 +1323,44 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
             return await original_delay(ingress, event, room, facts=facts, key=key)
 
         monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", delayed_after_reservation)
-    follow_up = text | {"body": "1" if numbered else _STEER_TEXT}
+    follow_up = text | {"body": "1." if edited else "1" if numbered else _STEER_TEXT}
+    if caption:
+        follow_up |= {"msgtype": "m.image", "filename": "photo.png", "url": "mxc://localhost/photo"}
+        general.bot.client.download = AsyncMock(
+            return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+        )
     if explicit_steer:
         follow_up[MID_TURN_MODE_KEY] = "steer"
 
     async def receive(observer: _Turn) -> None:
-        await _dispatch_room_message(observer, _STEER, 5, follow_up)
-
-    delivery: asyncio.Task[None] | None = None
+        kind = EventKind.MEDIA if caption else EventKind.MESSAGE
+        await _dispatch_room_message(observer, _STEER, 5, follow_up, kind=kind)
 
     async def deliver() -> None:
-        nonlocal receiving_follow_up
-        receiving_follow_up = True
         if case == "steward-first":
             assert (await primary.reply()).state is rl.ReplyState.ACTIVE
             await receive(steward)
             # Finish the steward's plan before General has seen the event or registered a stop.
             await drain_coalescing(steward.bot)
         for observer in observers:
-            if (
-                observer is primary
-                or (question_races_history and observer is writer)
-                or (observer is steward and case in {"steward-first", "steward-after-stop"})
-            ):
+            if observer is primary or (observer is steward and case in {"steward-first", "steward-after-stop"}):
                 continue
             await receive(observer)
         await receive(primary)
+        if edited:
+            queue = general.runner.lifecycle_coordinator._conversation_for(_target(thread_id=thread))
+            [queued] = queue.pending_message_snapshot()
+            assert (queued.event_id, queued.text) == (_STEER, "1.")
+            change = text | {"body": "1"}
+            edit = change | {
+                "body": "* 1",
+                "m.new_content": change,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": _STEER},
+            }
+            for observer in observers:
+                await _dispatch_room_message(observer, "$edit", 6, edit)
+
+    delivery: asyncio.Task[None] | None = None
 
     async def arrive_before_output() -> None:
         nonlocal delivery
@@ -1395,9 +1370,12 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
 
     general_model, writer_model = general.models["default"], general.models["writer-model"]
     first_model = writer_model if dm else general_model
-    first_model.turns.append([Await(arrive_before_output)])
-    if adaptive and not question_races_history:
-        writer_model.turns.append(answer('{"action":"respond","reason":"I know the answer."}'))
+    first_model.turns.append(
+        [*_FIRST_BATCH[:-1], Await(deliver), _FIRST_BATCH[-1]] if edited else [Await(arrive_before_output)],
+    )
+    if writer_judges:
+        action = "respond" if case == "adaptive-writer-joins" else "stay_silent"
+        writer_model.turns.append(answer(f'{{"action":"{action}","reason":"My judgment."}}'))
     general_model.turns.extend([answer("General answers."), answer("Team consensus.")])
     writer_model.turns.extend([answer("Writer answers."), answer("Writer contributes to the team.")])
     initial = text | {"body": "Please start.", "m.mentions": {"user_ids": [primary.bot.matrix_id.full_id]}}
@@ -1408,9 +1386,13 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
                 await drain_coalescing(observer.bot)
         await _dispatch_room_message(primary, _SOURCE, 4, initial)
         await drain_coalescing(primary.bot)
-        assert delivery is not None
-        await delivery
-        assert (await primary.reply()).state is rl.ReplyState.GONE
+        if edited:
+            original = await primary.reply()
+            assert _completed_run_metadata(_last_edit(primary, original.event_id))["ended_for"] == "steer"
+        else:
+            assert delivery is not None
+            await delivery
+            assert (await primary.reply()).state is rl.ReplyState.GONE
         if case == "steward-after-stop":
             await receive(steward)
         await drain_coalescing(steward.bot)
@@ -1433,16 +1415,25 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
                 assert reply.terminal
                 if reply.state is rl.ReplyState.COMPLETED:
                     replies.add((observer.bot.agent_name, reply.reply_id))
-    if question_races_history:
-        assert question_delivered
-    assert sorted(name for name, _ in replies) == [expected]
+    expected = {
+        "adaptive-writer-joins": ["general", "writer"],
+        "numbered-answer": ["general", "writer"],
+        "steward-after-stop": ["writer"],
+    }.get(case, ["general"])
+    assert sorted(name for name, _ in replies) == expected
+    if adaptive:
+        assert len(writer_model.requests) == writer_judges + (case == "adaptive-writer-joins")
     assert [route[ROUTE_EVENT_TYPE]["entity"] for route in routes] == {
         "steward-first": [_AGENT_ID],
         "steward-after-stop": [_RELAY_SENDER],
     }.get(case, [])
     assert judge.await_count == (case == "steward-after-stop")
-    if numbered:
+    if case == "numbered-answer":
         assert any("Proceed with copper" in body for body in _contents(writer_model.requests[-1]))
+    if caption:
+        general.bot.client.download.assert_awaited()
+    if edited:
+        assert any("<![CDATA[1\n\n" in body for body in _contents(general_model.requests[-1]))
     if dm:
         assert any("Team Response" in body for body in general.homeserver.bodies)
 
