@@ -17,7 +17,7 @@ from mindroom.email_invites.mail import (
     smtp_configured,
 )
 from mindroom.email_invites.policy import may_invite, refused_room_kind
-from mindroom.matrix.client_room_admin import get_room_name, room_encryption_enabled
+from mindroom.matrix.client_room_admin import get_room_name
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -180,7 +180,6 @@ async def _send(context: ToolRuntimeContext, request: store.Request) -> str:
     if mailing := smtp_configured(paths):
         # Read before the code exists, so a failed read leaves no unsent code.
         room_name = await get_room_name(context.client, context.room_id)
-        encrypted = await room_encryption_enabled(context.client, context.room_id) is True
     invite, code = store.issue_code(paths, request, expiry_days=settings.expiry_days)
     address, approver = request.email, request.person
     link, date = invite_link(settings.chat_url, context.client.user_id, code), _date(invite.expires_at)
@@ -198,7 +197,6 @@ async def _send(context: ToolRuntimeContext, request: store.Request) -> str:
             room_name=room_name,
             link=link,
             expires_at=invite.expires_at,
-            encrypted=encrypted,
         )
         await send_invite_mail(paths, message)
     except (EmailInviteMailError, ValueError) as exc:

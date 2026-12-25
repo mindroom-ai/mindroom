@@ -86,7 +86,6 @@ class Harness:
         self.monkeypatch.setattr(tool_module, "send_invite_mail", send)
         self.monkeypatch.setattr(tool_module, "smtp_configured", lambda _paths: self.smtp)
         self.monkeypatch.setattr(tool_module, "get_room_name", AsyncMock(return_value="Project"))
-        self.monkeypatch.setattr(tool_module, "room_encryption_enabled", AsyncMock(return_value=False))
         self.monkeypatch.setattr(tool_module, "refused_room_kind", AsyncMock(return_value=None))
 
     async def call(self, function: str, requester: str, *args: str, room_id: str = ROOM) -> str:

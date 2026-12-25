@@ -432,7 +432,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 | `edit` | Replaces the text of the owner's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
 | `redact` | Deletes the owner's own message or reaction `event_id` in `room_id`, with `message` as the reason |
 | `join`, `leave` | Joins or leaves `room_id` |
-| `invite` | Invites `user_id` into `room_id` |
+| `invite` | Invites `user_id` into `room_id` without sharing encrypted history; this tool has no room keys |
 | `create_room` | Creates a private room called `name` and invites nobody; `invite` adds people |
 | `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the owner's marked-unread flag |
 

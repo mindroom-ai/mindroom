@@ -1250,3 +1250,64 @@ async def test_membership_rejects_a_skipped_producer_epoch(
         await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (invalid,))), principal, account_id=ACCOUNT)
     assert await membership_position(principal, ROOM) == RoomMembershipPosition("join", 0)
     assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("join", 0)
+
+
+@pytest.mark.asyncio
+async def test_room_history_invalidates_only_hydration_and_only_once(journal_store: EventJournalStore) -> None:
+    stream = uuid4()
+    principal = await principal_for(journal_store, stream)
+    other = journal_store.principal("@other:example.org")
+    for view in (principal, other):
+        for thread in (None, "$thread"):
+            assert await view.install_hydrated_conversation(
+                room_id=ROOM,
+                thread_id=thread,
+                events=(),
+                complete=True,
+                expected_membership_epoch=0,
+            )
+    history = SyncRecord(RecordKind.ROOM_HISTORY, ROOM, {"sender": "@alice:example.org"})
+    imported = SyncBatch(stream, 1, (history, replace(history, room_id="!new:example.org")))
+    session = Session(imported)
+    assert (await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)) == AdmissionFacts(
+        True,
+        False,
+        (AdmissionFacts(True, False),) * 2,
+    )
+    assert not session.dispatched
+    assert await principal.projection_generation(ROOM) == 1
+    assert await principal.projection_generation("!new:example.org") == 1
+    assert await principal.room_history_recovery(ROOM) is None
+    assert await principal.ingestion_membership_position(ROOM) is None
+    for thread in (None, "$thread"):
+        assert not await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread)
+        assert await other.conversation_is_hydrated(room_id=ROOM, thread_id=thread)
+    assert await principal.install_hydrated_conversation(
+        room_id=ROOM,
+        thread_id="$thread",
+        events=(),
+        complete=True,
+        expected_membership_epoch=0,
+    )
+    await _consume_one_ingestion_batch(Session(imported), principal, account_id=ACCOUNT)
+    assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id="$thread")
+    assert await principal.projection_generation(ROOM) == 1
+
+    for sequence, change in enumerate((OwnMembership(None, "join", 0, 0), OwnMembership("join", "leave", 0, 1)), 2):
+        record = SyncRecord(RecordKind.ROOM_LIFECYCLE, ROOM, {}, membership=change)
+        await _consume_one_ingestion_batch(
+            Session(SyncBatch(stream, sequence, (record,))),
+            principal,
+            account_id=ACCOUNT,
+        )
+    assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("leave", 1)
+    assert await principal.projection_generation(ROOM) == 2
+
+    # One source can have a producer position even if there is no application membership row.
+    await journal_store.backend.write(
+        lambda tx: tx.execute(
+            "INSERT INTO matrix_ingestion_membership (principal_id, room_id, membership, membership_epoch) VALUES (?, ?, ?, ?)",
+            (ACCOUNT, "!producer:example.org", "leave", 3),
+        ),
+    )
+    assert await principal.projection_generation("!producer:example.org") == 3

@@ -42,7 +42,6 @@ def _message(**overrides: Any) -> EmailMessage:  # noqa: ANN401
         "room_name": "Lobby",
         "link": "https://chat.example.org/invite/#r=%40router%3Aexample.org&c=abc",
         "expires_at": EXPIRES_AT,
-        "encrypted": False,
     }
     values.update(overrides)
     return mail.build_invite_mail(**values)
@@ -115,12 +114,6 @@ def test_mail_text() -> None:
         "If you did not expect this invitation, ignore this mail.\n"
     )
     assert message.get_content() == expected
-    encrypted = _message(encrypted=True).get_content()
-    assert encrypted == expected.replace(
-        "(UTC).\n",
-        "(UTC).\nThis room is encrypted: you will not see messages sent before you joined.\n",
-    )
-    assert "encrypted" not in expected
 
 
 def test_names_are_cleaned() -> None:

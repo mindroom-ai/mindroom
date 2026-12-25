@@ -192,7 +192,7 @@ class RoomSetup:
             if client is None
             else await reconcile_managed_rooms(client, self.config_provider(), self.runtime_paths, room_ids)
         )
-        await self._ensure_room_invitations(snapshots)
+        invited = await self._ensure_room_invitations(snapshots)
         all_rooms = load_rooms(runtime_paths=self.runtime_paths)
         all_room_ids = {room_key: room.room_id for room_key, room in all_rooms.items()}
         if all_room_ids and config.mindroom_user is not None:
@@ -203,7 +203,12 @@ class RoomSetup:
                 display_name=config.mindroom_user.display_name,
             )
 
-        await asyncio.gather(*(bot.ensure_rooms() for bot in bots if bot.agent_name != ROUTER_AGENT_NAME))
+        async def join_bot(bot: AgentBot) -> None:
+            if new_rooms := {room_id for room_id in bot.rooms if bot.agent_user.user_id in invited.get(room_id, ())}:
+                await bot.wait_for_room_setup_invites(new_rooms)
+            await bot.ensure_rooms()
+
+        await asyncio.gather(*(join_bot(bot) for bot in bots if bot.agent_name != ROUTER_AGENT_NAME))
 
         await self.refresh_agent_reply_memberships()
         await self.publish_room_state()
@@ -276,7 +281,7 @@ class RoomSetup:
         if client is not None:
             await ensure_server_emoji_room(client, self.config_provider(), self.runtime_paths)
 
-    async def _ensure_room_invitations(self, snapshots: dict[str, RoomStateSnapshot]) -> None:
+    async def _ensure_room_invitations(self, snapshots: dict[str, RoomStateSnapshot]) -> dict[str, set[str]]:
         """Ensure all agents and the internal user are invited to their configured rooms.
 
         The owner's client performs these invitations because it has admin privileges
@@ -284,11 +289,11 @@ class RoomSetup:
         """
         client = self.owner_client()
         if client is None:
-            return
+            return {}
         config = self.config_provider()
         joined_rooms = await get_joined_rooms(client)
         if not joined_rooms:
-            return
+            return {}
 
         server_name = extract_server_name_from_homeserver(
             constants.runtime_matrix_homeserver(runtime_paths=self.runtime_paths),
@@ -302,6 +307,7 @@ class RoomSetup:
 
         read_excluded_unmanaged = self.excluded_unmanaged_room_ids
         excluded_unmanaged: set[str] | None = set()
+        invited: dict[str, set[str]] = {}
         for room_id in joined_rooms:
             configured_bots = configured_bot_user_ids_for_room(config, room_id, self.runtime_paths)
             managed = bool(configured_bots) or is_configured_room(config, room_id, self.runtime_paths)
@@ -328,9 +334,15 @@ class RoomSetup:
             invite_user_ids = _room_user_ids_to_invite(config, room_id, self.runtime_paths) if managed else set()
             if internal_user_id is not None:
                 invite_user_ids.add(internal_user_id)
-            await _invite_missing(client, room_id, [*sorted(invite_user_ids), *configured_bots], current_members)
+            invited[room_id] = await _invite_missing(
+                client,
+                room_id,
+                [*sorted(invite_user_ids), *configured_bots],
+                current_members,
+            )
 
         logger.info("Ensured room invitations for all configured responders and authorized users")
+        return invited
 
     def resolve_aliases(self, bots: list[AgentBot], config: Config) -> None:
         """Resolve currently known room aliases into each bot's configured room IDs."""
@@ -344,12 +356,15 @@ async def _invite_missing(
     room_id: str,
     user_ids: Iterable[str],
     current_members: set[str],
-) -> None:
+) -> set[str]:
     """Invite each listed user who is not yet a member of a room."""
+    invited: set[str] = set()
     for user_id in user_ids:
         if user_id in current_members:
             continue
         if await invite_to_room(client, room_id, user_id):
             current_members.add(user_id)
+            invited.add(user_id)
         else:
             logger.warning("room_invite_failed", room_id=room_id, user_id=user_id)
+    return invited

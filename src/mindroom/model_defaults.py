@@ -12,6 +12,7 @@ from mindroom.providers.model_families import parse_claude_model, parse_openai_g
 __all__ = (
     "ANTHROPIC_BASE_URL_DEFAULT",
     "ANTHROPIC_OPENROUTER_BASE_URL",
+    "ANTHROPIC_SYSTEM_UPDATE_MODELS",
     "AZURE_OPENAI_API_VERSION_DEFAULT",
     "CARTESIA_TTS",
     "CEREBRAS_HOST_DEFAULT",
@@ -92,6 +93,8 @@ class ModelPreset:
 _ANTHROPIC_FABLE = "claude-fable-5-2"
 _ANTHROPIC_OPUS = "claude-opus-5-6"
 _ANTHROPIC_SONNET = "claude-sonnet-5-6"
+# Sonnet 5.6 can miscalculate when an update follows a calculation-only question.
+ANTHROPIC_SYSTEM_UPDATE_MODELS = frozenset({"claude-opus-5-5", "claude-opus-5-6"})
 _ANTHROPIC_HAIKU = "claude-haiku-5-5"
 # The context window Claude Code gives a model id without its ``[1m]`` suffix.
 _CLAUDE_CODE_CONTEXT_WINDOW = 200_000

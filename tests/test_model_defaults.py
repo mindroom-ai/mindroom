@@ -136,7 +136,9 @@ def test_saas_default_config_is_generated_from_config_init(tmp_path: Path) -> No
     )
     config = validate_config_with_runtime(generated, runtime)
     mind_tools = config.personal_agents["mind"].agent.tools
-    assert {"triggers", "report_publishing", "thread_snooze"} <= {tool.name for tool in mind_tools if tool.defer}
+    assert {"triggers", "report_publishing", "thread_snooze", "personal_status"} <= {
+        tool.name for tool in mind_tools if tool.defer
+    }
     excluded_tools = {"update_awareness", "script", "workflow", "mcp_matrix_mcp"}
     assert excluded_tools.isdisjoint(tool.name for tool in [*mind_tools, *config.defaults.tools])
     assert "update_awareness" not in yaml.dump(generated)

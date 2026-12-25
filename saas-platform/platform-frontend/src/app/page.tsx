@@ -660,9 +660,15 @@ export default function LandingPage() {
 
       <footer className="paint bg-dusk-ground pt-7 pb-12 text-[0.9375rem] text-cream/75 [--focus-ring:var(--color-cream)]">
         <div className={`${containerClass} flex flex-wrap items-center justify-between gap-6`}>
-          <div className="flex items-center gap-3">
-            <MindRoomLogo size={24} />
-            <span>MindRoom is open source under the Apache 2.0 license.</span>
+          <div className="flex flex-col items-start gap-3">
+            <div className="flex items-center gap-3">
+              <MindRoomLogo size={24} />
+              <span>MindRoom is open source under the Apache 2.0 license.</span>
+            </div>
+            <a href="https://allpurpose.com/" rel="noreferrer" className="ml-9 flex items-center gap-2 text-sm hover:text-cream">
+              Supported by
+              <img src="/res/branding/all-purpose-light.svg" alt="All Purpose" width={136} className="my-1" />
+            </a>
           </div>
           <div className="flex flex-wrap gap-x-6 gap-y-2">
             {footerLinks.map((link) => (

@@ -33,6 +33,15 @@ const hero = () => within(document.querySelector('section') as HTMLElement)
 const selfHost = () => within(document.getElementById('self-host') as HTMLElement)
 
 describe('LandingPage', () => {
+  it('credits All Purpose in the footer', () => {
+    render(<LandingPage />)
+
+    const footer = within(document.querySelector('footer')!)
+    const credit = footer.getByRole('link', { name: 'Supported by All Purpose' })
+    expect(credit).toHaveAttribute('href', 'https://allpurpose.com/')
+    expect(within(credit).getByRole('img', { name: 'All Purpose' })).toHaveAttribute('src', '/res/branding/all-purpose-light.svg')
+  })
+
   it('links to the public documentation', () => {
     render(<LandingPage />)
 

@@ -10,7 +10,6 @@ import socket
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -19,7 +18,6 @@ from mindroom import secret_requests
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
 from mindroom.api import sandbox_runner, sandbox_worker_prep
 from mindroom.config.main import Config
-from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths, resolve_runtime_paths
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import service as egress_service
@@ -61,6 +59,7 @@ from mindroom.workers.protocol import CallEnvironment
 from tests.agent_tool_helpers import detached_policy
 from tests.api.sandbox_runner_support import execute_call
 from tests.api.test_sandbox_runner_api import SANDBOX_TOKEN, _write_general_agent_config
+from tests.bot_helpers import _hook_plugin
 from tests.runtime_fixture_helpers import runtime_paths_for
 from tests.support.plugins import publish_test_plugins
 from tests.test_plugins import _bind_runtime_paths
@@ -112,14 +111,7 @@ async def _shell_environment(ctx: ToolEnvironmentContext) -> None:
 
 
 def _registry(*callbacks: object) -> HookRegistry:
-    plugin = SimpleNamespace(
-        name="environment-plugin",
-        discovered_hooks=callbacks,
-        discovered_automations=(),
-        entry_config=PluginEntryConfig(path="./plugins/environment-plugin"),
-        plugin_order=0,
-    )
-    return HookRegistry.from_plugins([plugin])
+    return HookRegistry.from_plugins([_hook_plugin("environment-plugin", callbacks)])
 
 
 @dataclass

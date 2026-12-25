@@ -4412,7 +4412,7 @@ For a single agent, the file backend writes memory only when the agent uses the 
 A team whose members all use `file` appends each message it answers to the team's `MEMORY.md`, even without auto-flush.
 Before each standard-mode reply, MindRoom inlines `MEMORY.md` into the prompt under a header with its path, so the agent does not need to re-read it, and adds memories that match the message (in minimal mode, agents read `MEMORY.md` and `memory/` or call the `memory` tool on demand instead).
 An ongoing conversation's inlined copy can miss lines added to `MEMORY.md` since it last loaded the file, for example from another conversation: lines added anywhere while the file fits the preload limit below, and lines added at the end of a file the limit cuts, until the model route's cache or live session expires from inactivity, or the conversation's history is compacted; edited or deleted lines apply from its next reply, new conversations load the current file (its first lines that fit, when the limit cuts it), and the agent can read the file directly.
-On a route that keeps the system prompt unchanged while its cache is warm and sends changes as a system prompt update, such as Claude Opus through OpenRouter with the hour-long prompt cache, an edited or deleted line that an update can state exactly reaches the conversation as such an update, and the old line can stay quoted in that conversation's later requests until its held prompt starts over: when it idles past the cache lifetime, its history is compacted or its updates alone would need that, the route or model changes, or a change comes that an update cannot state, such as one too long or one whose lines appear more than once in the prompt.
+On a route that keeps the system prompt unchanged while its cache is warm and sends changes as a system prompt update, such as Claude Opus 5.5/5.6 on Anthropic's direct API, or supported Claude Opus models through OpenRouter, with the hour-long prompt cache, an edited or deleted line that an update can state exactly reaches the conversation as such an update, and the old line can stay quoted in that conversation's later requests until its held prompt starts over: when it idles past the cache lifetime, its history is compacted or its updates alone would need that, the route or model changes, or a change comes that an update cannot state, such as one too long or one whose lines appear more than once in the prompt.
 Such a change, and the first request after the hold starts over, sends the current prompt without the old line.
 `MEMORY.md` is cut by the rule that cuts every [context file](https://docs.mindroom.chat/configuration/agents/#file-based-context-loading): `defaults.max_preload_file_chars` (default `30000`, minimum `1`) characters per file.
 A longer file inlines its first whole lines that fit the limit, counted as they are in the file (only a line feed ends a line), and withholds the rest; only a first line longer than the limit inlines its first characters.
@@ -8680,7 +8680,9 @@ Enable end-to-end encryption for the current room.
 `!encrypt confirm` enables encryption and is restricted to Matrix room admins.
 A MindRoom account in the room also needs permission to change room state; otherwise the command answers `I need moderator rights in this room to enable encryption.`, and a room admin can enable encryption from their own Matrix client.
 Any other failure asks you to run the command again.
-People joining an encrypted room later cannot read messages sent before they joined.
+People invited to an encrypted room later can read earlier messages if the room's history setting is `shared` or `world_readable`: the inviter's app or MindRoom account passes on the keys.
+Messages sent while the setting was `invited` or `joined` stay hidden from them, and so do messages agents sent before MindRoom supported this.
+People who join without an invite cannot read earlier messages.
 
 ### `!e2ee`
 
@@ -15965,7 +15967,7 @@ A rule with `arguments` (or a `script` rule) can decide per call from the argume
 | `edit` | Replaces the text of the owner's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
 | `redact` | Deletes the owner's own message or reaction `event_id` in `room_id`, with `message` as the reason |
 | `join`, `leave` | Joins or leaves `room_id` |
-| `invite` | Invites `user_id` into `room_id` |
+| `invite` | Invites `user_id` into `room_id` without sharing encrypted history; this tool has no room keys |
 | `create_room` | Creates a private room called `name` and invites nobody; `invite` adds people |
 | `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the owner's marked-unread flag |
 
@@ -18400,6 +18402,7 @@ The panel needs [live updates](https://docs.mindroom.chat/streaming/#live-update
 Delegated runs do not create a Matrix thread and cannot ask the user interactive questions.
 When a subagent job needs approval for a tool, the card appears in the source room and thread and the job continues after the decision.
 Subagents started in the same step can run concurrently.
+At most four background subagents, not counting agents of workflow runs, begin their setup at the same time; the others wait their turn.
 When background jobs are off, `delegate` is excluded, or an agent of a workflow run starts them, subagents run inside the call and are not offered tools that need approval.
 An approval rule for `run_subagent` or `continue_subagent` can still ask for approval of the call itself.
 A standard Matrix subagent running as a background job can start and continue its own subagents as jobs, then use `job` and `steer_subagent` to manage them.
@@ -20306,7 +20309,9 @@ When the Matrix invite does not clearly succeed (a refusal, a timeout or an unex
 When the account that stopped while sending is no longer configured, a joined MindRoom account that can post in the room revokes the link and posts the notice at startup.
 The link is revoked before its notice is sent, and a notice that fails to send is logged and not retried, so the thread can miss it.
 
-In an encrypted room, the newcomer does not see messages sent before they joined; the mail says so.
+Whoever uses the link can see earlier messages in `shared` or `world_readable` rooms.
+For encrypted messages, the inviter must have shareable keys, and only devices already cross-signed at invitation time receive them; see [encrypted history](https://docs.mindroom.chat/matrix/#encrypt) for the limits.
+They cannot read earlier messages in `invited` or `joined` rooms.
 Whether agents answer the newcomer follows the normal [access rules](https://docs.mindroom.chat/authorization/): in a room that is not one of an agent's managed rooms, the agent may stay silent for them.
 A homeserver that needs a registration token cannot be used to sign up; the newcomer needs an account on another homeserver that federates with yours.
 
@@ -21087,6 +21092,16 @@ V2 link markers record the opposite room ID and thread root ID in room history w
 A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
 Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
 Contact rooms are excluded.
+
+## Encrypted history sharing
+
+An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.
+The received keys are the inviter's word: they never mark a message as verified.
+Messages from before the join never start work.
+Personal rooms and the rooms of agents people create use `invited` history visibility.
+Ordinary managed rooms inherit the homeserver's default, `shared` on Synapse and Tuwunel.
+[Email invites](https://docs.mindroom.chat/email-invites/) follow the same history visibility rules as other invitations.
+Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before MindRoom supported this have no mark and are not shared.
 
 ## Protecting the primary from worker code
 
@@ -25330,11 +25345,12 @@ In a conversation several people use, those later turns include replies to someo
 Use `persist=False` for live data such as location or weather.
 Use stable keys and deterministic text for persisted items.
 
-## System prompt enrichment (`system:enrich`)
+## Instruction enrichment (`system:enrich`)
 
-`system:enrich` runs after `message:enrich` and adds instructions to the agent's system prompt for the current turn.
+`system:enrich` runs after `message:enrich` and adds instructions for the current turn.
 For teams, the same instructions go to the team and to each member agent.
-A reply resumed after a tool approval runs the hook again, and its instructions reach the agent's or team's new runs, while a run that paused keeps the system prompt it paused with.
+A reply resumed after a tool approval runs the hook again: new runs get the current stable instructions, but the paused run keeps its original system prompt and turn context.
+An agent's new run for the same message keeps the volatile instructions as they were sent, while new team member tasks get current volatile instructions after the task.
 Add items with `ctx.add_instruction()`, or return `EnrichmentItem` objects as with `message:enrich`:
 
 ```python
@@ -25352,9 +25368,10 @@ async def inject_room_tags(ctx: SystemEnrichContext) -> None:
         )
 ```
 
-Items are rendered in a `<mindroom_system_context>` block, with `"stable"` items first and `"volatile"` items last, each group sorted by key.
-`persist` has no effect here because system enrichment always applies to the current turn only.
-Changing the system prompt invalidates more of the provider's prompt cache, so use `system:enrich` only for room- or turn-scoped instructions that need system-level priority, and `message:enrich` with `persist=False` for live data.
+Use `cache_policy="volatile"` (the default) for instructions that may change between turns: they go in transient context after the message, cost their tokens on each turn that includes them, and leave the earlier prompt cache intact.
+Later turns, including replies to other people, still see volatile instructions where they were sent, so name the person or message each instruction applies to.
+Use `cache_policy="stable"` for instructions that rarely change: they go in the system prompt, and changing them makes the provider read the conversation again.
+`persist` does not control placement for `system:enrich`.
 The keys `matrix_message_target` and `room_instructions` are reserved; MindRoom replaces or drops hook items that use them.
 
 ## Enrichment in minimal mode
