@@ -2794,7 +2794,12 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
     restarted_runner = unwrap_extracted_collaborator(_bot(tmp_path / "restart")._response_runner)
     request = restarted_runner.approvals.approval_response_request(gen2, target=runtime.target)
     preparer = restarted_runner.deps.request_preparer
-    instruction = EnrichmentItem(key="plugin", text="Answer in one sentence.", minimal_required=True)
+    instruction = EnrichmentItem(
+        key="plugin",
+        text="Answer in one sentence.",
+        cache_policy="stable",
+        minimal_required=True,
+    )
     enrich = AsyncMock(return_value=[instruction])
     monkeypatch.setattr(type(preparer.ingress_hook_runner), "apply_system_enrichment", enrich)
     request = await preparer.with_system_enrichment(request, target_member_names=None)

@@ -94,7 +94,7 @@ router:
   threshold: 0.65
 ```
 
-For TypeSafe and OpenAI Decisions responder selection, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
+When probability backends select a responder, both the chosen option's probability and the backend's confidence must reach `router.threshold`.
 
 For ordinary room routing, the backend receives each candidate's role, tools, delegation targets, and brief instructions, the current message, and the last three visible messages with senders replaced by aliases.
 Tool calls in those messages appear as `<tool>` tags with the same short input and output previews the chat shows.

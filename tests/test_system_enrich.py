@@ -816,7 +816,7 @@ async def test_an_approval_resume_runs_system_enrich_for_the_run_it_resumes(
     assert resumed.await_args.kwargs["system_enrichment_items"] == (_MARKER,)
     if member_names:
         assert team_resume.await_args.kwargs["model_name"] == "large"
-        items = team_resume.await_args.kwargs["transient_enrichment_items"]
+        items = team_resume.await_args.kwargs["member_enrichment_items"]
         if source_kind == SILENT_SCHEDULE_SOURCE_KIND:
             [guidance] = items
             assert guidance.key == SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY
