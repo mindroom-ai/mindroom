@@ -27,6 +27,7 @@ from mindroom.api.config_lifecycle import rebind_current_request_snapshot
 from mindroom.embeddings.base import EmbeddingPurpose  # noqa: TC001 - Pydantic resolves the type
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import PreparedRecallEmbedder, prepare_recall_embedder
+from mindroom.logging_config import get_logger
 from mindroom.origins import allowed_client_origins
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
@@ -54,6 +55,7 @@ _RATE_WINDOW_SECONDS = 60
 _CONCURRENCY_RETRY_SECONDS = 2
 _RATE_BUDGET: dict[EmbeddingPurpose, int] = {"query": 60, "document": 600}
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/api/recall/v1", tags=["recall"])
 
 
@@ -273,6 +275,7 @@ async def _embed(request: Request, room_id: str | None = None) -> JSONResponse:
     state = app_state(request.app)
     if state.recall_limiter is None:
         state.recall_limiter = RecallLimiter()
+    disconnected = False
     try:
         with state.recall_limiter.slot(requester_id, body.purpose, count):
             client = prepared.create_embedder()
@@ -281,11 +284,17 @@ async def _embed(request: Request, room_id: str | None = None) -> JSONResponse:
                 try:
                     vectors = await client.aembed(body.texts, purpose=body.purpose)
                 finally:
+                    # The watcher returns normally only after receiving a disconnect.
+                    disconnected = watcher.done() and not watcher.cancelled() and watcher.exception() is None
                     watcher.cancel()
                     await asyncio.gather(watcher, return_exceptions=True)
     except TimeoutError:
+        if not disconnected:
+            logger.warning("recall_embedding_failed", error_kind="timeout", text_count=count)
         raise HTTPException(503, _UNAVAILABLE) from None
     except EmbedderRequestError as exc:
+        if not disconnected:
+            logger.warning("recall_embedding_failed", error_kind=exc.kind, text_count=count)
         retry = exc.retry_after_seconds
         seconds = max(1, math.ceil(retry)) if retry is not None and math.isfinite(retry) else None
         if exc.kind == "rate_limit":

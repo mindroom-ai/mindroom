@@ -472,10 +472,15 @@ async def test_timeout_releases_inference_slot(api: _Api, monkeypatch: pytest.Mo
             cancelled = True
         raise AssertionError
 
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, capture_logs() as logs:
         patch.setattr(recall, "_EMBED_TIMEOUT_SECONDS", 0.05)
         api.upstream = stall
         assert (await api.embed(signature, purpose="document")).status_code == 503
+    warnings = [entry for entry in logs if entry["event"] == "recall_embedding_failed"]
+    assert warnings == [
+        {"event": "recall_embedding_failed", "error_kind": "timeout", "text_count": 1, "log_level": "warning"},
+    ]
+    assert _TEXT not in str(logs)
     assert cancelled
     api.upstream = None
     assert (await api.embed(signature, purpose="document")).status_code == 200

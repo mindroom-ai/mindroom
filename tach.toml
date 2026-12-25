@@ -18964,6 +18964,7 @@ depends_on = [
     "mindroom.embeddings.base",
     "mindroom.embeddings.errors",
     "mindroom.embeddings.factory",
+    "mindroom.logging_config",
     "mindroom.origins",
     "mindroom.requester_identity",
     "mindroom.runtime_env_policy",
