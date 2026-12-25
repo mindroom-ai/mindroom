@@ -6987,7 +6987,7 @@ expose = [
     "matrix_message_target_item",
     "merge_fork_parent_display_names",
     "personal_status_items",
-    "prepare_memory_and_model_context",
+    "prepare_model_context",
     "thread_fork_item",
     "with_matrix_message_target",
     "with_silent_schedule_delivery",
@@ -8393,7 +8393,6 @@ visibility = [
     "mindroom.matrix.thread_fork_access",
     "mindroom.orchestration.plugin_http_runtime",
     "mindroom.plugin_http",
-    "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.thread_link_markers",
 ]
 
@@ -16604,6 +16603,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.delegation.steering",
     "mindroom.active_runs",
     "mindroom.workflow_constants",
     "mindroom.delegation.parent_updates",
@@ -16629,6 +16629,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.execution",
     "mindroom.tool_jobs.follow_ups",
@@ -17457,6 +17458,7 @@ depends_on = [
 path = "mindroom.tool_jobs.background_after"
 depends_on = []
 visibility = [
+    "mindroom.custom_tools.subagent_parent",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.execution",
 ]
@@ -21529,7 +21531,6 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
-    "mindroom.matrix.history_visibility",
     "mindroom.matrix.room_thread_pages",
     "mindroom.matrix.thread_fork_access",
     "mindroom.matrix.thread_links",
@@ -23227,6 +23228,9 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.subagent_parent"
 depends_on = [
+    "mindroom.delegation.steering",
+    "mindroom.tool_jobs.background_after",
+    "mindroom.tool_jobs.runtime",
     "mindroom.delegation.parent_updates",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.authoring",

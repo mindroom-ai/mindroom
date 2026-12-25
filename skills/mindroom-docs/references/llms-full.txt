@@ -15713,8 +15713,9 @@ The tool uses normal [tool approvals](https://docs.mindroom.chat/tool-approval/)
 Select a counterpart by its root or reply event ID.
 `room_id` accepts a room ID, alias, or name and defaults to the current room; it requires `thread_id`.
 Links work within or across encrypted and unencrypted rooms.
-The original human requester must be joined to both rooms.
-The linked roots and markers must fall within the Matrix history visibility of the requester and everyone in the output audience, including managed agents.
+The agent and the original human requester must be joined to both rooms, but the other members can differ.
+The linked roots and markers must fall within the requester’s Matrix history visibility.
+Links reveal the other room’s ID and thread root ID to anyone who can read the link marker, but do not grant access to the other room or its messages.
 An unfiltered list can omit links whose peers cannot be verified.
 A filtered list returns an error if the selected pair cannot be verified.
 In an encrypted room, only the newest 300 references to a thread root are read, so an older link in a thread with many scheduled runs or poll votes is neither listed nor unlinked.
@@ -16216,7 +16217,7 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 The tool also takes the standard [`mindroom_output_path`](https://docs.mindroom.chat/tools/execution-and-coding/#workspace-and-tool-output-files) argument, which saves the tool result to a file; it does not change where the message goes.
 
 `send` requires text, attachments, or both.
-After a fresh successful send from one thread to another, MindRoom tries to link the two threads if the [link privacy checks](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links) allow it.
+After a fresh successful send from one thread to another, MindRoom tries to link the two threads under the same [access rules as `thread_links`](https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_links).
 This applies to new threads and attachment sends.
 Linking does not change message delivery or its receipt.
 `edit` requires non-empty text and can only edit messages the agent's own account sent.
@@ -18367,6 +18368,15 @@ Pass its Subagent ID (not the Job ID) or a unique prefix of at least eight lower
 The call returns immediately; the child reads the update at its next model step, after any pending approval, without losing progress.
 A queued receipt does not confirm delivery: if the turn ends before the next step, a completed result notes the undelivered update.
 If the child has finished, use `continue_subagent` instead; use `job(action="cancel")` only to abort the job.
+
+### Messages Between Subagents
+
+Running subagents in the same conversation can send private notes to each other, even when different leads started them.
+`list_peers()` gives you your ID and who started you, plus your peers' IDs, titles, and starters.
+`send_peer_message(to, text)` queues a note for the next model step, not a read receipt.
+For example, a coder can tell a tester the patch is ready, then call `wait_for_peer_message(wait_seconds=30)` to wait for the test result without polling.
+A lead already waiting with `job(action="wait")` wakes when a note arrives.
+If the receiver has ended, ask its starter to continue it.
 
 ### Agent Delegation
 
@@ -21126,11 +21136,12 @@ Counts report only the visible results returned.
 `thread_move` also enforces the requester’s room history visibility: it only copies a source thread the requester can read in full.
 It does not copy thread tags to the destination.
 Tags stay on the source thread, where resolving it ends any active snooze.
-Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require a human requester joined to both rooms.
-Agent reads and writes verify that both roots and the markers used as evidence fall within the requester’s and output audience’s Matrix history visibility, not that those users have the historical encryption keys.
-V2 link markers record the opposite room ID and thread root ID in room history without copying message text.
+Agent-side thread-link reads and writes, including automatic links after `matrix_message` sends, require both the agent and the original human requester to be currently joined to both rooms and stay within the tool’s room policy scope.
+The requester must be able to see both roots and the markers used as evidence under Matrix history visibility; the audiences of the rooms do not have to match.
+Members who can read a link marker can see the other room’s ID and thread root ID even if they aren’t in that room; the marker contains no message text or room name.
+An authorized agent can list those IDs, but a link grants no access to the other room or its messages.
 A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
-Unlink markers carry no peer selectors, and MindRoom mirrors them only where the audience could read the original marker.
+Unlink markers carry no peer selectors.
 Contact rooms are excluded.
 
 [Find anything](https://docs.mindroom.chat/memory/#find-anything-embeddings) separately requires operator enablement, a client session for a human requester, composer eligibility, and embedding policy approval.

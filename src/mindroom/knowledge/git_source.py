@@ -140,24 +140,32 @@ async def _terminate_git_process(
         await _wait_for_process_group_exit(owned_process_group_id)
 
 
-def _http_credentials(
-    credentials_service: str | None,
-    runtime_paths: RuntimePaths,
+async def _reap_git_process(
+    process: asyncio.subprocess.Process,
     *,
-    credentials: Mapping[str, object] | None = None,
-) -> tuple[str, str] | None:
-    """Return HTTP basic-auth userinfo for one credentials service, if any.
+    owned_process_group_id: int | None,
+) -> asyncio.CancelledError | None:
+    """Finish terminating Git even when cancelled; return the cancellation for the caller to raise."""
+    cleanup_task = asyncio.create_task(
+        _terminate_git_process(process, owned_process_group_id=owned_process_group_id),
+    )
+    cancellation = await _drain_owned_task(cleanup_task)
+    cleanup_task.result()
+    return cancellation
+
+
+def _redacted_git_command(args: list[str]) -> str:
+    return " ".join(["git", *(redact_url_credentials(arg) for arg in args)])
+
+
+def _http_credentials(credentials: Mapping[str, object]) -> tuple[str, str] | None:
+    """Return HTTP basic-auth userinfo from one service's stored credentials, if any.
 
     A bare token is the common case, so a service that stores one without a
     username authenticates as ``x-access-token``. An explicit password wins over
     a token, because a service configured with both is describing a real account
     rather than a token identity.
     """
-    if not credentials_service:
-        return None
-
-    if credentials is None:
-        credentials = get_runtime_shared_credentials_manager(runtime_paths).load_credentials(credentials_service) or {}
     username = credentials.get("username")
     token = credentials.get("token") or credentials.get("api_key")
     password = credentials.get("password")
@@ -184,27 +192,11 @@ def _git_http_basic_auth_env(clean_url: str, username: str, secret: str) -> dict
     }
 
 
-def _git_auth_env(
-    repo_url: str,
-    credentials_service: str | None,
-    runtime_paths: RuntimePaths,
-    *,
-    credentials: Mapping[str, object] | None = None,
-) -> dict[str, str] | None:
+def _git_auth_env(repo_url: str, credentials: Mapping[str, object]) -> dict[str, str] | None:
     """Return process-local Git config that injects credentials without persisting them.
 
-    Returns None rather than raising for a URL ``urlsplit`` refuses -- one whose
-    netloc holds a codepoint that NFKC-normalises to a delimiter. Such a URL
-    would raise here with the password quoted in the exception message, and no
-    redactor can clean that: there is no ASCII ``@`` for one to anchor on.
-
-    Every caller today reaches this only after ``_persistable_remote_url`` has
-    already refused those URLs, so the guard is unreachable in the current call
-    order. It is here anyway because that ordering is not a property of this
-    function, and the recurring failure in this area has been protection that
-    turned out to hold only under assumptions the next edit was free to break.
-    Returning None is the right answer regardless: a URL that will be refused
-    needs no credentials injected for it.
+    Returns None for a URL ``urlparse`` refuses, because the exception text
+    would quote the password.
     """
     clean_url = credential_free_repo_url(repo_url)
     try:
@@ -217,11 +209,7 @@ def _git_auth_env(
     if embedded_userinfo is not None:
         return _git_http_basic_auth_env(clean_url, *embedded_userinfo)
 
-    credentials_userinfo = (
-        _http_credentials(credentials_service, runtime_paths, credentials=credentials)
-        if parsed_clean_url.scheme in {"http", "https"}
-        else None
-    )
+    credentials_userinfo = _http_credentials(credentials) if parsed_clean_url.scheme in {"http", "https"} else None
     if credentials_userinfo is not None:
         return _git_http_basic_auth_env(clean_url, *credentials_userinfo)
 
@@ -255,12 +243,7 @@ async def _resolved_git_auth_env(
         username, token = await github_app_token_provider.resolve(repo_url, credentials)
         return _git_http_basic_auth_env(credential_free_repo_url(repo_url), username, token)
 
-    return _git_auth_env(
-        repo_url,
-        credentials_service,
-        runtime_paths,
-        credentials=credentials if credentials_service else None,
-    )
+    return _git_auth_env(repo_url, credentials)
 
 
 #: scp-style SSH syntax (``git@github.com:org/repo.git``), which ``urlparse``
@@ -371,19 +354,12 @@ def _persistable_remote_url(repo_url: str, base_id: str) -> str:
     # below by the authority checks, which is where it should be rejected.
     clean_url = credential_free_repo_url(repo_url)
 
-    # Before any shape is recognised: until the decoded form agrees with the raw
-    # one, no branch below is reasoning about the string a client will use. This
-    # sat after the scp branch, so an encoded separator reached disk by taking a
-    # different route than the one it was written to block.
     if len(clean_url) > MAX_REDACTABLE_TOKEN_LENGTH:
-        # Decoding to a fixed point is quadratic in the nesting depth of the
-        # input, and nothing above this call bounds it: 195 KiB of nested
-        # ``%25`` took 16.8 s. Unlike the redactor's copy of this bound, the
-        # input here is operator-authored config rather than remote output, so
-        # this is a guard against a foot-gun rather than an attacker -- but a
-        # repository URL is never this long, so refusing costs nothing real.
+        # Decoding to a fixed point is quadratic in the nesting depth of the input.
         raise _unwritable_remote(base_id, "the URL is implausibly long")
 
+    # The decoded form is checked before any shape is matched, so an encoded
+    # separator cannot pass as another shape.
     decoded_url = fully_unquoted(clean_url)
     if decoded_url.count("@") != clean_url.count("@"):
         raise _unwritable_remote(base_id, "a percent-encoded separator hides part of the URL")
@@ -642,11 +618,7 @@ class GitKnowledgeSource:
         process = spawn_task.result()
         owned_process_group_id = process.pid if owns_process_group else None
         if spawn_cancellation is not None:
-            cleanup_task = asyncio.create_task(
-                _terminate_git_process(process, owned_process_group_id=owned_process_group_id),
-            )
-            await _drain_owned_task(cleanup_task)
-            cleanup_task.result()
+            await _reap_git_process(process, owned_process_group_id=owned_process_group_id)
             raise spawn_cancellation from None
         try:
             timeout_seconds = self._sync_timeout_seconds()
@@ -655,33 +627,20 @@ class GitKnowledgeSource:
             else:
                 stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
         except asyncio.CancelledError as exc:
-            cleanup_task = asyncio.create_task(
-                _terminate_git_process(process, owned_process_group_id=owned_process_group_id),
-            )
-            await _drain_owned_task(cleanup_task)
-            cleanup_task.result()
+            await _reap_git_process(process, owned_process_group_id=owned_process_group_id)
             raise exc from None
         except TimeoutError as exc:
-            cleanup_task = asyncio.create_task(
-                _terminate_git_process(process, owned_process_group_id=owned_process_group_id),
-            )
-            cancellation = await _drain_owned_task(cleanup_task)
-            cleanup_task.result()
+            cancellation = await _reap_git_process(process, owned_process_group_id=owned_process_group_id)
             if cancellation is not None:
                 raise cancellation from None
-            command = " ".join(["git", *(redact_url_credentials(arg) for arg in args)])
-            msg = f"Git command timed out after {timeout_seconds:.0f}s: {command}"
+            msg = f"Git command timed out after {timeout_seconds:.0f}s: {_redacted_git_command(args)}"
             raise RuntimeError(msg) from exc
 
         # A completed Git leader may still leave a filter/helper behind. Direct
         # refreshes own a private group and must drain it before releasing the
         # inherited source lock. A refresh subprocess leaves this to its outer
         # process-group supervisor instead.
-        cleanup_task = asyncio.create_task(
-            _terminate_git_process(process, owned_process_group_id=owned_process_group_id),
-        )
-        cancellation = await _drain_owned_task(cleanup_task)
-        cleanup_task.result()
+        cancellation = await _reap_git_process(process, owned_process_group_id=owned_process_group_id)
         if cancellation is not None:
             raise cancellation from None
 
@@ -691,11 +650,18 @@ class GitKnowledgeSource:
         stdout_text = stdout.decode("utf-8", errors="replace").strip()
         stderr_text = stderr.decode("utf-8", errors="replace").strip()
         details = redact_credentials_in_text(stderr_text or stdout_text)
-        command = " ".join(["git", *(redact_url_credentials(arg) for arg in args)])
-        msg = f"Git command failed with exit code {process.returncode}: {command}"
+        msg = f"Git command failed with exit code {process.returncode}: {_redacted_git_command(args)}"
         if details:
             msg = f"{msg}\n{details}"
         raise RuntimeError(msg)
+
+    async def _remote_auth_env(self, git_config: KnowledgeGitConfig) -> dict[str, str] | None:
+        return await _resolved_git_auth_env(
+            git_config.repo_url,
+            git_config.credentials_service,
+            self.runtime_paths,
+            self._github_app_token_provider,
+        )
 
     async def _ensure_lfs_available(self) -> None:
         if not self._uses_lfs() or self._lfs_checked:
@@ -740,12 +706,7 @@ class GitKnowledgeSource:
                 return
         await self._run_git(
             self._lfs_pull_args(git_config),
-            env=await _resolved_git_auth_env(
-                git_config.repo_url,
-                git_config.credentials_service,
-                self.runtime_paths,
-                self._github_app_token_provider,
-            ),
+            env=await self._remote_auth_env(git_config),
             remote=True,
         )
         if resolved_head is None:
@@ -822,12 +783,7 @@ class GitKnowledgeSource:
                 "origin",
                 f"+refs/heads/{git_config.branch}:refs/remotes/{remote_ref}",
             ],
-            env=await _resolved_git_auth_env(
-                git_config.repo_url,
-                git_config.credentials_service,
-                self.runtime_paths,
-                self._github_app_token_provider,
-            ),
+            env=await self._remote_auth_env(git_config),
             remote=True,
         )
         remote_head = await self._rev_parse(remote_ref)
@@ -845,8 +801,7 @@ class GitKnowledgeSource:
             ["checkout", "--force", "-B", git_config.branch, remote_ref],
             env=self._lfs_skip_smudge_env(),
         )
-        # Reviewed with Bas (2026-04-17): program-owned checkout, hard reset is the
-        # intentional way to realign it with the configured remote state.
+        # The hard reset is deliberate: MindRoom owns this checkout.
         await self._run_git(["reset", "--hard", remote_ref], env=self._lfs_skip_smudge_env())
         if worktree_missing:
             await asyncio.to_thread(self._clear_lfs_hydrated_head)

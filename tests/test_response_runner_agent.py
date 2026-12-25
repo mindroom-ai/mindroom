@@ -2420,9 +2420,9 @@ class TestAgentBot(AgentBotTestBase):
             runtime_paths: RuntimePaths,
             timezone: str,
             model_prompt: str | None = None,
-        ) -> tuple[str, Sequence[ResolvedVisibleMessage], str, list[ResolvedVisibleMessage]]:
+        ) -> tuple[str, list[ResolvedVisibleMessage]]:
             _ = config, runtime_paths, timezone
-            return prompt, thread_history, model_prompt or prompt, list(thread_history)
+            return model_prompt or prompt, list(thread_history)
 
         stale_history = [
             _visible_message(
@@ -2459,7 +2459,7 @@ class TestAgentBot(AgentBotTestBase):
             patch_response_runner_module(
                 should_use_streaming=AsyncMock(return_value=False),
                 stream_agent_response=streamed_answer(answer),
-                prepare_memory_and_model_context=passthrough_prepare_context,
+                prepare_model_context=passthrough_prepare_context,
                 apply_post_response_effects=AsyncMock(),
             ),
         ):
