@@ -5,8 +5,7 @@ icon: lucide/scale
 # Egress Broker Design Decisions
 
 Worker code can use a credential through the egress broker but can never read it.
-Every decision below serves that guarantee.
-[What the broker cannot protect against](../deployment/egress-broker.md#what-the-broker-cannot-protect-against) lists where it ends, such as a host that echoes requests.
+[What the broker cannot protect against](../deployment/egress-broker.md#what-the-broker-cannot-protect-against) lists where it ends, such as a host that echoes requests or code that runs in the primary process.
 
 This page records why the broker behind [Agent Keys](../deployment/egress-broker.md) is built the way it is.
 The deployment guide says how to configure and run it, and the [Security Model](security-posture.md) holds the trust model.
@@ -120,26 +119,27 @@ The record is [Separate Accounts for Agent Keys Services](../dev/2026-10-27-agen
 Users can see that it is set but never change it, so only the dashboard writes it and the Connections page refuses it.
 Rejected: a fallback key that a scope's own key overrides, because users could then change which key their agent uses.
 
-**A service's `agents` list refuses other agents instead of hiding the service from them.**
-Hiding it would need a per-agent operator config in every check that reads that config, and would send unlisted agents' requests out without a key under `passthrough`.
+**A service's `agents` list keeps the service in every agent's routing and refuses the agents it leaves out.**
+The Connections page, the agent tool, and placeholders do leave the service out for those agents.
+Leaving it out of routing too would need a per-agent operator config in every check that reads that config, and would send unlisted agents' requests out without a key under `passthrough`.
 Routing prefers a service that serves the requesting agent before rule specificity, so per-team services on the same hosts, such as one GitHub App service per team, each serve their own agents.
 Only an agent that no matching service serves is refused, with `agent_not_allowed`.
 The record for administrator keys and agent lists is [Administrator Keys and Agent Lists for Agent Keys Services](../dev/2026-10-29-agent-keys-admin-keys-design.md).
 
-**Requester-scoped accounts (GitHub, built-in Atlassian) are used only in a requester's own sandbox.**
+**Requester-scoped accounts, such as GitHub and built-in Atlassian, are used only in a requester's own sandbox.**
 In a [shared sandbox](../deployment/egress-broker.md#personal-accounts-and-shared-sandboxes), every requester's commands run together, so one user's code could act with another's account.
 Only administrators can lift this for a service, with `oauth_on_shared_workers`.
 Even a personal worker shares the workspace folder on a non-private agent, so personal accounts and keys are only isolated on `private` agents.
 
 **Everyone who uses a shared agent sees which account it acts as.**
-Its Google connections, and Atlassian ones registered with `requester_scoped=False`, belong to the agent, so everyone acts as the connected account.
-The Connections page therefore asks for confirmation before connecting one; its API does not enforce that.
+Connections of providers that are not requester-scoped, such as Google, belong to the agent, so everyone acts as the connected account.
+The Connections page and the dashboard therefore ask for confirmation before connecting one; the API does not enforce that.
 
 **Configuration is trusted.**
 Whoever can write the `egress_broker` config, including agents with `config_manager`, can point a service at another host and so send its key there.
 Users cannot do the same: their services can never take a config service's name, and a new one never inherits a key stored under its name.
 A user service whose name a config service later takes is ignored, and becomes active again, with the key stored under that name, when the config service is removed.
-That is accepted because the entry and the key both come from people who may change each other's keys, as the next decision explains.
+That is accepted because the entry and the key both come from people who may change each other's keys, because credential managers of one key scope trust each other (below).
 
 **Credential managers of the same key scope trust each other.**
 A shared agent's credential managers and the administrators act for one team, and the managers of every unscoped agent form one group, because those agents share one key store.
@@ -152,10 +152,10 @@ The boundary is elsewhere: agents and worker code never read a stored key, and o
 
 **Refusals carry a message the agent can relay, in several forms.**
 Different clients surface different parts of a response: JSON clients read the body, Python `urllib` shows the reason phrase, and git prints only a pkt-line `ERR`.
-A message about a missing key or account or a refused path names who can fix it and where.
+A message about a missing key or account, or a path outside a limit, names who can fix it and, where a page can, which one.
 No message includes a secret, token, query string, or connect link; a connect link travels only in the JSON body's `connect_url`.
 
 **The request log stores metadata only.**
-Header values, bodies, and query strings can hold secrets, so they are never logged.
+Header values, bodies, and query strings can hold secrets, so none is logged, except the service name a request picks with `X-Agent-Keys-Service`.
 Users see their own requests, and administrators see everyone's.
-The credential managers of a shared or unscoped agent see all of its requests, because they are responsible for its keys.
+The credential managers of a shared or unscoped agent see every user's requests in its current scope, because they are responsible for its keys.
