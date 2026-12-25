@@ -314,6 +314,7 @@ agents:
 `tinyfish(action="search", query=...)` uses TinySearch and returns JSON results with `position`, `title`, `url`, `snippet`, `site_name`, and `date` when known.
 A call that passes `location` or `language` uses only its own values; with neither set anywhere, results are for the US in English.
 `tinyfish(action="fetch", urls=[...])` uses TinyFetch to read URLs as Markdown and returns JSON `pages` plus `errors` for URLs it could not read, with TinyFetch's reason (such as `page_not_found` or `bot_blocked`).
+Queries and fetched URLs are sent to TinyFish's API.
 
 | Option | Type | Default | Notes |
 | --- | --- | --- | --- |

@@ -114,9 +114,21 @@ def test_fetch_per_url_timeout_is_clamped(timeout: int, per_url_ms: int) -> None
     assert request.call_args.kwargs["json"]["per_url_timeout_ms"] == per_url_ms
 
 
-@pytest.mark.parametrize("urls", [[], ["ftp://a.com"], [f"https://a.com/{i}" for i in range(11)]])
+@pytest.mark.parametrize(
+    "urls",
+    [
+        [],
+        ["ftp://a.com"],
+        ["https://"],
+        ["https://user:secret@a.com/"],
+        ["https://token@a.com/"],
+        ["https://user:pa/ss@a.com"],
+        ["http://[::1"],
+        [f"https://a.com/{i}" for i in range(11)],
+    ],
+)
 def test_fetch_rejects_bad_url_lists_without_a_request(urls: list[str]) -> None:
-    """An empty, non-http, or oversized URL list fails before any request."""
+    """An empty, non-http, hostless, credentialed, or oversized URL list fails before any request."""
     with patch("httpx.request") as request:
         out = _toolkit().tinyfish("fetch", urls=urls)
 
@@ -168,7 +180,7 @@ def test_bad_key_is_refused_without_sending_or_echoing_it(key: str) -> None:
         out = tinyfish_tools()(api_key=key).tinyfish("search", query="q")
 
     request.assert_not_called()
-    assert "cret" not in out
+    assert out == "Error: the TinyFish API key contains characters that are not allowed"
 
 
 def test_missing_key_is_explained() -> None:
@@ -189,6 +201,29 @@ def test_transport_errors_do_not_quote_the_exception() -> None:
     with patch("httpx.request", side_effect=httpx.ReadTimeout("slow")):
         out = _toolkit(timeout=5).tinyfish("search", query="q")
     assert out == "Error: TinyFish did not answer within 5 seconds"
+
+
+def test_fetch_accepts_valid_urls_that_look_unusual() -> None:
+    """Scheme case, an IPv6 host with a port, and "@" outside the host are all valid."""
+    urls = ["HTTPS://Example.com/a", "http://[::1]:8080/", "https://a.com/@u?e=a@b"]
+    with patch("httpx.request", return_value=_response(200, {"results": [], "errors": []})) as request:
+        _toolkit().tinyfish("fetch", urls=urls)
+
+    assert request.call_args.kwargs["json"]["urls"] == urls
+
+
+@pytest.mark.parametrize(
+    ("action", "body"),
+    [
+        *[(action, body) for action in ("search", "fetch") for body in ({}, {"results": None}, {"results": "x"})],
+        ("fetch", {"results": [], "errors": "x"}),
+    ],
+)
+def test_malformed_results_are_an_error_not_an_empty_answer(action: str, body: dict) -> None:
+    """A 200 body without a results list is reported, not shown as no results."""
+    args = {"query": "q"} if action == "search" else {"urls": ["https://a.com"]}
+    with patch("httpx.request", return_value=_response(200, body)):
+        assert _toolkit().tinyfish(action, **args) == "Error: TinyFish returned an unexpected response"
 
 
 def test_non_json_body_is_reported() -> None:
