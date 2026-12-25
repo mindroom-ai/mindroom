@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom.cancellation import request_task_cancel
 from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
-from mindroom.dispatch_source import VOICE_SOURCE_KIND, is_automation_source_kind, source_kind_bypasses_coalescing
+from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -96,6 +96,8 @@ class _QueuedEvent:
     source_event_id: str | None
     ready_result: ReadyPendingEvent
     lane_slot: LaneSlot | None = None
+    # Fresh automation yields to people still waiting in the queue.
+    yields: bool = False
 
     @property
     def pending_event(self) -> PendingEvent:
@@ -544,7 +546,7 @@ class CoalescingGate:
         room_gate.queue.rotate(start)
         thread_gate = self._get_or_create_gate(key)
         for item in queued[start:end]:
-            self._insert_queued_event(key, thread_gate, item)
+            self._insert_queued_event(thread_gate, item)
         self._schedule_drain(room_key, room_gate)
         return thread_gate
 
@@ -662,18 +664,10 @@ class CoalescingGate:
             gate.claimed_admissions = []
 
     @staticmethod
-    def _is_waiting_automation(key: CoalescingKey, queued: _QueuedEvent) -> bool:
-        pending = queued.pending_event
-        facts = pending.facts
-        return (is_automation_source_kind(facts.source_kind) or facts.automation_origin is not None) and not (
-            pending.claim is not None and pending.claim.prepares_replay(key.room_id, key.thread_id)
-        )
-
-    @staticmethod
-    def _insert_queued_event(key: CoalescingKey, gate: _GateEntry, admission: _QueuedEvent) -> None:
-        order = (CoalescingGate._is_waiting_automation(key, admission), admission.receipt_time)
+    def _insert_queued_event(gate: _GateEntry, admission: _QueuedEvent) -> None:
+        order = (admission.yields, admission.receipt_time)
         for index, queued in enumerate(gate.queue):
-            if order < (CoalescingGate._is_waiting_automation(key, queued), queued.receipt_time):
+            if order < (queued.yields, queued.receipt_time):
                 gate.queue.insert(index, admission)
                 return
         gate.queue.append(admission)
@@ -726,15 +720,12 @@ class CoalescingGate:
 
     @staticmethod
     def _has_barrier_after_front_normal_run(
-        key: CoalescingKey,
         gate: _GateEntry,
         *,
         run_limit: int | None,
     ) -> bool:
         normal_count = CoalescingGate._live_run_length(gate.queue, run_limit=run_limit)
-        if normal_count == len(gate.queue):
-            return False
-        return not CoalescingGate._is_waiting_automation(key, gate.queue[normal_count])
+        return normal_count < len(gate.queue) and not gate.queue[normal_count].yields
 
     def _turn_length(
         self,
@@ -1013,21 +1004,25 @@ class CoalescingGate:
         enqueue_start = time.monotonic()
         key = self._busy_conversation_key(key, ready_result)
         gate = self._gate_for_admission(key)
+        pending_event = ready_result.pending_event
+        claim = pending_event.claim
         admission = _QueuedEvent(
             received_at=received_at if received_at is not None else time.time(),
             receipt_time=receipt_time if receipt_time is not None else time.monotonic(),
             source_event_id=source_event_id,
             ready_result=ready_result,
             lane_slot=lane_slot,
+            yields=pending_event.facts.origin.automation_origin is not None
+            and (claim is None or not claim.prepares_replay(key.room_id, key.thread_id)),
         )
-        self._insert_queued_event(key, gate, admission)
+        self._insert_queued_event(gate, admission)
         self._schedule_drain(key, gate)
         kind = self._queued_kind(admission)
-        path = self._enqueue_path(kind, ready_result.pending_event)
+        path = self._enqueue_path(kind, pending_event)
         self._record_enqueue(
             key,
             gate,
-            ready_result.pending_event,
+            pending_event,
             enqueue_start,
             path=path,
             flush_outcome="scheduled_drain" if path == "zero_debounce" else None,
@@ -1077,7 +1072,6 @@ class CoalescingGate:
 
     async def _wait_for_debounce(
         self,
-        key: CoalescingKey,
         gate: _GateEntry,
         *,
         run_limit: Callable[[], int | None],
@@ -1115,7 +1109,7 @@ class CoalescingGate:
             )
             + debounce_seconds
         )
-        if self._has_barrier_after_front_normal_run(key, gate, run_limit=limit):
+        if self._has_barrier_after_front_normal_run(gate, run_limit=limit):
             gate.deadline = time.monotonic()
             return _DebounceWaitResult(quiet_deadline=quiet_deadline)
         gate.deadline = quiet_deadline
@@ -1139,7 +1133,7 @@ class CoalescingGate:
             if (
                 self._is_shutting_down()
                 or gate.drain_all_requested
-                or self._has_barrier_after_front_normal_run(key, gate, run_limit=limit)
+                or self._has_barrier_after_front_normal_run(gate, run_limit=limit)
             ):
                 return _DebounceWaitResult(quiet_deadline=quiet_deadline)
             quiet_deadline = (
@@ -1573,7 +1567,6 @@ class CoalescingGate:
             return
 
         debounce_result = await self._wait_for_debounce(
-            key,
             gate,
             run_limit=lambda key=key, entry=gate: self._run_limit(key, entry.queue),
         )

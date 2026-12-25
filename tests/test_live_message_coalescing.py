@@ -7476,6 +7476,45 @@ async def test_automation_and_relay_source_kinds_dispatch_solo_with_human_neighb
 
 
 @pytest.mark.asyncio
+async def test_waiting_wakes_do_not_supersede_the_persons_turn(tmp_path: Path) -> None:
+    """The replay guard must not mistake a newer pending wake for the person's next question."""
+    bot = _make_bot(tmp_path)
+    room = _make_room()
+    turns = [("$wake", "scheduled"), ("$question", "message"), ("$newer-wake", "trusted_internal_relay")]
+    enqueued: list[tuple[nio.Event | PreparedIngress, str, str | None, dict[str, object]]] = []
+    history: list[ResolvedVisibleMessage] = []
+    for timestamp, (event_id, kind) in enumerate(turns, start=1000):
+        is_question = kind == "message"
+        event = _text_event(
+            event_id=event_id,
+            body="Can you check the forecast?" if is_question else "Forecast reminder",
+            sender="@user:localhost" if is_question else bot.agent_user.user_id,
+            server_timestamp=timestamp,
+            thread_id="$thread",
+            source_kind=None if is_question else kind,
+            original_sender=None if is_question else "@user:localhost",
+        )
+        if kind == "trusted_internal_relay":
+            event.source["content"][AUTOMATION_ORIGIN_KEY] = "scheduled"
+        await _admit_pending_thread_event(bot, event.source)
+        history.append(
+            make_visible_message(
+                sender=event.sender,
+                body=event.body,
+                event_id=event_id,
+                timestamp=timestamp,
+                content=event.source["content"],
+                thread_id="$thread",
+            ),
+        )
+        enqueued.append((event, kind, None, {"coalescing_thread_id": "$thread"}))
+
+    envelopes, _, _ = await _capture_gate_dispatches(bot, room, enqueued, history=history)
+
+    assert [envelope.source_event_id for envelope in envelopes] == ["$question", "$wake", "$newer-wake"]
+
+
+@pytest.mark.asyncio
 async def test_coalesced_attachment_ids_reach_envelope_and_model_payload(tmp_path: Path) -> None:
     """Coalesced attachment IDs should reach both the final envelope and model payload request."""
     bot = _make_bot(tmp_path, debounce_ms=10)
