@@ -94,7 +94,7 @@ class SubagentSnapshot:
     # The configured model key the child runs on, which a mid-run switch updates.
     model_name: str
     source: Literal["delegate", "workflow"]
-    # Redacted once at the start, capped at 10,000 bytes as an ASCII-escaped JSON string, with an ellipsis if cut.
+    # Redacted once at the start, capped at 10,000 bytes as an ASCII-escaped JSON string, with a visible marker if cut.
     task: str
     thread_id: str | None
     status: _SubagentStatus
@@ -138,15 +138,9 @@ def _clip_json(text: str, limit: int, *, suffix: str = "", encode: Callable[[str
 
 def _clip_task(text: str) -> str:
     """Redact a bounded head of the prompt, then fit its nio JSON string, including quotes and any ellipsis."""
-    end = min(len(text), REDACTION_MAX_TEXT_INPUT_CHARS)
-    sliced = end < len(text)
-    if sliced and not text[end].isspace():
-        # Redaction can shrink the head enough to expose a token split by the scan limit.
-        while end and not text[end - 1].isspace():
-            end -= 1
-    redacted = redact_sensitive_text(text[:end])
-    shown = redacted + "…" if sliced else redacted
-    return _clip_json(shown, _MAX_TASK_JSON_BYTES, suffix="…")
+    # Leave room for the redactor's own truncation marker beyond the usual JSON cut.
+    redacted = redact_sensitive_text(text, max_length=2 * _MAX_TASK_JSON_BYTES)
+    return _clip_json(redacted, _MAX_TASK_JSON_BYTES, suffix="…")
 
 
 def _cut_preview(preview: str | None) -> tuple[str | None, bool]:

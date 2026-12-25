@@ -22,7 +22,7 @@ from mindroom.budgets.pricing import model_prices
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.constants import REDACTION_MAX_TEXT_INPUT_CHARS
+from mindroom.constants import REDACTION_LOOKAHEAD_CHARS, REDACTION_MAX_TEXT_INPUT_CHARS
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import activity as activity_module
@@ -512,28 +512,15 @@ def test_tool_previews_are_cut_to_300_characters_and_marked_truncated() -> None:
     assert (short_row.args_preview, short_row.result_preview, short_row.truncated) == ("path=a.txt", None, False)
 
 
-def test_the_task_is_redacted_once_with_a_bounded_scan(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An oversized task shows its bounded, redacted head with an ellipsis, reused by snapshots."""
-    redacted: list[str] = []
-
-    def recording(text: str) -> str:
-        redacted.append(text)
-        return redact_sensitive_text(text)
-
-    monkeypatch.setattr(activity_module, "redact_sensitive_text", recording)
-    task = "t " * (REDACTION_MAX_TEXT_INPUT_CHARS // 2) + "end"
-    a = _activity(task=task)
-    assert a.snapshot().task == a.snapshot().task == "t " * 4_996 + "…"
-    assert redacted == [task[:REDACTION_MAX_TEXT_INPUT_CHARS]]
-
-
 def test_the_task_drops_a_partial_url_after_a_large_redaction() -> None:
     """A redacted PEM block must not pull a credential at the scan boundary into view."""
-    url_head = "http://user:fake-password"
+    scan_length = 20_000 + REDACTION_LOOKAHEAD_CHARS
+    url_head = "http://user:fake-"
     pem = "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n"
-    head = pem.format("x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(pem.format("")) - len(url_head)))
-    assert _activity(task=f"{head}{url_head}@example.test").snapshot().task == f"{REDACTED}\n…"
-    assert _activity(task="t" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1)).snapshot().task == "…"
+    head = pem.format("x" * (scan_length - len(pem.format("")) - len(url_head)))
+    # The password crosses the nominal scan boundary; the URL has no word break within the hard scan limit.
+    task = f"{head}{url_head}password@example.test/" + "x" * REDACTION_MAX_TEXT_INPUT_CHARS
+    assert _activity(task=task).snapshot().task == f"{REDACTED}\n... [truncated]"
 
 
 def test_a_restored_child_s_title_is_redacted_whole_then_cut_to_one_line_of_80() -> None:
@@ -872,10 +859,10 @@ async def test_a_delegated_child_reports_running_text_tools_then_completed(
     masked = f"password={REDACTED}\nready\n"
     large_scans: list[tuple[str, int]] = []
 
-    def scan(text: str) -> str:
+    def scan(text: str, *, max_length: int | None = None) -> str:
         if len(text) >= len(raw):
             large_scans.append((text, threading.get_ident()))
-        return redact_sensitive_text(text)
+        return redact_sensitive_text(text, max_length=max_length)
 
     async def wait_for_live_text() -> None:
         count = 1
