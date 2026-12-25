@@ -134,7 +134,7 @@ Before any MXC download or ASGI execution, the receiver enforces the exact local
 Ineligible senders (foreign-domain or non-concrete MXIDs) are **silently dropped** on both `hello` and `http.request` (no error reply oracle). Sender device identity is pinned via `pinned_authenticated_sender(client, event)` and rechecked via `authenticated_sender_matches(client, event, pinned)` before and after every async boundary.
 
 **Discovery vs. Authorization separation:**
-- `hello.request` (`scope: "room" | "agent"`, required `room_id`) is **discovery election only** (confirming both sender and bot are joined to `room_id`, with `"room"` answered solely by the room steward `answers_in_room(room_id)`).
+- `hello.request` (`scope: "room" | "agent"`, required `room_id`) is **discovery only** and confirms both sender and bot are joined to `room_id`.
 - Every `http.request` independently passes `is_eligible_local_matrix_user` + `authenticated_sender_matches`, then passes `client_api_app`'s own route-level room membership, agent access, owner, budget, and rate-limiter checks.
 
 ### 4.2 Frontend Peer Trust (Fail Closed)
@@ -241,7 +241,7 @@ Backward compatibility:
 |---|---|---|
 | `v` | `int` | Exact integer `1`. |
 | `request_id` | `str` | Matches `^[A-Za-z0-9._-]{1,128}$`. |
-| `scope` | `"room" \| "agent"` | Required. Discovery election only: `"room"` answered solely by the room's steward (`answers_in_room(room_id)`); `"agent"` answered by the addressed bot. (`"instance"` scope does not exist.) |
+| `scope` | `"room" \| "agent"` | Required. For `"room"`, the first eligible bot to receive the probe can answer; for `"agent"`, the addressed bot answers. (`"instance"` scope does not exist.) |
 | `room_id` | `str` | Required. Starts with `!`, length `1..1024`. Both `event.sender` and `client.user_id` MUST be joined (`read_joined_room`). |
 
 #### Response JSON (`extra="forbid"`)

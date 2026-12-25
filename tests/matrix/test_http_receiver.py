@@ -175,14 +175,13 @@ async def test_dispatch_failure_buckets_use_elapsed_time_without_exception_detai
     assert logs == [*debug_logs, _failure_summary("warning", ("request", "dispatch", code, {"<1s": 1, ">=15s": 1}))]
 
 
-async def test_p2_p3_only_room_steward_or_addressed_joined_agent_answers_hello(paths: RuntimePaths) -> None:
+async def test_room_eligibility_does_not_restrict_addressed_agent_hello(paths: RuntimePaths) -> None:
     bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)
     await bot.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
     assert bot.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
     bot.client.encrypted_to_device.reset_mock()
-    bot.steward = False
-    await bot.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
-    bot.client.encrypted_to_device.assert_not_awaited()
+    bot.eligible = False
+    assert bot.schedule({**HELLO_ROOM, "request_id": "another"}, HTTP_HELLO_REQUEST_TYPE) is None
     await bot.receive(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE)
     assert bot.reply(HTTP_HELLO_RESPONSE_TYPE) == {**HELLO_RESPONSE, "request_id": "hello-agent-1"}
     bot.client.encrypted_to_device.reset_mock()
@@ -192,22 +191,33 @@ async def test_p2_p3_only_room_steward_or_addressed_joined_agent_answers_hello(p
     bot.client.encrypted_to_device.assert_not_awaited()
 
 
-async def test_room_hello_fanout_does_not_let_non_steward_reserve_the_shared_id(
-    paths: RuntimePaths,
-) -> None:
+async def test_room_hello_fanout_costs_one_request_across_syncs(paths: RuntimePaths) -> None:
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
-    other = make_bot(target, paths, bot_id="@mindroom_other:example.org")
-    steward = make_bot(target, paths)
-    other.steward = False
+    bots = [make_bot(target, paths, bot_id=f"@mindroom_bot{i}:example.org") for i in range(20)]
+    with capture_logs() as logs:
+        pending = bots[0].schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+        assert pending is not None
+        for bot in bots[1:10]:
+            assert bot.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
+        await pending
+        for bot in bots[10:]:
+            assert bot.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
+        await target.drain()
+    assert bots[0].reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+    assert len(target.hello_admission.rates[USER_ID]) == 1
+    assert logs == []
 
-    # The same sender and request ID reach the non-steward before the steward.
-    assert other.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
-    pending = steward.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+
+async def test_failed_room_membership_check_releases_hello(paths: RuntimePaths) -> None:
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    stale = make_bot(target, paths, bot_id="@mindroom_stale:example.org")
+    stale.client.joined_members.return_value = joined_members_response(ROOM_ID, USER_ID)
+    pending = stale.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
     assert pending is not None
     await pending
-    other.client.joined_members.assert_not_awaited()
-    other.client.encrypted_to_device.assert_not_awaited()
-    assert steward.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+    bot = make_bot(target, paths)
+    await bot.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+    assert bot.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
 
 
 async def _room_http_peers(
@@ -216,7 +226,7 @@ async def _room_http_peers(
 ) -> tuple[_MultiAgentOrchestrator, tuple[AgentBot, ReceiverBot], tuple[AgentBot, ReceiverBot]]:
     config = validate_config_with_runtime(
         {
-            "agents": {name: {"display_name": name} for name in ("high", "low")},
+            "agents": {"low": {"display_name": "Low"}},
             "models": {"default": {"provider": "openai", "id": "test-model"}},
         },
         paths,
@@ -238,14 +248,26 @@ async def _room_http_peers(
         peer.callback = peer.client.on_matrix_http_event
         return bot, peer
 
-    return runtime, await add_peer("high", 100), await add_peer("low", 0)
+    return runtime, await add_peer("router", 100), await add_peer("low", 50)
+
+
+async def test_room_hello_reaches_only_agent_below_router_power(paths: RuntimePaths) -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    runtime, (router, _), (_, agent) = await _room_http_peers(MatrixHttpTarget(app, EPOCH), paths)
+    assert runtime.room_steward(ROOM_ID) is router
+    await agent.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+    assert agent.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+    await agent.receive(GET_REQUEST)
+    assert agent.reply() == {**NO_CONTENT, "request_id": GET_REQUEST["request_id"]}
 
 
 @pytest.mark.parametrize("transition", ["quiesce", "restart_backoff", "retire"])
 async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, transition: str) -> None:
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
-    runtime, (high, high_wire), (low, low_wire) = await _room_http_peers(target, paths)
-    assert runtime.http_room_steward(ROOM_ID) is high
+    _, (high, high_wire), (_, low_wire) = await _room_http_peers(target, paths)
     if transition == "quiesce":
         await high.quiesce_matrix_ingestion()
     elif transition == "restart_backoff":
@@ -254,7 +276,6 @@ async def test_room_hello_fails_over_to_the_live_peer(paths: RuntimePaths, trans
         await high.prepare_for_sync_shutdown(shutdown_intent=ENTITY_REMOVED_SHUTDOWN)
 
     assert high.running  # Still registered, with the same cached power and device.
-    assert runtime.http_room_steward(ROOM_ID) is low
     assert high_wire.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
     if transition != "restart_backoff":
         assert high_wire.schedule(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE) is None
@@ -271,8 +292,7 @@ async def test_first_frame_after_receive_loop_restart_answers_addressed_http(pat
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b""})
 
-    runtime, (high, high_wire), (low, low_wire) = await _room_http_peers(MatrixHttpTarget(app, EPOCH), paths)
-    assert runtime.http_room_steward(ROOM_ID) is high
+    runtime, (high, high_wire), (_, low_wire) = await _room_http_peers(MatrixHttpTarget(app, EPOCH), paths)
     high.invalidate_agent_reply_memberships(reason="receive_loop_ended")
     high.mark_sync_loop_started()
     assert high.running
@@ -289,19 +309,18 @@ async def test_first_frame_after_receive_loop_restart_answers_addressed_http(pat
     await hello
     assert high_wire.reply(HTTP_HELLO_RESPONSE_TYPE) == {**HELLO_RESPONSE, "request_id": HELLO_AGENT["request_id"]}
 
-    assert runtime.http_room_steward(ROOM_ID) is low
     assert high_wire.schedule(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE) is None
     await low_wire.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
     assert low_wire.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
     assert runtime.agent_reply_membership_sync.observer_frame_settled(high.matrix_id.full_id)
-    assert runtime.http_room_steward(ROOM_ID) is high
+    assert high.can_receive_matrix_http
 
 
-async def test_room_hello_rechecks_steward_after_joined_members_lookup(paths: RuntimePaths) -> None:
+async def test_room_hello_rechecks_eligibility_after_joined_members_lookup(paths: RuntimePaths) -> None:
     bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)
 
     async def joined_members(_room_id: str) -> nio.JoinedMembersResponse:
-        bot.steward = False
+        bot.eligible = False
         return joined_members_response(ROOM_ID, USER_ID, BOT_ID)
 
     bot.client.joined_members.side_effect = joined_members

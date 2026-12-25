@@ -274,7 +274,9 @@ class MatrixHttpReceiver:
         admission = target.hello_admission if hello is not None else target.request_admission
         key = (pin.user_id, pin.device_id, request_id)
         if (reason := admission.reserve(key, pin)) is not None:
-            target._record_failure(kind, "reserve", reason)
+            fanout = hello is not None and hello.scope == "room"
+            if not fanout or reason not in {"duplicate_in_flight", "duplicate_expired"}:
+                target._record_failure(kind, "reserve", reason)
             if hello is None and reason != "duplicate_in_flight":
                 code = (
                     "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
@@ -329,7 +331,6 @@ class MatrixHttpReceiver:
             request = HttpHelloRequest.from_content(raw)
         except HttpProtocolError:
             return None
-        # All bots receive the same discovery ID. Only the elected bot may reserve it.
         return request if self._answers_hello(request) else None
 
     async def _hello(
@@ -374,6 +375,14 @@ class MatrixHttpReceiver:
             event_type=HTTP_HELLO_RESPONSE_TYPE,
             content=response.to_content(),
         )
+        if request.scope == "room":
+            # Other bots' syncs can deliver the same probe after this reservation is released.
+            admission = target.hello_admission
+            admission.suppress_duplicates(
+                request.request_id,
+                pin,
+                limit=admission.max_rate_users * admission.max_user_requests,
+            )
 
     async def _request(
         self,

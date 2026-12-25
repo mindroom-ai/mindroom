@@ -260,7 +260,7 @@ class _Envelope(_WireModel):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HttpHelloRequest(_Envelope):
-    """Discover a room steward or one addressed agent joined to the room."""
+    """Discover an eligible room bot or one addressed agent joined to the room."""
 
     scope: Literal["room", "agent"]
     room_id: str = Field(pattern=r"\A!", max_length=1024)

@@ -21904,6 +21904,7 @@ depends_on = [
     "mindroom.matrix.http_protocol",
     "mindroom.matrix.http_receiver",
     "mindroom.model_catalog_receiver",
+    "mindroom.room_steward",
     "mindroom.usage.limits_receiver",
 ]
 visibility = ["mindroom.bot"]

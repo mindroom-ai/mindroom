@@ -190,7 +190,7 @@ from .orchestration.workflow_runtime import WorkflowRuntimeLifecycle, build_work
 from .reactive_triggers.service import ReactiveTriggerService
 from .reminders.runtime import ReminderRuntimeService
 from .reminders.store import ReminderStore
-from .room_steward import http_room_steward, membership_observers, room_poster, room_steward
+from .room_steward import membership_observers, room_poster, room_steward
 from .steward_duties import reconcile_held_room_states, runs_room_hooks
 from .thread_export.workspace_sync import WorkspaceThreadExportDeps, WorkspaceThreadExportRunner
 
@@ -1364,10 +1364,6 @@ class _MultiAgentOrchestrator:
     def room_steward(self, room_id: str) -> AgentBot | None:
         """Return the bot that does one room's shared invisible work now."""
         return room_steward(self.agent_bots, room_id)
-
-    def http_room_steward(self, room_id: str) -> AgentBot | None:
-        """Return the room's Matrix HTTP discovery peer, independently of the room's other duties."""
-        return http_room_steward(self.agent_bots, room_id, self.runtime_paths)
 
     def room_poster(self, room_id: str, sender: tuple[str | None, str] | None = None) -> AgentBot | None:
         """Return the bot that posts in one room where no agent answers, for a retry only its first sender."""
