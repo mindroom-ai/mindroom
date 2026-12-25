@@ -1,4 +1,4 @@
-"""Shared JSON metadata helpers for local worker backends.
+"""JSON metadata helpers for the Docker backend's worker records.
 
 A record's lifecycle is one :class:`WorkerLifecycleState` field in memory and flat keys beside its other fields on disk.
 """

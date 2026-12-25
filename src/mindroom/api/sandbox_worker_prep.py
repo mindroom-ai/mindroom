@@ -15,7 +15,6 @@ from mindroom.api import sandbox_exec
 from mindroom.config.worker_backend import WorkerBackendError
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import resolve_path_within_root
-from mindroom.tool_system.placement import sandbox_proxy_config
 from mindroom.tool_system.worker_routing import (
     requires_explicit_private_agent_visibility,
     visible_workspace_roots,
@@ -26,11 +25,8 @@ from mindroom.workers.backends.local import (
     LocalWorkerStatePaths,
     ensure_local_script_worker_state_locked,
     ensure_local_worker_state_locked,
-    get_local_worker_manager,
     local_worker_state_paths_for_root,
-    local_worker_state_paths_from_handle,
 )
-from mindroom.workers.models import WorkerHandle, WorkerSpec
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -46,7 +42,6 @@ __all__ = [
     "normalize_request_worker_key",
     "prepare_script_worker",
     "prepare_worker_request",
-    "record_worker_failure",
 ]
 
 logger = get_logger(__name__)
@@ -80,7 +75,6 @@ class PreparedWorkerRequest:
     worker's default workspace when the request named none.
     """
 
-    handle: WorkerHandle
     paths: LocalWorkerStatePaths
     base_dir: Path
 
@@ -166,57 +160,34 @@ def _prepare_worker(
     worker_key: str,
     runtime_paths: RuntimePaths,
     *,
-    runner_token: str | None = None,
     run_scoped_script: bool = False,
-) -> WorkerHandle:
-    """Ensure a worker is ready and return its handle."""
+) -> LocalWorkerStatePaths:
+    """Ensure a worker's folder and virtualenv exist and return its paths."""
     dedicated_worker_key = sandbox_exec.runner_dedicated_worker_key(runtime_paths)
-    if dedicated_worker_key is not None:
+    if dedicated_worker_key is None:
+        worker_kind = "worker"
+        state_root = runtime_paths.storage_root.resolve() / "workers" / worker_dir_name(worker_key)
+    else:
         if worker_key != dedicated_worker_key:
             msg = f"Dedicated sandbox worker is pinned to '{worker_log_id(dedicated_worker_key)}' but received '{worker_log_id(worker_key)}'."
             raise WorkerBackendError(msg)
-        paths = local_worker_state_paths_for_root(sandbox_exec.runner_dedicated_worker_root(runtime_paths))
-        try:
-            if run_scoped_script:
-                ensure_local_script_worker_state_locked(paths)
-            else:
-                ensure_local_worker_state_locked(paths)
-        except Exception as exc:
-            failure_reason = f"Failed to initialize dedicated worker '{worker_log_id(worker_key)}': {exc}"
-            raise WorkerBackendError(failure_reason) from exc
-        now = time.time()
-        return WorkerHandle(
-            worker_id=worker_dir_name(worker_key),
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=runner_token or sandbox_proxy_config(runtime_paths).proxy_token,
-            status="ready",
-            backend_name="dedicated_sandbox_runner",
-            last_used_at=now,
-            created_at=now,
-            last_started_at=now,
-            startup_count=1,
-            debug_metadata={
-                "state_root": str(paths.root),
-                "api_root": "/api/sandbox-runner",
-            },
-        )
-    return get_local_worker_manager(runtime_paths).ensure_worker(WorkerSpec(worker_key))
+        worker_kind = "dedicated worker"
+        state_root = sandbox_exec.runner_dedicated_worker_root(runtime_paths)
+    paths = local_worker_state_paths_for_root(state_root)
+    try:
+        if run_scoped_script:
+            ensure_local_script_worker_state_locked(paths)
+        else:
+            ensure_local_worker_state_locked(paths)
+    except Exception as exc:
+        failure_reason = f"Failed to initialize {worker_kind} '{worker_log_id(worker_key)}': {exc}"
+        raise WorkerBackendError(failure_reason) from exc
+    return paths
 
 
-def prepare_script_worker(
-    worker_key: str,
-    runtime_paths: RuntimePaths,
-    *,
-    runner_token: str | None = None,
-) -> WorkerHandle:
+def prepare_script_worker(worker_key: str, runtime_paths: RuntimePaths) -> None:
     """Prepare one run-scoped script worker with its lightweight runtime."""
-    return _prepare_worker(
-        worker_key,
-        runtime_paths,
-        runner_token=runner_token,
-        run_scoped_script=True,
-    )
+    _prepare_worker(worker_key, runtime_paths, run_scoped_script=True)
 
 
 def normalize_request_worker_key(
@@ -281,11 +252,10 @@ def prepare_worker_request(
     runtime_paths: RuntimePaths,
     agent_policies: Mapping[str, ResolvedAgentPolicy],
     private_agent_names: frozenset[str] | None = None,
-    runner_token: str | None = None,
 ) -> PreparedWorkerRequest:
     """Prepare one worker-backed request for execution, confining its ``base_dir``."""
     try:
-        worker_handle = _prepare_worker(worker_key, runtime_paths, runner_token=runner_token)
+        paths = _prepare_worker(worker_key, runtime_paths)
     except WorkerBackendError as exc:
         logger.warning("sandbox_worker_initialization_failed", worker=worker_log_id(worker_key), exc_info=True)
         dedicated_worker_key = sandbox_exec.runner_dedicated_worker_key(runtime_paths)
@@ -295,7 +265,6 @@ def prepare_worker_request(
         raise WorkerRequestPreparationError(str(exc), failure_kind=failure_kind) from exc
 
     try:
-        paths = local_worker_state_paths_from_handle(worker_handle)
         storage_root = sandbox_exec.runner_storage_root(runtime_paths)
         confined_base_dir = _resolve_worker_base_dir(
             paths,
@@ -312,14 +281,4 @@ def prepare_worker_request(
     except (FileNotFoundError, TypeError, ValueError) as exc:
         raise WorkerRequestPreparationError(str(exc)) from exc
 
-    return PreparedWorkerRequest(handle=worker_handle, paths=paths, base_dir=confined_base_dir)
-
-
-def record_worker_failure(
-    worker_key: str | None,
-    error: str,
-    runtime_paths: RuntimePaths,
-) -> None:
-    """Record one subprocess failure against the local worker manager."""
-    if worker_key is not None and not sandbox_exec.runner_uses_dedicated_worker(runtime_paths):
-        get_local_worker_manager(runtime_paths).record_failure(worker_key, error)
+    return PreparedWorkerRequest(paths=paths, base_dir=confined_base_dir)

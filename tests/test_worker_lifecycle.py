@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 
 from mindroom.workers import named as named_module
 from mindroom.workers.backend import effective_idle_status, filter_and_sort_worker_handles
-from mindroom.workers.backends import local as local_module
+from mindroom.workers.backends import docker as docker_module
 from mindroom.workers.backends._lifecycle import (
     WorkerLifecycleState,
     WorkerLocks,
@@ -21,7 +21,7 @@ from mindroom.workers.backends._lifecycle import (
     mark_worker_idle,
     touch_worker_lifecycle,
 )
-from mindroom.workers.backends._metadata_store import save_worker_metadata
+from mindroom.workers.backends._metadata_store import load_worker_metadata, save_worker_metadata
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import WorkerHandle, WorkerSpec, WorkerStatus
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
@@ -180,21 +180,13 @@ def test_static_backend_touch_does_not_revive_failed_worker() -> None:
     assert touched.failure_reason == "boom"
 
 
-def test_worker_backends_without_named_workers_use_safe_defaults(tmp_path: Path) -> None:
-    """Shared and local runners report no named workers and cannot retire an exact worker."""
-    key = "v1:t:shared:a"
-    for backend in (
-        StaticSandboxRunnerBackend(api_root="http://runner", auth_token=None),
-        local_module._LocalWorkerBackend(
-            worker_root=tmp_path / "workers",
-            api_root="/api/sandbox-runner",
-            idle_timeout_seconds=10.0,
-        ),
-    ):
-        assert backend.named_workers_max == 0
-        assert not backend.has_named_worker(key)
-        assert backend.named_worker_keys() == frozenset()
-        assert not hasattr(backend, "retire_worker")
+def test_static_backend_without_named_workers_uses_safe_defaults() -> None:
+    """The shared runner reports no named workers and cannot retire an exact worker."""
+    backend = StaticSandboxRunnerBackend(api_root="http://runner", auth_token=None)
+    assert backend.named_workers_max == 0
+    assert not backend.has_named_worker("v1:t:shared:a")
+    assert backend.named_worker_keys() == frozenset()
+    assert not hasattr(backend, "retire_worker")
 
 
 def test_retiring_a_named_worker_without_a_capable_backend_logs_the_error() -> None:
@@ -206,64 +198,31 @@ def test_retiring_a_named_worker_without_a_capable_backend_logs_the_error() -> N
     assert warning["log_level"] == "warning"
 
 
-def test_local_backend_touch_revives_idle_worker_and_clears_failure(tmp_path: Path) -> None:
-    """The local backend adopts the helper: a touch revives idle and clears stale failure."""
-    backend = local_module._LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=1800.0,
-    )
-    worker_key = "v1:t:shared:a"
-    paths = local_module._local_worker_state_paths(worker_key, worker_root=backend.worker_root)
-    paths.metadata_dir.mkdir(parents=True, exist_ok=True)
-    save_worker_metadata(
-        paths,
-        local_module._LocalWorkerMetadata(
-            worker_id="w",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            backend_name=backend.backend_name,
-            lifecycle=WorkerLifecycleState(created_at=0.0, last_used_at=0.0, status="idle", failure_reason="boom"),
-        ),
-    )
-
-    touched = backend.touch_worker(worker_key, now=5.0)
-    assert touched is not None
-    assert touched.status == "ready"
-    assert touched.failure_reason is None
-
-
 def test_worker_metadata_stores_its_lifecycle_flat_beside_its_other_fields(tmp_path: Path) -> None:
     """A record round-trips through one flat sorted-key document, and a document with an unknown key is no record."""
-    backend = local_module._LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=1800.0,
-    )
-    paths = local_module._local_worker_state_paths("v1:t:shared:a", worker_root=backend.worker_root)
-    metadata = backend._default_metadata("v1:t:shared:a", 1.0)
+    paths = docker_module._docker_worker_paths(tmp_path / "workers", "worker-a")
+    metadata = docker_module._new_worker_metadata("v1:t:shared:a", "container-a", 1.0)
     metadata.lifecycle = mark_worker_failed(metadata.lifecycle, now=2.0, failure_reason="boom")
     save_worker_metadata(paths, metadata, ensure_root=True)
 
     document = json.loads(paths.metadata_file.read_text(encoding="utf-8"))
     assert list(document) == sorted(document)
     assert document == {
-        "backend_name": "local_sandbox_runner",
+        "container_name": "container-a",
         "created_at": 1.0,
-        "endpoint": "/api/sandbox-runner/execute",
         "failure_count": 1,
         "failure_reason": "boom",
         "last_started_at": None,
         "last_used_at": 2.0,
         "startup_count": 0,
         "status": "failed",
-        "worker_id": metadata.worker_id,
+        "worker_id": "container-a",
         "worker_key": "v1:t:shared:a",
     }
-    assert backend._load_metadata(paths) == metadata
+    assert load_worker_metadata(paths, metadata_type=docker_module._DockerWorkerMetadata) == metadata
 
     paths.metadata_file.write_text(json.dumps({**document, "lifecycle": {}}), encoding="utf-8")
-    assert backend._load_metadata(paths) is None
+    assert load_worker_metadata(paths, metadata_type=docker_module._DockerWorkerMetadata) is None
 
 
 def test_worker_metadata_replace_preserves_previous_document_when_serialization_fails(
@@ -271,13 +230,9 @@ def test_worker_metadata_replace_preserves_previous_document_when_serialization_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed keepalive write must not truncate the identity used for worker retirement."""
-    backend = local_module._LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=1800.0,
-    )
-    paths = local_module._local_worker_state_paths("v1:t:shared:a", worker_root=backend.worker_root)
-    save_worker_metadata(paths, backend._default_metadata("v1:t:shared:a", 1.0), ensure_root=True)
+    paths = docker_module._docker_worker_paths(tmp_path / "workers", "worker-a")
+    metadata = docker_module._new_worker_metadata("v1:t:shared:a", "container-a", 1.0)
+    save_worker_metadata(paths, metadata, ensure_root=True)
     original_bytes = paths.metadata_file.read_bytes()
 
     def fail_after_partial_write(_payload: object, stream: TextIO, **_kwargs: object) -> None:
@@ -288,6 +243,6 @@ def test_worker_metadata_replace_preserves_previous_document_when_serialization_
     monkeypatch.setattr(json, "dump", fail_after_partial_write)
 
     with pytest.raises(RuntimeError, match="serialization interrupted"):
-        save_worker_metadata(paths, backend._default_metadata("v1:t:shared:a", 2.0))
+        save_worker_metadata(paths, metadata)
 
     assert paths.metadata_file.read_bytes() == original_bytes
