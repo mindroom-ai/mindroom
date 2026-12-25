@@ -72,6 +72,7 @@ async def register_bot_receivers(
         client.on_matrix_http_event = MatrixHttpReceiver(
             client=client,
             runtime_paths=runtime_paths,
+            is_steward=lambda room_id: bot.orchestrator.http_room_steward(room_id) is bot,
             answers_in_room=lambda room_id: can_answer_room_hello(bot, room_id, runtime_paths),
             # Addressed RPCs can arrive before the first sync frame settles.
             target_getter=lambda: bot.orchestrator.matrix_http_target if bot.running and bot.accepting_work else None,

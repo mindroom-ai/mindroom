@@ -228,3 +228,34 @@ def test_room_hello_requires_trusted_joined_bot(tmp_path: Path) -> None:
     assert can_answer_room_hello(bot, ROOM, paths)
     bot.client.device_id = "REPLACEMENT"
     assert not can_answer_room_hello(bot, ROOM, paths)
+
+
+def test_http_steward_is_highest_power_discoverable_bot(tmp_path: Path) -> None:
+    """Skip higher-power bots with custom names, foreign domains, or unsigned active devices."""
+    runtime_paths = orchestrator_runtime_paths(tmp_path)
+    config = validate_config_with_runtime(
+        {"models": {"default": {"provider": "openai", "id": "test-model"}}},
+        runtime_paths,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=config)
+    custom = "@custom:localhost"
+    bots = {
+        "custom": _bot(custom, room_version="12", creator=custom),
+        "foreign": _bot(HELPER, 100),
+        "unsigned": _bot("@mindroom_unsigned:localhost", 75, signed=False),
+        "code": _bot("@mindroom_code:localhost", 50),
+        "helper": _bot("@mindroom_helper:localhost", 0),
+    }
+    install_bots(orchestrator, bots)
+    assert orchestrator.room_steward(ROOM) is bots["custom"]
+    assert orchestrator.http_room_steward(ROOM) is bots["code"]
+    higher = bots["unsigned"].client
+    assert isinstance(higher, MindRoomAsyncClient)
+    higher.cross_signed_device_id = higher.device_id
+    assert orchestrator.http_room_steward(ROOM) is bots["unsigned"]
+    higher.device_id = "REPLACEMENT"
+    assert orchestrator.http_room_steward(ROOM) is bots["code"]
+    cast("SimpleNamespace", bots["code"]).running = False
+    assert orchestrator.http_room_steward(ROOM) is bots["helper"]
+    cast("SimpleNamespace", bots["helper"]).running = False
+    assert orchestrator.http_room_steward(ROOM) is None

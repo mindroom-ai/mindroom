@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "can_answer_room_hello",
+    "http_room_steward",
     "joined_bot",
     "membership_observers",
     "pending_higher_priority_posters",
@@ -70,6 +71,15 @@ def room_steward_from_state(bots: Mapping[str, AgentBot], room: nio.MatrixRoom) 
         and (client := bot.client) is not None
         and client.user_id in room.users
         and client.user_id not in room.invited_users
+    )
+
+
+def http_room_steward(bots: Mapping[str, AgentBot], room_id: str, runtime_paths: RuntimePaths) -> AgentBot | None:
+    """Elect a trusted discovery peer whose hello budget is independent of fallback replies."""
+    return _steward(
+        (user_id, bot, room)
+        for user_id, bot, room in _joined(bots, room_id)
+        if can_answer_room_hello(bot, room_id, runtime_paths)
     )
 
 

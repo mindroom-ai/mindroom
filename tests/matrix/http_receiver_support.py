@@ -101,6 +101,7 @@ def make_bot(
     callback = MatrixHttpReceiver(
         client=client,
         runtime_paths=paths,
+        is_steward=lambda _room_id: False,
         answers_in_room=lambda room_id: room_id == ROOM_ID and bot.eligible,
         target_getter=lambda: target,
         start_task=start_task,

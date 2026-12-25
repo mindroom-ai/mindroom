@@ -241,7 +241,7 @@ Backward compatibility:
 |---|---|---|
 | `v` | `int` | Exact integer `1`. |
 | `request_id` | `str` | Matches `^[A-Za-z0-9._-]{1,128}$`. |
-| `scope` | `"room" \| "agent"` | Required. For `"room"`, the first eligible bot to receive the probe can answer; for `"agent"`, the addressed bot answers. (`"instance"` scope does not exist.) |
+| `scope` | `"room" \| "agent"` | Required. For `"room"`, the HTTP steward and one eligible fallback can reply independently; Chat uses the first matching reply. For `"agent"`, the addressed bot answers. (`"instance"` scope does not exist.) |
 | `room_id` | `str` | Required. Starts with `!`, length `1..1024`. Both `event.sender` and `client.user_id` MUST be joined (`read_joined_room`). |
 
 #### Response JSON (`extra="forbid"`)
