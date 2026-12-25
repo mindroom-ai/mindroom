@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.constants import RuntimePaths
-    from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestOutcome, SecretRequestStatus
+    from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestStatus
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = [
@@ -64,7 +64,6 @@ LINK_REFUSAL = (
     "Give `url` as an `http` or `https` link with a host, no sign-in part and no spaces, at most "
     f"{_MAX_LINK_LENGTH} characters, or leave it out. No card was posted."
 )
-# How long a request whose answer the route claimed before the wait ended may still take to save (a local file write).
 
 
 @dataclass(frozen=True)
@@ -301,7 +300,7 @@ async def _await_outcome(
     event_id: str,
     card: SecretRequestCard,
     request: PendingSecretRequest,
-) -> SecretRequestOutcome:
+) -> None:
     """Wait for the requester's answer until the request expires, then edit the card; a stopped reply ends it too.
 
     Close admission when the wait ends, but let an accepted write finish before showing any final status.
@@ -309,7 +308,7 @@ async def _await_outcome(
     """
     try:
         async with _job_awaits_requester(context.runtime_paths):
-            outcome = await asyncio.wait_for(
+            await asyncio.wait_for(
                 asyncio.shield(request.outcome),
                 max(0.0, request.expires_at - time.time()),
             )
@@ -323,9 +322,8 @@ async def _await_outcome(
                 await _edit_card(context, event_id, card, request, request.outcome.result())
         if isinstance(interrupted, asyncio.CancelledError):
             raise
-        return request.outcome.result()
-    await _edit_card(context, event_id, card, request, outcome)
-    return outcome
+        return
+    await _edit_card(context, event_id, card, request, request.outcome.result())
 
 
 @contextlib.asynccontextmanager
