@@ -58,9 +58,12 @@ def _visible_agents(
     memberships: AgentReplyMembershipIndex,
     embedded: EmbeddedRuntime | None,
     live_owners: dict[str, list[str]] | None,
+    *,
+    include_current_rooms: bool,
 ) -> tuple[list[ClientAgent], bool] | None:
     """Scan visibility, returning None if a candidate needs a live roster read first."""
     requester = resolve_human_requester_alias(user_id, config, runtime_paths)
+    cojoined_rooms = memberships.cojoined_rooms_by_user_id(user_id, config) if include_current_rooms else {}
     agents: list[ClientAgent] = []
     pending = False
     for entity_id, name in sorted(prepared_entity_names_by_user_id(config, runtime_paths).items()):
@@ -83,7 +86,7 @@ def _visible_agents(
             allowed = is_sender_allowed_for_responder(
                 user_id,
                 name,
-                None,
+                cojoined_rooms.get(entity_id),
                 config,
                 runtime_paths,
                 memberships,
@@ -122,6 +125,11 @@ async def list_client_agents(
     user: Annotated[ClientUser, Depends(require_client_user)],
 ) -> ClientAgentsResponse:
     """List prepared agents and teams the viewer may discover, including unjoined responders."""
+    return await _discover_agents(request, user.user_id, include_current_rooms=False)
+
+
+async def _discover_agents(request: Request, user_id: str, *, include_current_rooms: bool) -> ClientAgentsResponse:
+    """Resolve discovery against the current runtime, restarting after asynchronous refresh and roster reads."""
     snapshot = bind_current_request_snapshot(request)
     refreshed = False
     live_owners: dict[str, list[str]] | None = None
@@ -129,7 +137,7 @@ async def list_client_agents(
         config, runtime_paths = snapshot.runtime_config, snapshot.runtime_paths
         if config is None:
             raise HTTPException(503, "Agent discovery is not available.")
-        if not is_access_checked_requester_id(user.user_id, config, runtime_paths):
+        if not is_access_checked_requester_id(user_id, config, runtime_paths):
             raise HTTPException(403, "You are not authorized to discover agents on this MindRoom.")
 
         embedded = app_state(request.app).embedded
@@ -139,7 +147,15 @@ async def list_client_agents(
             refreshed = True
             live_owners = None
             continue
-        visibility = _visible_agents(user.user_id, config, runtime_paths, memberships, embedded, live_owners)
+        visibility = _visible_agents(
+            user_id,
+            config,
+            runtime_paths,
+            memberships,
+            embedded,
+            live_owners,
+            include_current_rooms=include_current_rooms,
+        )
         if visibility is None:
             owners = await asyncio.to_thread(live_generated_agent_owners, runtime_paths)
             current = rebind_current_request_snapshot(request)
@@ -202,7 +218,7 @@ async def _list_matrix_devices(request: Request) -> _MatrixDevicesResponse:
     paths = bind_current_request_snapshot(request).runtime_paths
     if not matrix_http_enabled(paths):
         return _MatrixDevicesResponse(devices=[])
-    discovery = await list_client_agents(request, ClientUser(session.user_id))
+    discovery = await _discover_agents(request, session.user_id, include_current_rooms=True)
     presented_session(request)  # A room-membership or roster read could outlast the session.
     visible = {agent.user_id for agent in discovery.agents}
     devices = [

@@ -459,6 +459,8 @@ The [secret request route](https://docs.mindroom.chat/deployment/egress-broker/#
 The secret never appears in a response, a log line, or a Matrix room event.
 Chat can also submit either kind of secret card (including a decline) in an inline Olm request to the exact user and device that posted the card; the server checks the actual receiving device against the pending request and rejects Matrix media sidecars without downloading them.
 `GET /api/client-sessions/matrix-devices` supplies only the public identity keys of live, cross-signed Matrix HTTP bots the viewer could discover, requires a direct bearer session, and returns no devices when Matrix HTTP is disabled.
+For pins only, a responder's `access.current_room_members` grant also applies when authoritative membership under the current policy shows the exact session account and the responder joined to the same room.
+A team grant in that room exposes only the team's pin, not its member agents' pins.
 Chat uses pins obtained from a chosen, verified HTTPS origin rather than relying on a room-state hint or an arbitrary cross-signed device.
 `PUT`/`DELETE /api/github/token` are direct HTTPS only and require a live bearer session even if an Olm identity is present.
 `GET /api/github/status` and `POST /api/github/request` also accept the verified Olm identity over Matrix HTTP and use only that user's stored GitHub connection or token.

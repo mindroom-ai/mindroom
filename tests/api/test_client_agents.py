@@ -1,4 +1,4 @@
-"""Exercise invite discovery through the real client auth and responder access policies."""
+"""Exercise invite and pin discovery through the real client auth and responder access policies."""
 
 from __future__ import annotations
 
@@ -209,6 +209,69 @@ def test_matrix_device_pins_are_live_cross_signed_and_viewer_scoped(
         # A closing target immediately stops supplying a pin even before the bot stops.
         bots["visible"].orchestrator.matrix_http_target.closing = True
         assert _get(_ALICE, path=_PINS).json() == {"v": 1, "devices": []}
+
+
+def test_matrix_device_pins_use_only_proven_current_room_grants(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins can use exact cojoins, but the invite picker and other responders gain nothing."""
+    current_room = {"access": {"current_room_members": True}, "accept_invites": False}
+    config = Config.model_validate(
+        {
+            "authorization": {"aliases": {_ALICE: [_ALIAS]}},
+            "agents": {
+                "helper": {**current_room, "display_name": "Helper", "matrix_username": "support"},
+                "member": {**current_room, "display_name": "Member"},
+                "unready": {**current_room, "display_name": "Unready"},
+                "disabled": {**current_room, "display_name": "Disabled"},
+                "no_grant": {**current_room, "display_name": "No grant", "access": {"current_room_members": False}},
+            },
+            "teams": {"team": {**current_room, "display_name": "Team", "role": "Test", "agents": ["member"]}},
+        },
+    )
+    persist_offline_entity_accounts(config, paths, usernames={"helper": "support"})
+    publish_api_config(main.app, config)
+    ids = {name: current_entity_id(name, paths).full_id for name in (*config.agents, *config.teams)}
+    monkeypatch.setattr(app_state(main.app), "room_bots", {name: _pin_bot(user_id) for name, user_id in ids.items()})
+    memberships = AgentReplyMembershipIndex()
+    ready = _AgentReplyMembershipSnapshot(
+        policy_signature=_agent_reply_membership_policy_signature(config),
+        rooms=(
+            _GrantRoomMembership(
+                None,
+                _ROOM,
+                ready=True,
+                raw_joined_user_ids=frozenset({_ALICE, ids["helper"], ids["team"], ids["disabled"], ids["no_grant"]}),
+            ),
+            _GrantRoomMembership(None, "!other:localhost", ready=True, raw_joined_user_ids=frozenset({ids["member"]})),
+            _GrantRoomMembership(
+                None,
+                "!unready:localhost",
+                ready=False,
+                raw_joined_user_ids=frozenset({_ALICE, ids["unready"]}),
+            ),
+        ),
+    )
+    memberships._publish(ready)
+    refresh = AsyncMock()
+    bind_test_embedded_runtime(
+        main.app,
+        agent_reply_memberships=memberships,
+        refresh_agent_reply_memberships_when_needed=refresh,
+        agent_is_disabled=lambda name: name == "disabled",
+    )
+
+    response = _get(_ALICE, path=_PINS)
+    refresh.assert_awaited_once_with()
+    assert response.status_code == 200
+    assert [pin["user_id"] for pin in response.json()["devices"]] == sorted([ids["helper"], ids["team"]])
+    assert _get(_ALIAS, path=_PINS).json() == {"v": 1, "devices": []}
+    assert _get(_ALICE, path=f"{_PATH}?include_current_rooms=true").json() == {"agents": []}
+    assert _get(_ALICE, olm=True).json() == {"agents": []}
+
+    memberships._publish(replace(ready, policy_signature=None))
+    assert _get(_ALICE, path=_PINS).json() == {"v": 1, "devices": []}
 
 
 @pytest.mark.usefixtures("paths")
