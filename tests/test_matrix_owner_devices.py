@@ -205,7 +205,7 @@ class _Server:
                 await self.logout_resume.wait()
             if self.removed:
                 self.logged_out.set()
-                return web.json_response({"errcode": "M_UNKNOWN_TOKEN"}, status=401)
+                return web.json_response({"errcode": "M_UNKNOWN_TOKEN", "error": "Removed"}, status=401)
             if self.logout_offline:
                 return web.json_response({}, status=503)
             self.logged_out.set()
@@ -403,8 +403,10 @@ async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server
         assert second.status(AGENT).state == "off"
         assert server.logout_attempts == 1
         server.logout_offline = False
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(server.logged_out.wait(), timeout=0.1)
+        if retry == "reload":
+            # The old queue retried after one second; recovery alone must not trigger logout.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(server.logged_out.wait(), timeout=1.2)
         if retry == "startup":
             await second.close()
             await third.sync(config)
