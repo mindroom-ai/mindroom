@@ -23,9 +23,9 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MID_TURN_MODE_KEY
+from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_handoff import PreparedIngress
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
@@ -76,6 +76,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelRequest
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.turns.facts import IngressFacts
     from tests.fakes.scripted_model import ScriptStep
 
 pytestmark = pytest.mark.asyncio
@@ -85,6 +86,8 @@ _AGENT_ID = "@mindroom_general:localhost"
 _STEER = "$steer"
 _STEER_TEXT = "Also print the date"
 _BRIDGE_REQUESTER = "@bridge_123:localhost"
+_RELAY_SENDER = "@mindroom_writer:localhost"
+_RELAY_EVENT = "$relay"
 _FIRST_BATCH = calls(tool_call("echo", "call-1", text="hi"), content="Looking. ")
 _THINKING = "Checking the result."
 # The judge's question is whether the reply should stop for the queue.
@@ -150,24 +153,39 @@ async def _flow(
     return turn
 
 
+def _queued_facts(turn: _Turn, sender: str) -> IngressFacts:
+    if sender == _RELAY_SENDER:
+        return make_ingress_facts(
+            sender,
+            requester_user_id=_REQUESTER,
+            source_kind=TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            original_sender=_REQUESTER,
+            original_sender_is_human=True,
+            sender_entity_name="writer",
+        )
+    requester = turn.bot.config.authorization.resolve_alias(sender)
+    return replace(make_ingress_facts(sender, requester_user_id=requester), physical_sender_is_human=True)
+
+
 def _arrival(
     turn: _Turn,
     *,
     mode: MidTurnMode,
     sender: str = _REQUESTER,
     thread_id: str | None = None,
+    event_id: str = _STEER,
 ) -> tuple[list[QueuedHumanNoticeReservation], Callable[[], None]]:
-    """Return a callback that reserves ``$steer`` once, as its ingress does, and its reservations."""
+    """Return a callback that reserves a message once, as its ingress does, and its reservations."""
     notices: list[QueuedHumanNoticeReservation] = []
 
     def arrive() -> None:
         if notices:
             return
-        target = _target(thread_id=thread_id, reply_to_event_id=_STEER)
+        target = _target(thread_id=thread_id, reply_to_event_id=event_id)
         envelope = replace(
-            _envelope(target, source_event_id=_STEER),
+            _envelope(target, source_event_id=event_id),
             body=_STEER_TEXT,
-            origin=message_origin(sender_id=sender, requester_id=turn.bot.config.authorization.resolve_alias(sender)),
+            origin=_queued_facts(turn, sender).origin,
         )
         notice = turn.runner.lifecycle_coordinator.reserve_waiting_human_message(
             target=target,
@@ -264,7 +282,13 @@ async def _dispatch(
 ) -> None:
     """Hand the requester's message to the turn dispatcher, as the gate does once the reply ends; wait for its reply."""
     await _admit(turn, event_id, sender=sender)
-    content = {"msgtype": "m.text", "body": body, MID_TURN_MODE_KEY: mode.value}
+    content: dict[str, object] = {"msgtype": "m.text", "body": body, MID_TURN_MODE_KEY: mode.value}
+    if sender == _RELAY_SENDER:
+        content |= {
+            ORIGINAL_SENDER_KEY: _REQUESTER,
+            SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+            "m.mentions": {"user_ids": [_AGENT_ID]},
+        }
     event = PreparedIngress(
         sender=sender,
         event_id=event_id,
@@ -272,13 +296,11 @@ async def _dispatch(
         source={"type": "m.room.message", "event_id": event_id, "sender": sender, "content": content},
         server_timestamp=2,
     )
-    requester = turn.bot.config.authorization.resolve_alias(sender)
-    facts = replace(make_ingress_facts(sender, requester_user_id=requester), physical_sender_is_human=True)
     await dispatch_test_turn(
         turn.bot._turn_dispatcher,
         _room(sender),
         event,
-        facts=facts,
+        facts=_queued_facts(turn, sender),
         queued_notice_reservation=notice,
     )
     await turn.runner.inbox.drain_inbox_responses()
@@ -1205,12 +1227,13 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
 
 
 @pytest.mark.parametrize(
-    ("fresh", "sender"),
+    ("fresh", "sender", "relay_during_judgment"),
     [
-        pytest.param(False, _REQUESTER, id="pre-wait"),
-        pytest.param(True, "@other:localhost", id="non-requester"),
-        pytest.param(True, _REQUESTER, id="fresh-requester"),
-        pytest.param(True, _BRIDGE_REQUESTER, id="fresh-bridge-requester"),
+        pytest.param(False, _REQUESTER, False, id="pre-wait"),
+        pytest.param(True, "@other:localhost", False, id="non-requester"),
+        pytest.param(True, _REQUESTER, False, id="fresh-requester"),
+        pytest.param(True, _BRIDGE_REQUESTER, False, id="fresh-bridge-requester"),
+        pytest.param(True, "@other:localhost", True, id="relay-during-judgment"),
     ],
 )
 @pytest.mark.usefixtures("tools")
@@ -1220,6 +1243,7 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     *,
     fresh: bool,
     sender: str,
+    relay_during_judgment: bool,
 ) -> None:
     """An Auto cutoff leaves a tool trace, not a question for the requester to answer."""
     turn = await _flow(
@@ -1233,10 +1257,15 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
     goals = turn.bot.journal_principal().goals
     notices, arrive = _arrival(turn, mode=MidTurnMode.AUTO, sender=sender)
+    relay_notices, arrive_relay = _arrival(turn, mode=MidTurnMode.AUTO, sender=_RELAY_SENDER, event_id=_RELAY_EVENT)
 
     async def queue() -> None:
         await _admit(turn, sender=sender)
         arrive()
+
+    async def queue_relay() -> None:
+        await _admit(turn, _RELAY_EVENT, sender=_RELAY_SENDER)
+        arrive_relay()
 
     wait = calls(tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True))
     echo = calls(tool_call("echo", "echo", text="Still checking"))
@@ -1246,11 +1275,17 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     if handoff:
         model.turns.append(calls(tool_call("complete_goal", "done", status="achieved")))
     model.turns.append(answer("Checked deployment and printed the date."))
+    if relay_during_judgment:
+        turn.models["judge"].turns[0] = [Await(queue_relay), *answer(_CANNOT_WAIT)]
+        model.turns.append(answer("Noted the relay."))
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(first)
 
     [notice] = notices
     assert notice.stopped_reply
+    if relay_during_judgment:
+        [relay_notice] = relay_notices
+        assert not relay_notice.stopped_reply
     old_reply = await _reply(turn, _SOURCE)
     assert old_reply.state is rl.ReplyState.COMPLETED
     assert len(model.requests) == (2 if fresh else 1)
@@ -1260,6 +1295,8 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     assert goal.bound_reply_id == old_reply.reply_id
     assert goal.waiting_for_requester is handoff
     await _dispatch(turn, notice, mode=MidTurnMode.AUTO, sender=sender)
+    if relay_during_judgment:
+        await _dispatch(turn, relay_notices[0], mode=MidTurnMode.AUTO, event_id=_RELAY_EVENT, sender=_RELAY_SENDER)
     settled = await goals.get(first.room_id, first.thread_id)
     assert settled is not None
     assert settled.goal_id == goal.goal_id

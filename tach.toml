@@ -7208,6 +7208,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_lifecycle"
 depends_on = [
+    "mindroom.turn_origin",
     "mindroom.interactive_models",
     "mindroom.bot_runtime_view",
     "mindroom.response_admission",

@@ -142,6 +142,8 @@ class QueuedMessage:
     mode: MidTurnMode = MidTurnMode.AUTO
     # Presentation only: None uses the source if visible, while () shows nothing.
     visible_event_ids: tuple[str, ...] | None = field(default=None, compare=False)
+    # Only authored messages or real route sources can carry an unanswered requester wait.
+    requester_reply_candidate: bool = field(default=False, compare=False)
 
     @property
     def display_event_ids(self) -> tuple[str, ...]:

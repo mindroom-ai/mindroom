@@ -222,6 +222,7 @@ def _end_for_follow_up(context: _QueuedMessageNoticeContext) -> Literal["end"]:
     context.follow_up_sources = tuple(
         (message.requester_id, event_id)
         for message in pending
+        if message.requester_reply_candidate
         for event_id in message.visible_event_ids or (message.event_id,)
     )
     return "end"
