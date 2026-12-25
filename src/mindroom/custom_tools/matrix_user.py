@@ -197,13 +197,12 @@ class MatrixUserTools(Toolkit):
 
         The arguments have no ``_read_problem``.
         """
-        if action == "rooms":
-            return await read_rooms(client, query=query, limit=limit)
         if action == "people":
             return await read_people(client, str(query), limit=limit)
-        # rooms and people take no room, so a stray room_id of theirs is not looked up; search may have none.
         if room_id is not None:
             room_id = await room_named(client, room_id, self._runtime_paths)
+        if action == "rooms":
+            return await read_rooms(client, query=query, limit=limit, room_id=room_id, page_token=page_token)
         if action == "room":
             return await read_room(client, str(room_id), limit=limit)
         if action == "messages":
@@ -246,7 +245,8 @@ class MatrixUserTools(Toolkit):
         """Read Matrix as your owner: their own rooms and DMs, including those you are not in.
 
         Actions (room_id: ID, #alias, or configured room name):
-        - rooms: Their rooms and invitations, unread first (limit: default 20). query keeps rooms whose name contains it.
+        - rooms: Their rooms, invitations and spaces with direct parents, unread first (limit: default 20).
+          With room_id: the space's rooms, even unjoined; page_token continues. query matches names (or parents without room_id).
         - messages: room_id's newest messages (limit: default 30); page_token continues into older ones.
           With thread_id: that thread's root and newest replies. With event_id: that message and those around it.
         - search: Messages containing query, in all their rooms or in room_id; page_token continues.

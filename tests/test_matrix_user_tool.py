@@ -379,29 +379,87 @@ async def test_a_search_in_a_room_named_by_alias_searches_the_room_it_names(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("arguments", "requested"),
-    [
-        ({"action": "rooms"}, [SYNC_PATH]),
-        ({"action": "people", "query": STRANGER}, [f"/_matrix/client/v3/profile/{STRANGER}"]),
-    ],
-    ids=["rooms", "people"],
-)
-async def test_an_action_that_takes_no_room_looks_none_up(
-    config: Config,
-    paths: RuntimePaths,
-    homeserver: FakeHomeserver,
-    arguments: dict[str, str],
-    requested: list[str],
-) -> None:
-    """`rooms` and `people` take no room, so a `room_id` sent with one, even one of no room, is not looked up."""
-    homeserver.answers[f"/_matrix/client/v3/profile/{STRANGER}"] = {"displayname": "Bob"}
+async def test_a_space_named_by_alias_lists_its_rooms_and_continues(config: Config, paths: RuntimePaths) -> None:
+    """A space can show rooms the owner hasn't joined, and a filtered page can be continued by token."""
+    hierarchy = f"/_matrix/client/v1/rooms/{ALIASED_ROOM}/hierarchy"
+    joined = "/_matrix/client/v3/joined_rooms"
+    cursor = "after+/="
+    root = {"room_id": ALIASED_ROOM, "name": "Garden", "room_type": "m.space", "num_joined_members": 10}
+    shed = {"room_id": "!shed:example.com", "name": "Garden shed", "room_type": "m.space", "num_joined_members": 5}
+    seeds = {"room_id": "!seeds:example.com", "canonical_alias": "#garden-seeds:example.com", "num_joined_members": 8}
+    homeserver = FakeHomeserver(
+        {
+            DIRECTORY_PATH: {"room_id": ALIASED_ROOM, "servers": ["example.com"]},
+            joined: {"joined_rooms": [ALIASED_ROOM, ROOM]},
+            hierarchy: [
+                {
+                    "rooms": [
+                        root,
+                        {"room_id": ROOM, "name": "Garden\n| plans", "num_joined_members": 3},
+                        shed,
+                        {"room_id": "!other:example.com", "name": "Rainy days", "num_joined_members": 2},
+                    ],
+                    "next_batch": cursor,
+                },
+                {"rooms": [seeds]},
+            ],
+        },
+    )
 
     with owner_turn(config, paths), homeserver.serving_the_toolkit():
-        result = await owner_toolkit(config, paths).matrix_user_read(**arguments, room_id="#gone:example.com")
+        read = owner_toolkit(config, paths).matrix_user_read
+        first = json.loads(await read(action="rooms", room_id=ALIAS, query="GaRdEn", limit=4))
+        assert first == ok_result(
+            "rooms",
+            rooms=[
+                f"{ROOM} | Garden ¦ plans | 3 members | joined",
+                "!shed:example.com | Garden shed | space | 5 members | not joined",
+            ],
+            next_page_token=cursor,
+        )
+        second = await read(
+            action="rooms",
+            room_id=ALIASED_ROOM,
+            query="GaRdEn",
+            limit=4,
+            page_token=first["next_page_token"],
+        )
+
+    assert json.loads(second) == ok_result(
+        "rooms",
+        rooms=["!seeds:example.com | #garden-seeds:example.com | 8 members | not joined"],
+    )
+    assert homeserver.paths() == [DIRECTORY_PATH, hierarchy, joined, hierarchy, joined]
+    first_request, second_request = homeserver.requests_to(hierarchy)
+    assert first_request.query == {"limit": ["4"], "max_depth": ["1"], "user_id": [OWNER]}
+    assert second_request.query == {**first_request.query, "from": [cursor]}
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_room_is_not_a_space(config: Config, paths: RuntimePaths) -> None:
+    """A hierarchy for an ordinary room does not look like an empty space."""
+    hierarchy = f"/_matrix/client/v1/rooms/{ROOM}/hierarchy"
+    homeserver = FakeHomeserver({hierarchy: {"rooms": [{"room_id": ROOM, "name": "Garden plans"}]}})
+
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        result = await owner_toolkit(config, paths).matrix_user_read(action="rooms", room_id=ROOM)
+
+    assert json.loads(result) == error_result("rooms", "That room is not a space.")
+    assert homeserver.paths() == [hierarchy]
+
+
+@pytest.mark.asyncio
+async def test_people_does_not_look_up_a_room(config: Config, paths: RuntimePaths, homeserver: FakeHomeserver) -> None:
+    """`people` doesn't need a room, so it doesn't look up a stray `room_id`."""
+    profile = f"/_matrix/client/v3/profile/{STRANGER}"
+    homeserver.answers[profile] = {"displayname": "Bob"}
+
+    with owner_turn(config, paths), homeserver.serving_the_toolkit():
+        read = owner_toolkit(config, paths).matrix_user_read
+        result = await read(action="people", query=STRANGER, room_id="#gone:example.com")
 
     assert json.loads(result)["status"] == "ok"
-    assert homeserver.paths() == requested
+    assert homeserver.paths() == [profile]
 
 
 @pytest.mark.asyncio

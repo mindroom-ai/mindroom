@@ -97,7 +97,16 @@ MATRIX_USER_ID = re.compile(r"@[^:\s]+:\S+")
 _UNREAD, _INVITED, _OTHER = range(3)
 # Every event field the room list reads. The homeserver trims each event of the joined rooms to these, so a long last
 # message costs a few bytes; `m.direct`'s content, keyed by people, is account data, which it does not trim.
-_ROOM_LIST_EVENT_FIELDS = ["type", "state_key", "sender", "content.name", "content.is_direct", "content.unread"]
+_ROOM_LIST_EVENT_FIELDS = [
+    "type",
+    "state_key",
+    "sender",
+    "content.name",
+    "content.is_direct",
+    "content.unread",
+    "content.type",
+    "content.via",
+]
 _TOO_MANY_ROOMS = (
     'This account has too many rooms to list at once. Ask your owner for the room\'s ID and use action "room".'
 )
@@ -333,13 +342,17 @@ class _ListedRoom:
     name: str | None
     # Its unread counts or its invitation; None for a room with neither.
     status: str | None
+    is_space: bool
+    children: frozenset[str] = frozenset()
 
     def order(self) -> tuple[int, bool, str, str]:
         """Order by group, then by name, rooms without one last."""
         return self.group, self.name is None, (self.name or "").casefold(), self.room_id
 
-    def line(self) -> str:
-        return _line(self.room_id, self.name or "(no name)", self.status)
+    def line(self, parents: list[str]) -> str:
+        space = "space" if self.is_space else None
+        parent_names = "in " + ", ".join(sorted(parents, key=str.casefold)) if parents else None
+        return _line(self.room_id, self.name or "(no name)", space, parent_names, self.status)
 
 
 def _rooms_filter() -> dict[str, object]:
@@ -353,15 +366,25 @@ def _rooms_filter() -> dict[str, object]:
         "presence": {"types": [], "not_types": [f"mindroom.uncached.{uuid4().hex}"]},
         "account_data": {"types": ["m.direct"]},
         "room": {
-            # Only the name: an invitation's stripped state, which says who sent it, is not subject to this filter.
+            # An invitation's stripped state, which says who sent it, is not subject to this filter.
             # Synapse sends a room's summary, whose heroes name a room without a name, only when members are lazy-loaded.
-            "state": {"types": ["m.room.name"], "lazy_load_members": True},
-            # A name changed among the newest events is in the timeline, not in the state before it.
+            "state": {"types": ["m.room.name", "m.room.create", "m.space.child"], "lazy_load_members": True},
+            # State changed among the newest events is in the timeline, not in the state before it.
             "timeline": {"limit": 1},
             "ephemeral": {"types": []},
             "account_data": {"types": ["m.marked_unread"]},
         },
     }
+
+
+def _space_children(events: list[dict[str, Any]]) -> frozenset[str]:
+    # A later event replaces the earlier link, even when it removes the child by omitting `via`.
+    links = {
+        child: _content(event).get("via")
+        for event in events
+        if event.get("type") == "m.space.child" and isinstance(child := event.get("state_key"), str)
+    }
+    return frozenset(child for child, via in links.items() if isinstance(via, list) and via)
 
 
 def _joined_room(room_id: str, room: dict[str, Any], partners: dict[str, str]) -> _ListedRoom:
@@ -375,11 +398,14 @@ def _joined_room(room_id: str, room: dict[str, Any], partners: dict[str, str]) -
         *([f"mentions {mentions}"] if mentions else []),
         *(["marked unread"] if marked else []),
     ]
+    is_space = _content(_state_event(events, "m.room.create")).get("type") == "m.space"
     return _ListedRoom(
         group=_UNREAD if attention else _OTHER,
         room_id=room_id,
         name=_name(_content(_state_event(events, "m.room.name")).get("name")) or partners.get(room_id) or _heroes(room),
         status=", ".join(attention) or None,
+        is_space=is_space,
+        children=_space_children(events) if is_space else frozenset(),
     )
 
 
@@ -394,16 +420,27 @@ def _invited_room(room_id: str, room: dict[str, Any], person: str) -> _ListedRoo
         room_id=room_id,
         name=_name(_content(_state_event(events, "m.room.name")).get("name")) or (inviter if direct else None),
         status=f"invited by {inviter}" if inviter else "invited",
+        is_space=_content(_state_event(events, "m.room.create")).get("type") == "m.space",
     )
 
 
-async def read_rooms(client: nio.AsyncClient, *, query: str | None, limit: int | None) -> dict[str, object]:
-    """Return the person's rooms: unread first, then invitations, then the rest, each group by name.
+async def read_rooms(
+    client: nio.AsyncClient,
+    *,
+    query: str | None,
+    limit: int | None,
+    room_id: str | None = None,
+    page_token: str | None = None,
+) -> dict[str, object]:
+    """Return the person's rooms and spaces, or one page of a space's children if given its ID.
 
-    A room without a name is named by the other person of a direct chat, else by the members the homeserver picks.
-    ``query`` keeps the rooms whose name contains it, whatever its case; ``limit`` (default 20, at most 200) bounds the
-    lines, and ``left_out`` counts the others.
+    The plain list puts unread rooms first, then invitations, then the rest, each group by name. ``query`` matches
+    room or direct parent names, and ``left_out`` counts the matches beyond ``limit`` (default 20, at most 200).
     """
+    count = _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)
+    needle = (query or "").strip().casefold()
+    if room_id is not None:
+        return await _space_page(client, room_id, needle=needle, page_token=page_token, count=count)
     parameters = {"timeout": 0, "set_presence": "offline", "filter": json.dumps(_rooms_filter())}
     try:
         sync = await matrix_json(client, "GET", f"/sync?{urlencode(parameters)}")
@@ -418,11 +455,54 @@ async def read_rooms(client: nio.AsyncClient, *, query: str | None, limit: int |
             for room_id, room in _mapping(rooms.get("invite")).items()
         ),
     ]
-    if query and (needle := query.strip().casefold()):
-        listed = [room for room in listed if room.name is not None and needle in room.name.casefold()]
+    parents: dict[str, list[str]] = {}
+    for room in listed:
+        for child in room.children:
+            parents.setdefault(child, []).append(_name(room.name) or room.room_id)
+    if needle:
+        listed = [
+            room
+            for room in listed
+            if any(needle in name.casefold() for name in (room.name or "", *parents.get(room.room_id, [])))
+        ]
     listed.sort(key=_ListedRoom.order)
-    shown = listed[: _clamped(limit, _ROOMS_LIMIT, _MAX_ROOMS_LIMIT)]
-    return {"rooms": [room.line() for room in shown], "left_out": len(listed) - len(shown)}
+    shown = listed[:count]
+    return {"rooms": [room.line(parents.get(room.room_id, [])) for room in shown], "left_out": len(listed) - len(shown)}
+
+
+async def _space_page(
+    client: nio.AsyncClient,
+    room_id: str,
+    *,
+    needle: str,
+    page_token: str | None,
+    count: int,
+) -> dict[str, object]:
+    parameters = _page_query({"limit": count, "max_depth": 1}, page_token)
+    path = f"/rooms/{quote(room_id, safe='')}/hierarchy?{parameters}"
+    page = await matrix_json(client, "GET", path, version="v1")
+    rooms = json_objects(page, "rooms")
+    # Only the first page starts with the requested room's own summary.
+    if not page_token and (not rooms or rooms[0].get("room_id") != room_id or rooms[0].get("room_type") != "m.space"):
+        msg = "That room is not a space."
+        raise MatrixRequestError(msg)
+    children = [child for child in rooms if child.get("room_id") != room_id]
+    joined_ids = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms") if children else []
+    joined = {item for item in joined_ids if isinstance(item, str)} if isinstance(joined_ids, list) else None
+    lines = []
+    for child in children:
+        name = _name(child.get("name")) or _name(child.get("canonical_alias"))
+        if (child_id := _text(child.get("room_id"))) is None or needle not in (name or "").casefold():
+            continue
+        space = "space" if child.get("room_type") == "m.space" else None
+        count_members = _count(child.get("num_joined_members"))
+        members = f"{count_members} member{'s' if count_members != 1 else ''}"
+        membership = ("joined" if child_id in joined else "not joined") if joined is not None else None
+        lines.append(_line(child_id, name or "(no name)", space, members, membership))
+    result: dict[str, object] = {"rooms": lines}
+    if isinstance(token := page.get("next_batch"), str) and token:
+        result["next_page_token"] = token
+    return result
 
 
 async def read_room(client: nio.AsyncClient, room_id: str, *, limit: int | None) -> dict[str, object]:
