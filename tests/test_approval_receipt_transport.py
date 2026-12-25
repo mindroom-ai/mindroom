@@ -234,7 +234,7 @@ async def journal(tmp_path: Path) -> AsyncIterator[EventJournalStore]:
 
 
 @pytest.mark.asyncio
-async def test_claimed_approval_sent_in_a_restricted_turn_is_found_by_its_frozen_content(
+async def test_stale_approval_sent_in_a_restricted_turn_is_adopted_without_a_resend(
     journal: EventJournalStore,
 ) -> None:
     """Reconcile the actual wire payload against the frozen card after a lost acknowledgement."""
@@ -279,15 +279,32 @@ async def test_claimed_approval_sent_in_a_restricted_turn_is_found_by_its_frozen
     )
     assert isinstance(wire_event, nio.Event)
 
+    # Leaving a room does not advance this account's epoch, so the test ends the card's membership itself.
+    await journal.backend.write(
+        lambda transaction: transaction.execute(
+            "UPDATE room_membership SET membership_epoch = membership_epoch + 1 WHERE principal_id = ? AND room_id = ?",
+            (cards.principal_id, _ROOM),
+        ),
+    )
+    assert await cards.membership_epoch(_ROOM) == claimed.membership_epoch + 1
     bots["code"] = _bot("code")
-    bots["code"].client.room_messages.return_value = nio.RoomMessagesResponse(
+    recovering = bots["code"].client
+    recovering.room_messages.return_value = nio.RoomMessagesResponse(
         room_id=_ROOM,
         chunk=[wire_event],
         start="start",
         end=None,
     )
-    _, resolve = await transport.pinned_delivery(card.delivery_id)
-    assert await resolve(claimed) == "$card"
+    send, resolve = await transport.pinned_delivery(card.delivery_id)
+    worker = MatrixDeliveryWorker(store=cards, send=send, event_type=_CARD_TYPE, resolve_delivered=resolve)
+    assert await worker.flush(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL) == "$card"
+
+    stored = await cards.load_matrix_delivery(delivery_id=card.delivery_id, stage=DeliveryStage.INITIAL)
+    assert stored is not None
+    assert stored.acknowledged_event_id == "$card"
+    assert not stored.retired
+    recovering.room_messages.assert_awaited_once()
+    recovering.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

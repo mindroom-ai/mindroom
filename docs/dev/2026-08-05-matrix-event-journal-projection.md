@@ -193,4 +193,5 @@ An attempted outbox row is resent across a rejoin, so when its first send never 
 That was preferred to deriving a fresh transaction, which posts the answer twice if the first send landed, or refreshing the payload, which leaves the durable record and the room disagreeing about what was said.
 PR #1836 later replaced the resend: an old-membership row is reconciled against the room, adopting an event already there or retiring the row, and is never sent; both rejected alternatives still stand.
 
-A permanently failing send has no retry horizon and is retried after every sync response, deliberately: every available terminal state drops the answer, the membership fence already withdraws rows for rooms the bot has left, and recording the sending device before each send bounds the duplicate scan to once per device change.
+A permanently failing send has no retry horizon and is retried after every sync response, deliberately: every available terminal state drops the answer, and the membership fence already withdraws rows for rooms the bot has left.
+At the cutover, recording the sending device before each send also bounded a search for duplicates to once per device change; both were deleted later, because an agent keeps one device for good.

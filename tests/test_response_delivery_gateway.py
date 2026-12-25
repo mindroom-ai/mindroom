@@ -39,6 +39,7 @@ from mindroom.delivery_gateway import (
     SendTextRequest,
     StreamingDeliveryRequest,
     _reply_body,
+    _segment_transaction_id,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -3254,14 +3255,28 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         with patch("mindroom.delivery_gateway.send_frozen_outcome", first_attempt):
             await final_in_span(gateway, alice, self._final_request("x" * 140_000))
         assert first_attempt.await_count == 3
+        row = await _turn_row(alice, DeliveryStage.FINAL)
+        continuations = row.result[_SEGMENT_PAYLOADS_RESULT_KEY]
+        assert len(continuations) >= 3
+        frozen = [
+            (row.payload, row.transaction_id),
+            *(
+                (content, _segment_transaction_id(row.transaction_id, index))
+                for index, content in enumerate(continuations, start=1)
+            ),
+        ]
 
         retry = AsyncMock(return_value=DeliveredMatrixEvent("$primary", {}))
         with patch("mindroom.delivery_gateway.send_frozen_outcome", retry):
             assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
 
-        resent = [(call.args[2], call.kwargs["transaction_id"]) for call in retry.await_args_list]
-        assert resent[:3] == [(call.args[2], call.kwargs["transaction_id"]) for call in first_attempt.await_args_list]
-        assert len({transaction_id for _content, transaction_id in resent}) == len(resent)
+        sent, resent = (
+            [(call.args[2], call.kwargs["transaction_id"]) for call in attempt.await_args_list]
+            for attempt in (first_attempt, retry)
+        )
+        assert sent == frozen[:3]
+        assert resent == frozen
+        assert len({transaction_id for _content, transaction_id in frozen}) == len(frozen)
         assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$primary"
 
     async def test_stale_split_reply_adopts_only_the_primary(
