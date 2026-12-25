@@ -1912,7 +1912,10 @@ async def result_delivery(
         assert candidate.prefix.seen(node)
         if not complete:
             await amendments.reject_candidate(
-                engine, run, candidate, f"Original result of {node.public_id} is unavailable."
+                engine,
+                run,
+                candidate,
+                f"Original result of {node.public_id} is unavailable.",
             )
         candidate.prefix.deliver(node)
 
