@@ -351,6 +351,8 @@ _TABLES = (
         consecutive_empty_replies INTEGER NOT NULL DEFAULT 0,
         last_wake_at TEXT,
         completed_at TEXT,
+        requester_wait_after_receipt BIGINT,
+        requester_wait_reply_sequence BIGINT,
         CHECK ((status='completed') = (outcome IS NOT NULL)),
         PRIMARY KEY (room_id, thread_id)
     )
@@ -852,6 +854,10 @@ _INDEXES = (
     CREATE INDEX IF NOT EXISTS journal_events_pending_thread
     ON journal_events (principal_id, room_id, thread_id, origin_server_ts)
     WHERE state = 'pending'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_journal_room_event_receipt
+    ON journal_events (room_id, event_id, receipt_order)
     """,
     """
     CREATE INDEX IF NOT EXISTS visible_messages_page

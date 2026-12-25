@@ -7212,6 +7212,7 @@ visibility = [
 [[modules]]
 path = "mindroom.response_lifecycle"
 depends_on = [
+    "mindroom.turn_origin",
     "mindroom.interactive_models",
     "mindroom.bot_runtime_view",
     "mindroom.response_admission",
@@ -23492,6 +23493,7 @@ visibility = ["mindroom.api.client_api"]
 path = "mindroom.goal_admission"
 depends_on = [
     "mindroom.llm",
+    "mindroom.matrix_content_keys",
     "mindroom.reply_lifecycle",
     "mindroom.commands.parsing",
     "mindroom.goal_rules",

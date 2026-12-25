@@ -392,7 +392,7 @@ class InteractiveSelections:
                     await self._require_durable_interactive_selection(room.room_id, source_event_id)
                     return False
                 raise self._interactive_selection_retry_error(source_event_id) from error
-            fate = await self.deps.response_runner.generate_response(request)
+            fate = await self.deps.response_runner.generate_owner_response(request)
             # A reply's records, a refused claim, or an approval owns the selection; any other ending leaves it here.
             if isinstance(fate, Owned):
                 return True

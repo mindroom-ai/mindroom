@@ -367,6 +367,9 @@ class _RecordingResponseRunner:
         """Name no model on a selection's acknowledgement; these tests follow its sources, not its content."""
         return {}
 
+    async def generate_owner_response(self, request: ResponseRequest) -> SourceFate:
+        return await self.generate_response(request)
+
     async def generate_response(self, request: ResponseRequest) -> SourceFate:
         self.requests.append(request)
         self.response_started.set()

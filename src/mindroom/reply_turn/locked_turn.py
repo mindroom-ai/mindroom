@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload
-from mindroom.ai_runtime import bind_mid_turn_conversation_context, reply_ended_for_follow_up
+from mindroom.ai_runtime import bind_mid_turn_conversation_context, follow_up_sources
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
@@ -653,7 +653,7 @@ class LockedTurns:
                 request,
                 goal_recorder,
                 ending,
-                steered=reply_ended_for_follow_up(),
+                follow_up_sources=follow_up_sources(),
             )
         async with (
             self._live_turn(request.turn_id),

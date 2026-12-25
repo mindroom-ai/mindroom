@@ -6095,7 +6095,8 @@ An agent can also propose `start_goal` for your explicit approval.
 Normal tool approvals still apply.
 Your follow-ups to the same agent or team continue the goal without changing the objective.
 The owner can call `complete_goal` with an outcome, `wait_goal` to wait without spending tokens, or `pause_goal` to require an explicit resume.
-A waiting goal wakes on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
+If the owner asks for input and waits for your reply, answer it in the same conversation to continue the original goal without `/goal resume` or granting tool approval.
+An event wait ends on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
 `defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
 
 - `/goal` shows the objective, owner, requester, status and wake count.
@@ -6107,7 +6108,7 @@ A waiting goal wakes on your reply or, in a thread, an eligible scheduled check,
 Only the requester can resume; room and platform administrators can also pause or clear.
 Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
 The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
-Only starting or resuming calls a model.
+Of the `/goal` commands, only starting or resuming calls a model.
 
 ## `/hi`
 
@@ -31862,6 +31863,14 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## Requester-only goal waits
+
+On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no requester-only waits have been used: older backends cannot read goal rows with the added columns.
+To roll back, stop all writers, preserve a separate offline copy of the upgraded state, and restore the coordinated pre-upgrade backup before running the older backend.
+The pre-upgrade backup does not include work done after it was taken.
 
 ## Scheduled named-shell commands
 

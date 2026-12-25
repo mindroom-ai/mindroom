@@ -2436,11 +2436,15 @@ async def test_on_reaction_tracks_response_event_id(tmp_path: Path) -> None:
             new=claim_interactive,
         ),
         patch.object(bot._delivery_gateway, "send_text", new_callable=AsyncMock) as mock_send_text,
-        patch.object(bot._response_runner, "generate_response", new_callable=AsyncMock) as mock_generate_response,
+        patch.object(
+            bot._response_runner,
+            "generate_owner_response",
+            new_callable=AsyncMock,
+        ) as mock_generate_owner_response,
         patch.object(bot._conversation_resolver, "fetch_thread_history", new_callable=AsyncMock) as mock_fetch_history,
     ):
         mock_send_text.return_value = "$ack_event:example.com"
-        mock_generate_response.side_effect = _answering(bot)
+        mock_generate_owner_response.side_effect = _answering(bot)
         mock_fetch_history.return_value = thread_history_result([], is_full_history=True)
 
         # Process the reaction event
@@ -2452,9 +2456,9 @@ async def test_on_reaction_tracks_response_event_id(tmp_path: Path) -> None:
         # Verify the methods were called with correct parameters
         claim_interactive.assert_awaited_once()
         mock_send_text.assert_called_once()
-        mock_generate_response.assert_called_once()
+        mock_generate_owner_response.assert_called_once()
 
-        request = mock_generate_response.await_args.args[0]
+        request = mock_generate_owner_response.await_args.args[0]
         assert request.existing_event_id == "$ack_event:example.com"
         assert request.reply_to_event_id == "$question:example.com"
         assert request.thread_id == "thread_id"
@@ -2531,13 +2535,17 @@ async def test_on_reaction_leaves_question_retryable_when_ack_response_is_suppre
             new=claim_interactive,
         ),
         patch.object(bot._delivery_gateway, "send_text", new_callable=AsyncMock) as mock_send_text,
-        patch.object(bot._response_runner, "generate_response", new_callable=AsyncMock) as mock_generate_response,
+        patch.object(
+            bot._response_runner,
+            "generate_owner_response",
+            new_callable=AsyncMock,
+        ) as mock_generate_owner_response,
         patch.object(bot._conversation_resolver, "fetch_thread_history", new_callable=AsyncMock) as mock_fetch_history,
     ):
         mock_send_text.return_value = "$ack_event:example.com"
         # The suppressed reply's records own the selection, so its handler
         # leaves the reaction to them and never marks the question answered.
-        mock_generate_response.return_value = Owned()
+        mock_generate_owner_response.return_value = Owned()
         mock_fetch_history.return_value = thread_history_result([], is_full_history=True)
 
         await dispatch_reaction_durably(bot, room, reaction_event)
@@ -2545,7 +2553,7 @@ async def test_on_reaction_leaves_question_retryable_when_ack_response_is_suppre
 
         assert await bot._journal_dispatcher.store.is_pending(reaction_event.event_id)
         assert await bot._turn_store.is_handled(room.room_id, "$question:example.com") is False
-        request = mock_generate_response.await_args.args[0]
+        request = mock_generate_owner_response.await_args.args[0]
         assert request.existing_event_id == "$ack_event:example.com"
 
 
@@ -2613,10 +2621,10 @@ async def test_on_message_routes_interactive_text_selection_through_turn_ingress
         patch.object(bot._delivery_gateway, "send_text", new_callable=AsyncMock, return_value="$ack:example.com"),
         patch.object(
             bot._response_runner,
-            "generate_response",
+            "generate_owner_response",
             new_callable=AsyncMock,
             side_effect=_answering(bot),
-        ) as mock_generate_response,
+        ) as mock_generate_owner_response,
         patch.object(
             bot._conversation_resolver,
             "fetch_thread_history",
@@ -2632,7 +2640,7 @@ async def test_on_message_routes_interactive_text_selection_through_turn_ingress
 
     interactive_questions.claim_interactive_text.assert_awaited_once()
     mock_dispatch_text.assert_not_awaited()
-    request = mock_generate_response.await_args.args[0]
+    request = mock_generate_owner_response.await_args.args[0]
     assert request.reply_to_event_id == "$question:example.com"
     assert request.thread_id == "$thread:example.com"
     assert request.existing_event_id == "$ack:example.com"
@@ -2739,15 +2747,19 @@ async def test_on_reaction_respects_responder_access(tmp_path: Path) -> None:
             new=claim_interactive,
         ),
         patch.object(bot._delivery_gateway, "send_text", new_callable=AsyncMock) as mock_send_text,
-        patch.object(bot._response_runner, "generate_response", new_callable=AsyncMock) as mock_generate_response,
+        patch.object(
+            bot._response_runner,
+            "generate_owner_response",
+            new_callable=AsyncMock,
+        ) as mock_generate_owner_response,
     ):
         mock_send_text.return_value = "$ack_event:example.com"
-        mock_generate_response.return_value = Owned()
+        mock_generate_owner_response.return_value = Owned()
 
         await dispatch_reaction_durably(bot, room, disallowed_reaction)
         claim_interactive.assert_not_awaited()
         mock_send_text.assert_not_called()
-        mock_generate_response.assert_not_called()
+        mock_generate_owner_response.assert_not_called()
 
         await dispatch_reaction_durably(bot, room, allowed_reaction)
         # A room-scope selection can still be preparing on the gate's detached BYPASS task.
@@ -2756,7 +2768,7 @@ async def test_on_reaction_respects_responder_access(tmp_path: Path) -> None:
 
     claim_interactive.assert_awaited_once()
     mock_send_text.assert_called_once()
-    mock_generate_response.assert_called_once()
+    mock_generate_owner_response.assert_called_once()
 
 
 @pytest.mark.asyncio

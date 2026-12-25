@@ -28,6 +28,7 @@ from mindroom.event_journal.history_recovery import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 from . import (
@@ -38,7 +39,6 @@ from . import (
     outbox,
     reads,
     replies,
-    reply_messages,
     turn_rows,
 )
 from .identity import agent_of_principal, decode_thread_id, encode_thread_id
@@ -810,20 +810,24 @@ def _advance_membership_epoch(
         room_id=room_id,
         reason="Approval transport left the room.",
     )
-    reply_messages.depart_room(transaction, principal_id, room_id, now_ns=time.time_ns())
-    transaction.execute(
+    replies.depart_room(transaction, principal_id, room_id, now_ns=time.time_ns())
+    retired = transaction.fetchall(
         """
         UPDATE matrix_delivery_outbox AS delivery SET retired = 1
-        WHERE principal_id = ? AND room_id = ? AND acknowledged_event_id IS NULL AND attempted = 0
+        WHERE principal_id = ? AND room_id = ? AND acknowledged_event_id IS NULL AND attempted = 0 AND retired = 0
           AND NOT EXISTS (
               SELECT 1 FROM approval_cards AS cards
               WHERE cards.principal_id = delivery.principal_id
                 AND cards.delivery_id = delivery.delivery_id
                 AND cards.kind = 'request'
           )
+        RETURNING stage, reply_id, span_id, reply_sequence
         """,
         (principal_id, room_id),
     )
+    for row in retired:
+        if row["stage"] == DeliveryStage.FINAL:
+            replies.retired_final(transaction, principal_id, row["reply_id"], row["span_id"], row["reply_sequence"])
     # Approval cards are kept by the bookkeeping principal, while the paused
     # run belongs to the responding entity principal. Decide its calls and keep
     # the cards' terminal Matrix edit debt before this fence removes it.

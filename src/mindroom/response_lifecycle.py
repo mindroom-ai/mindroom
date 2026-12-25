@@ -58,6 +58,7 @@ from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_result_if_needed
 from mindroom.tool_jobs.control import ReplyToolCalls, pending_human_messages_context
 from mindroom.tool_system.events import strip_matching_visible_tool_markers
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
@@ -406,6 +407,7 @@ class _Conversation:
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
         rearm_held: bool = False,
+        requester_reply_candidate: bool = False,
     ) -> bool:
         entry = self._waiting_entries.get(source_event_id)
         if entry is not None and (entry.signaling or not rearm_held):
@@ -418,6 +420,7 @@ class _Conversation:
             mentions_nobody=mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
+            requester_reply_candidate=requester_reply_candidate,
         )
         # Re-arming keeps the admission slot and any earlier stop, but starts a fresh live judgment.
         entry = self._waiting_entries[source_event_id] = _WaitingEntry(
@@ -526,6 +529,16 @@ class _Conversation:
 
     async def wait_until_idle(self) -> None:
         await self._idle_event.wait()
+
+
+def _requester_reply_candidate(envelope: MessageEnvelope, visible_event_ids: tuple[str, ...] | None) -> bool:
+    origin = envelope.origin
+    return (
+        origin.may_be_superseded_by_newer_requester_turn
+        and not origin.acts_for_requester
+        and visible_event_ids != ()
+        and (origin._human_authored or (origin.intent is TurnIntent.ROUTER_HANDOFF and bool(visible_event_ids)))
+    )
 
 
 @dataclass(slots=True)
@@ -838,6 +851,7 @@ class ResponseLifecycleCoordinator:
             mentions_nobody=mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
+            requester_reply_candidate=_requester_reply_candidate(response_envelope, visible_event_ids),
         ):
             return None
         return QueuedHumanNoticeReservation(conversation, response_envelope.source_event_id)
@@ -863,6 +877,7 @@ class ResponseLifecycleCoordinator:
             mode=mid_turn_mode,
             visible_event_ids=visible_event_ids,
             rearm_held=True,
+            requester_reply_candidate=_requester_reply_candidate(response_envelope, visible_event_ids),
         ):
             return None
         return response_envelope.source_event_id

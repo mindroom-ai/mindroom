@@ -40,8 +40,9 @@ async def handle_goal_command(  # noqa: PLR0911 - each command returns a single 
         owner = context.agent_name == goal.owner_entity
         reason = f"\nReason: {goal.reason}" if owner and goal.reason else ""
         last = f" (last: {goal.last_wake_at})" if goal.last_wake_at else ""
+        status = "waiting for requester reply" if goal.waiting_for_requester else goal.status
         return (
-            f"Goal: {goal.status}{result} — {objective}\nOwner: {goal.owner_entity}; requester: {goal.requester_id}"
+            f"Goal: {status}{result} — {objective}\nOwner: {goal.owner_entity}; requester: {goal.requester_id}"
             f"\nAutomatic wakes: {goal.auto_wake_count}/{context.config.defaults.max_automatic_wakes}{last}{reason}"
         )
     if (

@@ -50,7 +50,7 @@ from mindroom.final_delivery import (
     TurnProgress,
     model_call_limit_notice,
 )
-from mindroom.goal_admission import admit_goal, goal_start_refusal
+from mindroom.goal_admission import admit_goal, goal_eligible, goal_start_refusal, pause_interrupted_question
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -534,14 +534,14 @@ class ResponseRunner:
             payload = model_payload(self.deps.runtime.config, model_name) if model_name is not None else None
             handle.set_reply_model(payload)
 
-    def _agent_placeholder_model_name(
+    def _placeholder_model_name(
         self,
         target: MessageTarget,
         *,
         requester_id: str | None,
         explicit: str | None,
     ) -> str:
-        """Apply the requester's budget without logging fallback to pick the agent placeholder's model."""
+        """Apply the requester's budget without logging fallback to pick the placeholder's model."""
         return resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
@@ -559,14 +559,14 @@ class ResponseRunner:
         ).model_name
 
     def placeholder_ai_run_content(self, target: MessageTarget, *, requester_id: str | None) -> dict[str, Any]:
-        """Return the provisional run metadata of an agent reply's placeholder that another owner sends.
+        """Return the provisional run metadata of a reply's placeholder that another owner sends.
 
         An interactive selection's acknowledgement is that placeholder, which the answer then edits instead of
         sending its own; it names the model the answer's turn resolves for ``requester_id``.
         """
-        if has_turn_planners(self.deps.tool_runtime):
+        if self.deps.agent_name not in self.deps.runtime.config.teams and has_turn_planners(self.deps.tool_runtime):
             return {}
-        model_name = self._agent_placeholder_model_name(target, requester_id=requester_id, explicit=None)
+        model_name = self._placeholder_model_name(target, requester_id=requester_id, explicit=None)
         return build_streaming_ai_run_metadata_content(self.deps.runtime.config, model_name)
 
     @property
@@ -1008,7 +1008,7 @@ class ResponseRunner:
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
         request = self._job_follow_up_request(key, event.event_id, blocker=blocker, workflow_control=workflow_control)
-        fate = await self._generate_job_follow_up(request)
+        fate = await self.generate_owner_response(request)
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
 
@@ -1205,14 +1205,6 @@ class ResponseRunner:
             # The follow-up's runs name it as their source, so the replay of one a restart cut short continues them.
             matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [follow_up_id]},
         )
-
-    async def _generate_job_follow_up(self, request: ResponseRequest) -> SourceFate:
-        """Answer as this agent, or as this team, which owns the jobs its members started."""
-        config = self.deps.runtime.config
-        team = config.teams.get(self.deps.agent_name)
-        if team is None:
-            return await self.generate_response(request)
-        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
 
     def _build_compaction_lifecycle(
         self,
@@ -1813,6 +1805,21 @@ class ResponseRunner:
             coroutine=self._prepare_claimed_request(admitted, placeholder_event_id=None),
         )
 
+    async def _discard_edited_question(self, request: ResponseRequest, *, response_kind: str) -> FixedReply | None:
+        """A no-model edit still discards the question of a wait that its reply owns."""
+        handle = current_span()
+        if not request.edit_regeneration or handle is None or not goal_eligible(request):
+            return None
+        store = self.deps.replies.store.goals
+        return await pause_interrupted_question(
+            store,
+            await store.get(request.room_id, request.thread_id),
+            request,
+            entity=self.deps.agent_name,
+            kind="team" if response_kind == "team" else "agent",
+            reply_id=handle.reply_id,
+        )
+
     async def _finalize_without_running_locked(
         self,
         request: ResponseRequest,
@@ -1822,9 +1829,9 @@ class ResponseRunner:
         reply_entity_names: tuple[str, ...] = (),
         suppression: Suppression = Suppression.EMPTY_PROMPT,
     ) -> SourceFate:
-        """Finalize a turn that runs nothing through the canonical response lifecycle: its claimed reply shows nothing.
+        """Settle an empty prompt or a turn in a removed contact's room without running a model.
 
-        That is an empty prompt, or a turn in a removed contact's room.
+        An edit that discards a requester question can still deliver a fixed reply.
         """
         prepared = await self._begin_locked_turn(
             request,
@@ -1834,6 +1841,8 @@ class ResponseRunner:
         )
         if not isinstance(prepared, ResponseRequest):
             return prepared
+        if await self._settle_fixed_reply(prepared, None, response_kind=response_kind):
+            return Owned()
         await self._end_unanswered(
             prepared,
             FinalDeliveryOutcome(ending=Suppressed(suppression)),
@@ -1867,6 +1876,14 @@ class ResponseRunner:
             post_response_outcome=post_response_outcome,
         )
         return claimed
+
+    async def generate_owner_response(self, request: ResponseRequest) -> SourceFate:
+        """Answer as this configured team or individual agent, without choosing a new owner."""
+        config = self.deps.runtime.config
+        team = config.teams.get(self.deps.agent_name)
+        if team is None:
+            return await self.generate_response(request)
+        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
 
     async def generate_team_response_helper(
         self,
@@ -2111,7 +2128,7 @@ class ResponseRunner:
                 ),
                 None,
             )
-            placeholder_model_name: str | None = self._agent_placeholder_model_name(
+            placeholder_model_name: str | None = self._placeholder_model_name(
                 target,
                 requester_id=request.response_envelope.requester_id,
                 explicit=runtime_model.model_name,
@@ -2169,6 +2186,7 @@ class ResponseRunner:
                         kind="team" if response_kind == "team" else "agent",
                         reply_id=handle.reply_id,
                         max_wakes=self.deps.runtime.config.defaults.max_automatic_wakes,
+                        participation=participation,
                     )
                     if notice is not None:
                         await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
@@ -2245,8 +2263,17 @@ class ResponseRunner:
             return replace(team, team_mode=mode.value)
         return team
 
-    async def _settle_fixed_reply(self, request: ResponseRequest, reply: FixedReply, *, response_kind: str) -> None:
-        """Settle a claimed turn with one final delivery and no model preparation."""
+    async def _settle_fixed_reply(
+        self,
+        request: ResponseRequest,
+        reply: FixedReply | None,
+        *,
+        response_kind: str,
+    ) -> bool:
+        """Deliver the fixed reply, pausing any requester question this no-model edit discards."""
+        reply = await self._discard_edited_question(request, response_kind=response_kind) or reply
+        if reply is None:
+            return False
         target = request.response_envelope.target
         lifecycle = self.locked.build_lifecycle(request, response_kind=response_kind)
         progress = TurnProgress()
@@ -2274,6 +2301,7 @@ class ResponseRunner:
             build_post_response_outcome=lambda _final_outcome: ResponseOutcome(),
             post_response_deps=lambda: self.locked.post_response_deps(request),
         )
+        return True
 
     async def _prepare_team_turn(
         self,
