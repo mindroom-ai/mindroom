@@ -256,7 +256,7 @@ class _WaitingEntry:
     followed_response: bool = False  # Waiting for preparation alone does not count.
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
     previously_stopped_reply: bool = False  # Direct Steer or a stop carried from an earlier signaling cycle.
-    admitted_for_active_requester: bool = False
+    admitted_steer: bool | None = None  # None until admitted for the requester; otherwise unmentioned eligibility.
     hidden: bool = False
 
     @property
@@ -323,11 +323,11 @@ class _Conversation:
                 continue
             message = entry.message
             steering = entry.signaling and (
-                self._steers_directly(message)
+                self._steers_directly(entry)
                 or entry.stopped_reply
                 or (gate is not None and gate.is_stopping_message(message))
             )
-            kept = entry.has_stopped_reply or entry.admitted_for_active_requester
+            kept = entry.has_stopped_reply or entry.admitted_steer is not None
             if message.is_ambient_for(self.active_requester_id) and not (steering or kept):
                 continue
             for display_id in message.display_event_ids:
@@ -347,24 +347,19 @@ class _Conversation:
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot the waiting Steer messages of the person the running reply answers now."""
-        return tuple(message for message in self._signaling_messages() if self._steers_directly(message))
-
-    def accept_requester_steer(self) -> bool:
-        """Keep the stop for dispatch even if it only became eligible after admission."""
-        messages = self.requester_steer_snapshot()
-        for message in messages:
-            self._waiting_entries[message.event_id].previously_stopped_reply = True
-        return bool(messages)
+        return tuple(entry.message for entry in self._waiting_entries.values() if self._steers_directly(entry))
 
     def has_interrupting_messages(self) -> bool:
         return any(message.mode is not MidTurnMode.QUEUE for message in self._signaling_messages())
 
-    def _steers_directly(self, message: QueuedMessage) -> bool:
+    def _steers_directly(self, entry: _WaitingEntry) -> bool:
+        message, admitted = entry.message, entry.admitted_steer
         return (
-            message.mode is MidTurnMode.STEER
-            and self.active_requester_id is not None
+            admitted is not None
+            and self._signals(entry)
+            and message.mode is MidTurnMode.STEER
             and message.requester_id == self.active_requester_id
-            and (not message.mentions_nobody or (message.text is not None and self.unmentioned_steers()))
+            and (not message.mentions_nobody or (admitted and message.text is not None and self.unmentioned_steers()))
         )
 
     def bind_unmentioned_steer(self, allowed: Callable[[], bool]) -> None:
@@ -380,11 +375,13 @@ class _Conversation:
         else:
             self.unmentioned_steers = _never_allows_unmentioned_steer
 
-    def _remember_requester_message(self, entry: _WaitingEntry) -> None:
+    def _remember_requester_message(self, entry: _WaitingEntry, *, edited: bool = False) -> None:
         requester = self.active_requester_id
         if requester is not None and entry.message.requester_id == requester and self._signals(entry):
-            entry.admitted_for_active_requester = True
-            entry.previously_stopped_reply |= self._steers_directly(entry.message)
+            if not edited:
+                steer_text = entry.message.mode is MidTurnMode.STEER and entry.message.text is not None
+                entry.admitted_steer = steer_text and self.unmentioned_steers()
+            entry.previously_stopped_reply |= self._steers_directly(entry)
 
     @property
     def pending_human_messages(self) -> int:
@@ -445,7 +442,7 @@ class _Conversation:
             text=text,
             visible_response=self.mid_turn_gate.visible_response_text if self.mid_turn_gate is not None else "",
             requester_id=requester_id,
-            mentions_nobody=mentions_nobody,
+            mentions_nobody=entry.message.mentions_nobody if entry is not None else mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
             requester_reply_candidate=requester_reply_candidate,
@@ -476,7 +473,7 @@ class _Conversation:
         # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
         entry.stopped_reply = entry.hidden = False
         if entry.signaling:
-            self._remember_requester_message(entry)
+            self._remember_requester_message(entry, edited=True)
             self._notify_changed()
 
     def mark_stopped_reply(self, judged: tuple[QueuedMessage, ...]) -> None:
@@ -621,7 +618,7 @@ class QueuedHumanNoticeReservation:
         """Hide a held follow-up's badge after an edit addresses another agent."""
         if (entry := self._entry) is not None:
             entry.hidden = True
-            entry.admitted_for_active_requester = False
+            entry.admitted_steer = None
 
     def release(self) -> None:
         """Close the waiting entry whether or not it is still signaling; idempotent."""

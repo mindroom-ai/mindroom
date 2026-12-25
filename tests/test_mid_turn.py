@@ -1866,6 +1866,37 @@ def test_binding_a_new_requester_does_not_adopt_a_held_steer() -> None:
     assert queue.pending_mid_turn_snapshot() == ()
 
 
+def test_rearmed_edited_steer_does_not_inherit_live_eligibility() -> None:
+    """Keep the earlier stop for dispatch, without giving an edited unmentioned note a live bypass."""
+    lifecycle = ResponseLifecycleCoordinator()
+    envelope = request_envelope(reply_to_event_id="$steer", user_id=_REQUESTER, prompt="Use the other file")
+    queue = lifecycle._conversation_for(envelope.target)
+    queue.begin_response_turn()
+    queue.bind_active_requester(_REQUESTER)
+    allowed = False
+    queue.bind_unmentioned_steer(lambda: allowed)
+    notice = lifecycle.reserve_waiting_human_message(
+        target=envelope.target,
+        response_envelope=envelope,
+        mode=MidTurnMode.STEER,
+    )
+    assert notice is not None
+    assert notice.stopped_reply
+    notice.disarm()
+    edited = replace(envelope, body="Use the other file, please")
+    notice.update(edited, mentions_nobody=True)
+    lifecycle._begin_response_turn_notice(
+        conversation=queue,
+        response_envelope=edited,
+        signal_queued_message=True,
+        mid_turn_mode=MidTurnMode.STEER,
+    )
+    allowed = True
+    assert notice.active
+    assert notice.stopped_reply
+    assert not queue.requester_steer_snapshot()
+
+
 def test_conversation_eviction_keeps_a_held_follow_up_until_it_closes() -> None:
     """A badge-only entry keeps its conversation alive, even without a turn, lock waiter, or activity watcher."""
     lifecycle = ResponseLifecycleCoordinator()
@@ -2860,7 +2891,7 @@ async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for
         changed = queue._changed
         assert lifecycle.reserve_waiting_human_message(target=bob.target, response_envelope=bob, mode=mode) is None
         if not stopped_earlier:
-            notice.update(replace(bob, body="Use the other file, please"), mentions_nobody=True)
+            notice.update(replace(bob, body="Use the other file, please"), mentions_nobody=False)
         assert queue.pending_human_messages == 0
         assert not changed.is_set()
 

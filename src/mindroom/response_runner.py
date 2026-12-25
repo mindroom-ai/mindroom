@@ -1284,7 +1284,6 @@ class ResponseRunner:
             # Leave the selection pending for a fresh read on replay, without losing its acknowledgement.
             _reraise_preparation_error(exc, retry_selection_history=request.selection_thread_id is not None)
         try:
-            self.locked.bind_mid_turn_context(request)
             if request.pipeline_timing is not None:
                 request.pipeline_timing.mark("thread_refresh_ready")
             system_enrichment_items = request.system_enrichment_items
@@ -1316,6 +1315,7 @@ class ResponseRunner:
                 )
                 self.locked.bind_mid_turn_context(request)
                 return request
+            self.locked.bind_mid_turn_context(request)
             if request.payload_preparation is None:
                 return request
             return await self.deps.request_preparer.prepare(request)
@@ -1506,7 +1506,6 @@ class ResponseRunner:
             request.on_lifecycle_lock_acquired()
         prepared = await self._prepare_source_with_history_retry(request, reply_entity_names=reply_entity_names)
         if not isinstance(prepared, ResponseRequest):
-            assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
         claimed = await self._claim_reply_span(prepared, history_scope=history_scope)
         if not isinstance(claimed, ResponseRequest):
@@ -1527,10 +1526,10 @@ class ResponseRunner:
         request: ResponseRequest,
         *,
         reply_entity_names: tuple[str, ...],
-    ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
+    ) -> ResponseRequest | SourceFate:
         """Refresh a stale history once without giving up the dispatch decision or prior stop."""
         try:
-            return await self._prepare_locked_source(request)
+            prepared = await self._prepare_locked_source(request)
         except RevisionSnapshotChangedError:
             refreshed = await self.locked.refresh_model_history(
                 request,
@@ -1547,7 +1546,9 @@ class ResponseRunner:
                 raise
             if not await self.locked.request_remains_authorized(refreshed, reply_entity_names=reply_entity_names):
                 return Unclaimed(UnclaimedReason.REVOKED)
-            return await self._prepare_locked_source(refreshed)
+            prepared = await self._prepare_locked_source(refreshed)
+        assert not isinstance(prepared, _TerminalClaimedSource)
+        return prepared
 
     async def _with_interrupted_attempt(
         self,

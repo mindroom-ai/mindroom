@@ -437,8 +437,8 @@ class _StaticQueuedState:
     def queued_snapshot(self) -> tuple[QueuedMessage, ...]:
         return ()
 
-    def accept_requester_steer(self) -> bool:
-        return False
+    def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
+        return ()
 
     async def wait_for_requester_steer(self) -> None:
         await asyncio.Event().wait()

@@ -52,7 +52,7 @@ class _SupportsQueuedMessageState(Protocol):
 
     def queued_snapshot(self) -> tuple[QueuedMessage, ...]: ...
 
-    def accept_requester_steer(self) -> bool: ...
+    def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]: ...
 
     def bind_unmentioned_steer(self, allowed: Callable[[], bool]) -> None: ...
 
@@ -198,8 +198,8 @@ def _ends_with_completed_tool_batch(
     return False
 
 
-def _accept_requester_steer(context: _QueuedMessageNoticeContext) -> bool:
-    return context.state is not None and context.state.accept_requester_steer()
+def _requester_steers(context: _QueuedMessageNoticeContext) -> bool:
+    return context.state is not None and bool(context.state.requester_steer_snapshot())
 
 
 def requester_steer_waiter() -> Callable[[], Awaitable[None]] | None:
@@ -211,7 +211,7 @@ def requester_steer_waiter() -> Callable[[], Awaitable[None]] | None:
 def accept_pre_output_steer() -> bool:
     """End the owning reply for a Steer that still waits at the model stream's arbitration point."""
     context = _queued_message_notice_context.get()
-    if context is None or not _accept_requester_steer(context):
+    if context is None or not _requester_steers(context):
         return False
     if context.mid_turn_gate is not None:
         context.mid_turn_gate.report_stop()
@@ -250,7 +250,7 @@ async def _waiting_decision(context: _QueuedMessageNoticeContext, *, steering: b
     state, gate = context.state, context.mid_turn_gate
     if state is not None and gate is not None:
         return await _judge_waiting(context, state, gate, steering=steering)
-    if steering and _accept_requester_steer(context):
+    if steering and _requester_steers(context):
         return _end_for_follow_up(context)
     return "pause" if state is not None and state.has_interrupting_messages() else "continue"
 
@@ -277,11 +277,11 @@ async def _judge_waiting(
     if steering:
         # The requester's Steer needs no verdict, and a verdict that still stands, such as one a delegated child was
         # told to pause for, is not asked again. An owner is judged even after a notice, which told only that child.
-        ends = _accept_requester_steer(context) or gate.cannot_wait_stands(pending)
+        ends = _requester_steers(context) or gate.cannot_wait_stands(pending)
         if not ends:
             outcome = await gate.decide(pending, current=lambda: pending == state.interrupting_snapshot())
             # A Steer or an edit can arrive during the judgment, so both are read again after it.
-            steers = _accept_requester_steer(context)
+            steers = _requester_steers(context)
             if outcome is MidTurnOutcome.WAIT and not steers:
                 return "continue"
             ends = steers or gate.cannot_wait_stands(state.interrupting_snapshot())

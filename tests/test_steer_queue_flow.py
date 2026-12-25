@@ -842,12 +842,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
             assert removed in {message.event_id for message in thread_history}
             await redact(removed)
         try:
-            return await prepare(
-                store,
-                target=target,
-                source_event_ids=source_event_ids,
-                thread_history=thread_history,
-            )
+            return await prepare(store, target=target, source_event_ids=source_event_ids, thread_history=thread_history)
         except RevisionSnapshotChangedError as exc:
             errors.append(str(exc))
             if first_check and case == "deleted":
@@ -1081,6 +1076,7 @@ async def test_room_follow_up_does_not_steer_when_responder_becomes_eligible(
         pytest.param("summary", False, id="summary-notice"),
         pytest.param("join", False, id="prior-participant-joins"),
         pytest.param("leave", False, id="prior-participant-leaves-after-admission"),
+        pytest.param("leave-preoutput", False, id="prior-participant-leaves-before-first-output"),
         pytest.param("explicit", False, id="explicit-after-other-agent-posts"),
     ],
 )
@@ -1091,7 +1087,8 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
     judge_stops: bool,
 ) -> None:
     """Live eligibility and thread replies change who may take an unmentioned follow-up."""
-    follows_general = writer_event in {"summary", "leave", "explicit"}
+    writer_event, _, stall_before_output = writer_event.partition("-")
+    steers = writer_event in {"summary", "explicit"}
     general = await _flow(
         tmp_path / "general",
         monkeypatch,
@@ -1141,11 +1138,10 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
     async def arrive() -> None:
         room = general.bot.client.rooms[_ROOM]
         if writer_event in {"join", "leave"}:
+            await _dispatch_room_message(general, _STEER, 4, follow_up_content)
             if writer_event == "join":
                 room.add_member(writer_id, "Writer", None)
-            await _dispatch_room_message(general, _STEER, 4, follow_up_content)
-            if writer_event == "leave":
-                # The live predicate flips only after the notice was admitted without direct Steer eligibility.
+            else:
                 room.remove_member(writer_id)
             return
         if writer_event == "summary":
@@ -1185,28 +1181,32 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
         await _dispatch_room_message(general, _STEER, 4, follow_up_content)
 
     model = general.models["default"]
-    model.turns.extend(
-        [[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Duplicate.")],
+    first_batch = (
+        [Await(arrive), *_FIRST_BATCH] if stall_before_output else [*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]]
     )
+    model.turns.extend([first_batch, answer("Finished."), answer("Follow-up.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await general.runner.generate_response(_first_request(thread_id=thread_id))
         await drain_coalescing(general.bot)
 
     first = await _reply(general, _SOURCE)
     final = _last_edit(general, first.event_id)
-    stopped = judge_stops or follows_general
+    stopped = judge_stops or steers
     assert _completed_run_metadata(final).get("ended_for") == ("steer" if stopped else None)
     assert ("Finished." in visible_content_from_content(final)["body"]) is not stopped
-    assert len(general.models["judge"].requests) == (0 if follows_general else 1)
+    assert len(general.models["judge"].requests) == (0 if steers else 1)
     # Writer is also the steward and can deliver its own pick directly, if still joined.
     if writer_event != "leave":
         await _dispatch_room_message(writer, _STEER, 4, follow_up_content)
         await drain_coalescing(writer.bot)
-    if follows_general:
+    if steers or writer_event == "leave":
         pick.assert_not_awaited()
         assert await writer.bot.journal_principal().replies.for_sources((_STEER,)) is None
         assert (await _reply(general, _STEER)).state is rl.ReplyState.COMPLETED
-        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
+        assert len(model.requests) == (2 if steers else 3)
+        follow_up = _contents(model.requests[-1])
+        assert any(_STEER_TEXT in text for text in follow_up)
+        assert any(_STEER_CONTINUATION_LINE in text for text in follow_up) is steers
         return
     pick.assert_awaited_once()
     assert (await _reply(writer, _STEER)).state is rl.ReplyState.COMPLETED
