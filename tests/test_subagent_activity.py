@@ -485,12 +485,15 @@ def test_a_call_resumed_after_the_cap_removed_its_row_is_counted_once() -> None:
     assert usage["tool_calls"] == 21
 
 
-def test_task_and_result_are_cut_to_1000_characters() -> None:
-    """Both previews are capped."""
-    a = _activity(task="t" * 3_000)
+def test_task_is_cut_by_json_size_after_redaction_and_result_by_characters() -> None:
+    """A credential spanning the display cut is masked before the task gets its ellipsis."""
+    lead = '"\n\\日😀' * 416 + "\nX "
+    token = "mrb1." + "Ab3_" * 40 + "." + "Z9y-" * 10 + "abc"
+    a = _activity(task=f"{lead}{token} please")
     a.set_status("completed", 5, result="r" * 3_000)
     snapshot = a.snapshot()
-    assert len(snapshot.task) == 1_000
+    assert snapshot.task == f"{lead}{REDACTED[:4]}…"
+    assert len(json.dumps(snapshot.task)) == 10_000
     assert snapshot.result_preview == "r" * 1_000
 
 
@@ -509,8 +512,8 @@ def test_tool_previews_are_cut_to_300_characters_and_marked_truncated() -> None:
     assert (short_row.args_preview, short_row.result_preview, short_row.truncated) == ("path=a.txt", None, False)
 
 
-def test_the_task_is_redacted_once_from_a_capped_head(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Starting redacts the task's head, capped with a margin past the preview, and snapshots reuse that preview."""
+def test_the_task_is_redacted_once_with_a_bounded_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The task is scanned only once, and a task too long to scan safely is withheld."""
     redacted: list[str] = []
 
     def recording(text: str) -> str:
@@ -518,11 +521,10 @@ def test_the_task_is_redacted_once_from_a_capped_head(monkeypatch: pytest.Monkey
         return redact_sensitive_text(text)
 
     monkeypatch.setattr(activity_module, "redact_sensitive_text", recording)
-    a = _activity(task="t" * 50_000)
-    a.snapshot()
-    a.snapshot()
-    assert [len(text) for text in redacted] == [5_000]
-    assert a.snapshot().task == "t" * 1_000
+    a = _activity(task="t" * REDACTION_MAX_TEXT_INPUT_CHARS)
+    assert a.snapshot().task == a.snapshot().task == "t" * 9_992 + "…"
+    assert _activity(task="t" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1)).snapshot().task == REDACTION_FAILED + "…"
+    assert [len(text) for text in redacted] == [REDACTION_MAX_TEXT_INPUT_CHARS]
 
 
 def test_a_restored_child_s_title_is_redacted_whole_then_cut_to_one_line_of_80() -> None:
@@ -794,6 +796,7 @@ def _delegating_turn(
     *,
     grandchild_turns: list[Sequence[ScriptStep]] | None = None,
     child_model: ModelConfig | None = None,
+    task: str = "Add one and two",
 ) -> tuple[ResponseTurnContext, ToolRuntimeContext, RuntimePaths, Config]:
     """Return a `leader` turn that delegates one task to `child`, whose model plays ``child_turns``.
 
@@ -823,7 +826,7 @@ def _delegating_turn(
                     "run_subagent",
                     "delegate",
                     agent_name="child",
-                    task="Add one and two",
+                    task=task,
                     title=" Add\n numbers ",
                 ),
             ),
@@ -1078,7 +1081,8 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     """
     room = FrameRoom(encrypted=encrypted)
     child_turns = [calls(tool_call("calculate", "add", action="add", a=1, b=2)), answer("Three")]
-    turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns)
+    task = "Invent an example. " * 231 + "Finish."
+    turn, runtime, paths, config = _delegating_turn(tmp_path, monkeypatch, child_turns, task=task)
     config.models["default"] = ModelConfig(provider="anthropic", id="claude-opus-5-6", display_name="Opus 5.6")
     context, _bot = _in_room(runtime, room)
 
@@ -1092,6 +1096,7 @@ async def test_a_delegated_child_streams_frames_to_its_room(
     assert all(frame["meta"]["model"] == model for frame in frames)
     assert {frame["run"] for frame in frames} == {first["run"]}
     assert "snapshot" in first
+    assert first["meta"]["task"] == last["meta"]["task"] == task
     assert (first["meta"]["status"], first["meta"]["caller"], first["meta"]["root"]) == ("running", "leader", "leader")
     assert "snapshot" in last
     assert (last["meta"]["status"], last["meta"]["result"]) == ("completed", "Three")

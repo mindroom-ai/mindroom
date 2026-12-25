@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from bisect import bisect_right
 from contextlib import suppress
 from contextvars import Context
 from dataclasses import dataclass, field, replace
@@ -38,7 +40,9 @@ _MAX_TEXT_CHARACTERS = 6_000
 # carry it are appends.
 _CUT_TEXT_CHARACTERS = 5_000
 _MAX_TOOL_ITEMS = 20
-_MAX_TASK_CHARACTERS = 1_000
+# An encrypted snapshot has 44,687 plaintext bytes; reserve ~34 kB for the result, model, title, caller link,
+# tool rows with their markers, and the rest of the envelope after previews and transcript text are dropped.
+_MAX_TASK_JSON_BYTES = 10_000
 _MAX_RESULT_CHARACTERS = 1_000
 _MAX_PREVIEW_CHARACTERS = 300
 # Extra context in the bounded head scanned by _clip before it cuts the redacted text.
@@ -83,7 +87,7 @@ class SubagentSnapshot:
     # The configured model key the child runs on, which a mid-run switch updates.
     model_name: str
     source: Literal["delegate", "workflow"]
-    # Redacted, at most 1,000 characters.
+    # Redacted once at the start, capped at 10,000 bytes as an ASCII-escaped JSON string, with an ellipsis if cut.
     task: str
     thread_id: str | None
     status: _SubagentStatus
@@ -115,6 +119,19 @@ type SubagentSink = Callable[[SubagentSnapshot], None]
 def _clip(text: str, limit: int) -> str:
     """Return the redacted head of ``text``, at most ``limit`` characters, redacting only a head with a margin past it."""
     return redact_sensitive_text(text[: limit + _REDACTION_MARGIN])[:limit]
+
+
+def _clip_task(text: str) -> str:
+    """Redact the whole prompt within the scan limit, then fit its nio JSON string, including quotes and any ellipsis."""
+    if len(text) > REDACTION_MAX_TEXT_INPUT_CHARS:
+        # A raw slice could leave an incomplete credential that the redactor cannot recognize.
+        return REDACTION_FAILED + "…"
+    redacted = redact_sensitive_text(text)
+    if len(json.dumps(redacted)) <= _MAX_TASK_JSON_BYTES:
+        return redacted
+    # The encoded size grows with each code point; never cut partway through a JSON escape.
+    end = bisect_right(range(len(redacted)), _MAX_TASK_JSON_BYTES, key=lambda n: len(json.dumps(redacted[:n] + "…")))
+    return redacted[: end - 1] + "…"
 
 
 def _cut_preview(preview: str | None) -> tuple[str | None, bool]:
@@ -224,7 +241,7 @@ class _SubagentActivity:
             agent_name=child.child_agent_name,
             model_name=child.model_name,
             source="workflow" if is_workflow else "delegate",
-            task=_clip(child.task, _MAX_TASK_CHARACTERS),
+            task=_clip_task(child.task),
             # The child may come from stored metadata a worker could write, so its title is sanitized here.
             title=display_title(child.title),
             caller_tool_call_id=caller_tool_call_id(child.parent_tool_call_id),
