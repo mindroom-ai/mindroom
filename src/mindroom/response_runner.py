@@ -50,7 +50,7 @@ from mindroom.final_delivery import (
     TurnProgress,
     model_call_limit_notice,
 )
-from mindroom.goal_admission import admit_goal, goal_start_refusal
+from mindroom.goal_admission import admit_goal, goal_eligible, goal_start_refusal, pause_interrupted_question
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.runtime import compact_scope_now
@@ -1807,6 +1807,21 @@ class ResponseRunner:
             coroutine=self._prepare_claimed_request(admitted, placeholder_event_id=None),
         )
 
+    async def _discard_edited_question(self, request: ResponseRequest, *, response_kind: str) -> FixedReply | None:
+        """A no-model edit still discards the question of a wait that its reply owns."""
+        handle = current_span()
+        if not request.edit_regeneration or handle is None or not goal_eligible(request):
+            return None
+        store = self.deps.replies.store.goals
+        return await pause_interrupted_question(
+            store,
+            await store.get(request.room_id, request.thread_id),
+            request,
+            entity=self.deps.agent_name,
+            kind="team" if response_kind == "team" else "agent",
+            reply_id=handle.reply_id,
+        )
+
     async def _finalize_without_running_locked(
         self,
         request: ResponseRequest,
@@ -1828,6 +1843,9 @@ class ResponseRunner:
         )
         if not isinstance(prepared, ResponseRequest):
             return prepared
+        if notice := await self._discard_edited_question(prepared, response_kind=response_kind):
+            await self._settle_fixed_reply(prepared, notice, response_kind=response_kind)
+            return Owned()
         await self._end_unanswered(
             prepared,
             FinalDeliveryOutcome(ending=Suppressed(suppression)),
@@ -2091,7 +2109,8 @@ class ResponseRunner:
             )
         if reply is not None:
             activate_run(None)
-            await self._settle_fixed_reply(request, reply, response_kind=response_kind)
+            notice = await self._discard_edited_question(request, response_kind=response_kind)
+            await self._settle_fixed_reply(request, notice or reply, response_kind=response_kind)
             return Owned()
         if route_refreshed:
             self.lifecycle_coordinator.install_mid_turn_gate(target, self._mid_turn_gate(request))

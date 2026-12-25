@@ -215,20 +215,14 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
         (replace(request, response_envelope=replace(envelope, origin=restricted)), "asked", "general"),
         (request, "asked", "writer"),
         (_request(TurnIntent.SCHEDULED_FIRE), "check", "general"),
-        (replace(request, rerun_of_event_id="$old-answer"), "asked", "general"),
-        (replace(request, edit_regeneration=True), "asked", "general"),
-        (replace(request, disposition=SourceDisposition.GOAL_RESUME, edit_regeneration=True), "asked", "general"),
-        (
-            replace(request, disposition=SourceDisposition.GOAL_RESUME, rerun_of_event_id="$old-answer"),
-            "asked",
-            "general",
-        ),
+        (replace(request, rerun_of_event_id="$old-answer"), "rerun", "general"),
+        (replace(request, edit_regeneration=True), "edit", "general"),
         (replace(request, disposition=SourceDisposition.GOAL_USAGE), "usage", "general"),
     ):
         denied, notice = await _admit(journal_store, candidate, reply_id, entity)
         assert denied.owner_run is None
         assert denied.goal_open
-        assert (notice is not None) is (candidate.disposition is SourceDisposition.GOAL_RESUME)
+        assert notice is None
         assert waiting == await store.get(request.room_id, request.thread_id)
 
     owner = OwnerRun.project(request.owner_run_invocation, waiting)

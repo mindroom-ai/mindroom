@@ -16,13 +16,12 @@ from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import FixedReply, SourceDisposition
 
 if TYPE_CHECKING:
-    from mindroom.event_journal.goals import GoalStore
+    from mindroom.event_journal.goals import Goal, GoalStore
     from mindroom.final_delivery import TurnEnding
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.reply_turn.request import ResponseRequest
-    from mindroom.turn_origin import TurnOrigin
 
-__all__ = ["admit_goal", "finish_goal_turn", "goal_start_refusal"]
+__all__ = ["admit_goal", "finish_goal_turn", "goal_eligible", "goal_start_refusal", "pause_interrupted_question"]
 
 _CONFLICT = FixedReply("Goal not started. Check the existing goal with /goal.")
 _STALE = FixedReply("Goal no longer active for this reply. Check /goal.")
@@ -44,8 +43,10 @@ async def goal_start_refusal(
     return None
 
 
-def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int | None) -> bool:
+def goal_eligible(request: ResponseRequest) -> bool:
     """Only trusted threaded automation may spend a human's wake allowance."""
+    origin = request.response_envelope.origin
+    budget = request.scheduled_history_budget
     if (
         origin.requester_kind is not SenderKind.USER
         or origin.restrictions.no_tools
@@ -55,11 +56,11 @@ def _goal_eligible(origin: TurnOrigin, thread_id: str | None, history_limit: int
         return False
     if origin.may_answer_interactive_prompt:
         return True
-    if not thread_id or origin.automation_origin in {"thread_summary", "trigger_health"}:
+    if not request.thread_id or origin.automation_origin in {"thread_summary", "trigger_health"}:
         return False
     return origin.trust is TurnTrust.TRUSTED_INTERNAL and (
         origin.intent in {TurnIntent.JOB_FOLLOW_UP, TurnIntent.EXTERNAL_TRIGGER}
-        or (origin.intent is TurnIntent.SCHEDULED_FIRE and history_limit != 0)
+        or (origin.intent is TurnIntent.SCHEDULED_FIRE and (budget is None or budget.limit != 0))
     )
 
 
@@ -76,6 +77,29 @@ def _requester_reply_sources(request: ResponseRequest) -> tuple[str, ...]:
         return request.prompt_source_event_ids
     # A selection answers through its human source, regardless of whether its acknowledgement span survives.
     return request.sources.logical_source_event_ids if origin._human_authored else ()
+
+
+async def pause_interrupted_question(
+    store: GoalStore,
+    goal: Goal | None,
+    request: ResponseRequest,
+    *,
+    entity: str,
+    kind: Literal["agent", "team"],
+    reply_id: str,
+) -> FixedReply | None:
+    """Fail closed if an eligible turn still owns its unanswered question."""
+    origin = request.response_envelope.origin
+    if (
+        goal is not None
+        and goal.waiting_for_requester
+        and goal.bound_reply_id == reply_id
+        and (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) == (entity, kind, origin.requester_id)
+    ):
+        if await store.change(goal, "pause", "turn_error", reply_id=reply_id) is not None:
+            return FixedReply("Goal paused after an interruption before its question. Use /goal resume.")
+        return _STALE
+    return None
 
 
 async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume and implicit wake share one ownership check
@@ -97,8 +121,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     start = request.disposition is SourceDisposition.GOAL
     resume = request.disposition is SourceDisposition.GOAL_RESUME
     request = replace(request, recovered_owner_run=None, goal_open=goal is not None and goal.status != "completed")
-    budget = request.scheduled_history_budget
-    if not _goal_eligible(origin, thread, budget.limit if budget else None):
+    if not goal_eligible(request):
         return request, FixedReply("Goal mode is unavailable on this turn.") if start or resume else None
     # Pre-persistence runs stay reply-local. A native receipt leaves only the final answer to replay.
     if recovered is not None and (
@@ -108,18 +131,20 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     # A reused reply ID is not enough to identify an interrupted start; edits change its invocation.
     if (
         goal is not None
-        and goal.waiting_for_requester
-        and goal.bound_reply_id == reply_id
-        and (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) == owner
         and (recovered is None or recovered.goal_id == goal.goal_id)
         and (not start or invocation == goal.origin_invocation)
+        and (
+            notice := await pause_interrupted_question(
+                store,
+                goal,
+                request,
+                entity=entity,
+                kind=kind,
+                reply_id=reply_id,
+            )
+        )
     ):
-        # A regeneration is not an answer or an explicit resume of the wait on this reply.
-        if not start and (request.edit_regeneration or request.rerun_of_event_id is not None):
-            return request, _STALE if resume or recovered is not None else None
-        if await store.change(goal, "pause", "turn_error", reply_id=reply_id) is not None:
-            return request, FixedReply("Goal paused after an interruption before its question. Use /goal resume.")
-        return request, _STALE
+        return request, notice
     if recovered is not None:
         if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
             return request, _STALE

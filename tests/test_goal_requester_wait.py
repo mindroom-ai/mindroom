@@ -415,6 +415,58 @@ async def test_permanently_refused_question_pauses_requester_wait(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edited", ["Use the staging deployment", "/goal", ""])
+async def test_edit_of_live_requester_wait_pauses_lost_question(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    edited: str,
+) -> None:
+    """Regenerating a follow-up cannot leave the goal waiting for a question the edit discarded."""
+    asking = asyncio.Event()
+    turn, earlier = await _start_requester_wait(
+        tmp_path,
+        monkeypatch,
+        calls(tool_call("wait_goal", "ask-again", reason="Need the environment", requester_only=True)),
+        [_blocks(asking)],
+        answer("Noted."),  # On a regression the edit runs as an ordinary reply.
+    )
+    principal = turn.bot.journal_principal()
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        tasks.create_task(_send_goal(turn, 1, "Europe"))
+        await asking.wait()
+        reply = await principal.replies.for_sources(("$msg1",))
+        waiting = await principal.goals.get(_ROOM, _SOURCE)
+        assert reply is not None
+        assert reply.running
+        assert waiting is not None
+        assert waiting.waiting_for_requester
+        assert waiting.goal_id == earlier.goal_id
+        assert waiting.bound_reply_id == reply.reply_id
+        await _dispatch_room_message(
+            turn,
+            "$answer-edit",
+            4,
+            {
+                "msgtype": "m.text",
+                "body": f"* {edited}",
+                "m.new_content": {"msgtype": "m.text", "body": edited},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$msg1"},
+            },
+        )
+    await drain_coalescing(turn.bot)
+    paused = await principal.goals.get(_ROOM, _SOURCE)
+    assert paused is not None
+    assert (paused.goal_id, paused.revision, paused.status, paused.reason) == (
+        waiting.goal_id,
+        waiting.revision + 1,
+        "paused",
+        "turn_error",
+    )
+    assert "Use /goal resume" in turn.homeserver.bodies[-1]
+    assert len(turn.models["default"].requests) == 4
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("control", ["/goal pause", "Stop"])
 async def test_halt_overrides_wait_for_requester(
     tmp_path: Path,
