@@ -12,7 +12,6 @@ from mindroom.api import config_lifecycle
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS
 from mindroom.api.connections_api_session import require_connections_api_mutation, require_connections_api_user
 from mindroom.api.connections_session import SignInRoute
-from mindroom.matrix.owner_device_keys import MAX_KEY_FILE_BYTES
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDeviceStatus, get_owner_devices
 
 if TYPE_CHECKING:
@@ -35,7 +34,7 @@ router = APIRouter(
 
 class _KeyImport(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    key_file: SecretStr = Field(min_length=1, max_length=MAX_KEY_FILE_BYTES)
+    key_file: SecretStr = Field(min_length=1, max_length=15 * 1024 * 1024)
     passphrase: SecretStr = Field(max_length=1024)
 
 
@@ -97,7 +96,7 @@ async def turn_off(request: Request, target: _Owner) -> OwnerDeviceStatus:
 
 @router.post("/keys")
 async def import_keys(body: _KeyImport, request: Request, target: _Owner) -> dict[str, int]:
-    """Import a Matrix session export for this owner and return only the newly stored count."""
+    """Import a Matrix session export for this owner and return the number of keys read."""
     require_connections_api_mutation(request)
     try:
         imported = await target.devices.import_keys(

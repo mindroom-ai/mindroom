@@ -342,7 +342,10 @@ async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server)
         async with first.client(AGENT, "@other:example.com") as client:
             assert client is None
         await first.close()
+        leftover = record.parent / "import-interrupted.keys"
+        leftover.touch(mode=0o600)
         await second.sync(config)
+        assert not leftover.exists()
         assert await second.turn_on(AGENT, OWNER) == on
         assert server.ids == [on.device_id]
         server.removed = True
@@ -654,32 +657,6 @@ async def test_device_api_refuses_other_users_and_administrators(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["MATRIX_USER_APPSERVICE_TOKEN", "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"])
-async def test_missing_prerequisite_is_not_a_startup_failure(tmp_path: Path, server: _Server, missing: str) -> None:
-    """An operator can enable the feature but owners cannot log in until both secrets are configured."""
-    settings = {
-        "MATRIX_HOMESERVER": server.url,
-        "MATRIX_USER_APPSERVICE_TOKEN": TOKEN,
-        "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"test-key" * 4).decode(),
-    }
-    del settings[missing]
-    paths = owner_runtime_paths(tmp_path, **settings)
-    config = owner_config(paths)
-    config.matrix_user.encrypted_rooms = True
-    devices = OwnerDevices(paths)
-    try:
-        await devices.sync(config)
-        status = devices.status(AGENT)
-        assert status.state == "off"
-        assert not status.allowed
-        with pytest.raises(OwnerDeviceError, match=missing):
-            await devices.turn_on(AGENT, OWNER)
-        assert server.ids == []
-    finally:
-        await devices.close()
-
-
-@pytest.mark.asyncio
 async def test_soft_logout_preserves_keys(tmp_path: Path, server: _Server) -> None:
     """A soft logout is a failure, not confirmation that the owner's device was removed."""
     config, paths = _setup(tmp_path, server)
@@ -727,6 +704,8 @@ async def test_existing_device_survives_deployment_secret_problem(
     try:
         await stopped.sync(config)
         assert secret in (stopped.status(AGENT).reason or "")
+        with pytest.raises(OwnerDeviceError, match=secret):
+            await stopped.turn_on(AGENT, OWNER)
         (store,) = list(paths.storage_root.rglob("olm.db"))
         async with stopped.client(AGENT, OWNER) as unavailable:
             assert unavailable is None

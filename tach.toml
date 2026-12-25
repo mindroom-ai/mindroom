@@ -3526,7 +3526,6 @@ depends_on = [
     "mindroom.api.connection_agents",
     "mindroom.api.connections_api_session",
     "mindroom.api.connections_session",
-    "mindroom.matrix.owner_device_keys",
     "mindroom.matrix.owner_devices",
 ]
 visibility = ["mindroom.api.main"]
@@ -6503,11 +6502,6 @@ depends_on = [
 visibility = ["mindroom.custom_tools.matrix_user_reads", "mindroom.custom_tools.matrix_user_writes", "mindroom.matrix.owner_devices"]
 
 [[modules]]
-path = "mindroom.matrix.owner_device_keys"
-depends_on = []
-visibility = ["mindroom.api.connections_matrix_device", "mindroom.matrix.owner_devices"]
-
-[[modules]]
 path = "mindroom.matrix.owner_devices"
 depends_on = [
     "mindroom.background_tasks",
@@ -6520,7 +6514,6 @@ depends_on = [
     "mindroom.matrix.appservice",
     "mindroom.matrix.client_session",
     "mindroom.matrix.owner_device_client",
-    "mindroom.matrix.owner_device_keys",
     "mindroom.matrix.user_masquerade",
     "mindroom.runtime_env_policy",
 ]

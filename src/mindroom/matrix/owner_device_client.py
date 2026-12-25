@@ -4,15 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from itertools import batched
 from typing import TYPE_CHECKING, Any
 
 import nio
 from aiohttp import ClientResponse
 from nio.responses import DeviceList, Rooms
 from nio.store import SqliteStore
-from nio.store.models import MegolmInboundSessions
-from peewee import OP, Expression
 
 from mindroom.matrix.client_session import matrix_client_config, maybe_ssl_context, single_attempt_transport
 from mindroom.matrix.marked_client import MarkedMatrixClient
@@ -20,8 +17,6 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from nio.crypto.sessions import InboundGroupSession
 
     from mindroom.constants import RuntimePaths
 
@@ -110,37 +105,6 @@ class OwnerDeviceClient(MarkedMatrixClient):
         await super().receive_response(response)
         if isinstance(response, nio.ErrorResponse) and response.soft_logout:
             self.access_token = token
-
-    async def import_sessions(self, sessions: list[InboundGroupSession]) -> int:
-        """Commit and publish short batches, letting sync apply keys between them."""
-        assert self.olm is not None
-        assert isinstance(self.store, SqliteStore)
-        group_store = self.olm.inbound_group_store
-        imported = 0
-        for batch in batched(sessions, 8, strict=False):
-            async with self._crypto_lock:
-                saved: dict[tuple[str, str, str], InboundGroupSession] = {}
-                with self.store.database.atomic():
-                    rows = MegolmInboundSessions.select(
-                        MegolmInboundSessions.session_id,
-                        MegolmInboundSessions.room_id,
-                        MegolmInboundSessions.sender_key,
-                    ).where(Expression(MegolmInboundSessions.session_id, OP.IN, [session.id for session in batch]))
-                    owners = {sid: (room, sender) for sid, room, sender in rows.tuples().execute(self.store.database)}
-                    for session in batch:
-                        scope = session.room_id, session.sender_key
-                        if owners.setdefault(session.id, scope) != scope:
-                            continue
-                        key = session.room_id, session.sender_key, session.id
-                        known = saved.get(key) or group_store.get(*key)
-                        if known is None or session.first_known_index < known.first_known_index:
-                            self.store.save_inbound_group_session(session)
-                            saved[key] = session
-                for (room, sender, session_id), session in saved.items():
-                    group_store[room][sender][session_id] = session
-                imported += len(saved)
-            await asyncio.sleep(0)
-        return imported
 
     async def upload_identity(self) -> None:
         """Publish this device's public keys before offering it for verification."""
