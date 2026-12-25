@@ -118,8 +118,8 @@ def test_an_empty_media_list_adds_nothing_to_a_message_estimate() -> None:
 
 
 def test_history_estimate_projects_bounded_viewed_images_without_mutating_session() -> None:
-    """The planner sizes the same bounded newest-first media replay a request sends."""
-    messages = [_viewed_image_message(index) for index in range(6)]
+    """The planner sizes the same batch-pruned media replay a request sends."""
+    messages = [_viewed_image_message(index) for index in range(14)]
     session = _session("viewed-images", runs=[_completed_run("run-1", messages=messages)])
     before = deepcopy(session)
     model = _RecordingModel([])
@@ -132,8 +132,8 @@ def test_history_estimate_projects_bounded_viewed_images_without_mutating_sessio
 
     [request] = [sized for sized in model.sized if sized.messages]
     replayed_ids = [image.id for message in request.messages for image in message.images or []]
-    assert replayed_ids == ["mindroom_viewed_2", "mindroom_viewed_3", "mindroom_viewed_4", "mindroom_viewed_5"]
-    assert sum("omitted from replay" in str(message.content) for message in request.messages) == 2
+    assert replayed_ids == [f"mindroom_viewed_{index}" for index in range(9, 14)]
+    assert sum("omitted from replay" in str(message.content) for message in request.messages) == 9
     assert session == before
 
 

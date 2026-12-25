@@ -33,16 +33,16 @@ def has_in_turn_fallback(messages: Sequence[Message]) -> bool:
     )
 
 
-_MAX_HISTORY_VIEWED_IMAGES = 4
-_MAX_HISTORY_VIEWED_IMAGE_BYTES = 10 * 1024 * 1024
+_VIEWED_IMAGE_TARGET_COUNT = 4
+_VIEWED_IMAGE_TARGET_BYTES = 10 * 1024 * 1024
 
 _IN_TURN_TRANSIENT_IMAGE_TRIGGER_COUNT = 10
 _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES = 4 * 1024 * 1024
 _IN_TURN_TRANSIENT_IMAGE_TARGET_COUNT = 2
 _IN_TURN_TRANSIENT_IMAGE_TARGET_BYTES = 1 * 1024 * 1024
 
-_IN_TURN_VIEWED_IMAGE_TRIGGER_COUNT = 12
-_IN_TURN_VIEWED_IMAGE_TRIGGER_BYTES = 15 * 1024 * 1024
+_VIEWED_IMAGE_TRIGGER_COUNT = 12
+_VIEWED_IMAGE_TRIGGER_BYTES = 15 * 1024 * 1024
 
 _VIEWED_IMAGE_REOPEN_HINT = (
     "Reopen the original workspace path with view_file, or an authorized attachment ID "
@@ -66,30 +66,24 @@ def media_payload_snapshot(media: Sequence[Image | Audio | Video | File]) -> lis
 
 
 def _retained_viewed_images(messages: Sequence[Message]) -> set[tuple[int, int]]:
-    """Return ``(message, image)`` indexes of the newest viewed images replay keeps within its count and byte caps."""
-    retained: set[tuple[int, int]] = set()
-    retained_bytes = 0
-    for message_index in reversed(range(len(messages))):
-        images = messages[message_index].images or []
-        for image_index in reversed(range(len(images))):
-            image = images[image_index]
+    """Fold oldest to newest so extending the history cannot bring back a dropped picture."""
+    retained: list[tuple[int, int, int, bool]] = []
+    for message_index, message in enumerate(messages):
+        for image_index, image in enumerate(message.images or ()):
             if not _is_viewed_image(image) or not image.content:
                 continue
-            if (
-                len(retained) >= _MAX_HISTORY_VIEWED_IMAGES
-                or len(image.content) > _MAX_HISTORY_VIEWED_IMAGE_BYTES - retained_bytes
-            ):
-                continue
-            retained.add((message_index, image_index))
-            retained_bytes += len(image.content)
-    return retained
+            retained.append((message_index, image_index, len(image.content), True))
+            dropped = _select_viewed_images_to_drop(retained)
+            if dropped:
+                retained = [entry for entry in retained if entry[:2] not in dropped]
+    return {(message_index, image_index) for message_index, image_index, _, _ in retained}
 
 
 def project_history_media_for_replay(messages: Sequence[Message]) -> list[Message]:
-    """Drop the media of replayed history except the newest viewed images, noting the viewed images left out.
+    """Drop the media of replayed history except batch-pruned viewed images, noting the viewed images left out.
 
-    Attachments replay as the text that names them; only images ``image_result`` marks as viewed replay, within a
-    count and a byte cap. Messages without media are returned as they are; the others are copies, so stored runs
+    Attachments replay as the text that names them; only images ``image_result`` marks as viewed replay, pruned
+    in batches by count and byte size. Messages without media are returned as they are; the others are copies, so stored runs
     never change.
     """
     retained = _retained_viewed_images(messages)
@@ -118,7 +112,7 @@ def _content_with_viewed_image_omission(message: Message, omitted: int) -> str:
     noun = "image" if omitted == 1 else "images"
     notice = (
         f"[{omitted} historical viewed {noun} omitted from replay to keep history within the "
-        f"{_MAX_HISTORY_VIEWED_IMAGES}-image, {_MAX_HISTORY_VIEWED_IMAGE_BYTES // (1024 * 1024)} MiB limit. "
+        f"{_VIEWED_IMAGE_TARGET_COUNT}-image, {_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
         f"{_VIEWED_IMAGE_REOPEN_HINT}]"
     )
     content = render_message_content(message)
@@ -130,7 +124,7 @@ def _in_turn_viewed_omission_notice(omitted: int) -> str:
     noun = "image" if omitted == 1 else "images"
     return (
         f"[{omitted} earlier viewed {noun} omitted to keep context within the "
-        f"{_MAX_HISTORY_VIEWED_IMAGES}-image, {_MAX_HISTORY_VIEWED_IMAGE_BYTES // (1024 * 1024)} MiB limit. "
+        f"{_VIEWED_IMAGE_TARGET_COUNT}-image, {_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
         f"{_VIEWED_IMAGE_REOPEN_HINT}]"
     )
 
@@ -158,6 +152,16 @@ def _select_images_to_drop(
         total_count -= 1
         total_bytes -= size
     return dropped
+
+
+def _select_viewed_images_to_drop(entries: Sequence[tuple[int, int, int, bool]]) -> set[tuple[int, int]]:
+    return _select_images_to_drop(
+        entries,
+        trigger_count=_VIEWED_IMAGE_TRIGGER_COUNT,
+        trigger_bytes=_VIEWED_IMAGE_TRIGGER_BYTES,
+        target_count=_VIEWED_IMAGE_TARGET_COUNT,
+        target_bytes=_VIEWED_IMAGE_TARGET_BYTES,
+    )
 
 
 def _prune_follow_up_message(message: Message, message_index: int, dropped: set[tuple[int, int]]) -> Message:
@@ -208,13 +212,7 @@ def prune_in_turn_tool_images(messages: list[Message]) -> bool:
         trigger_bytes=_IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES,
         target_count=_IN_TURN_TRANSIENT_IMAGE_TARGET_COUNT,
         target_bytes=_IN_TURN_TRANSIENT_IMAGE_TARGET_BYTES,
-    ) | _select_images_to_drop(
-        viewed,
-        trigger_count=_IN_TURN_VIEWED_IMAGE_TRIGGER_COUNT,
-        trigger_bytes=_IN_TURN_VIEWED_IMAGE_TRIGGER_BYTES,
-        target_count=_MAX_HISTORY_VIEWED_IMAGES,
-        target_bytes=_MAX_HISTORY_VIEWED_IMAGE_BYTES,
-    )
+    ) | _select_viewed_images_to_drop(viewed)
     if not dropped:
         return False
     for message_index in sorted({index for index, _ in dropped}):

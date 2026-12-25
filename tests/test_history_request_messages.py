@@ -467,25 +467,26 @@ def _media_follow_up(*images: Image) -> Message:
     return Message(role="user", content="The tool call above generated the attached media.", images=list(images))
 
 
-def test_history_replays_only_the_newest_four_viewed_images_and_says_so() -> None:
-    stored = [_media_follow_up(_viewed_image(index, f"image-{index}".encode())) for index in range(6)]
+def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images() -> None:
+    stored = [_media_follow_up(_viewed_image(index, f"image-{index}".encode())) for index in range(23)]
 
     history = _replay([_agent_run("run", messages=stored)])
 
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(2, 6)
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(18, 23)
     ]
     notice = (
         "The tool call above generated the attached media.\n\n"
         "[1 historical viewed image omitted from replay to keep history within the 4-image, 10 MiB limit. "
         'Reopen the original workspace path with view_file, or an authorized attachment ID with attachment(action="get", attachment_id=..., view=True).]'
     )
-    assert _contents(history[:2]) == [notice, notice]
+    assert _contents(history[:18]) == [notice] * 18
     assert all(message.images for message in stored)
 
 
 def test_history_viewed_images_fit_the_aggregate_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(message_content, "_MAX_HISTORY_VIEWED_IMAGE_BYTES", 5)
+    monkeypatch.setattr(message_content, "_VIEWED_IMAGE_TRIGGER_BYTES", 7)
+    monkeypatch.setattr(message_content, "_VIEWED_IMAGE_TARGET_BYTES", 5)
     stored = [_media_follow_up(_viewed_image(index, b"x" * size)) for index, size in enumerate((3, 2, 3))]
     # A shortened copy Agno's retired ``compress_tool_results`` stored beside a message still stands for its content.
     stored[0] = replace(stored[0], compressed_content="compressed earlier content")

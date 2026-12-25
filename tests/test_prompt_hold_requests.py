@@ -63,6 +63,7 @@ from tests.test_approval_turn_continuation import (
     _identity,
     _usage_config,
 )
+from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -282,6 +283,46 @@ def _system_texts(body: dict[str, Any]) -> list[str]:
 
 def _default_answer(provider: str) -> httpx.Response:
     return sse_reply(_assistant()["content"]) if provider in _DIRECT else _answer()
+
+
+@pytest.mark.asyncio
+async def test_viewed_pictures_extend_a_warm_hold_until_one_batch_is_dropped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the prompt update anchored after a viewed picture until the next batch drop."""
+    conversation = _Conversation.start(tmp_path, monkeypatch)
+    conversation.config.agents["test_agent"].tools = ["attachments"]
+    (conversation.workspace / "diagram.png").write_bytes(image_bytes())
+
+    async def view(index: int) -> list[dict[str, Any]]:
+        function = {"name": "view_file", "arguments": json.dumps({"path": "diagram.png"})}
+        call = {"index": 0, "id": f"view-{index}", "type": "function", "function": function}
+        conversation.wire.replies = [_reply({"tool_calls": [call]}, "tool_calls"), _answer()]
+        return await conversation.turn(f"Look at diagram {index}.")
+
+    def count_pictures(body: dict[str, Any]) -> int:
+        return json.dumps(body["messages"]).count("data:image/png;base64,")
+
+    _, last = await view(1)
+    assert count_pictures(last) == 1
+    conversation.write_rules(_VIOLET)
+    for index in range(2, 13):
+        first, final = await view(index)
+        _extends(first, last, _assistant())
+        assert len(_updates(final)) == 1
+        assert count_pictures(final) == index
+        last = final
+
+    _, thirteenth = await view(13)
+    assert count_pictures(thirteenth) == 13
+    # The 13th view is first included in the fold when the next turn replays it.
+    replayed, fourteenth = await view(14)
+    assert count_pictures(replayed) == 4
+    assert json.dumps(replayed["messages"]).count("omitted from replay") == 9
+    assert count_pictures(fourteenth) == 5
+    [next_turn] = await conversation.turn("Describe what you can still see.")
+    _extends(next_turn, fourteenth, _assistant())
 
 
 @pytest.mark.asyncio

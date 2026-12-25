@@ -3874,14 +3874,19 @@ def _picture_reply(route: str, index: int | None = None) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("route", "pictures"), [("anthropic", 13), ("anthropic", 8), ("openrouter", 13)])
+@pytest.mark.parametrize(("route", "pictures"), [("anthropic", 13), ("anthropic", 12), ("openrouter", 13)])
 async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     tmp_path: Path,
     route: str,
     pictures: int,
 ) -> None:
-    """Growing requests and a picture drop, in this turn or the next, read the longest unchanged cache entry."""
-    wire = Wire(_picture_reply(route), *(_picture_reply(route, i) for i in range(pictures)), _picture_reply(route))
+    """A drop keeps the cache before the first view, and replay extends the last in-turn request."""
+    wire = Wire(
+        _picture_reply(route),
+        *(_picture_reply(route, i) for i in range(pictures)),
+        _picture_reply(route),
+        _picture_reply(route),
+    )
     if route == "openrouter":
         adapter = openai_family_adapter(
             {"provider": route, "api": "chat_completions", "id": "anthropic/claude-opus-5.6", "api_key": "test-key"},
@@ -3913,18 +3918,23 @@ async def test_picture_pruning_keeps_the_cache_before_the_first_view(
     assert growth_marks[-2:] == [growth_answer, len(growth_blocks)]
     first_view_boundary = growth_marks[-1]
     assert is_v2_stamp(messages[4].meta.request_identity)
-    if pictures < 13:
-        messages = project_history_media_for_replay(messages)
-        messages.append(Message(role="user", content="What did you see?"))
-        await run_loop(agent, messages)
     end = wire.body()
-    assert "viewed image omitted" in json.dumps(end)
-    assert _message_breakpoints(end)[1][-2] == first_view_boundary
+    end_blocks, end_marks = _message_breakpoints(end)
+    assert ("viewed image omitted" in json.dumps(end)) is (pictures == 13)
+    if pictures == 13:
+        assert end_marks[-2] == first_view_boundary
     if route == "anthropic":
         reads = _cached_message_prefixes(wire)
         previous_boundary = _message_breakpoints(wire.body(0))[1][-1]
         assert reads[1] == previous_boundary
-        assert reads[-1] == first_view_boundary
+        if pictures == 13:
+            assert reads[-1] == first_view_boundary
+
+    replayed = project_history_media_for_replay(messages)
+    replayed.append(Message(role="user", content="What did you see?"))
+    await run_loop(agent, replayed)
+    replayed_blocks, _ = _message_breakpoints(wire.body())
+    assert replayed_blocks[: len(end_blocks)] == end_blocks
 
 
 @pytest.mark.asyncio
