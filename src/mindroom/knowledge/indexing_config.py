@@ -111,7 +111,7 @@ def published_index_settings_compatible(
 ) -> bool:
     """Return whether a published index can be queried under the current config.
 
-    An index stays searchable when only the way files are split into chunks changed.
+    An index stays searchable when only the chunk size, overlap, strategy or context model changed.
     Any other difference makes it unusable.
     """
     published_with_current_chunking = replace(
