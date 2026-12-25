@@ -662,8 +662,6 @@ class ResponseRunner:
     ) -> SourceFate:
         """Admit one response, then run it under its conversation's lock; return what it did with its sources."""
         gate = self.deps.runtime.response_admission_gate
-        context = request.payload_preparation.dispatch.context if request.payload_preparation else None
-        mentions_nobody = context is not None and not (context.all_mentioned_agents or context.has_non_agent_mentions)
         log_context = {"response_kind": response_kind, **request.response_envelope.target.log_context}
 
         async with admitted_response_decision(
@@ -714,7 +712,6 @@ class ResponseRunner:
                             signal_queued_message=signal_queued_message and not request.allows_no_report,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
-                            mentions_nobody=mentions_nobody,
                             source_event_ids=(
                                 *request.sources.logical_source_event_ids,
                                 *request.sources.discovery_event_ids,

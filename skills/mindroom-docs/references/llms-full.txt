@@ -3759,7 +3759,7 @@ If another agent answers, it receives a note when the message mentions an absent
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
-If a message already stopped an agent's reply, that agent answers even if a mention would normally be required.
+A Steer that already stopped a reply can still get an answer when no agent would normally answer or route it.
 
 ### Bot accounts
 
@@ -3833,9 +3833,11 @@ A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, 
 
 A message from the person an agent is answering [steers the reply by default](#steer-queue-and-auto), except in contact rooms.
 In Auto, a message that cannot be judged can instead send a wrap-up notice asking the agent to stop making new tool calls and summarize its progress.
-These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no joined agent or team (see [Reply Mode](#reply-mode)).
+A message addressing only other joined agents or people neither sends a wrap-up notice nor gets a ⏳ from this agent, unless the agent handles the requested team.
+Outside a thread in a `mentions` room, an unmentioned message gets neither notice nor ⏳ unless the person being answered uses it to Steer (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
-A running agent hears of a voice message only once it is transcribed, so a voice message for someone else sends no notice and gets no ⏳.
+A transcribed voice message for someone else sends no notice and gets no ⏳.
+A voice message without a transcript cannot directly Steer a reply.
 Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
 Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
@@ -3919,9 +3921,10 @@ There is no config setting for this; the mode travels on each message.
 The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
 Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
 If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
-The agent whose reply took the Steer answers it next and carries on with the task, unless the message is deleted, edited to address another agent, or no longer authorized.
+The ordinary [reply rules](#reply-mode) decide who answers, except that an agent that stopped for the Steer can answer if those rules leave it to nobody.
+If the room steward routes it and exactly one eligible agent is waiting to answer after stopping for it, the steward picks that agent without asking a model.
 The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.
-That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
+When the stopped agent answers the follow-up in the same conversation, it can continue the cut-off reply’s model request.
 A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
 A Steer also releases a tool call waiting to move to the background at once; see [When a call becomes a job](https://docs.mindroom.chat/tools/agent-orchestration/#when-a-call-becomes-a-job).
 A steered reply that showed nothing, because it wrote no text and its tool calls are hidden, has its placeholder removed with no failure note.
@@ -18727,7 +18730,7 @@ Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-
 Negative, nonnumeric, boolean, and nonfinite values are rejected before execution.
 A newer human message in the conversation releases the wait without pausing or cancelling the work, so the agent answers the new message while the job runs on.
 For an agent with [`mid_turn`](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing), the reply's requester can release the wait with a [Steer](https://docs.mindroom.chat/configuration/threads/#steer-queue-and-auto) directed at that reply, or the judge can release it for a message that cannot wait.
-The agent that takes the Steer answers it next, even without a mention.
+The [ordinary reply rules](https://docs.mindroom.chat/configuration/threads/#steer-queue-and-auto) still decide who answers the Steer.
 A message the judge says can wait gets the `defer_reaction`, if configured, and the call keeps waiting.
 A `job` wait with no other call of the reply running is the exception: any newer message releases it at once, without a judgment, so the agent answers while the jobs run on.
 Scheduled turns and other agents' messages queued behind the reply wait for it instead.

@@ -423,11 +423,6 @@ class _Conversation:
         entry = self._waiting_entries.get(source_event_id)
         if entry is not None and (entry.signaling or entry.hidden or not rearm_held):
             return False
-        if rearm_held:
-            # A remark now ready to dispatch is not ambient to another requester's reply.
-            mentions_nobody = (entry.message.mentions_nobody if entry else mentions_nobody) and (
-                self.active_requester_id in (None, requester_id)
-            )
         message = QueuedMessage(
             event_id=source_event_id,
             text=text,
@@ -714,14 +709,14 @@ class ResponseLifecycleCoordinator:
         state = self._conversations.get(envelope.target.lifecycle_key)
         return state is not None and state.active_requester_id == envelope.requester_id
 
-    def owes_source_answer(self, room_id: str, source_id: str) -> bool:
-        """See whether a running reply answers this source, or its queue records a stop for it."""
-        for key, state in self._conversations.items():
-            if key.room_id == room_id:
-                entry = state._waiting_entries.get(source_id)
-                if source_id in state.active_source_ids or (entry and entry.has_stopped_reply and not entry.hidden):
-                    return True
-        return False
+    def has_waiting_stop(self, room_id: str, sources: set[str]) -> bool:
+        """Find a visible waiting stop for any of this turn's sources."""
+        return any(
+            (entry := state._waiting_entries.get(source)) is not None and entry.has_stopped_reply and not entry.hidden
+            for key, state in self._conversations.items()
+            if key.room_id == room_id
+            for source in sources
+        )
 
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
@@ -770,7 +765,6 @@ class ResponseLifecycleCoordinator:
         *,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-        mentions_nobody: bool = False,
         visible_event_ids: tuple[str, ...] | None = None,
     ) -> _ResponseLifecycleReservation:
         """Begin one reply's turn on its conversation; a newer human message tells the running reply it waits."""
@@ -784,7 +778,6 @@ class ResponseLifecycleCoordinator:
                 response_envelope=response_envelope,
                 signal_queued_message=signal_queued_message,
                 mid_turn_mode=mid_turn_mode,
-                mentions_nobody=mentions_nobody,
                 visible_event_ids=visible_event_ids,
             ),
         )
@@ -899,7 +892,6 @@ class ResponseLifecycleCoordinator:
         response_envelope: MessageEnvelope,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-        mentions_nobody: bool = False,
         visible_event_ids: tuple[str, ...] | None = None,
     ) -> str | None:
         existing_turn = conversation.begin_response_turn()
@@ -911,7 +903,6 @@ class ResponseLifecycleCoordinator:
             response_envelope.source_event_id,
             text=message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
-            mentions_nobody=mentions_nobody,
             mode=mid_turn_mode,
             visible_event_ids=visible_event_ids,
             is_route=response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF,
@@ -986,7 +977,6 @@ class ResponseLifecycleCoordinator:
         mid_turn_gate: MidTurnGate | None = None,
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
-        mentions_nobody: bool = False,
         visible_event_ids: tuple[str, ...] | None = None,
         source_event_ids: tuple[str, ...] = (),
         notify_response_finished: bool = True,
@@ -1011,7 +1001,6 @@ class ResponseLifecycleCoordinator:
                     response_envelope,
                     signal_queued_message=signal_queued_message,
                     mid_turn_mode=mid_turn_mode,
-                    mentions_nobody=mentions_nobody,
                     visible_event_ids=visible_event_ids,
                 )
             else:

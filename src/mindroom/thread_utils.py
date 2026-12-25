@@ -59,6 +59,7 @@ __all__ = [
     "mentions_another_participant",
     "mentions_owner_alone",
     "merge_mention_analyses",
+    "thread_history_before_sources",
     "thread_participation_messages",
     "thread_requires_explicit_agent_targeting",
     "unjoined_mentions_in_sources",
@@ -515,6 +516,15 @@ def has_multiple_non_agent_users_in_thread(
         if len(non_agent_senders) > 1:
             return True
     return False
+
+
+def thread_history_before_sources(
+    history: Sequence[ResolvedVisibleMessage],
+    source_ids: Collection[str],
+) -> Sequence[ResolvedVisibleMessage]:
+    """Exclude this turn's sources and everything posted after them from a hydrated thread."""
+    end = next((i for i, item in enumerate(history) if item.event_id in source_ids), len(history))
+    return history[:end]
 
 
 def thread_requires_explicit_agent_targeting(

@@ -47,6 +47,7 @@ from mindroom.thread_utils import (
     get_agents_in_thread,
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
+    thread_history_before_sources,
 )
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.turn_origin import original_sender_for_router_relay
@@ -113,6 +114,20 @@ class _RouterRelaySupport(Protocol):
     def normalizer(self) -> InboundTurnNormalizer: ...
 
 
+def _steered_responder(
+    deps: _RouterRelaySupport,
+    room_id: str,
+    candidates: list[MatrixID],
+    sources: set[str],
+) -> str | None:
+    steered = [
+        name
+        for name, bot in deps.runtime.orchestrator.agent_bots.items()
+        if bot.matrix_id in candidates and bot.has_waiting_stop(room_id, sources)
+    ]
+    return steered[0] if len(steered) == 1 else None
+
+
 async def _select_responder(
     deps: _RouterRelaySupport,
     room: nio.MatrixRoom,
@@ -123,6 +138,7 @@ async def _select_responder(
     message: str | None,
     requester_user_id: str,
     *,
+    mid_turn_mode: MidTurnMode,
     fixed_reply: bool,
     command_event_ids: frozenset[str],
     current_source_ids: set[str],
@@ -132,18 +148,20 @@ async def _select_responder(
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
+    if (
+        mid_turn_mode is MidTurnMode.STEER
+        and not fixed_reply
+        and (steered := _steered_responder(deps, room.room_id, responder_candidates, current_source_ids)) is not None
+    ):
+        return ResponderSelection(steered)
 
-    def before_sources(history: Sequence[ResolvedVisibleMessage]) -> Sequence[ResolvedVisibleMessage]:
-        # Hydrated history can already contain the physical events of this turn, including all parts of a batch.
-        end = next((i for i, item in enumerate(history) if item.event_id in current_source_ids), len(history))
-        return history[:end]
-
-    planning_history = before_sources(thread_history)
+    planning_history = thread_history_before_sources(thread_history, current_source_ids)
 
     async def history_for_ai() -> Sequence[ResolvedVisibleMessage]:
         if thread_id is not None and requires_model_history_refresh:
-            return before_sources(
+            return thread_history_before_sources(
                 await deps.resolver.fetch_thread_history(room.room_id, thread_id, requester_id=requester_user_id),
+                current_source_ids,
             )
         return planning_history
 
@@ -399,12 +417,7 @@ async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) ->
     }
 
 
-def _locally_answered(deps: _RouterRelaySupport, room_id: str, sources: tuple[str, ...]) -> bool:
-    bots = deps.runtime.orchestrator.agent_bots.values()
-    return all(any(bot.owes_source_answer(room_id, source) for bot in bots) for source in sources)
-
-
-async def execute_router_relay(  # noqa: C901, PLR0911
+async def execute_router_relay(  # noqa: PLR0911
     deps: _RouterRelaySupport,
     room: nio.MatrixRoom,
     event: DispatchEvent,
@@ -429,9 +442,6 @@ async def execute_router_relay(  # noqa: C901, PLR0911
     if replayed is not None:
         return replayed if replayed is not False else None
 
-    if _locally_answered(deps, room.room_id, source_turn.source_event_ids):
-        await deps.visible_responses.settle_source_events_ignored(source_turn)
-        return None
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
     selection = await _select_responder(
         deps,
@@ -442,6 +452,7 @@ async def execute_router_relay(  # noqa: C901, PLR0911
         thread_id,
         message,
         requester_user_id,
+        mid_turn_mode=mid_turn_mode,
         fixed_reply=disposition is not None and disposition.fixed_reply is not None,
         command_event_ids=command_event_ids,
         current_source_ids={*source_turn.source_event_ids, event.event_id},
@@ -528,9 +539,6 @@ async def execute_router_relay(  # noqa: C901, PLR0911
         max_bytes=MXC_TEXT_MAX_BYTES,
         provenance=provenance,
     )
-    if _locally_answered(deps, room.room_id, turn.source_event_ids):
-        await deps.visible_responses.settle_source_events_ignored(turn)
-        return None
     event_id = await deps.delivery_gateway.send_route(room.room_id, content, provenance=provenance)
     with bound_log_context(**resolved_target.log_context):
         if event_id is None:

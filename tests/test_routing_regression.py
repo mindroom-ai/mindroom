@@ -700,7 +700,6 @@ class TestRoutingRegression:
         router_bot._first_sync_done = target_bot._first_sync_done = True
         replacement = MagicMock(spec=AgentBot, running=True, first_sync_complete=False)
         fresh_replacement = MagicMock(spec=AgentBot, running=True, first_sync_complete=False)
-        replacement.owes_source_answer.return_value = fresh_replacement.owes_source_answer.return_value = False
         send_started = asyncio.Event()
         release_send = asyncio.Event()
 

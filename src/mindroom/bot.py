@@ -1084,9 +1084,9 @@ class AgentBot:
             return "team"
         return "agent"
 
-    def owes_source_answer(self, room_id: str, source_id: str) -> bool:
-        """Read this bot's live ownership of a source, including its stopped follow-ups."""
-        return self._response_runner.lifecycle_coordinator.owes_source_answer(room_id, source_id)
+    def has_waiting_stop(self, room_id: str, sources: set[str]) -> bool:
+        """Read this bot's waiting stop as a responder selection hint."""
+        return self._response_runner.lifecycle_coordinator.has_waiting_stop(room_id, sources)
 
     def has_active_response_for_target(self, target: MessageTarget) -> bool:
         """Return whether one canonical conversation target currently has an active turn."""

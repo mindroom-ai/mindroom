@@ -386,7 +386,7 @@ Tools that run long in a [worker](../deployment/sandbox-proxy.md) are not limite
 Negative, nonnumeric, boolean, and nonfinite values are rejected before execution.
 A newer human message in the conversation releases the wait without pausing or cancelling the work, so the agent answers the new message while the job runs on.
 For an agent with [`mid_turn`](../configuration/threads.md#mid-turn-coalescing), the reply's requester can release the wait with a [Steer](../configuration/threads.md#steer-queue-and-auto) directed at that reply, or the judge can release it for a message that cannot wait.
-The agent that takes the Steer answers it next, even without a mention.
+The [ordinary reply rules](../configuration/threads.md#steer-queue-and-auto) still decide who answers the Steer.
 A message the judge says can wait gets the `defer_reaction`, if configured, and the call keeps waiting.
 A `job` wait with no other call of the reply running is the exception: any newer message releases it at once, without a judgment, so the agent answers while the jobs run on.
 Scheduled turns and other agents' messages queued behind the reply wait for it instead.

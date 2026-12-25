@@ -1866,17 +1866,6 @@ def test_binding_a_new_requester_does_not_adopt_a_held_steer() -> None:
     assert queue.pending_mid_turn_snapshot() == ()
 
 
-def test_another_requesters_held_remark_keeps_its_badge_when_rearmed() -> None:
-    """Once the remark is ready to dispatch, a different reply treats it as waiting work."""
-    queue = _Conversation(active_requester_id=_REQUESTER)
-    queue.add_waiting_human_message("$held", text="Thanks", requester_id=_OTHER, mentions_nobody=True)
-    QueuedHumanNoticeReservation(queue, "$held").disarm()
-    assert not queue.pending_mid_turn_snapshot()
-    queue.add_waiting_human_message("$held", text="Thanks again", requester_id=_OTHER, rearm_held=True)
-    assert queue.pending_mid_turn_snapshot() == ({"event_id": "$held", "state": "queued"},)
-    assert not queue.interrupting_snapshot()[0].mentions_nobody
-
-
 def test_conversation_eviction_keeps_a_held_follow_up_until_it_closes() -> None:
     """A badge-only entry keeps its conversation alive, even without a turn, lock waiter, or activity watcher."""
     lifecycle = ResponseLifecycleCoordinator()

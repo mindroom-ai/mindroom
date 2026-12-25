@@ -49,12 +49,13 @@ Codex keeps one turn; MindRoom starts a new one at that point (decision 3), beca
 4. **Who can steer.**
    Only the person the running reply answers (its requester) can end it, because a steer changes a task someone else started.
    A Steer message from anyone else is handled as Auto.
-   The responder that took the Steer answers it next rather than predicting who would ordinarily answer an unmentioned message.
-   Editing it to address another agent, deleting it, or losing access still takes precedence.
-   A steward avoids routing a source already owed a local answer, but two agents can both yield to a Steer when both are answering the same person.
-   The stop is not recovered if the process restarts before the follow-up.
+   Stopping does not claim the next answer: ordinary reply rules win, and only the steward owns a turn that it routes.
+   If ordinary rules leave it to nobody, a stopped agent can answer the unmentioned follow-up.
+   A unique eligible agent with a waiting stop is a routing hint, never a reason to skip settling or sending a route.
+   The fallback checks the thread before the source, so a steward that sees another agent’s first post after the source may route while the stopped agent answers.
+   Two answers in that race are preferable to neither agent answering.
 5. **Fallbacks.**
-   If the reply ends before another tool batch completes (the model was writing its final text), the Steer message simply runs next as its own turn, like a queued one, still without the participation check and still with the carry-on line.
+   If the reply ends before another tool batch completes (the model was writing its final text), the Steer message runs next as its own turn, with the carry-on line when the stopped agent answers it.
    A Steer message that arrives when no reply is running is an ordinary message.
 6. **Auto** is today's behavior with one change: with a judge configured, an explicit "cannot wait" verdict steers (decision 3) instead of sending the pause notice.
    A skipped, failed or timed-out judgment still sends the pause notice, and without a judge Auto keeps the pause notice.

@@ -290,7 +290,6 @@ class _RecordingConversations:
         response_envelope: MessageEnvelope,
         mentions_nobody: bool = False,  # noqa: ARG002
         transcript: str | None = None,  # noqa: ARG002
-        unknown_addressing: bool = False,  # noqa: ARG002
         mode: MidTurnMode = MidTurnMode.AUTO,  # noqa: ARG002
         visible_event_ids: tuple[str, ...] | None = None,  # noqa: ARG002
     ) -> QueuedHumanNoticeReservation | None:
