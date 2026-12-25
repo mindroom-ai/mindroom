@@ -686,6 +686,11 @@ class ResponseLifecycleCoordinator:
             or conversation.pins > 0
         )
 
+    def clear_unmentioned_steer(self, room_id: str, thread_id: str) -> None:
+        """Leave a newly shared thread to Auto unless addressed."""
+        if (conversation := self._conversations.get(ResponseLifecycleKey(room_id, thread_id))) is not None:
+            conversation.unmentioned_steers = False
+
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
         self.continued_replies.pop(source_event_id, None)

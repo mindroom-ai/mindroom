@@ -10808,14 +10808,12 @@ async def test_voice_ingress_preserves_mid_turn_mode(
         **carried_media_content(event),
     }
     if replayed_checkpoint:
-        # A checkpoint that did not carry the choice can still recover it from the raw event.
-        checkpoint_content = {k: v for k, v in rebuilt_content.items() if k != constants.MID_TURN_MODE_KEY}
         await harness.turn_store.record_prepared_voice(
             _ROOM_ID,
             event.event_id,
             PreparedVoiceSource.from_content(
                 rebuilt_content["body"],
-                checkpoint_content,
+                rebuilt_content,
                 thread_id=_THREAD_ROOT,
                 coalescing_thread_id=_THREAD_ROOT,
             ),

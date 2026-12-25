@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 from mindroom.ai_policy import AIPolicyError
 from mindroom.coalescing.ingress_lanes import IngressRetryError
 from mindroom.constants import (
-    MID_TURN_MODE_KEY,
     ORIGINAL_SENDER_KEY,
     SOURCE_KIND_KEY,
     VOICE_PREFIX,
@@ -130,18 +129,10 @@ class VoiceReadiness:
                 or checkpoint.coalescing_thread_id != coalescing_thread_id
             ):
                 raise IngressRetryError  # noqa: TRY301 - preserve expected retry without exception logging
-            content = checkpoint.to_content()
-            # LEGACY_COMPAT: Prepared voice checkpoints without the original send choice.
-            # Legacy format: stored transcription content omitted io.mindroom.mid_turn even if the source carried it.
-            # Last legacy release: v2026.12.687; the unreleased writer carries the mode into prepared voice content.
-            # Handling: prefer the raw Matrix event's choice, including on replay of a checkpoint without it.
-            # Coverage: tests/test_turns_focused.py::test_voice_ingress_preserves_mid_turn_mode
-            if MID_TURN_MODE_KEY in event.source["content"]:
-                content[MID_TURN_MODE_KEY] = event.source["content"][MID_TURN_MODE_KEY]
             prepared_event = replace(
                 prepared_event,
                 body=checkpoint.body,
-                source={**prepared_event.source, "content": content},
+                source={**prepared_event.source, "content": checkpoint.to_content()},
             )
             attach_dispatch_pipeline_timing(prepared_event.source, dispatch_timing)
         except (AIPolicyError, IngressRetryError):

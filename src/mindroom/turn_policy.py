@@ -782,6 +782,24 @@ class TurnPolicy:
         if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
             return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
+        disposition = dispatch.source_disposition
+        # Once this reply stopped for an unmentioned message, history and participation no longer get to drop it.
+        if (
+            dispatch.stopped_reply
+            and self._is_unmentioned(dispatch.context)
+            and (disposition is None or disposition.fixed_reply is None)
+            and not is_router
+            and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
+        ):
+            candidates = self._only_the_contact_answerer(
+                dispatch,
+                self._classify_candidates(room, dispatch.requester_user_id),
+            )
+            if self.deps.matrix_id in self._filter_materializable_responders(
+                candidates.allowed,
+                self._responder_availability(),
+            ):
+                return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
         if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
@@ -1038,8 +1056,7 @@ class TurnPolicy:
             or self.deps.matrix_id not in available_responders
         ):
             return ResponseAction(kind="skip")
-        # The agent stopped its running response for this message, so it answers it and carries on.
-        return ResponseAction(kind="individual", participation=None if dispatch.stopped_reply else participation)
+        return ResponseAction(kind="individual", participation=participation)
 
     async def _resolve_response_action(  # noqa: PLR0911
         self,

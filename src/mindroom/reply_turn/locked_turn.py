@@ -498,11 +498,11 @@ class LockedTurns:
         )
 
     async def refresh_mid_turn_context_for_approval(self, request: ResponseRequest) -> None:
-        """Approval resumptions bypass ordinary payload preparation."""
+        """Refresh steering eligibility and judge context because approvals bypass ordinary payload preparation."""
         self.bind_mid_turn_context(await self.refresh_model_history(request))
 
     def bind_mid_turn_context(self, request: ResponseRequest) -> None:
-        """Only successfully refreshed public history may authorize continuing tools."""
+        """Bind who can steer the running reply and what public history the mid-turn judge may read."""
         bind_mid_turn_conversation_context(
             lambda: self.judgment_context(request),
             unmentioned_steer=self._answers_unmentioned(request),
