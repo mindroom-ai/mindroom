@@ -1521,6 +1521,7 @@ Keep `models.default` configured, because room topic generation and automatic th
 | `judgments` | Named decision backends shared by routing, agent features, contact checks, and trigger triage | [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/) |
 | `defaults` | Fallback values for agent settings and global-only behavior | [Agents — Defaults](https://docs.mindroom.chat/configuration/agents/#defaults) |
 | `memory` | Memory backends and embedder | [Memory](https://docs.mindroom.chat/memory/) |
+| `recall` | Opt-in embedding service for Chat history search | [Find Anything Embeddings](https://docs.mindroom.chat/memory/#find-anything-embeddings) |
 | `knowledge_bases` | File-backed knowledge bases | [Knowledge Bases](https://docs.mindroom.chat/knowledge/) |
 | `reranker` | Optional reranker for knowledge search results and, with `memory.search.rerank`, memory searches | [Reranking](https://docs.mindroom.chat/knowledge/#reranking) |
 | `knowledge_graph` | Graph of facts built from agents' conversations | [Knowledge Graph](https://docs.mindroom.chat/knowledge-graph/) |
@@ -4244,6 +4245,24 @@ Conversation history is separate and stays in the session; see [History & Compac
 Memories retrieved for a reply [stay in that conversation's history](https://docs.mindroom.chat/configuration/history/#history-settings), so its later replies can still see them after the memory is deleted.
 OpenClaw-compatible agents use this same backend selection.
 
+## Find Anything Embeddings
+
+Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
+The setting is a boolean and defaults to `false`; you can enable it with `memory.backend: none`.
+This service supports the `openai` embedder with either a local or hosted OpenAI-compatible endpoint and requires an explicit model and base URL.
+Set the base URL in `memory.embedder.config.host` or `OPENAI_BASE_URL`; for a keyed endpoint set an explicit `api_key` or `credentials_service` on that embedder.
+Find anything uses only the explicitly configured key or credential service and does not fall back to another key.
+The MindRoom backend must be able to reach the provider directly, without HTTP proxies configured through environment variables.
+Keep `query_prefix` and `document_prefix` exactly as your model expects, including any trailing spaces.
+
+Keep the raw API listener private behind a trusted HTTPS endpoint and list the Chat origin in `MINDROOM_COMPUTER_ALLOWED_ORIGINS`.
+Both operations require a human requester who meets the client-session and composer eligibility rules, and the [embedding policy and tags](https://docs.mindroom.chat/ai-policy/#tagging-destinations) apply.
+The per-minute limits of 60 queries and 600 document texts are shared across each person's account and configured aliases.
+If a Chat user opts in, the configured provider receives their search text and eligible passages supplied by Chat; a hosted provider may charge or retain text.
+MindRoom does not fetch or store the client's history or search index for this feature, and it does not offer the service over Matrix HTTP.
+Set `recall.enabled: false` to stop new embedding requests without affecting text search or agent memory.
+An invalid config reload leaves the last valid setting in effect.
+
 ## Memory Scopes
 
 The built-in backends use these scopes:
@@ -6083,7 +6102,8 @@ An agent can also propose `start_goal` for your explicit approval.
 Normal tool approvals still apply.
 Your follow-ups to the same agent or team continue the goal without changing the objective.
 The owner can call `complete_goal` with an outcome, `wait_goal` to wait without spending tokens, or `pause_goal` to require an explicit resume.
-A waiting goal wakes on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
+If the owner asks for input and waits for your reply, answer it in the same conversation to continue the original goal without `/goal resume` or granting tool approval.
+An event wait ends on your reply or, in a thread, an eligible scheduled check, trigger, or background job for you and that owner.
 `defaults.max_automatic_wakes` limits automated wakes per start or resume (default 10); exceeding it pauses the goal.
 
 - `/goal` shows the objective, owner, requester, status and wake count.
@@ -6095,7 +6115,7 @@ A waiting goal wakes on your reply or, in a thread, an eligible scheduled check,
 Only the requester can resume; room and platform administrators can also pause or clear.
 Use the controls above to stop work reliably; ordinary messages are conversation, not commands.
 The words `pause`, `resume`, `clear`, `edit` and `done` are reserved at the start of a task.
-Only starting or resuming calls a model.
+Of the `/goal` commands, only starting or resuming calls a model.
 
 ## `/hi`
 
@@ -15949,7 +15969,7 @@ It acts only for the agent's owner, in any turn that runs for them, such as a ch
 
 | Action | Returns |
 |--------|---------|
-| `rooms` | The owner's rooms, one line each: unread rooms first, with their unread and mention counts and whether the owner marked them unread, then invitations with who sent them, then the rest by name; a DM without a name shows the other person; `query` keeps rooms whose name contains it, and `limit` (default 20, at most 200) caps the lines, with `left_out` counting the rest |
+| `rooms` | Without `room_id`: the owner's rooms and spaces with their direct parents, unread rooms first (with unread and mention counts and any marked-unread flag), then invitations (with sender), then the rest by name. An unnamed DM shows the other person. `query` matches room or parent names; `left_out` counts matches beyond `limit`. With `room_id` naming a space: its direct children, including unjoined rooms, with member counts and membership; `query` matches names on the page, and `page_token` continues from `next_page_token`. `limit` defaults to 20, at most 200 |
 | `messages` | The newest messages of the room `room_id` names, oldest first, one line each with its latest edit applied and its file, reactions, and thread replies noted, and texts over 2000 characters cut; `limit` defaults to 30 (at most 100) and counts reactions and edits too, so a page can show fewer lines, and `page_token`, the previous result's `next_page_token`, continues into older messages; with `thread_id`, that thread's root and newest replies; with `event_id`, that message and up to half of `limit` messages on each side |
 | `search` | Messages containing `query` in all the owner's rooms, or only in `room_id`, newest first, each line starting with its room; `limit` defaults to 10 (at most 50), and `page_token` continues |
 | `room` | The name, topic, encryption, whether it is a DM, the joined member count, and up to `limit` members (default 50, at most 200) of the room `room_id` names |
@@ -16016,9 +16036,11 @@ Set `matrix_user.encrypted_rooms: true` (boolean, default `false`) to let owners
 This requires the application-service token configured above and a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`.
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
-If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
-Import a Matrix room-key export (up to 15 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
-The Connections import endpoint is not available over Matrix HTTP.
+In Chat, open Connections → Agents & tools, expand your personal agent, and turn on **Encrypted rooms**.
+Chat verifies the agent’s device and can share the room keys on this device so the agent can read older messages.
+
+To verify by hand, match the fingerprint with the device named “<agent> (acts as you)” in your Matrix client before trusting it.
+For older messages, upload a Matrix room-key export (up to 15 MiB) and its passphrase over direct HTTPS, not in a chat.
 Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
 The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
 People who are invited but have not joined cannot read messages the tool sends before they join, and a first send into a room with hundreds of devices can be slow enough to briefly delay other work.
@@ -21132,6 +21154,10 @@ An authorized agent can list those IDs, but a link grants no access to the other
 A link from an encrypted room to an unencrypted room stores the encrypted room’s ID and thread root ID in the clear in the unencrypted room.
 Unlink markers carry no peer selectors.
 Contact rooms are excluded.
+
+[Find anything](https://docs.mindroom.chat/memory/#find-anything-embeddings) separately requires operator enablement, a client session for a human requester, composer eligibility, and embedding policy approval.
+The API checks a room ID only for eligibility and does not fetch events, store submitted text or vectors, or log submitted text.
+It only dispatches to the configured destination for the signature supplied by the client, and does not follow provider redirects or substitute a different provider or its credentials.
 
 ## Encrypted history sharing
 
@@ -31847,6 +31873,14 @@ Unset or `0` disables the probe (the default), and any other value below `60` fa
 Use this page when upgrading an existing deployment across a release that needs operator action.
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
+
+## Requester-only goal waits
+
+On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no requester-only waits have been used: older backends cannot read goal rows with the added columns.
+To roll back, stop all writers, preserve a separate offline copy of the upgraded state, and restore the coordinated pre-upgrade backup before running the older backend.
+The pre-upgrade backup does not include work done after it was taken.
 
 ## Scheduled named-shell commands
 

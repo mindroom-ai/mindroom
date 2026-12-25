@@ -33,9 +33,21 @@ export type ConnectAccount = (
   ]
 ) => ReturnType<typeof connectWithPopup>;
 
+/** What only the signed-in Matrix client can do for an agent's device on this account. */
+export interface AgentDeviceHost {
+  /** Whether this client can verify a device now; otherwise open its setup and resolve false. */
+  prepare: (signal: AbortSignal) => Promise<boolean>;
+  isVerified: (deviceId: string, fingerprint: string) => Promise<boolean>;
+  /** Verify only if the homeserver lists the device with this fingerprint; reject otherwise. */
+  verify: (deviceId: string, fingerprint: string) => Promise<void>;
+  /** This client's room keys as Matrix key exports, each small enough for one upload. */
+  exportRoomKeys: () => Promise<{ key_file: string; passphrase: string }[]>;
+}
+
 interface ConnectionsHost {
   request: typeof requestConnection;
   connect: ConnectAccount;
+  agentDevice?: AgentDeviceHost;
   /** Refresh panels after a popup completion or workspace-owned exchange. */
   subscribeConnected?: (refresh: () => void) => () => void;
   authFlow: "popup" | "return-code";

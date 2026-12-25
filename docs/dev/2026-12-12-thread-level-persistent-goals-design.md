@@ -33,14 +33,13 @@ Natural language remains conversation: no English phrase is a privileged cancell
 
 ## Progress and recovery
 
-The owner calls `complete_goal` with `achieved`, `partial` or `blocked`, `pause_goal` for a human blocker or task switch, or `wait_goal` to park without spending tokens.
+Separate requests for input from hard halts so a goal is not stranded when the requester answers (see the [`/goal` command reference](../chat-commands.md#goal)).
 Require `wait_goal` alone so a failed scheduling call cannot be batched with an unconditional wait.
 Native receipts, not model prose, identify a fulfilled invocation after a restart.
 Restore approval context only for an active goal still bound to that reply.
 Headless goals and recovered pre-upgrade goals remain invocation-local.
 
-A requester follow-up can continue active or waiting work.
-In threads only, trusted scheduler fires with history, trigger wakes and job follow-ups for the same requester and owner can also continue it.
+Of the two kinds of wait, only an event wait can accept an automated wake: automation can report new facts but cannot supply the requester's decision.
 Exclude restricted tool-free turns, unrelated automation, health and summary origins, and room-wide timers.
 Count each automatic wake once across replay; exceeding `defaults.max_automatic_wakes` (default 10) pauses until explicit resume.
 A paused goal never wakes automatically.

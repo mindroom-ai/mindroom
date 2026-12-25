@@ -22,7 +22,14 @@ from tests.authorization_helpers import make_test_command_handler_context
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.response_runner_helpers import _target
-from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _blocks, _send_goal, _turn
+from tests.test_reply_endings_characterization import (
+    _REQUESTER,
+    _ROOM,
+    _SOURCE,
+    _blocks,
+    _send_goal,
+    _turn,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path

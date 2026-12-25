@@ -400,7 +400,7 @@ It acts only for the agent's owner, in any turn that runs for them, such as a ch
 
 | Action | Returns |
 |--------|---------|
-| `rooms` | The owner's rooms, one line each: unread rooms first, with their unread and mention counts and whether the owner marked them unread, then invitations with who sent them, then the rest by name; a DM without a name shows the other person; `query` keeps rooms whose name contains it, and `limit` (default 20, at most 200) caps the lines, with `left_out` counting the rest |
+| `rooms` | Without `room_id`: the owner's rooms and spaces with their direct parents, unread rooms first (with unread and mention counts and any marked-unread flag), then invitations (with sender), then the rest by name. An unnamed DM shows the other person. `query` matches room or parent names; `left_out` counts matches beyond `limit`. With `room_id` naming a space: its direct children, including unjoined rooms, with member counts and membership; `query` matches names on the page, and `page_token` continues from `next_page_token`. `limit` defaults to 20, at most 200 |
 | `messages` | The newest messages of the room `room_id` names, oldest first, one line each with its latest edit applied and its file, reactions, and thread replies noted, and texts over 2000 characters cut; `limit` defaults to 30 (at most 100) and counts reactions and edits too, so a page can show fewer lines, and `page_token`, the previous result's `next_page_token`, continues into older messages; with `thread_id`, that thread's root and newest replies; with `event_id`, that message and up to half of `limit` messages on each side |
 | `search` | Messages containing `query` in all the owner's rooms, or only in `room_id`, newest first, each line starting with its room; `limit` defaults to 10 (at most 50), and `page_token` continues |
 | `room` | The name, topic, encryption, whether it is a DM, the joined member count, and up to `limit` members (default 50, at most 200) of the room `room_id` names |
@@ -467,9 +467,11 @@ Set `matrix_user.encrypted_rooms: true` (boolean, default `false`) to let owners
 This requires the application-service token configured above and a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`.
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
-If your Chat client supports the Matrix device controls, turn on the device in your personal agent's connections, then compare its fingerprint with the device named “<agent> (acts as you)” in your Matrix client and verify it there.
-Import a Matrix room-key export (up to 15 MiB) and its passphrase through those controls over direct HTTPS to give the device access to older messages; do not paste either into a chat.
-The Connections import endpoint is not available over Matrix HTTP.
+In Chat, open Connections → Agents & tools, expand your personal agent, and turn on **Encrypted rooms**.
+Chat verifies the agent’s device and can share the room keys on this device so the agent can read older messages.
+
+To verify by hand, match the fingerprint with the device named “<agent> (acts as you)” in your Matrix client before trusting it.
+For older messages, upload a Matrix room-key export (up to 15 MiB) and its passphrase over direct HTTPS, not in a chat.
 Messages the device has no key for are still unreadable, and the MCP gateway does not use this device.
 The tool encrypts messages, edits, and files in encrypted rooms; reactions and redaction reasons remain visible to the homeserver.
 People who are invited but have not joined cannot read messages the tool sends before they join, and a first send into a room with hundreds of devices can be slow enough to briefly delay other work.

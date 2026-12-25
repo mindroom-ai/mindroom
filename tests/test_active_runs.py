@@ -1207,7 +1207,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
         ack_lease.append(_CURRENT_LEASE.get())
         return "$ack-1", "span-1"
 
-    async def generate_response(req: ResponseRequest) -> Owned:
+    async def generate_owner_response(req: ResponseRequest) -> Owned:
         async with (
             publisher.track(req.room_id, req.thread_id, active=False) as lease,
             publisher.deferred_activation(lease) as act,
@@ -1231,7 +1231,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
                     "Any",
                     SimpleNamespace(
                         placeholder_ai_run_content=lambda *_a, **_kw: None,
-                        generate_response=AsyncMock(side_effect=kw.get("generate", generate_response)),
+                        generate_owner_response=AsyncMock(side_effect=kw.get("generate", generate_owner_response)),
                     ),
                 ),
                 delivery_gateway=cast("Any", SimpleNamespace(settle_unclaimed_reply=AsyncMock())),

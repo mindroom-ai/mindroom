@@ -8,6 +8,14 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Requester-only goal waits
+
+On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no requester-only waits have been used: older backends cannot read goal rows with the added columns.
+To roll back, stop all writers, preserve a separate offline copy of the upgraded state, and restore the coordinated pre-upgrade backup before running the older backend.
+The pre-upgrade backup does not include work done after it was taken.
+
 ## Scheduled named-shell commands
 
 After upgrading to [explicit named-worker commands](../tools/execution-and-coding.md#named-workers), `run_shell_command` no longer accepts `worker`, `resource_profile`, `sandbox`, `mount_dir`, or `mount_read_only`, even with values such as `{"worker": null}` or `{"sandbox": false}`.

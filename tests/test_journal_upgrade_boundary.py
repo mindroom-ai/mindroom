@@ -495,6 +495,38 @@ async def test_upgrade_adds_room_history_generation(legacy_database: _LegacyData
 
 
 @pytest.mark.asyncio
+async def test_upgrade_preserves_legacy_goal_states(legacy_database: _LegacyDatabase) -> None:
+    """An event wait and a deliberate pause retain their reasons and wake counts over two opens."""
+    await legacy_database.open().close()
+    legacy_database.execute("""
+        ALTER TABLE conversation_goals DROP COLUMN requester_wait_after_receipt;
+        ALTER TABLE conversation_goals DROP COLUMN requester_wait_reply_sequence;
+        INSERT INTO conversation_goals (
+            room_id, thread_id, goal_id, owner_entity, owner_entity_kind, requester_id,
+            objective, origin_invocation, bound_reply_id, created_at, updated_at, status, reason, auto_wake_count
+        ) VALUES
+            ('!room:example.org', '', 'event-goal', 'bot', 'agent', '@user:example.org',
+             'Monitor the deployment', '$start', 'waiting-reply', '2026-12-01', '2026-12-02', 'waiting', 'Watch deployment', 2),
+            ('!room:example.org', '$thread', 'paused-goal', 'bot', 'agent', '@user:example.org',
+             'Review the deployment', '$task', 'paused-reply', '2026-12-01', '2026-12-02', 'paused', 'user_paused', 1);
+    """)
+    for _ in range(2):
+        store = legacy_database.open()
+        try:
+            waiting = await store.goals.get("!room:example.org", None)
+            paused = await store.goals.get("!room:example.org", "$thread")
+            assert waiting is not None
+            assert paused is not None
+            assert (waiting.status, waiting.reason, waiting.auto_wake_count) == ("waiting", "Watch deployment", 2)
+            assert (paused.status, paused.reason, paused.auto_wake_count) == ("paused", "user_paused", 1)
+            assert waiting.requester_wait_after_receipt is paused.requester_wait_after_receipt is None
+            assert waiting.requester_wait_reply_sequence is paused.requester_wait_reply_sequence is None
+            assert not waiting.waiting_for_requester
+        finally:
+            await store.close()
+
+
+@pytest.mark.asyncio
 async def test_hydration_upgrade_preserves_markers_only_outside_a_gap(legacy_database: _LegacyDatabase) -> None:
     """A legacy walk version still stands, but cannot prove a walk followed the outstanding gap."""
     healthy_room, gapped_room = "!healthy:example.org", "!gapped:example.org"

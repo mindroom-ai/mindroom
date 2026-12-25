@@ -877,6 +877,8 @@ class _TeamTurn:
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
             replayable_text = silent_answer
+        elif self.ctx.owner_run is not None:
+            replayable_text = attempt.presentation.without_no_report_labels(replayable_text)
         logger.info(
             "team_response_preview",
             agents=attempt.members.display_names,

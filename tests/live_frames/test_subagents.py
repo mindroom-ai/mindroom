@@ -20,7 +20,8 @@ from mindroom.live_frames.frames import LiveDocs
 from mindroom.live_frames.subagents import _run_docs
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_match_trace
-from tests.subagent_activity_helpers import FRAME_ROOM_ID, FrameRoom, make_snapshot
+from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
+from tests.subagent_activity_helpers import FRAME_ACCOUNT, FRAME_ROOM_ID, FrameRoom, make_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -484,25 +485,67 @@ async def test_long_text_stays_under_the_cap(
 async def test_frames_at_the_caps_fit_the_room(character: str, encrypted: bool) -> None:
     """With the text, tool rows, task, and result at their caps, every frame is at most 60,000 bytes."""
     room = FrameRoom(encrypted=encrypted)
-    activity = _activity(task=character * 1_000)
+    task = "Task: " + "😀" * 832 + "!!…"
+    activity = _activity(task=task)
     for index in range(20):
-        call = ReportedCall(f"call-{index}", "run_shell_command", {"command": character * 400}, result=character * 400)
-        activity.tool_started(ToolStarted(call=call), now=1000.0)
-        activity.tool_completed(ToolCompleted(call=call), now=1000.5)
+        call = ReportedCall(f"call-{index}", "f" * 64, {"command": character * 400}, character * 400, is_error=True)
+        activity.tool_started(ToolStarted(call=call), now=1762790001.2345678)
+        activity.tool_completed(ToolCompleted(call=call), now=1762790002.2345678)
     for index in range(12):
         activity.add_text(character * 500)
         room.publish(activity.snapshot())
         await _until(lambda index=index: len(room.sent) > index)
     activity.set_status("completed", 1001.0, result=character * 1_000)
-    room.publish(activity.snapshot())
+    model = dict.fromkeys(("config", "id", "display_name", "provider"), "😀" * 200)
+    usage = {"input_tokens": 10**18, "output_tokens": 10**18, "tool_calls": 10**18, "cost_usd": 123456789.12345678}
+    room.publish(
+        replace(activity.snapshot(), model=model, usage=usage, title="😀" * 80, caller_tool_call_id="😀" * 256),
+    )
     await _until(_forgotten)
 
     assert max(room.sent_bytes) <= _MAX_FRAME_BYTES
     # Every frame encrypted went out: none was refused for its size after encrypting.
     assert room.encrypted == []
     assert (room.sent[-1]["meta"]["status"], room.sent[-1]["meta"]["result"]) == ("completed", character * 1_000)
+    assert room.sent[-1]["meta"]["task"] == task
+    assert len(nio.Api.to_json(task)) == 10_000
+    assert len(_frame_tools(room.sent[-1])) == 20
     snapshots = [frame["snapshot"] for frame in room.sent if "snapshot" in frame]
     assert all("args_preview" not in entry for snapshot in snapshots for entry in snapshot["tools"])
+
+
+@pytest.mark.asyncio
+async def test_long_refused_tool_names_leave_room_for_the_task_and_next_delta() -> None:
+    """Bound the names in an encrypted snapshot without shortening its task or losing the next text."""
+    room = FrameRoom(encrypted=True)
+    task = "Task: " + "😀" * 832 + "!!…"
+    activity = _activity(task=task)
+    name = '@`😀"\\' * 2_000
+    for index in range(20):
+        call = ReportedCall(f"call-{index}", f"{name}{index}", None, MISSING_TOOL_ERROR_TEXT, is_error=True)
+        activity.tool_started(ToolStarted(call=call), now=1000.0)
+        activity.tool_completed(ToolCompleted(call=call), now=1000.5)
+    try:
+        room.publish(activity.snapshot())
+        await _until(lambda: len(room.sent) == 1)
+        activity.add_text("Hello")
+        room.publish(activity.snapshot())
+        await _until(lambda: len(room.sent) == 2)
+    finally:
+        subagents_module.stop_stream(FRAME_ACCOUNT, room.room_id, activity.delegation_id)
+        await _until(_forgotten)
+
+    first, second = room.sent
+    assert first["meta"]["task"] == task
+    assert len(nio.Api.to_json(task)) == 10_000
+    # The first 12 characters render as 62 JSON bytes in the marker; the next emoji would add 12.
+    displayed_name = name[:12]
+    assert [row["tool_name"] for row in _frame_tools(first)] == [displayed_name] * 20
+    marker_name = displayed_name.replace("@", "@\u200b").replace("`", r"\`")
+    assert first["snapshot"]["md"].split("\n\n")[0] == f"🔧 `{marker_name}` [1]"
+    assert second["delta"]["md"]["del"] == 0
+    assert second["delta"]["md"]["ins"] == "\n\nHello"
+    assert max(room.sent_bytes) <= _MAX_FRAME_BYTES
 
 
 @pytest.mark.asyncio

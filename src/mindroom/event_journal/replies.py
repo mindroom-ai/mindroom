@@ -56,6 +56,7 @@ __all__ = [
     "approval_released",
     "claim",
     "decide_on_span",
+    "depart_room",
     "drop_replays",
     "edit_delivery_id",
     "end_entity_replies",
@@ -67,6 +68,7 @@ __all__ = [
     "lock_paused_reply",
     "lock_reply_and_span",
     "retired",
+    "retired_final",
     "settled_event_ids",
     "with_ended_span",
 ]
@@ -156,22 +158,48 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
             reply_id=None if transition.reply is None else transition.reply.reply_id,
             reason=transition.unmodeled,
         )
+    reply = transition.reply
+    terminal_failure = False
+    restored = False
+    if transition.applied and reply is not None:
+        terminal_failure = reply.state is rl.ReplyState.FAILED
+        # An existing terminal reply can still acknowledge or redact writes without ending again.
+        maybe_restored = reply.state is rl.ReplyState.COMPLETED and transition.row is None
+        if maybe_restored or reply.state is rl.ReplyState.GONE:
+            previous = transaction.fetchone(
+                "SELECT state FROM reply_messages WHERE principal_id=? AND reply_id=?",
+                (principal_id, reply.reply_id),
+            )
+            before = None if previous is None else previous["state"]
+            restored = maybe_restored and before == rl.ReplyState.ACTIVE
+            terminal_failure |= reply.state is rl.ReplyState.GONE and before != rl.ReplyState.GONE
     reply_messages.persist(transaction, principal_id, transition)
     post_commit: list[PostCommitEffect] = []
     for effect in transition.effects:
+        if isinstance(effect, rl.SettleGoal) and effect.follow_up_sources is not None:
+            assert reply is not None
+            if restored or reply.state is rl.ReplyState.FAILED:
+                continue
+            terminal_failure = False  # The yield settles even a reply that left no event.
         _run(transaction, principal_id, transition, effect, post_commit)
-    if transition.reply is not None:
-        # Dispatch failures (including preparation after admission) bypass normal turn settlement.
-        if (
-            transition.applied
-            and transition.reply.state is rl.ReplyState.FAILED
-            and transition.reply.owed_write is not None
-            and transition.reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
-        ):
-            goals.pause_bound(transaction, transition.reply, "turn_error")
-        held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
-        if held != transition.reply.approval_id:
-            transition = replace(transition, reply=replace(transition.reply, approval_id=held))
+    if reply is not None:
+        if terminal_failure or restored:
+            # Dispatch errors and permanent delivery failures also pause active goals.
+            pauses_active = (
+                reply.state is rl.ReplyState.FAILED
+                and reply.owed_write is not None
+                and reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
+            )
+            goals.pause_bound(
+                transaction,
+                reply,
+                "turn_error",
+                requester_only=not pauses_active,
+                restored=restored,
+            )
+        held = reply_messages.held_by(transaction, principal_id, reply.reply_id)
+        if held != reply.approval_id:
+            transition = replace(transition, reply=replace(reply, approval_id=held))
     return AppliedTransition(transition=transition, post_commit=tuple(post_commit))
 
 
@@ -348,6 +376,19 @@ def end_replies_of_deleted_source(
             )
 
 
+def depart_room(transaction: Transaction, principal_id: str, room_id: str, *, now_ns: int) -> None:
+    """End the room's replies and drop their owed writes without touching Matrix."""
+    for reply_id in reply_messages.for_departure(transaction, principal_id, room_id):
+        reply = reply_messages.lock(transaction, principal_id, reply_id)
+        assert reply is not None
+        current = (
+            None
+            if reply.current_span_id is None
+            else reply_spans.load(transaction, principal_id, reply.current_span_id)
+        )
+        apply(transaction, principal_id, rl.departed(reply, current, now_ns=now_ns))
+
+
 def approval_finished(
     transaction: Transaction,
     principal_id: str,
@@ -363,10 +404,11 @@ def approval_finished(
     assert reply is not None, "a continuation's paused reply exists while the continuation does"
     assert continuation.span_id is not None
     failure_kind = None if continuation.failure is None else continuation.failure.kind
-    if failure_kind is rl.ApprovalFailureKind.USER_STOP:
-        goals.pause_bound(transaction, reply, "stopped_by_user")
-    elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
-        goals.pause_bound(transaction, reply, "turn_error")
+    if reply.state is not rl.ReplyState.COMPLETED:
+        if failure_kind is rl.ApprovalFailureKind.USER_STOP:
+            goals.pause_bound(transaction, reply, "stopped_by_user")
+        elif failure_kind in {rl.ApprovalFailureKind.ERROR, rl.ApprovalFailureKind.INTERRUPTED}:
+            goals.pause_bound(transaction, reply, "turn_error")
     return apply(
         transaction,
         principal_id,
@@ -579,11 +621,13 @@ def _apply_stop(
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
     facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
-    applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
-    if not applied.transition.applied:
-        return applied
-    if not superseded_by_edit:
+    transition = rl.stop(reply, span, facts, now_ns=now_ns)
+    if transition.applied and not superseded_by_edit:
+        # Record the user's reason before terminal settlement, even if a claimed Stop reaches a finished reply.
         goals.pause_bound(transaction, reply, "stopped_by_user")
+    applied = apply(transaction, principal_id, transition)
+    if not transition.applied:
+        return applied
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 
 
@@ -871,6 +915,26 @@ def acknowledge_row(
         current = None
     stopped = _apply_stop(transaction, principal_id, bound, current, receipt_order=receipt_order, now_ns=now_ns)
     return AppliedTransition(transition=stopped.transition, post_commit=(*applied.post_commit, *stopped.post_commit))
+
+
+def retired_final(
+    transaction: Transaction,
+    principal_id: str,
+    reply_id: str | None,
+    span_id: str | None,
+    sequence: int | None,
+) -> None:
+    """Settle a requester wait whose current completed answer can no longer be sent."""
+    if reply_id is None or span_id is None:
+        return
+    reply = reply_messages.lock(transaction, principal_id, reply_id)
+    if (
+        reply is not None
+        and reply.state is rl.ReplyState.COMPLETED
+        and reply.last_span_id == span_id
+        and reply.reply_sequence == sequence
+    ):
+        goals.pause_bound(transaction, reply, "turn_error", requester_only=True)
 
 
 def fail_row(

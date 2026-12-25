@@ -22,6 +22,7 @@ from mindroom.api.dictation import router as dictation_router
 from mindroom.api.github_requests import client_router as github_client_router
 from mindroom.api.personal_status import router as personal_status_router
 from mindroom.api.plugin_routes import mount_plugin_routes
+from mindroom.api.recall import router as recall_router
 from mindroom.api.reminders import router as reminders_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.room_triggers import client_router as client_triggers_router
@@ -157,6 +158,8 @@ def _include_http_only_routes(target_app: FastAPI, router: APIRouter) -> None:
 
 def install_client_api_routes(target_app: FastAPI, *, include_websockets: bool) -> None:
     """Install the built-in routers, omitting WebSockets and direct-only routes from the Matrix view."""
+    if include_websockets:
+        target_app.include_router(recall_router)  # Recall is not a Matrix HTTP route.
     for router in CLIENT_API_ROUTERS:
         if include_websockets:
             target_app.include_router(router)
