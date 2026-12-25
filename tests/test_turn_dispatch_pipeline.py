@@ -879,9 +879,11 @@ class TestAgentBot(AgentBotTestBase):
             handled_turn: TurnRecord | None = None,
             prompt_is_structured: bool = False,  # noqa: ARG001
             mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+            has_unjoined_mentions: bool = False,
         ) -> None:
             assert message is None
             assert mid_turn_mode is MidTurnMode.AUTO
+            assert not has_unjoined_mentions
             assert requester_user_id == "@user:localhost"
             assert not restrictions.is_restricted
             assert not command_event_ids

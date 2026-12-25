@@ -49,7 +49,7 @@ from mindroom.matrix.sync_loop import (
 )
 from mindroom.matrix.users import AgentMatrixUser, login_agent_owned_session
 from mindroom.matrix_rtc.call_manager import CallManager, maybe_build_call_manager
-from mindroom.message_target import MessageTarget
+from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.orchestration.bot_receivers import register_bot_receivers
 from mindroom.orchestration.server_state import publish_server_state, server_state_content
 from mindroom.personal_room_lifecycle import PersonalRoomLifecycle, PersonalRoomTarget
@@ -1084,9 +1084,11 @@ class AgentBot:
             return "team"
         return "agent"
 
-    def has_waiting_stop(self, room_id: str, sources: set[str]) -> bool:
-        """Read this bot's waiting stop as a responder selection hint."""
-        return self._response_runner.lifecycle_coordinator.has_waiting_stop(room_id, sources)
+    def matches_steer(self, room_id: str, thread_id: str | None, requester: str, sources: set[str]) -> bool:
+        """Match a waiting stop or an answer already running for this requester here."""
+        lifecycle = self._response_runner.lifecycle_coordinator
+        key = ResponseLifecycleKey(room_id, thread_id)
+        return lifecycle.has_waiting_stop(room_id, sources) or lifecycle.is_answering_requester(key, requester)
 
     def has_active_response_for_target(self, target: MessageTarget) -> bool:
         """Return whether one canonical conversation target currently has an active turn."""

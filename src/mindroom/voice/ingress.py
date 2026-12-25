@@ -18,7 +18,6 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.mid_turn import MidTurnMode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -161,7 +160,7 @@ class VoiceIngress:
                     normalized_event.source,
                     voice_target,
                     envelope,
-                    steering=mode is MidTurnMode.STEER and conversations.is_answering_requester(envelope),
+                    steering=conversations.is_requester_steer(envelope, mode),
                 )
                 for_another_participant = mentions_another_participant(
                     normalized_event.source,

@@ -702,10 +702,15 @@ class ResponseLifecycleCoordinator:
             or conversation.pins > 0
         )
 
-    def is_answering_requester(self, envelope: MessageEnvelope) -> bool:
-        """Tell whether this conversation has a running reply for this message's requester."""
-        state = self._conversations.get(envelope.target.lifecycle_key)
-        return state is not None and state.active_requester_id == envelope.requester_id
+    def is_answering_requester(self, key: ResponseLifecycleKey, requester_id: str) -> bool:
+        """Tell whether this conversation has a running reply for this requester."""
+        state = self._conversations.get(key)
+        return state is not None and state.active_requester_id == requester_id
+
+    def is_requester_steer(self, envelope: MessageEnvelope, mode: MidTurnMode) -> bool:
+        """Identify a Steer that may bypass the admission-time mention requirement."""
+        key = envelope.target.lifecycle_key
+        return mode is MidTurnMode.STEER and self.is_answering_requester(key, envelope.requester_id)
 
     def has_waiting_stop(self, room_id: str, sources: set[str]) -> bool:
         """Find a visible waiting stop for any of this turn's sources."""

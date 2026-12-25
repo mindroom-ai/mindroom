@@ -262,7 +262,7 @@ class _RecordingConversations:
     notice_requests: list[str] = field(default_factory=list)
     continued_replies: dict[str, ResponseLifecycleKey | None] = field(default_factory=dict, init=False)
 
-    def is_answering_requester(self, envelope: MessageEnvelope) -> bool:  # noqa: ARG002
+    def is_requester_steer(self, envelope: MessageEnvelope, mode: MidTurnMode) -> bool:  # noqa: ARG002
         return False
 
     def has_active_response_for_target(self, target: MessageTarget) -> bool:  # noqa: ARG002

@@ -47,7 +47,6 @@ from mindroom.thread_utils import (
     get_agents_in_thread,
     get_last_thread_responder,
     has_multiple_non_agent_users_in_thread,
-    thread_history_before_sources,
 )
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.turn_origin import original_sender_for_router_relay
@@ -124,7 +123,6 @@ async def _select_responder(
     message: str | None,
     requester_user_id: str,
     *,
-    mid_turn_mode: MidTurnMode,
     fixed_reply: bool,
     command_event_ids: frozenset[str],
     current_source_ids: set[str],
@@ -134,23 +132,18 @@ async def _select_responder(
     if not responder_candidates:
         deps.logger.debug("No responders to route to in this room for sender", sender=requester_user_id)
         return ResponderSelection()
-    prefer_steered = mid_turn_mode is MidTurnMode.STEER and not fixed_reply
-    bots = deps.runtime.orchestrator.agent_bots.items() if prefer_steered else ()
-    steered = [
-        name
-        for name, bot in bots
-        if bot.matrix_id in responder_candidates and bot.has_waiting_stop(room.room_id, current_source_ids)
-    ]
-    if len(steered) == 1:
-        return ResponderSelection(steered[0])
 
-    planning_history = thread_history_before_sources(thread_history, current_source_ids)
+    def before_sources(history: Sequence[ResolvedVisibleMessage]) -> Sequence[ResolvedVisibleMessage]:
+        # Hydrated history can already contain the physical events of this turn, including all parts of a batch.
+        end = next((i for i, item in enumerate(history) if item.event_id in current_source_ids), len(history))
+        return history[:end]
+
+    planning_history = before_sources(thread_history)
 
     async def history_for_ai() -> Sequence[ResolvedVisibleMessage]:
         if thread_id is not None and requires_model_history_refresh:
-            return thread_history_before_sources(
+            return before_sources(
                 await deps.resolver.fetch_thread_history(room.room_id, thread_id, requester_id=requester_user_id),
-                current_source_ids,
             )
         return planning_history
 
@@ -423,6 +416,7 @@ async def execute_router_relay(  # noqa: PLR0911
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+    has_unjoined_mentions: bool = False,
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
@@ -432,7 +426,18 @@ async def execute_router_relay(  # noqa: PLR0911
         return replayed if replayed is not False else None
 
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
-    selection = await _select_responder(
+    current_source_ids = {*source_turn.source_event_ids, event.event_id}
+    fixed_reply = disposition is not None and disposition.fixed_reply is not None
+    prefer_steered = mid_turn_mode is MidTurnMode.STEER and not (fixed_reply or has_unjoined_mentions)
+    bots = deps.runtime.orchestrator.agent_bots.items() if prefer_steered else ()
+    steered = [
+        name
+        for name, bot in bots
+        if bot.matrix_id in responder_pool
+        and bot.matches_steer(room.room_id, thread_id, requester_user_id, current_source_ids)
+    ]
+    selection = ResponderSelection(steered[0]) if len(steered) == 1 else None
+    selection = selection or await _select_responder(
         deps,
         room,
         event,
@@ -441,10 +446,9 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_id,
         message,
         requester_user_id,
-        mid_turn_mode=mid_turn_mode,
-        fixed_reply=disposition is not None and disposition.fixed_reply is not None,
+        fixed_reply=fixed_reply,
         command_event_ids=command_event_ids,
-        current_source_ids={*source_turn.source_event_ids, event.event_id},
+        current_source_ids=current_source_ids,
         requires_model_history_refresh=requires_model_history_refresh,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None

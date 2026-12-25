@@ -3669,9 +3669,10 @@ rooms:
 ```
 
 A message that mentions a joined agent or team is answered the same way in both modes, and mentions count as described in [Multi-Human Thread Protection](#multi-human-thread-protection).
-Editing a message that got no answer to add a mention does not get one; send a new message that mentions the agent or team. A message still waiting behind a reply in progress is read with its latest edit, so an edit there that adds a mention does count.
+Editing a message that got no answer to add a mention does not get one; send a new message that mentions the agent or team.
+A message still waiting behind a reply in progress is read with its latest edit, so an edit there that adds a mention does count.
 Scheduled tasks, hooks, and external triggers are not affected, and a direct-message room follows its reply mode like any other room.
-With `thread_mode: room`, every message is room-level, so each one needs a mention in a `mentions` room.
+With `thread_mode: room`, a message in a `mentions` room normally needs a mention, but a [Steer](#steer-queue-and-auto) can still get an answer.
 
 ### `!reply_mode`
 
@@ -3737,7 +3738,7 @@ Moving a fork to another room copies only the fork's own messages.
 
 ## Multi-Human Thread Protection
 
-When two or more people have contributed to a thread's conversation, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
+When two or more people have contributed to a thread, agents normally wait for a mention so they do not interrupt the conversation.
 MindRoom commands and bare `/goal` or `!goal` usage do not count as conversation.
 A goal with a task does count.
 Nothing is routed in such threads, and they never automatically form ad hoc teams.
@@ -3747,8 +3748,9 @@ The rules are:
 
 1. **Mentioned eligible agents or teams respond**: an explicit `@agent` or `@team` bypasses AI routing, but room configuration and reply permissions still apply.
 2. **Non-thread messages**: a single eligible agent or team can auto-respond, regardless of how many humans are present.
-3. **Threads with one human**: a single eligible participant continues directly. If several eligible responders have replied, the [room steward chooses](https://docs.mindroom.chat/configuration/router/#how-routing-works) who should answer the follow-up.
-4. **Threads with two or more humans**: explicit targeting is required, except for agents using adaptive participation.
+3. **Threads with one human**: a single eligible participant continues directly.
+   If several eligible responders have replied, the [room steward chooses](https://docs.mindroom.chat/configuration/router/#how-routing-works) who should answer the follow-up.
+4. **Threads with two or more humans**: explicit targeting is required except for adaptive participation and the Steer fallback below.
 5. **Mentioning another joined room participant**: if a message tags only joined users who are neither agents, teams, nor configured bot accounts, agents and teams stay silent.
 
 MindRoom reads a message's mentions from `m.mentions.user_ids`, or when that is empty from HTML mention pills in `formatted_body`, or otherwise from plain `@name` text in the body, so bridged messages without mention metadata still count.
@@ -3759,7 +3761,7 @@ If another agent answers, it receives a note when the message mentions an absent
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
-A Steer that already stopped a reply can still get an answer when no agent would normally answer or route it.
+An eligible agent that stopped for an unmentioned [Steer](#steer-queue-and-auto) can answer if the usual rules leave the message to no agent, team, or steward.
 
 ### Bot accounts
 
@@ -3907,9 +3909,8 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
-When a person sends a message without a recognized mode, as in Element, it defaults to Steer.
-Messages written by agents and automations still default to Auto.
-Messages in [contact rooms](https://docs.mindroom.chat/agent-contacts/) also default to Auto because a reply runs as the agent's owner even when it answers someone else.
+If the mode is missing or unknown, a person's message defaults to Steer outside [contact rooms](https://docs.mindroom.chat/agent-contacts/).
+Messages in contact rooms and messages from agents or automations default to Auto.
 When messages are combined into one turn, each uses its own explicit mode or default: any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
 There is no config setting for this; the mode travels on each message.
 
@@ -3920,12 +3921,13 @@ There is no config setting for this; the mode travels on each message.
 **Steer** redirects the running reply when the person it answers sends a message that does not address someone else.
 The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
 Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
-If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
-The ordinary [reply rules](#reply-mode) decide who answers, except that an agent that stopped for the Steer can answer if those rules leave it to nobody.
-If the room steward routes it and exactly one eligible agent is waiting to answer after stopping for it, the steward picks that agent without asking a model.
-The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.
-When the stopped agent answers the follow-up in the same conversation, it can continue the cut-off reply’s model request.
-A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
+If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
+A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
+The ordinary [reply rules](#reply-mode) decide who answers, with a [fallback](#multi-human-thread-protection) only if they give the message to no one.
+When routing a Steer, the room steward can prefer an eligible agent that stopped for it or is already answering you there, but only if exactly one eligible agent matches.
+If the same agent answers in the same conversation, it can carry on using earlier tool calls and results within your [history limits](https://docs.mindroom.chat/configuration/history/).
+If the running reply finishes before the Steer can stop it, the same reply rules apply after it ends.
+A Steer while the agent is idle is an ordinary message.
 A Steer also releases a tool call waiting to move to the background at once; see [When a call becomes a job](https://docs.mindroom.chat/tools/agent-orchestration/#when-a-call-becomes-a-job).
 A steered reply that showed nothing, because it wrote no text and its tool calls are hidden, has its placeholder removed with no failure note.
 The exception is a steered reply resuming after a [tool approval](https://docs.mindroom.chat/tool-approval/), which ends with the usual "Tool approval continuation completed" text.
@@ -3934,7 +3936,7 @@ The exception is a steered reply resuming after a [tool approval](https://docs.m
 It gets the agent's `defer_reaction`, if set, and is answered as its own turn after the reply finishes.
 
 **Auto** lets the mid-turn judge decide, as described above.
-When the judge explicitly says a message cannot wait, including when a probability backend puts the chance that the task may continue below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
+When the judge explicitly says a message cannot wait, including when a probability backend scores continuation below `threshold`, the running reply ends as with Steer instead of getting a wrap-up notice.
 A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, uses the wrap-up behavior described above.
 
 ## Activity in Other Threads

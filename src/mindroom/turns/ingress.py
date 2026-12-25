@@ -60,7 +60,6 @@ from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
-from mindroom.mid_turn import MidTurnMode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
@@ -283,7 +282,7 @@ class TurnIngress:
             event.source,
             target,
             envelope,
-            steering=mode is MidTurnMode.STEER and conversations.is_answering_requester(envelope),
+            steering=conversations.is_requester_steer(envelope, mode),
         )
         if may_be_for_me:
             ticket.notice = conversations.reserve_waiting_human_message(
@@ -507,7 +506,7 @@ class TurnIngress:
             event.source,
             target,
             envelope,
-            steering=mode is MidTurnMode.STEER and conversations.is_answering_requester(envelope),
+            steering=conversations.is_requester_steer(envelope, mode),
         ):
             if (notice := pending_event.notice) is not None:
                 if notice.active:
