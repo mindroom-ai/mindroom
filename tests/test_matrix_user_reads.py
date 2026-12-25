@@ -151,7 +151,7 @@ async def test_rooms_shows_spaces_and_only_direct_current_parents(
             former: joined_room("Former"),
         },
         invite={
-            orchard: {"invite_state": {"events": [state_event("m.room.create", {"type": "m.space"}), *invitation]}}
+            orchard: {"invite_state": {"events": [state_event("m.room.create", {"type": "m.space"}), *invitation]}},
         },
     )
 
