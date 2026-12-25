@@ -821,7 +821,6 @@ def _require_echo_approval(turn: _Turn, *, tool_name: str = "echo") -> None:
         resolve_approval_delivery=AsyncMock(return_value=None),
         cards=turn.bot._journal_store.principal("router@shared"),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
 
 
@@ -2657,7 +2656,7 @@ async def test_a_visible_team_replay_ending_at_the_model_limit_uses_the_display_
     assert body.count(_RESTART_INTERRUPTED_RESPONSE_NOTE) == 1
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])
+@pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown"])
 async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2678,8 +2677,7 @@ async def test_silent_schedule_retry_only_resends_the_frozen_audit(
         },
     )
     request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
-    turn.bot._sending_device_id = turn.bot.client.device_id
-    turn.homeserver.audit_failure = "unavailable" if failure == "replaced-device" else failure
+    turn.homeserver.audit_failure = failure
     if failure == "shutdown":
         task = asyncio.create_task(turn.runner.generate_response(request))
         try:
@@ -2698,13 +2696,7 @@ async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     assert not await turn.pending()
     assert (await turn.reply()).event_id is None
     assert len(turn.homeserver.audit_attempts) == 1
-    if failure == "replaced-device":
-        turn.bot._sending_device_id = turn.bot.client.device_id = "REPLACEMENT"
-        turn.bot.client.room_messages.reset_mock()
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
-    if failure == "replaced-device":
-        [scan] = turn.bot.client.room_messages.await_args_list
-        assert scan.kwargs["message_filter"] == {"types": [SILENT_SCHEDULE_RUN_EVENT_TYPE, "m.room.encrypted"]}
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 0
     first, retry = turn.homeserver.audit_attempts
     assert first == retry
@@ -2757,7 +2749,6 @@ async def test_silent_schedule_bounds_frozen_audits_for_encrypted_delivery(
         show_tool_calls=False,
         scripts={"default": [[Await(record_calls), *answer("NO_REPLY")]]},
     )
-    turn.bot._sending_device_id = turn.bot.client.device_id
     room = turn.bot.client.rooms[_ROOM]
     room.encrypted = not encrypt_before_retry
     if encrypt_before_retry:

@@ -338,11 +338,6 @@ class AgentBot:
         self._kept_rooms = set()
         self._sliding_room_demand = {}
         self._orchestrator_ready_handled = False
-        # The Matrix device this bot sends as, captured at login rather than
-        # read off the client per send. A transaction ID only deduplicates
-        # within the device that used it, so the outbox records this next to
-        # every claim; before login there is no answer, and `None` says so.
-        self._sending_device_id: str | None = None
         self._sync_shutdown_budget = None
         self._deferred_stop_required = False
         self._deferred_stop_phase = None
@@ -646,10 +641,6 @@ class AgentBot:
                 ),
                 outbox=principal,
                 turn_handoff=self._journal_dispatcher.release_delivered_turn_sources,
-                # Read when each send is claimed: this gateway is built before
-                # the bot has logged in, and a re-login replaces the device
-                # that the frozen transaction IDs belong to.
-                sending_device_id=lambda: self._sending_device_id,
                 reply_effects=self._reply_runtime.run_effects,
                 reply_row_resolved=self._reply_row_resolved,
                 should_suppress_final_push=should_suppress_final_push,
@@ -2101,10 +2092,6 @@ class AgentBot:
             if self.matrix_session_poisoned:
                 msg = f"Matrix durable sync session for {self.agent_name} was poisoned during startup"
                 raise RuntimeError(msg)  # noqa: TRY301 - release the poisoned session with the other startup failures.
-            # Captured the moment it becomes true. A restart that logs in as a new
-            # device must not resend under the old device's transaction IDs
-            # believing they still deduplicate.
-            self._sending_device_id = client.device_id or None
             self.orchestrator.validate_managed_entity_identities()
             self._active_runs.reopen()
             self._runtime_view.mark_runtime_started()
@@ -2155,13 +2142,11 @@ class AgentBot:
         """Open only the original Matrix sender needed to recover a frozen FINAL."""
         if self.client is not None:
             return
-        client = await self._open_owned_matrix_client()
-        self._sending_device_id = client.device_id or None
+        await self._open_owned_matrix_client()
         try:
             self._runtime_view.mark_runtime_started()
             await self._turn_store.warm()
         except BaseException:
-            self._sending_device_id = None
             await self._close_owned_matrix_after_start_failure()
             raise
 
@@ -2191,7 +2176,6 @@ class AgentBot:
         client = self.client
         if client is not None:
             await wait_for_background_tasks(timeout=5.0, owner=self._runtime_view)
-        self._sending_device_id = None
         await self._close_owned_matrix_after_start_failure()
 
     def release_pending_turn_journal_replay(self) -> None:

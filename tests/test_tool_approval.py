@@ -345,7 +345,7 @@ async def test_deadline_sweep_cannot_restart_during_or_after_shutdown(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_action_binds_its_exact_visible_card_after_changed_device_recovery_misses(
+async def test_action_binds_its_exact_visible_card_before_its_send_is_acknowledged(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -363,7 +363,6 @@ async def test_action_binds_its_exact_visible_card_after_changed_device_recovery
         created_at_ns=1,
         event_type="io.mindroom.tool_approval",
         attempted=True,
-        sending_device_id="OLD-DEVICE",
     )
     cards = MagicMock()
     cards.approvals.approval_card = AsyncMock(side_effect=(None, card_view(decided=True)))
@@ -378,7 +377,6 @@ async def test_action_binds_its_exact_visible_card_after_changed_device_recovery
         resolve_approval_delivery=AsyncMock(return_value=None),
         resolve_approval_action_delivery=resolve_action,
         cards=cards,
-        sender_device_id=AsyncMock(return_value="NEW-DEVICE"),
     )
     before_consume = AsyncMock()
     monkeypatch.setattr(manager, "_flush_card_delivery", AsyncMock(return_value=False))
@@ -409,7 +407,7 @@ async def test_action_binds_its_exact_visible_card_after_changed_device_recovery
 
 
 @pytest.mark.asyncio
-async def test_changed_device_recovery_finds_the_exact_terminal_approval_edit() -> None:
+async def test_recovery_finds_the_exact_terminal_approval_edit() -> None:
     """A sent-before-crash approval edit is adopted instead of retained forever."""
     claimed = MatrixDelivery(
         delivery_id="approval-card-1",
@@ -431,7 +429,6 @@ async def test_changed_device_recovery_finds_the_exact_terminal_approval_edit() 
         acknowledged_event_id=None,
         created_at_ns=1,
         attempted=True,
-        sending_device_id="OLDDEVICE",
     )
     physical_content = build_matrix_edit_content(
         "$approval-card",
@@ -464,7 +461,7 @@ async def test_changed_device_recovery_finds_the_exact_terminal_approval_edit() 
         approval_room_ids=frozenset({claimed.room_id}),
     )
     transport = approval_transport_for_test(lambda name: router if name == "router" else None)
-    _send, resolve_delivered, _device_id = await transport.pinned_delivery(claimed.delivery_id)
+    _send, resolve_delivered = await transport.pinned_delivery(claimed.delivery_id)
     recovered = await resolve_delivered(claimed)
 
     assert recovered == "$approval-edit"
@@ -756,11 +753,6 @@ async def test_click_binds_a_card_accepted_before_its_acknowledgement(tmp_path: 
         delivery_id=card_delivery_id,
         stage=DeliveryStage.INITIAL,
     )
-    await router.record_matrix_delivery_device(
-        delivery_id=card_delivery_id,
-        stage=DeliveryStage.INITIAL,
-        device_id="DEVICE",
-    )
     sent: list[DeliveryStage] = []
 
     async def send(delivery: MatrixDelivery) -> str:
@@ -775,7 +767,6 @@ async def test_click_binds_a_card_accepted_before_its_acknowledgement(tmp_path: 
         cards=cards,
         resolve_approval_action_delivery=AsyncMock(return_value=card_delivery_id),
         sender_bot=lambda _entity_name, _room_id: object(),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
     authorize_responder = MagicMock(return_value=True)
     try:
@@ -839,7 +830,6 @@ async def test_startup_recovery_settles_only_due_cards(tmp_path: Path) -> None:
         test_runtime_paths(tmp_path),
         send_approval_delivery=AsyncMock(),
         cards=cards,
-        sender_device_id=AsyncMock(return_value="DEVICE"),
     )
 
     try:
@@ -1190,7 +1180,6 @@ async def test_removed_owner_cleanup_sends_terminal_notice_before_releasing_sour
             acknowledged_event_id=None,
             created_at_ns=1,
             attempted=False,
-            sending_device_id=None,
         )
 
     principal = MagicMock(
@@ -1208,7 +1197,6 @@ async def test_removed_owner_cleanup_sends_terminal_notice_before_releasing_sour
         approvals=MagicMock(enqueue_unavailable_approval_notice=AsyncMock(side_effect=enqueue_notice)),
         load_matrix_delivery=AsyncMock(side_effect=claim_notice),
         claim_matrix_delivery=AsyncMock(side_effect=claim_notice),
-        record_matrix_delivery_device=AsyncMock(),
         acknowledge_matrix_delivery=AsyncMock(
             return_value=DeliveryAcknowledgement(settled_event_id="$notice"),
         ),
@@ -1341,19 +1329,14 @@ async def test_removed_owner_cleanup_recovers_any_frozen_final_through_original_
         await journal.close()
 
 
-@pytest.mark.parametrize("accepted_before_crash", [True, False], ids=["accepted", "not-sent"])
 @pytest.mark.asyncio
-async def test_removed_owner_cleanup_recovers_notice_after_matrix_device_change(
-    tmp_path: Path,
-    *,
-    accepted_before_crash: bool,
-) -> None:
-    """A re-login adopts an accepted notice and replays one that never landed."""
+async def test_removed_owner_cleanup_resends_an_attempted_notice_under_its_transaction(tmp_path: Path) -> None:
+    """A crash after the notice was claimed resends the same event, so Matrix keeps at most one."""
     journal = EventJournalStore.open_sqlite(tmp_path / "approval-notice.db")
     principal = journal.principal("agent@removed")
     notice_store = journal.principal("router@localhost")
     reason = "Requesting agent 'removed' is no longer available."
-    approval_id = "approval-device-change"
+    approval_id = "approval-attempted-notice"
     notice_marker = "io.mindroom.approval_unavailable_id"
     source_event_id = "$source"
     waiting_event_id = "$waiting"
@@ -1405,37 +1388,14 @@ async def test_removed_owner_cleanup_recovers_notice_after_matrix_device_change(
         stage=DeliveryStage.FINAL,
     )
     assert claimed_notice is not None
-    await notice_store.record_matrix_delivery_device(
-        delivery_id=notice_turn_id,
-        stage=DeliveryStage.FINAL,
-        device_id="OLDDEVICE",
-    )
-
-    prior_notice = nio.Event.parse_event(
-        {
-            "event_id": "$notice-old-device",
-            "sender": "@mindroom_router:localhost",
-            "origin_server_ts": 2_000,
-            "type": "m.room.message",
-            "content": dict(claimed_notice.payload),
-        },
-    )
-    assert isinstance(prior_notice, nio.Event)
     client = MagicMock()
     client.user_id = "@mindroom_router:localhost"
-    client.device_id = "NEWDEVICE"
+    client.device_id = "DEVICE"
     client.rooms = {"!room:localhost": nio.MatrixRoom("!room:localhost", client.user_id)}
     client.room_send = AsyncMock(
-        return_value=nio.RoomSendResponse(event_id="$notice-new-device", room_id="!room:localhost"),
+        return_value=nio.RoomSendResponse(event_id="$notice", room_id="!room:localhost"),
     )
-    client.room_messages = AsyncMock(
-        return_value=nio.RoomMessagesResponse(
-            room_id="!room:localhost",
-            chunk=[prior_notice] if accepted_before_crash else [],
-            start="start",
-            end=None,
-        ),
-    )
+    client.room_messages = AsyncMock()
     router = MagicMock(
         agent_name="router",
         running=True,
@@ -1458,16 +1418,12 @@ async def test_removed_owner_cleanup_recovers_notice_after_matrix_device_change(
         ):
             assert await recovery._discard_unavailable("agent@removed", continuation, reason)
 
-        if accepted_before_crash:
-            client.room_send.assert_not_awaited()
-            expected_event_id = "$notice-old-device"
-        else:
-            client.room_send.assert_awaited_once()
-            expected_event_id = "$notice-new-device"
-        client.room_messages.assert_awaited_once()
+        client.room_send.assert_awaited_once()
+        assert client.room_send.await_args.kwargs["tx_id"] == claimed_notice.transaction_id
+        client.room_messages.assert_not_awaited()
         delivered = await notice_store.load_matrix_delivery(delivery_id=notice_turn_id, stage=DeliveryStage.FINAL)
         assert delivered is not None
-        assert delivered.acknowledged_event_id == expected_event_id
+        assert delivered.acknowledged_event_id == "$notice"
         assert await principal.load_matrix_delivery(delivery_id=notice_turn_id, stage=DeliveryStage.FINAL) is None
         assert await principal.approvals.approval_continuation(approval_id) is None
         assert not await principal.is_pending(source_event_id)

@@ -794,11 +794,8 @@ def _advance_membership_epoch(
     # it already. Dropping the row frees the turn to run again and post a second
     # answer, and re-deriving a fresh transaction for that answer guarantees the
     # duplicate rather than preventing it. Keeping the row preserves the exact
-    # payload, transaction, and sending-device facts needed for recovery:
-    # same-device attempts reuse the transaction; changed-device attempts
-    # reconcile exact room history before their delivery-specific replay or
-    # retain decision. That durable identity is the property this table exists
-    # for.
+    # payload and transaction needed for recovery. That durable identity is the
+    # property this table exists for.
     # A terminal acknowledgement may have committed just before a crash that
     # prevented its card from being retired. Retire it before either side of
     # the cross-principal relationship is fenced or deleted below.

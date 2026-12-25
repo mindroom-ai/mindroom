@@ -206,7 +206,7 @@ Clients consume approval events under these rules, which this repository's code 
   The field names the reply, not the call: an edit regenerates a reply in place, so a job its earlier generation started can still hold a pending card naming the same event as the new generation's cards, and a client prefers the job that the call's job handle names when the call has one.
 - Clients render compact history from the original event plus its latest same-sender terminal edit, taking complete argument evidence from the original, inline or as its Matrix attachment, because terminal edits omit it.
 - Only the originating grant card carries mutable auto-approval controls, and revocation or expiry never changes the historical authorization of calls the grant covered.
-- After a device change, a missing terminal receipt may be republished because it offers no action, so clients deduplicate receipts by exact approval and tool-call identity, scoped to the event sender.
+- A retried terminal receipt can appear twice once the homeserver has forgotten its transaction ID, so clients deduplicate receipts by exact approval and tool-call identity, scoped to the event sender.
 
 ## Simplifications Still Planned
 

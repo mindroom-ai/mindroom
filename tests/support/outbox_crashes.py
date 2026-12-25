@@ -141,27 +141,11 @@ class DiesAfterAcknowledgement:
         *,
         delivery_id: str,
         stage: DeliveryStage,
-        sending_device_id: str | None = None,
     ) -> MatrixDelivery | None:
         """Freeze one delivery before network I/O and return what to send."""
         return await self.inner.claim_matrix_delivery(
             delivery_id=delivery_id,
             stage=stage,
-            sending_device_id=sending_device_id,
-        )
-
-    async def record_matrix_delivery_device(
-        self,
-        *,
-        delivery_id: str,
-        stage: DeliveryStage,
-        device_id: str | None,
-    ) -> None:
-        """Record the device namespace this delivery is about to send under."""
-        await self.inner.record_matrix_delivery_device(
-            delivery_id=delivery_id,
-            stage=stage,
-            device_id=device_id,
         )
 
     async def load_matrix_delivery(self, *, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:

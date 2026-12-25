@@ -604,7 +604,6 @@ async def test_a_job_child_gets_a_new_card_when_its_next_delegation_reuses_a_cal
         prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _agent: content),
         send_approval_delivery=send,
         sender_bot=lambda _sender, _room: object(),
-        sender_device_id=AsyncMock(return_value="TEST"),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
 

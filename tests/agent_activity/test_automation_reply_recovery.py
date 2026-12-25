@@ -57,7 +57,6 @@ def _bot(runtime: ReadyRuntime) -> AgentBot:
     client.begin_process_shutdown_transport_fence = Mock()
     client.room_send.return_value = nio.RoomSendResponse("$placeholder", ROOM)
     bot.client = client
-    bot._sending_device_id = client.device_id
     install_runtime_journal_support(bot)
     install_direct_response_admission(bot)
     return bot

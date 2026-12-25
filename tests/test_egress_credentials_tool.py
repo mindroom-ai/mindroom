@@ -1952,7 +1952,6 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         cards=cards,
         send_approval_delivery=send,
         prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _sender: content),
-        sender_device_id=AsyncMock(return_value="DEVICE"),
         sender_bot=lambda _entity, _room: object(),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)

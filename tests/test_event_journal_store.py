@@ -136,7 +136,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.backend import Backend, Operation, Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
-    from mindroom.event_journal.models import ConversationPage, MatrixDelivery, RefreshRequest
+    from mindroom.event_journal.models import ConversationPage, RefreshRequest
     from mindroom.event_journal.postgres_backend import PostgresBackend
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.write_queue import WriteOutcome
@@ -149,16 +149,6 @@ CARD_SENDER = "code@shared"
 OTHER_ROOM = "!other:example.org"
 ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
-# The device an approval card is sent from. Recorded on the row before the send
-# because a Matrix transaction ID only deduplicates against the device that used it.
-DEVICE = "SENDINGDEVICE"
-
-
-# How long a claimer that is already inside its transaction waits for a second
-# claimer to reach its own first statement. Generous next to the sub-millisecond
-# round trip it covers, and only ever paid when the second claimer is blocked --
-# which is the fix working.
-_CONTENDED_CLAIM_WAIT_SECONDS = 0.5
 
 # How long an await that must not finish yet is given to finish anyway before
 # the test concludes it cannot. Paid in full only when the backend is correct,
@@ -6136,65 +6126,6 @@ class TestOutbox:
         assert answered.completed
         assert answered.response_event_id == "$first", "the losing caller rewrote the answer beside the row"
 
-    async def test_only_one_of_two_concurrent_claims_may_see_an_unattempted_row(
-        self,
-        journal_database: Callable[[], EventJournalStore],
-    ) -> None:
-        """Being told a row is unattempted is permission to send without asking.
-
-        Delivery reads ``attempted`` off what the claim reports and treats a
-        blank row as proof the homeserver has never seen this transaction ID, so
-        it sends straight away instead of reading the room first. Tell two
-        callers that and both send; if they are logged in as different devices
-        the shared transaction ID deduplicates neither, and one message gets two
-        visible answers.
-
-        Reading the row and then marking it allowed exactly that. Against one
-        PostgreSQL database both claims came back unattempted, every time.
-        SQLite never showed it, because ``BEGIN IMMEDIATE`` holds a write lock
-        across the whole transaction there -- which is why this runs on both.
-        The guarantee has to come from the statement, not from one backend
-        happening to serialize.
-
-        The claimer that gets inside first waits for the other to reach its own
-        first statement, which under a correct claim never happens: the other is
-        blocked on the winner's row lock. So the wait is bounded and expiring is
-        the fix working. A machine slow enough to expire it early could only make
-        this test pass when it should have failed, never the reverse, because a
-        claim that reports ownership from its own write has one winner at every
-        interleaving.
-        """
-        principal = "agent@alice"
-        first = journal_database()
-        second = journal_database()
-        await first.principal(principal).enqueue_matrix_delivery(
-            delivery_id="turn-1",
-            stage=DeliveryStage.FINAL,
-            room_id=ROOM,
-            thread_id=None,
-            payload=text("answer"),
-        )
-        reached_first_statement = threading.Event()
-
-        def contend(store: EventJournalStore, hook: Callable[[], object]) -> Awaitable[MatrixDelivery | None]:
-            paused = EventJournalStore(
-                backend=_PausingBackend(store.backend, hook),
-                approval_signals=store.approval_signals,
-            )
-            return paused.principal(principal).claim_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-
-        claims = await asyncio.gather(
-            contend(first, lambda: reached_first_statement.wait(_CONTENDED_CLAIM_WAIT_SECONDS)),
-            contend(second, reached_first_statement.set),
-        )
-
-        assert all(claimed is not None for claimed in claims)
-        unattempted = [claimed for claimed in claims if claimed is not None and not claimed.attempted]
-        assert len(unattempted) == 1, (
-            f"{len(unattempted)} of two concurrent claims were told the row was unattempted, "
-            "and every one of them would have sent without reading the room first"
-        )
-
     async def test_two_connections_that_both_find_the_row_unbound_produce_one_winner(
         self,
         rival_stores: RivalStores,
@@ -6393,14 +6324,7 @@ class TestOutbox:
         assert stored.result == {"body": "sent full result"}
 
     async def test_reclaiming_sends_the_identical_delivery(self, alice: PrincipalStore) -> None:
-        """Everything that goes on the wire is frozen; the claim state is not.
-
-        The payload and the transaction ID are the reason claiming exists, and
-        a second claim must reproduce them exactly. The attempt and the device
-        are the opposite: they describe who took the row and from where, so the
-        second claim reports the first one's work rather than repeating the
-        blank state it started from.
-        """
+        """The payload and the transaction ID are the reason claiming exists, so a second claim reproduces them exactly."""
         await alice.enqueue_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
@@ -6411,24 +6335,16 @@ class TestOutbox:
         first = await alice.claim_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="DEVICE1",
         )
         second = await alice.claim_matrix_delivery(
             delivery_id="turn-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="DEVICE2",
         )
         assert first is not None
         assert second is not None
 
-        assert replace(first, attempted=True) == second
-        assert first.payload == second.payload
-        assert first.transaction_id == second.transaction_id
-
-        assert not first.attempted
-        assert first.sending_device_id == "DEVICE1"
-        assert second.attempted
-        assert second.sending_device_id == "DEVICE1"
+        assert first == second
+        assert first.attempted
 
     async def test_unacknowledged_matrix_deliveries_are_replayable(self, alice: PrincipalStore) -> None:
         """Unacknowledged deliveries are replayable."""
@@ -7026,11 +6942,6 @@ class TestApprovalContinuations:
             )
             is not None
         )
-        await store.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
 
     async def test_background_call_uses_shared_card_dispatch_and_retirement(
         self,
@@ -7065,11 +6976,6 @@ class TestApprovalContinuations:
             delivery_id="background-card-1",
             stage=DeliveryStage.INITIAL,
         )
-        await router.record_matrix_delivery_device(
-            delivery_id="background-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
-        )
         await router.acknowledge_matrix_delivery(
             delivery_id="background-card-1",
             stage=DeliveryStage.INITIAL,
@@ -7096,11 +7002,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="background-card-1",
             stage=DeliveryStage.FINAL,
-        )
-        await router.record_matrix_delivery_device(
-            delivery_id="background-card-1",
-            stage=DeliveryStage.FINAL,
-            device_id=DEVICE,
         )
         await router.acknowledge_matrix_delivery(
             delivery_id="background-card-1",
@@ -8458,7 +8359,7 @@ class TestApprovalContinuations:
         journal_store: EventJournalStore,
         alice: PrincipalStore,
     ) -> None:
-        """An old-device history miss cannot strand the call or authorize a duplicate card."""
+        """A card whose send has an unknown outcome cannot strand the call or lose its terminal edit."""
         router = journal_store.principal("router@shared")
         await self.admit_sources(alice)
         expired = replace(
@@ -8492,7 +8393,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
-            sending_device_id="OLDDEVICE",
         )
 
         recorded = await router.approvals.resolve_approval_call(
@@ -8514,13 +8414,11 @@ class TestApprovalContinuations:
         )
         assert initial is not None
         assert initial.attempted is True
-        assert initial.sending_device_id == "OLDDEVICE"
         assert initial.acknowledged_event_id is None
         assert (
             await router.claim_matrix_delivery(
                 delivery_id="approval-card-1",
                 stage=DeliveryStage.FINAL,
-                sending_device_id="NEWDEVICE",
             )
             is None
         )
@@ -8534,7 +8432,6 @@ class TestApprovalContinuations:
         terminal = await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.FINAL,
-            sending_device_id="NEWDEVICE",
         )
         assert terminal is not None
         assert terminal.edits_event_id == "$approval"
@@ -9427,11 +9324,6 @@ class TestApprovalContinuations:
         assert await router.claim_matrix_delivery(
             delivery_id="approval-card-1",
             stage=DeliveryStage.INITIAL,
-        )
-        await router.record_matrix_delivery_device(
-            delivery_id="approval-card-1",
-            stage=DeliveryStage.INITIAL,
-            device_id=DEVICE,
         )
         await router.record_permanent_matrix_delivery_failure(
             delivery_id="approval-card-1",
