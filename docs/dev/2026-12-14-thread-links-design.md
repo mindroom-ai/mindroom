@@ -24,15 +24,16 @@ A keyed send replay does not create links or repair missing halves.
 Pairing is bounded and best-effort; it runs after delivery and outside the keyed-send lock so marker I/O cannot block another send's receipt.
 Fork history and pasted links do not create links.
 
-Agent operations require policy scope, known encryption state, and a snapshot showing the original human requester joined to both rooms.
-V2 link markers intentionally store raw peer room and thread root IDs, not conversation text.
+Agent operations require policy scope, known encryption state, and a snapshot showing both the agent and the original human requester currently joined to both rooms.
+V2 link markers intentionally store raw peer room and thread root IDs, not conversation text or room names.
 Encrypted rooms use the same V2 payload inside `m.room.encrypted`, with `m.relates_to` and push suppression on the envelope.
-Reads and writes check Matrix history visibility for the current requester and output audience, including managed agents, for both roots and the markers used as evidence.
-Because each half names the opposite root, a link write requires both audiences to be able to read both roots.
+The requester’s Matrix history visibility governs which roots and markers an agent can use as evidence, even for same-room links.
+As in Chat, linking does not require those who can read a marker to have access to the other room, so readers can learn its IDs without gaining access to its content.
+Cross-room forks retain their audience rules because they carry conversation context, not just IDs.
 Before creating a pair, verify that nio can write in both rooms so a stale encryption cache does not leave a lone half.
 If a snapshot reports encryption but nio has not synced it, the write fails rather than sending plaintext.
 There is no atomic guard against unseen membership, encryption, or history policy changes between the snapshot and marker writes.
-Mirror an unlink only when its destination can read the original marker.
+An unlink at either end suffices; write it at both when the counterpart has marker capacity.
 Readers use root relations rather than scanning room history, so verification does not depend on which rooms are cached.
 In encrypted rooms, the reader scans the newest 300 references, matching the Chat window, and counts only readable link markers toward the 100-marker capacity limit.
 Older markers outside that window are not listed, and unrelated references inside it do not consume marker capacity.

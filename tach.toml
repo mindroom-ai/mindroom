@@ -8388,7 +8388,6 @@ visibility = [
     "mindroom.matrix.thread_fork_access",
     "mindroom.orchestration.plugin_http_runtime",
     "mindroom.plugin_http",
-    "mindroom.custom_tools.thread_link_access",
     "mindroom.custom_tools.thread_link_markers",
 ]
 
@@ -21510,7 +21509,6 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
-    "mindroom.matrix.history_visibility",
     "mindroom.matrix.room_thread_pages",
     "mindroom.matrix.thread_fork_access",
     "mindroom.matrix.thread_links",
