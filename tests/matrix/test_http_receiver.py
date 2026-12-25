@@ -283,6 +283,14 @@ async def test_stalled_room_hello_does_not_block_other_peer(paths: RuntimePaths,
         await pending
 
 
+async def test_steward_answers_same_id_room_hello_retry_after_success(paths: RuntimePaths) -> None:
+    _, (_, steward), _ = await _room_http_peers(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)
+    for replies in (1, 2):
+        await steward.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
+        assert steward.client.encrypted_to_device.await_count == replies
+        assert steward.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+
+
 async def test_fallback_becoming_steward_keeps_original_claim(paths: RuntimePaths) -> None:
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
     runtime, (_, high), (low_bot, low) = await _room_http_peers(target, paths)

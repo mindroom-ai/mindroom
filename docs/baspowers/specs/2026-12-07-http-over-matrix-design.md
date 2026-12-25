@@ -219,7 +219,7 @@ Backward compatibility:
 | `EXPIRY_GRACE_MS` | `5000` (5 s) | Server RTT grace past `expires_at_ms` before returning `request_expired`. |
 | `MAX_EXPIRES_AHEAD_MS` | `85000` (85 s) | Upper sanity bound (`MAX_TIMEOUT_MS + 10000`) rejecting impossibly far-future `expires_at_ms` with `invalid_request`. |
 | `MXC_IO_MAX_TIMEOUT_MS` | `30000` (30 s) | Per-operation MXC upload/download cap, further bounded by remaining overall request deadline. |
-| Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Shared across all agent bots in one process. |
+| Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Two independent budgets with these limits: one for steward and agent-scoped hellos, the other shared by all fallback bots. |
 | Backend `http.request` admission (deployment-wide) | `window_seconds=80.0`, `max_in_flight=32`, `max_user_in_flight=6`, `max_user_requests=120`, `max_rate_users=1024` | Shared across all bots; `80.0 s` outer window leaves `5.0 s` headroom past `MAX_TIMEOUT_MS = 75000` to send a `timeout` reply cleanly. |
 | Backend concurrent body byte budget (deployment-wide) | `33554432` (32 MiB) | Sum of in-flight request + response body buffers across all bots; overflow returns `overloaded`. |
 | Backend refusal notice cap (deployment-wide) | Max `1` notice / `2.0 s` per `(user_id, device_id)`, max `8` concurrent notice tasks globally | Applied only to `rate_limited` / `overloaded`; `duplicate_in_flight` and ineligible senders are silently dropped. |
