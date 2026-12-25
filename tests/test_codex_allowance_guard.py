@@ -43,6 +43,7 @@ from mindroom.providers.openai.codex_auth import (
     write_codex_auth,
 )
 from mindroom.providers.pipeline import fallback as fallback_stage
+from mindroom.providers.pipeline import stream_guard
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage import limit_store
@@ -618,9 +619,24 @@ async def test_provider_retries_need_fresh_permission(
     fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
     refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "acct-refreshed"}))
     monkeypatch.setattr(httpx, "post", refresh)
-    provider = _guarded_provider(paths, stream_idle_timeout_seconds=0.4 if status == "stall" else None)
+    provider = _guarded_provider(paths, stream_idle_timeout_seconds=60 if status == "stall" else None)
     if status == "stall":
-        error = sse_response([{}], pause_seconds=2)
+        deadline: asyncio.Timeout | None = None
+
+        def record_timeout(seconds: float) -> asyncio.Timeout:
+            nonlocal deadline
+            deadline = asyncio.timeout(seconds)
+            return deadline
+
+        class _StalledBody(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                assert deadline is not None
+                # Expire only the body read so preflight can finish on both attempts.
+                deadline.reschedule(asyncio.get_running_loop().time())
+                yield await asyncio.Future[bytes]()
+
+        monkeypatch.setattr(stream_guard, "asyncio", SimpleNamespace(timeout=record_timeout))
+        error = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_StalledBody())
     else:
         error = httpx.Response(status, headers={"Retry-After": "0.001"}, json={"error": {"message": "Retry"}})
     traffic.replies.append(error)
