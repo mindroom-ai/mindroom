@@ -89,7 +89,7 @@ async def turn_off(request: Request, target: _Owner) -> OwnerDeviceStatus:
     try:
         return await target.devices.turn_off(target.agent, target.owner)
     except OwnerDeviceError as exc:
-        raise HTTPException(403, str(exc), headers=CONNECTIONS_HEADERS) from None
+        raise HTTPException(409, str(exc), headers=CONNECTIONS_HEADERS) from None
     except OSError:
         raise HTTPException(503, "Cannot remove the Matrix device store.", headers=CONNECTIONS_HEADERS) from None
 

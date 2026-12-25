@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import os
 import shutil
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -36,7 +35,7 @@ from mindroom.durable_write import create_directory_durable, fsync_directory_dur
 from mindroom.entity_resolution import current_entity_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.appservice import login_appservice_credentials
-from mindroom.matrix.client_session import create_matrix_http_client, single_attempt_transport
+from mindroom.matrix.client_session import matrix_client, single_attempt_transport
 from mindroom.matrix.owner_device_client import OwnerDeviceClient, OwnerDeviceRevoked, check_device_response
 from mindroom.matrix.user_masquerade import user_appservice_token
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
@@ -177,7 +176,7 @@ class OwnerDevices:
             agent, owner = device.record.agent, device.record.owner
             reason = self._allowed_reason(agent, owner, check_secrets=False)
             if reason or not device.matches(owner, self._homeserver):
-                self._schedule_removal(device)
+                create_background_task(self._remove_in_background(device), name="remove_matrix_owner_device")
             elif not device.borrow_lock.locked():
                 device.loop.start()
 
@@ -227,15 +226,9 @@ class OwnerDevices:
 
     async def turn_off(self, agent: str, owner: str) -> OwnerDeviceStatus:
         """Wait for active use, erase keys, and try signing the device out once."""
-        if not self.owns(agent, owner):
-            msg = "Only the personal agent's owner can turn off its device."
-            raise OwnerDeviceError(msg)
         if (device := self._devices.get(agent)) is not None and device.record.owner == owner:
             await run_coroutine_until_complete(self._remove(device))
         return self.status(agent)
-
-    def _schedule_removal(self, device: _Device) -> None:
-        create_background_task(self._remove_in_background(device), name="remove_matrix_owner_device")
 
     async def _remove_in_background(self, device: _Device) -> None:
         try:
@@ -250,14 +243,17 @@ class OwnerDevices:
                 return
             await self._stop(device)
             (device.directory / _RECORD).unlink()
-            fsync_directory_durable(device.directory)
             self._devices.pop(agent, None)
+            fsync_directory_durable(device.directory)
             shutil.rmtree(device.directory)
             try:
                 async with asyncio.timeout(10):
                     await self._logout(device.record)
             except Exception:
-                msg = "The keys are deleted, but the homeserver didn't sign the device out. Remove it in your Matrix client."
+                msg = (
+                    "The keys are deleted, but the homeserver didn't sign the device out. "
+                    "If it is still listed in your Matrix client, remove it there."
+                )
                 raise OwnerDeviceError(msg) from None
 
     async def import_keys(self, agent: str, owner: str, file_text: str, passphrase: str) -> int:
@@ -299,10 +295,10 @@ class OwnerDevices:
             del _bound[self._paths.storage_root]
         self._config = None
         devices = tuple(self._devices.values())
-        self._devices.clear()
         for device in devices:
             async with device.borrow_lock:
                 await self._stop(device)
+        self._devices.clear()
 
     async def _stop(self, device: _Device) -> None:
         device.ready = False
@@ -332,15 +328,11 @@ class OwnerDevices:
         if record.credential is not None:
             return self._saved_token(record)
         token = user_appservice_token(self._paths)
-        if token is None or record.homeserver != self._homeserver:
+        if token is None:
             msg = "Matrix appservice token unavailable for this homeserver."
             raise OwnerDeviceError(msg)
-        config = self._config
-        name = (
-            record.agent
-            if config is None or record.agent not in config.agents
-            else config.get_agent(record.agent).display_name
-        )
+        assert self._config is not None
+        name = self._config.get_agent(record.agent).display_name
         _, _, access_token = await login_appservice_credentials(
             self._homeserver,
             user_id=record.owner,
@@ -372,7 +364,7 @@ class OwnerDevices:
         except OwnerDeviceRevoked:
             device.ready = False
             device.attempted.set()
-            self._schedule_removal(device)
+            create_background_task(self._remove_in_background(device), name="remove_matrix_owner_device")
             # Removal stops this loop from another task, once it can take the borrow lock.
             await asyncio.Future()
         except Exception as exc:
@@ -389,9 +381,6 @@ class OwnerDevices:
         access_token = await self._access_token(device)
         store_dir = device.directory / _CRYPTO
         create_directory_durable(store_dir, mode=0o700)
-        store = store_dir / "olm.db"
-        fd = os.open(store, os.O_WRONLY | os.O_CREAT, 0o600)
-        os.close(fd)
         pickle_key = hmac.new(self._credentials_key(), b"mindroom-owner-device\0" + record.device_id.encode(), "sha256")
         client = OwnerDeviceClient(
             self._homeserver,
@@ -411,13 +400,14 @@ class OwnerDevices:
 
     async def _logout(self, record: _Record) -> None:
         access = self._saved_token(record)
-        client = create_matrix_http_client(record.homeserver, self._paths, record.owner)
-        client.same_origin_redirects_only = True
-        client.access_token = access
-        try:
+        async with matrix_client(
+            record.homeserver,
+            self._paths,
+            record.owner,
+            same_origin_redirects_only=True,
+        ) as client:
+            client.access_token = access
             with single_attempt_transport():
                 response = await client.logout()
             if not isinstance(response, LogoutError) or response.status_code != "M_UNKNOWN_TOKEN":
                 check_device_response(response)
-        finally:
-            await client.close()

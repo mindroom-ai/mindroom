@@ -29,7 +29,7 @@ from mindroom.matrix.client_session import matrix_client_config, single_attempt_
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
-from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
+from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices, get_owner_devices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
     publish_api_payload,
@@ -323,7 +323,6 @@ async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server)
         (record,) = list((paths.storage_root / "matrix_owner_devices").rglob("device.json"))
         assert record.parent.stat().st_mode & 0o777 == 0o700
         assert record.stat().st_mode & 0o777 == 0o600
-        assert (record.parent / "crypto" / "olm.db").stat().st_mode & 0o777 == 0o600
         assert _ACCESS not in record.read_text()
         async with asyncio.timeout(3):
             await server.first_poll.wait()
@@ -372,7 +371,7 @@ async def test_turn_off_does_not_keep_a_failed_logout(tmp_path: Path, server: _S
             record.write_text(json.dumps(json.loads(record.read_text()) | {"credential": "invalid"}))
             await first.sync(config)
         server.logout_offline = True
-        with pytest.raises(OwnerDeviceError, match="Remove it in your Matrix client"):
+        with pytest.raises(OwnerDeviceError, match="If it is still listed in your Matrix client, remove it there"):
             await first.turn_off(AGENT, OWNER)
         assert not record.parent.exists()
         assert first.status(AGENT).state == "off"
@@ -418,6 +417,51 @@ async def test_import_counts_keys_read_without_leaving_a_file(tmp_path: Path, se
     finally:
         await source.close()
         await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_off_waiting_for_import_survives_close(
+    tmp_path: Path,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An accepted turn-off still deletes the device when shutdown starts behind it."""
+    config, paths = _setup(tmp_path, server)
+    devices, restarted = OwnerDevices(paths), OwnerDevices(paths)
+    importing, finish = asyncio.Event(), asyncio.Event()
+    import_keys = OwnerDeviceClient.import_keys
+
+    async def paused_import(client: OwnerDeviceClient, infile: str, passphrase: str) -> int:
+        importing.set()
+        await finish.wait()
+        return await import_keys(client, infile, passphrase)
+
+    monkeypatch.setattr(OwnerDeviceClient, "import_keys", paused_import)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        session = InboundGroupSession(OutboundGroupSession().session_key, "ed", "key", ROOM)
+        export = _armored_entries(_export_entry(session))
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            imported = group.create_task(devices.import_keys(AGENT, OWNER, export, "import-test"))
+            await importing.wait()
+            stopping = group.create_task(devices.turn_off(AGENT, OWNER))
+            # Let turn-off and its shielded removal task both reach the borrow lock.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            closing = group.create_task(devices.close())
+            await asyncio.sleep(0)
+            assert get_owner_devices(paths) is None
+            assert not stopping.done()
+            assert not closing.done()
+            finish.set()
+        assert imported.result() == 1
+        await restarted.sync(config)
+        assert restarted.status(AGENT).state == "off"
+        assert server.logout_attempts == 1
+    finally:
+        await devices.close()
+        await restarted.close()
 
 
 @pytest.mark.asyncio
@@ -631,12 +675,17 @@ async def test_device_api_refuses_other_users_and_administrators(
             wrapped = await asyncio.to_thread(_wrapped_export_near_limit)
             assert 15 * 1024 * 1024 - 256 < len(wrapped) <= 15 * 1024 * 1024
             body = {"key_file": wrapped, "passphrase": "test-passphrase"}
-            wire_bytes = len(json.dumps(body).encode())
-            assert 15 * 1024 * 1024 < wire_bytes < 16 * 1024 * 1024
+            assert 15 * 1024 * 1024 < len(json.dumps(body).encode()) < 16 * 1024 * 1024
             admitted = await client.post(route + "/keys", headers=headers(OWNER), json=body)
             assert admitted.json() == {"imported": 0}
             body["key_file"] += "\n" * (15 * 1024 * 1024 + 1 - len(wrapped))
             assert (await client.post(route + "/keys", headers=headers(OWNER), json=body)).status_code == 422
+            server.logout_offline = True
+            failed_logout = await client.delete(route, headers=headers(OWNER))
+            assert failed_logout.status_code == 409
+            assert failed_logout.json()["detail"].endswith(
+                "If it is still listed in your Matrix client, remove it there.",
+            )
             assert (await client.delete(route, headers=headers(OWNER))).json()["state"] == "off"
         assert MAX_MXC_BODY_BYTES == 8 * 1024 * 1024
         async with httpx.AsyncClient(
@@ -864,12 +913,14 @@ async def test_sync_uses_one_attempt_but_owner_tools_keep_normal_timeouts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["rmtree", "fsync"])
 async def test_record_stays_deleted_if_folder_cleanup_fails(
     tmp_path: Path,
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    """A failed folder deletion cannot restart a device, and sync removes the orphan."""
+    """A cleanup failure cannot restart a device, and sync removes the orphan."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
     try:
@@ -881,12 +932,16 @@ async def test_record_stays_deleted_if_folder_cleanup_fails(
                 msg = "Device store busy"
                 raise OSError(msg)
 
-            fault.setattr(shutil, "rmtree", cannot_erase)
+            if failure == "fsync":
+                fault.setattr("mindroom.matrix.owner_devices.fsync_directory_durable", cannot_erase)
+            else:
+                fault.setattr(shutil, "rmtree", cannot_erase)
             with pytest.raises(OSError, match="busy"):
                 await devices.turn_off(AGENT, OWNER)
         assert list(paths.storage_root.rglob("olm.db"))
         assert not list(paths.storage_root.rglob("device.json"))
         assert server.logout_attempts == 0
+        assert devices.status(AGENT).state == "off"
         await devices.sync(config)
         assert not list(paths.storage_root.rglob("olm.db"))
     finally:

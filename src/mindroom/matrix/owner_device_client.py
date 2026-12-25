@@ -124,9 +124,9 @@ class OwnerDeviceClient(MarkedMatrixClient):
             async with self._crypto_lock:
                 await self.upload_identity()
                 if self.should_query_keys:
-                    check_device_response(await self.keys_query())
+                    await self.keys_query()
                 if self.should_claim_keys:
-                    check_device_response(await self.keys_claim(self.get_users_for_key_claiming()))
+                    await self.keys_claim(self.get_users_for_key_claiming())
                 for message in list(self.outgoing_to_device_messages):
                     check_device_response(await self.to_device(message))
 
