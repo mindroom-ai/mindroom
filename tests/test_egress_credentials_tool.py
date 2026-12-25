@@ -1680,6 +1680,44 @@ async def test_stop_withdraws_the_card_of_a_background_job(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_reply", [True, False], ids=["reply-stop", "task-cancel"])
+async def test_a_stopped_job_card_refuses_claims_before_wait_cleanup(tmp_path: Path, stop_reply: bool) -> None:
+    """Admission closes even while the runtime lock prevents the human wait from unwinding."""
+    tool, context = _asking(tmp_path)
+    runtime = await _published_job_runtime(context)
+    registry = secret_request_registry()
+
+    async def ask() -> BackgroundOutcome:
+        return BackgroundOutcome("completed", await tool.request_secret("github", _REASON))
+
+    try:
+        await _start_reply_job(runtime, context, ask)
+        await asyncio.wait_for(wait_for_status(runtime, "ask", "awaiting_approval"), JOB_TEST_TIMEOUT)
+        request_id = _request_id(_sent(context)[0])
+        entry = runtime._entries["ask"]
+        task = entry.task
+        assert task is not None
+        async with runtime._lock:
+            stop = asyncio.create_task(runtime.cancel_stopped_reply("reply")) if stop_reply else None
+            if not stop_reply:
+                task.cancel()
+            await asyncio.sleep(0)  # Let Stop mark the control or cancellation reach the waiting call.
+            assert not entry.control.cancelled
+            assert entry.control.reply_stopped if stop_reply else task.cancelling()
+            claimed = registry.claim(request_id, room_id=_ROOM, now=time.time())
+            if claimed is not None:
+                registry.release(request_id)  # Do not leave the drain waiting for an answer on regression.
+        if stop is not None:
+            await asyncio.wait_for(stop, JOB_TEST_TIMEOUT)
+        await asyncio.wait_for(_sends(context, 2), JOB_TEST_TIMEOUT)
+    finally:
+        await runtime.shutdown()
+
+    assert claimed is None
+    _final_card(context, "expired")
+
+
+@pytest.mark.asyncio
 async def test_a_save_that_fails_after_expiry_ends_the_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Once the claimed answer's save fails and gives the claim back, nobody can answer, so the card expires at once."""
     monkeypatch.setattr(secret_requests_module, "SECRET_REQUEST_TTL_SECONDS", 0.2)

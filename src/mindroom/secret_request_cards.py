@@ -34,7 +34,7 @@ from mindroom.secret_requests import (
     secret_request_registry,
     temporary_secret_body,
 )
-from mindroom.tool_jobs.control import current_job_id, job_checkpoint
+from mindroom.tool_jobs.control import current_job_control, current_job_id, job_checkpoint
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.context_scope import current_tool_call
 
@@ -226,6 +226,7 @@ async def ask_with_card(
         agent_name=agent_name,
         target=card.target,
         asking_device=MatrixDeviceAddress.from_ids(context.client.user_id, context.client.device_id),
+        job_control=current_job_control(),
         now=time.time(),
     )
     try:

@@ -109,7 +109,8 @@ A team's `access` covers requests to the team as a whole, so someone the team ad
 Only joined members count: a pending invitation does not, and leaving, being kicked, or being banned removes the grant.
 When MindRoom cannot confirm membership of a referenced room, the grant does not apply.
 Any MindRoom agent or team joined to a room tracks its membership, so `current_room_members` works in every room an agent is in and no other account needs inviting.
-When that grant lets you talk to a responder in a room you share, you can also answer its secret request cards in MindRoom Chat even if it does not accept invitations.
+When that grant lets you talk to a responder in a room you share, MindRoom Chat can discover that responder's device pin for secret request cards even if the responder does not accept invitations.
+Seeing the pin does not grant permission to set the responder's Agent Keys.
 
 ### Invitations
 
