@@ -15,7 +15,7 @@ import httpx
 import httpx2
 import pytest
 
-from mindroom.llm.media import File, Image
+from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
@@ -599,6 +599,20 @@ def test_request_sizing_never_counts_attached_file_bytes(tmp_path: Path) -> None
     message = Message(role="user", content="Summarize the attached report.", files=[pdf])
 
     assert model.request_tokens(ModelRequest(messages=(message,))) < 10_000
+
+
+@pytest.mark.parametrize("family", ["gemini", "openai_chat"])
+def test_a_restored_metadata_only_voice_clip_adds_no_media_tokens(tmp_path: Path, family: str) -> None:
+    """An unanswered restored clip has no bytes for the model even on a route that takes audio."""
+    route = pipeline_provider(_route(family, tmp_path))
+    stored = Message.from_dict({"role": "user", "content": "Listen.", "audio": [{"id": "att_voice", "format": "wav"}]})
+    empty = ModelRequest(messages=(stored,))
+    without_audio = replace(empty, messages=(replace(stored, audio=None),))
+    with_audio = replace(empty, messages=(replace(stored, audio=[Audio(content=b"RIFF", format="wav")]),))
+
+    assert "audio" not in route.capabilities.omitted_media
+    assert route.request_tokens(empty) == route.request_tokens(without_audio)
+    assert route.request_tokens(with_audio) == route.request_tokens(without_audio) + MEDIA_ALLOWANCE_TOKENS
 
 
 def _with_file(route: ModelProvider, file: File | None) -> int:

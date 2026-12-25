@@ -259,13 +259,13 @@ def file_tokens_within_budget(
 def _media_tokens(counter: TokenCounter, messages: Sequence[Message], *, keep_images: bool) -> int:
     """Return what the media ``messages`` carry count: a file by its bytes, any other item the allowance.
 
-    Images are left out when the route prices them itself.
+    Images are left out when the route prices them itself. Empty audio has no bytes for the route to send.
     """
     return sum(
         _file_tokens(counter, item) if isinstance(item, File) else MEDIA_ALLOWANCE_TOKENS
         for message in messages
         for kind, item in media_items(message)
-        if not (keep_images and kind == "image")
+        if not (keep_images and kind == "image") and not (kind == "audio" and item.content == b"")
     )
 
 
