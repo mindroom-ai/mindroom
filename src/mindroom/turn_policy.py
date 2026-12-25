@@ -779,14 +779,16 @@ class TurnPolicy:
 
         A bot answers by its own rules first; a turn they leave unanswered is routed by the room's steward alone.
         """
-        if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
+        disposition = dispatch.source_disposition
+        if disposition is SourceDisposition.GOAL_RESUME:
             return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
-        disposition = dispatch.source_disposition
-        # Once this reply stopped for an unmentioned message, history and participation no longer get to drop it.
+        context = dispatch.context
+        # A judge can stop a reply without changing who owns the follow-up.
+        # Only bypass normal planning when this responder has no competition.
         if (
             dispatch.stopped_reply
-            and self._is_unmentioned(dispatch.context)
+            and self._is_unmentioned(context)
             and (disposition is None or disposition.fixed_reply is None)
             and not is_router
             and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
@@ -795,23 +797,31 @@ class TurnPolicy:
                 dispatch,
                 self._classify_candidates(room, dispatch.requester_user_id),
             )
-            if self.deps.matrix_id in self._filter_materializable_responders(
-                candidates.allowed,
-                self._responder_availability(),
-            ):
+            available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
+            competitors = set(available) - {self.deps.matrix_id}
+            if context.is_thread and competitors:
+                competitors.intersection_update(
+                    get_agents_in_thread(
+                        context.planning_thread_history,
+                        self.deps.runtime.config,
+                        self.deps.runtime_paths,
+                        room_id=room.room_id,
+                    ),
+                )
+            if self.deps.matrix_id in available and not competitors:
                 return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
         if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
         ):
-            if dispatch.context.planning_thread_history_unavailable:
+            if context.planning_thread_history_unavailable:
                 # As the routing skip does, say when an unread thread, not the message, decided it.
                 self.deps.logger.info("Skipping response: reply mode needs a mention; thread history unavailable")
             else:
                 self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
             return DispatchPlan(kind="ignore")
         explicit_members = self._context_team_mentions(
-            dispatch.context,
+            context,
             dispatch.requester_user_id,
             room_id=room.room_id,
         )
@@ -1056,7 +1066,8 @@ class TurnPolicy:
             or self.deps.matrix_id not in available_responders
         ):
             return ResponseAction(kind="skip")
-        return ResponseAction(kind="individual", participation=participation)
+        # The agent stopped its running response for this message, so it answers it and carries on.
+        return ResponseAction(kind="individual", participation=None if dispatch.stopped_reply else participation)
 
     async def _resolve_response_action(  # noqa: PLR0911
         self,

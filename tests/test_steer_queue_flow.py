@@ -37,12 +37,13 @@ from mindroom.event_journal.models import (
     IngestionRecordAdmission,
     IngestionRecordDisposition,
 )
+from mindroom.hooks.decorators import hook
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.visible_body import visible_content_from_content
-from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, ROUTE_EVENT_TYPE, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
@@ -57,13 +58,11 @@ from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.usage.storage import run_usage_snapshot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
-from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _envelope, _plain_request, _target
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.support.delivery import parsed_route
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
@@ -88,6 +87,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.hooks.context import AfterResponseContext
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -609,15 +609,17 @@ async def test_unmentioned_message_that_stops_first_reply_gets_an_answer(
 
 
 @pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("judge_stops", [False, True], ids=["judge-waits", "judge-stops"])
 async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(  # noqa: PLR0915 - both responders run
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    judge_stops: bool,
 ) -> None:
-    """Writer joins General's thread mid-reply, so General finishes and only the steward's pick answers next."""
+    """Writer joins mid-reply and the steward picks Writer alone, even when the judge stops General."""
     general = await _flow(
         tmp_path / "general",
         monkeypatch,
-        scripts={"default": [], "judge": [answer(_WAIT)]},
+        scripts={"default": [], "judge": [answer(_CANNOT_WAIT if judge_stops else _WAIT)]},
         judge=True,
     )
     writer = await _turn(
@@ -632,7 +634,7 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
     thread_id = "$thread"
     threaded = {"msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": thread_id}}
     for observer in (general, writer):
-        observer.bot.orchestrator.steward = "general"
+        observer.bot.orchestrator.steward = "writer"
         observer.bot.config.agents["general"].thread_mode = "thread"
         observer.bot.config.agents["writer"].rooms = [_ROOM]
         room = _room()
@@ -690,27 +692,15 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
 
     first = await _reply(general, _SOURCE)
     final = _last_edit(general, first.event_id)
-    assert _completed_run_metadata(final).get("ended_for") is None
-    assert "Finished." in visible_content_from_content(final)["body"]
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if judge_stops else None)
+    assert ("Finished." in visible_content_from_content(final)["body"]) is not judge_stops
     assert len(general.models["judge"].requests) == 1
-    assert await general.bot.journal_principal().replies.for_sources((_STEER,)) is None
-    pick.assert_awaited_once()
-    [route] = [
-        c.kwargs["content"]
-        for c in general.bot.client.room_send.await_args_list
-        if c.kwargs["message_type"] == ROUTE_EVENT_TYPE
-    ]
+    # Writer is also the steward and can deliver its own pick directly.
     await _dispatch_room_message(writer, _STEER, 4, threaded | {"body": _STEER_TEXT})
-    await admit_dispatch_event(
-        writer.bot._journal_dispatcher,
-        writer.bot.client.rooms[_ROOM],
-        parsed_route(route, sender=_AGENT_ID),
-        EventKind.ROUTE,
-        EventClass.ACTIONABLE,
-    )
-    await writer.bot._journal_dispatcher.drain_once()
     await drain_coalescing(writer.bot)
-    assert (await _reply(writer, "$route")).state is rl.ReplyState.COMPLETED
+    pick.assert_awaited_once()
+    assert (await _reply(writer, _STEER)).state is rl.ReplyState.COMPLETED
+    assert await general.bot.journal_principal().replies.for_sources((_STEER,)) is None
     _, follow_up = writer.models["writer-model"].requests
     assert any(_STEER_TEXT in text for text in _contents(follow_up))
     assert all(_STEER_CONTINUATION_LINE not in text for text in _contents(follow_up))
@@ -941,6 +931,44 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     assert "ended_for" not in _completed_run_metadata(_last_edit(turn, new_reply.event_id))
     await _assert_settled(turn, _SOURCE)
     await _assert_settled(turn, _STEER)
+
+
+async def test_removing_mention_after_steer_stops_reply_keeps_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+) -> None:
+    """An edit after delivery removes the live address, not the reason the follow-up must carry on."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [_FIRST_BATCH, answer("Carried on.")]})
+    # Writer's membership prevents unmentioned steering, but only General is running to answer the edit.
+    room = _room()
+    room.add_member("@mindroom_writer:localhost", "Writer", None)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.agents["writer"].rooms = [_ROOM]
+    turn.bot.orchestrator.unavailable.add("writer")
+    notices = _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
+    edited = "Also print the time"
+    edits: list[str] = []
+
+    @hook("message:after_response")
+    async def remove_mention(ctx: AfterResponseContext) -> None:
+        if ctx.result.envelope.source_event_id == _SOURCE:
+            [notice] = notices
+            target = _target(reply_to_event_id=_STEER)
+            notice.update(replace(_envelope(target, source_event_id=_STEER), body=edited), mentions_nobody=True)
+            edits.append(edited)
+
+    turn.activate_plugin("edit-steer", [remove_mention])
+    await turn.runner.generate_response(_first_request())
+    first = await _reply(turn, _SOURCE)
+    assert _completed_run_metadata(_last_edit(turn, first.event_id))["ended_for"] == "steer"
+    assert edits == [edited]
+    [notice] = notices
+    await _dispatch(turn, notice, body=edited)
+    _, follow_up = turn.models["default"].requests
+    assert any(edited in text for text in _contents(follow_up))
+    assert any(_STEER_CONTINUATION_LINE in text for text in _contents(follow_up))
 
 
 async def test_team_leader_steer_ends_its_run_and_the_team_followup_replays_it(

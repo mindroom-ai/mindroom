@@ -6,12 +6,9 @@ It spans the backend (`mindroom`) and MindRoom Chat (`mindroom-chat`).
 ## 2026-12-24 update
 
 A message a person sends without a recognized mode now defaults to Steer rather than Auto, matching MindRoom Chat.
-Automation and managed senders still default to Auto, and stewards forward the resolved mode.
-Each message resolves to its explicit mode or its own default before batching, so any Steer makes the batch Steer, all Queue makes it Queue, and otherwise it is Auto.
-In particular, a keyless human message still steers if it is batched with an earlier explicit Auto.
 Contact rooms keep Auto as the default for everyone because their turns run as the agent's owner even when they answer someone else.
-The requester can steer directly only when the running responder is also the one that can take the follow-up: the message addresses it, the thread has no competing responders, or it is the only visible responder outside a thread.
 An unaddressed upload may belong to a caption for another agent, and untranscribed audio has unknown addressing, so both take the Auto path instead of cutting the reply short directly.
+See [Steer, Queue and Auto](../configuration/threads.md#steer-queue-and-auto) for the full rules.
 
 ## Goal
 

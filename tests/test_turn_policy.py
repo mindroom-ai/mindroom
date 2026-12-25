@@ -637,6 +637,22 @@ async def test_dm_auto_team_with_an_absent_mention(config: Config, *, tags_owner
 
 
 @pytest.mark.asyncio
+async def test_stopped_reply_keeps_dm_auto_team(config: Config) -> None:
+    """A judge stop in a room-mode DM does not turn the team owner's follow-up into a solo reply."""
+    config.agents["general"].thread_mode = "room"
+    policy = _policy_for(config, "general")
+    room = _room_with_members(_SENDER, policy.deps.matrix_id.full_id, _entity_id(config, "research").full_id)
+    dispatch = replace(_dispatch(_context(), agent_name="general"), stopped_reply=True)
+
+    with patch("mindroom.turn_policy.is_dm_room", new=AsyncMock(return_value=True)):
+        plan = await _plan(policy, room, dispatch)
+
+    assert plan.kind == "respond"
+    assert plan.response_action.kind == "team"
+    assert plan.response_action.form_team.intent is TeamIntent.DM_AUTO_TEAM
+
+
+@pytest.mark.asyncio
 async def test_dm_room_lookup_is_skipped_when_no_dm_auto_team_can_form(config: Config) -> None:
     """Thread messages and single-responder rooms plan without asking the homeserver about DM status."""
     policy = _policy_for(config, "general")

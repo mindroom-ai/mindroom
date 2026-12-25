@@ -255,7 +255,7 @@ class _WaitingEntry:
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
     retained_stop: bool = False  # Earlier signaling cycles affect the follow-up, not the live steering badge.
     admitted_for_active_requester: bool = False
-    steered: bool = False
+    steered: bool = False  # Latched even if an edit clears the badge's requester admission.
     hidden: bool = False
 
     @property
@@ -364,7 +364,7 @@ class _Conversation:
         requester = self.active_requester_id
         if entry.signaling and requester is not None and entry.message.requester_id == requester:
             entry.admitted_for_active_requester = True
-            entry.steered = self._steers_directly(entry.message)
+            entry.steered = entry.steered or self._steers_directly(entry.message)
 
     @property
     def pending_human_messages(self) -> int:
