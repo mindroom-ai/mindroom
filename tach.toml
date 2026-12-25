@@ -17871,6 +17871,7 @@ visibility = [
     "mindroom.response_lifecycle",
     "mindroom.router.relay",
     "mindroom.turn_policy",
+    "mindroom.turns.facts",
     "mindroom.turns.ingress",
     "mindroom.voice.ingress",
     "mindroom.coalescing.batch",
@@ -23106,7 +23107,7 @@ depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.turns.facts"
-depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.mid_turn", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.usage.stats_storage"

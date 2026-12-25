@@ -3,6 +3,12 @@
 This record covers how a person chooses what a message does when it arrives while an agent is replying: steer the running reply, queue for after it, or let the mid-turn judge choose.
 It spans the backend (`mindroom`) and MindRoom Chat (`mindroom-chat`).
 
+## 2026-12-24 update
+
+A message a person sends without a recognized mode now defaults to Steer rather than Auto, matching MindRoom Chat.
+Automation and managed senders still default to Auto, and stewards forward the resolved mode.
+In a batch, unspecified modes are ignored when any recognized explicit mode is present.
+
 ## Goal
 
 Bas wants the control Codex and Claude Code give: while the agent works, a message either steers the work, which reads it and carries on, or waits for the reply to finish.

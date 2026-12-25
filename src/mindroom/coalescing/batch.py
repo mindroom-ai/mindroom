@@ -589,6 +589,7 @@ def build_prepared_turn(
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(
-            tuple(mid_turn_mode(pending_event.event.source.get("content")) for pending_event in ordered_pending_events),
+            tuple(mid_turn_mode(pending.event.source.get("content")) for pending in ordered_pending_events),
+            default=facts.default_mid_turn_mode,
         ),
     )

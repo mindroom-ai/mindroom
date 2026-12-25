@@ -443,7 +443,7 @@ class TestAgentBot(AgentBotTestBase):
             media_events=[event],
             handled_turn=ANY,
             prompt_is_structured=False,
-            mid_turn_mode=MidTurnMode.AUTO,
+            mid_turn_mode=MidTurnMode.STEER,
             restrictions=TurnRestrictions(),
         )
 

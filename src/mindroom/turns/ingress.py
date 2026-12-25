@@ -283,7 +283,7 @@ class TurnIngress:
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=mid_turn_mode(event.source.get("content")),
+                mode=mid_turn_mode(event.source.get("content")) or facts.default_mid_turn_mode,
                 visible_event_ids=facts.routed_event_ids or None,
             )
         await self._enqueue_for_dispatch(
@@ -510,7 +510,7 @@ class TurnIngress:
                 response_envelope=envelope,
                 mentions_nobody=mentions_nobody,
                 # The gate kept the mode the message was sent with on its edited content.
-                mode=mid_turn_mode(event.source.get("content")),
+                mode=mid_turn_mode(event.source.get("content")) or pending_event.facts.default_mid_turn_mode,
                 visible_event_ids=pending_event.facts.routed_event_ids or None,
             )
         else:

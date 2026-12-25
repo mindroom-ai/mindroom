@@ -65,7 +65,7 @@ MID_TURN_QUESTION = JudgmentQuestion(
 
 
 class MidTurnMode(StrEnum):
-    """What a person asks a message sent while an agent replies to do; a client that sends none gets Auto."""
+    """What a message sent while an agent replies asks the reply to do."""
 
     STEER = "steer"
     QUEUE = "queue"
@@ -90,27 +90,29 @@ def _verdict_outcome(verdict: bool | None) -> MidTurnOutcome:
     return MidTurnOutcome.PAUSE
 
 
-def mid_turn_mode(content: Mapping[str, object] | None) -> MidTurnMode:
-    """Read the mode a message's content names; missing, malformed, and unknown values are Auto."""
-    # Event content comes from any client, so neither it nor the value is trusted to have the expected type.
-    if not isinstance(content, Mapping):
-        return MidTurnMode.AUTO
-    value = content.get(MID_TURN_MODE_KEY)
-    if not isinstance(value, str):
-        return MidTurnMode.AUTO
-    try:
-        return MidTurnMode(value)
-    except ValueError:
-        return MidTurnMode.AUTO
+def mid_turn_mode(content: object) -> MidTurnMode | None:
+    """Read the mode named in the content, leaving absent and unrecognized choices unspecified."""
+    value = content.get(MID_TURN_MODE_KEY) if isinstance(content, Mapping) else None
+    if isinstance(value, str):
+        try:
+            return MidTurnMode(value)
+        except ValueError:
+            pass
+    return None
 
 
-def coalesced_mid_turn_mode(modes: Sequence[MidTurnMode]) -> MidTurnMode:
-    """Combine the modes of one coalesced batch: any Steer steers, all Queue queues, else Auto."""
-    if MidTurnMode.STEER in modes:
+def coalesced_mid_turn_mode(
+    modes: Sequence[MidTurnMode | None],
+    *,
+    default: MidTurnMode,
+) -> MidTurnMode:
+    """Combine explicit choices: any Steer steers, all Queue queues, else Auto; no choices uses the default."""
+    explicit = set(modes) - {None}
+    if MidTurnMode.STEER in explicit:
         return MidTurnMode.STEER
-    if modes and all(mode is MidTurnMode.QUEUE for mode in modes):
+    if explicit == {MidTurnMode.QUEUE}:
         return MidTurnMode.QUEUE
-    return MidTurnMode.AUTO
+    return MidTurnMode.AUTO if explicit else default
 
 
 def _is_plain_text(text: str | None) -> TypeGuard[str]:

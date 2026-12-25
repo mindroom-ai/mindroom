@@ -313,14 +313,12 @@ def _router_handoff_extra_content(
         PER_FIRE_THREAD_ROOT_KEY,
         AUTOMATION_ORIGIN_KEY,
         HOOK_SOURCE_KEY,
-        MID_TURN_MODE_KEY,
         SILENT_SCHEDULE_CLEARTEXT_KEY,
         SILENT_SCHEDULE_RUN_CONTENT_KEY,
         SUPPRESS_PUSH_KEY,
     ):
         routed_extra_content.pop(key, None)
-    if mid_turn_mode is not MidTurnMode.AUTO:
-        routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
+    routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
     inherited_original_sender = routed_extra_content.get(ORIGINAL_SENDER_KEY)
     inherited_original_sender = inherited_original_sender if isinstance(inherited_original_sender, str) else None
     handoff_original_sender = original_sender_for_router_relay(

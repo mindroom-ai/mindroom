@@ -50,12 +50,13 @@ from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
-from tests.support.turn_inputs import message_origin
+from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
     _SOURCE,
+    _dispatch_room_message,
     _new_bot,
     _require_echo_approval,
     _respond_auto_approved,
@@ -328,6 +329,49 @@ async def _reply(turn: _Turn, source_event_id: str) -> rl.Reply:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+@pytest.mark.parametrize("sender", [_REQUESTER, "@other:localhost"], ids=["requester", "bystander"])
+@pytest.mark.usefixtures("tools")
+async def test_keyless_message_during_a_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sender: str,
+) -> None:
+    """A keyless message steers only its writer's reply; unjudged small talk never gets a waiting badge."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []}, judge=True)
+    room = _room()
+    if sender != _REQUESTER:
+        room.add_member(sender, "Other", None)
+    turn.bot.client.rooms[_ROOM] = room
+    requester_sent = sender == _REQUESTER
+
+    async def arrive() -> None:
+        body = _STEER_TEXT if requester_sent else "Lunch, anyone?"
+        await _dispatch_room_message(turn, _STEER, 2, {"msgtype": "m.text", "body": body}, sender=sender)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        [pending] = queue.pending_message_snapshot()
+        assert pending.event_id == _STEER
+        assert pending.requester_id == sender
+        if not requester_sent:
+            assert queue.pending_mid_turn_snapshot() == ()
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        old_reply = await _reply(turn, _SOURCE)
+        final = _last_edit(turn, old_reply.event_id)
+        assert _completed_run_metadata(final).get("ended_for") == ("steer" if requester_sent else None)
+        await drain_coalescing(turn.bot)
+
+    if requester_sent:
+        assert _answered_sources(turn) == [_SOURCE, _STEER]
+        assert len(model.requests) == 2
+        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
+        await _assert_settled(turn, _STEER)
+    else:
+        assert QUEUED_MESSAGE_NOTICE_TEXT not in _contents(model.requests[1])
 
 
 @pytest.mark.parametrize("post_tool", [False, True], ids=["first request", "after tool"])

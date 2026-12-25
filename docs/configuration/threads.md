@@ -223,12 +223,13 @@ A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, 
 
 ## Mid-Turn Coalescing
 
-When another human message arrives while an agent is responding, MindRoom normally sends the agent a wrap-up notice after its current tool batch, asking it to stop making new tool calls and summarize its progress.
-A "thanks" or "is this still running?" can therefore cut a long task short.
+A message from the person an agent is answering [steers the reply by default](#steer-queue-and-auto).
+In Auto, a message that cannot be judged can instead send a wrap-up notice asking the agent to stop making new tool calls and summarize its progress.
 These messages send the agent no wrap-up notice and get no ⏳ reaction from it: one that mentions only other agents or people who have joined the room (unless it asks for a team the agent answers for), and one outside any thread that a `mentions` room leaves unanswered, because it mentions no joined agent or team (see [Reply Mode](#reply-mode)).
 A person's edit of a text message still waiting in the coalescing queue decides it again, though a ⏳ already on it stays; an edited media caption, or a message not yet queued, is not decided again.
 A running agent hears of a voice message only once it is transcribed, so a voice message for someone else sends no notice and gets no ⏳.
-Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether the queued messages can wait until the task finishes.
+Set `defaults.mid_turn` or `agents.<name>.mid_turn` to let a judge decide whether messages sent as Auto and messages from other people can wait until the task finishes.
+Queue always bypasses the judge, whoever sends it.
 An omitted or `null` per-agent block inherits `defaults.mid_turn`, and per-agent fields override the corresponding default fields.
 Set `mid_turn: {enabled: false}` on an agent to opt out.
 The setting applies in every room where the agent may reply and has no per-room override; teams do not inherit it from their members.
@@ -296,7 +297,9 @@ With `defer_reaction` set, each message that can wait gets that reaction once.
 ### Steer, Queue and Auto
 
 A client chooses what a message does when it arrives during a reply by adding `io.mindroom.mid_turn` to its content, with the value `steer`, `queue`, or `auto`.
-A message without the key or with an unknown value is `auto`, so Element and other clients behave as described above.
+When a person sends a message without a recognized mode, as in Element, it defaults to Steer.
+Messages written by agents and automations still default to Auto.
+When messages are combined into one turn, an explicit mode takes precedence over the default.
 There is no config setting for this; the mode travels on each message.
 
 ```json
@@ -318,7 +321,7 @@ It gets the agent's `defer_reaction`, if set, and is answered as its own turn af
 
 **Auto** lets the mid-turn judge decide, as described above.
 When the judge explicitly says a message cannot wait, including when a probability backend puts the chance that the task may continue below `threshold`, the reply ends at the batch and the message continues the task in a new reply, exactly as for Steer, instead of getting the wrap-up notice.
-A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, still sends the wrap-up notice.
+A skipped, failed, or timed-out judgment, or an agent with no `mid_turn` judge, uses the wrap-up behavior described above.
 
 ## Activity in Other Threads
 

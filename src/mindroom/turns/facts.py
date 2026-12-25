@@ -16,6 +16,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
+from mindroom.mid_turn import MidTurnMode
 from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
@@ -158,6 +159,11 @@ class IngressFacts:
             and self.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             and (self.original_sender is not None)
         )
+
+    @property
+    def default_mid_turn_mode(self) -> MidTurnMode:
+        """Only a person's own message defaults to Steer; a relay must carry any choice it forwards."""
+        return MidTurnMode.STEER if self.origin._human_authored else MidTurnMode.AUTO
 
     @property
     def origin(self) -> TurnOrigin:

@@ -301,7 +301,7 @@ class _Conversation:
         return tuple(self._signaling_messages())
 
     def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
-        """Return pending indicators in admission order, excluding ordinary Auto remarks between people."""
+        """Return pending indicators in admission order, excluding ambient remarks between people."""
         gate = self.mid_turn_gate
         entries: dict[str, str] = {}
         for entry in self._waiting_entries.values():
