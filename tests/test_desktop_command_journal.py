@@ -211,6 +211,27 @@ def test_delivered_rejections_do_not_accumulate_without_commands(tmp_path: Path)
         assert database.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 0
 
 
+def test_a_completed_receipt_without_a_body_waits_for_its_replay(tmp_path: Path) -> None:
+    """Such a receipt, imported by an earlier release, is only answered when the same request comes again."""
+    path = tmp_path / "commands.sqlite3"
+    with closing(DesktopCommandJournal.load(path)) as journal:
+        journal.queue_response(RESPONSE)
+        ((delivery_id, _response),) = journal._pending_responses()
+        with journal._database as database:
+            database.execute(
+                "INSERT INTO commands(controller_key,request_id,fingerprint,state,delivery_id) "
+                "VALUES('',?,?,'completed',?)",
+                (COMMAND.request_id, FINGERPRINT, delivery_id),
+            )
+        journal.mark_delivered(delivery_id)
+
+    with closing(DesktopCommandJournal.load(path)) as journal:
+        assert journal._pending_responses() == []
+        assert journal.get(COMMAND.request_id).response == RESPONSE
+        journal.queue_response(RESPONSE)
+        assert [response for _, response in journal._pending_responses()] == [RESPONSE]
+
+
 @pytest.mark.parametrize("replacement_value", [1, 1.0])
 def test_terminal_wire_outcome_cannot_change_type(tmp_path: Path, replacement_value: float) -> None:
     """Python equality must not let numeric values overwrite a boolean terminal result."""
