@@ -7,6 +7,7 @@ projected into a reply's live documents, and ``meta`` says whose run it is and w
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from bisect import bisect_left
 from contextlib import suppress
@@ -155,23 +156,6 @@ def _run_meta(snapshot: SubagentSnapshot, *, full: bool) -> dict[str, object]:
         if snapshot.status in TERMINAL_CHILD_STATUSES:
             meta["result"] = snapshot.result_preview
     return meta
-
-
-def _fit_snapshot_task(frame: _Frame, task: str, fits: Callable[[_Frame], bool]) -> None:
-    """Try the old 1,000-character preview plus an ellipsis, or less if that still does not fit."""
-    if fits(frame):
-        return
-    meta = frame["meta"]
-    assert isinstance(meta, dict)
-    lengths = range(min(1_000, len(task)), -1, -1)
-
-    def fits_task(length: int) -> bool:
-        meta["task"] = task[:length] + "…"
-        return fits(frame)
-
-    if not fits_task(lengths[0]):
-        index = bisect_left(lengths, True, lo=1, key=fits_task)
-        meta["task"] = task[: lengths[index]] + "…" if index < len(lengths) else task
 
 
 def _trimmed(before: SubagentSnapshot, after: SubagentSnapshot) -> bool:
@@ -338,14 +322,21 @@ class _Stream(RunFrameStream["tuple[SubagentSnapshot, LiveDocs]"]):
                 frame, docs = built(True, False, 0)
             if not fits(frame) and fits({**frame, "meta": _run_meta(snapshot, full=True)}):
                 frame, docs = cut(True, not has_progress)
-            if not fits(frame):
-                frame, docs = built(False, False, 0)
+            frame, docs = (frame, docs) if fits(frame) else built(False, False, 0)
             if fits(frame):
                 return frame, docs
 
         # Uncapped tool names can still make the frame too large after cutting all the text.
         frame, docs = cut(False, False)
-        _fit_snapshot_task(frame, snapshot.task, fits)
+        task = snapshot.task
+        # Reserve six JSON bytes for the ellipsis within main's 1,000-character prefix.
+        # An emoji-only task capped at 10 kB is already below main's 12 kB allowance; never grow it.
+        shortened = task[:994] + "…"
+        if not fits(frame) and len(json.dumps(shortened)) < len(json.dumps(task)):
+            meta = frame["meta"]
+            assert isinstance(meta, dict)
+            meta["task"] = shortened
+        # As on main, the transport refuses a frame that still exceeds the send limit.
         return frame, docs
 
 

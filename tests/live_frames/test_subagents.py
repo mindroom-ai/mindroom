@@ -515,11 +515,10 @@ async def test_frames_at_the_caps_fit_the_room(character: str, encrypted: bool) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previews", [False, True], ids=["hidden", "previews"])
-@pytest.mark.parametrize("character", ["t", "😀"], ids=["ascii", "emoji"])
-async def test_an_encrypted_snapshot_shortens_its_task_only_after_dropping_text(previews: bool, character: str) -> None:
+async def test_an_encrypted_snapshot_shortens_its_task_only_after_dropping_text(previews: bool) -> None:
     """Long tool names are kept whole even when they crowd out part of a snapshot's task."""
     room = FrameRoom(encrypted=True)
-    task = character * (9_992 if character == "t" else 832) + "…"
+    task = "t" * 9_000
     name = "f" * 21_000
     entry = ToolTraceEntry(type="tool_call_completed", tool_name=name, args_preview="sample")
     items = (_text("Drop this."), _tool(entry, "done"))
@@ -527,12 +526,8 @@ async def test_an_encrypted_snapshot_shortens_its_task_only_after_dropping_text(
     await _until(_forgotten)
 
     [frame] = room.sent
-    shown = frame["meta"]["task"]
-    assert shown == task[: min(1_000, len(shown) - 1)] + "…"
-    assert 1 < len(shown) <= 1_001
-    assert len(nio.Api.to_json(shown)) < len(nio.Api.to_json(task))
-    if character == "t":
-        assert len(shown) == 1_001
+    assert frame["meta"]["task"] == "t" * 994 + "…"
+    assert len(nio.Api.to_json(frame["meta"]["task"])) == len(nio.Api.to_json(task[:1_000]))
     assert frame["snapshot"]["md"] == f"🔧 `{name}` [1]"
     [tool] = _frame_tools(frame)
     assert tool["tool_name"] == name
