@@ -514,6 +514,33 @@ async def test_frames_at_the_caps_fit_the_room(character: str, encrypted: bool) 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previews", [False, True], ids=["hidden", "previews"])
+@pytest.mark.parametrize("character", ["t", "😀"], ids=["ascii", "emoji"])
+async def test_an_encrypted_snapshot_shortens_its_task_only_after_dropping_text(previews: bool, character: str) -> None:
+    """Long tool names are kept whole even when they crowd out part of a snapshot's task."""
+    room = FrameRoom(encrypted=True)
+    task = character * (9_992 if character == "t" else 832) + "…"
+    name = "f" * 21_000
+    entry = ToolTraceEntry(type="tool_call_completed", tool_name=name, args_preview="sample")
+    items = (_text("Drop this."), _tool(entry, "done"))
+    room.publish(make_snapshot(task=task, items=items, status="completed", ended_at=1001.0), previews=previews)
+    await _until(_forgotten)
+
+    [frame] = room.sent
+    shown = frame["meta"]["task"]
+    assert shown == task[: min(1_000, len(shown) - 1)] + "…"
+    assert 1 < len(shown) <= 1_001
+    assert len(nio.Api.to_json(shown)) < len(nio.Api.to_json(task))
+    if character == "t":
+        assert len(shown) == 1_001
+    assert frame["snapshot"]["md"] == f"🔧 `{name}` [1]"
+    [tool] = _frame_tools(frame)
+    assert tool["tool_name"] == name
+    assert "args_preview" not in tool
+    assert max(room.sent_bytes) <= _MAX_FRAME_BYTES
+
+
+@pytest.mark.asyncio
 async def test_a_huge_model_name_still_fits_the_room() -> None:
     """A model's display name past any sensible length is cut, so the frame of a run without text still fits."""
     room = FrameRoom(encrypted=True)

@@ -512,18 +512,7 @@ def test_tool_previews_are_cut_to_300_characters_and_marked_truncated() -> None:
     assert (short_row.args_preview, short_row.result_preview, short_row.truncated) == ("path=a.txt", None, False)
 
 
-@pytest.mark.parametrize(
-    ("task", "shown"),
-    [
-        ("t" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1), "t" * 9_992 + "…"),
-        (
-            "Check this\n-----BEGIN PRIVATE KEY-----\n" + "x" * REDACTION_MAX_TEXT_INPUT_CHARS,
-            f"Check this\n{REDACTED}…",
-        ),
-    ],
-    ids=["byte-budget-cut", "scan-limit-cut"],
-)
-def test_the_task_is_redacted_once_with_a_bounded_scan(monkeypatch: pytest.MonkeyPatch, task: str, shown: str) -> None:
+def test_the_task_is_redacted_once_with_a_bounded_scan(monkeypatch: pytest.MonkeyPatch) -> None:
     """An oversized task shows its bounded, redacted head with an ellipsis, reused by snapshots."""
     redacted: list[str] = []
 
@@ -532,9 +521,19 @@ def test_the_task_is_redacted_once_with_a_bounded_scan(monkeypatch: pytest.Monke
         return redact_sensitive_text(text)
 
     monkeypatch.setattr(activity_module, "redact_sensitive_text", recording)
+    task = "t " * (REDACTION_MAX_TEXT_INPUT_CHARS // 2) + "end"
     a = _activity(task=task)
-    assert a.snapshot().task == a.snapshot().task == shown
+    assert a.snapshot().task == a.snapshot().task == "t " * 4_996 + "…"
     assert redacted == [task[:REDACTION_MAX_TEXT_INPUT_CHARS]]
+
+
+def test_the_task_drops_a_partial_url_after_a_large_redaction() -> None:
+    """A redacted PEM block must not pull a credential at the scan boundary into view."""
+    url_head = "http://user:fake-password"
+    pem = "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n"
+    head = pem.format("x" * (REDACTION_MAX_TEXT_INPUT_CHARS - len(pem.format("")) - len(url_head)))
+    assert _activity(task=f"{head}{url_head}@example.test").snapshot().task == f"{REDACTED}\n…"
+    assert _activity(task="t" * (REDACTION_MAX_TEXT_INPUT_CHARS + 1)).snapshot().task == "…"
 
 
 def test_a_restored_child_s_title_is_redacted_whole_then_cut_to_one_line_of_80() -> None:

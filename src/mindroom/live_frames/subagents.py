@@ -157,6 +157,23 @@ def _run_meta(snapshot: SubagentSnapshot, *, full: bool) -> dict[str, object]:
     return meta
 
 
+def _fit_snapshot_task(frame: _Frame, task: str, fits: Callable[[_Frame], bool]) -> None:
+    """Try the old 1,000-character preview plus an ellipsis, or less if that still does not fit."""
+    if fits(frame):
+        return
+    meta = frame["meta"]
+    assert isinstance(meta, dict)
+    lengths = range(min(1_000, len(task)), -1, -1)
+
+    def fits_task(length: int) -> bool:
+        meta["task"] = task[:length] + "…"
+        return fits(frame)
+
+    if not fits_task(lengths[0]):
+        index = bisect_left(lengths, True, lo=1, key=fits_task)
+        meta["task"] = task[: lengths[index]] + "…" if index < len(lengths) else task
+
+
 def _trimmed(before: SubagentSnapshot, after: SubagentSnapshot) -> bool:
     """Return whether the transcript caps removed items, or the start of the oldest text, between two snapshots."""
     oldest = next((item.text for item in before.items if item.kind == "text"), None)
@@ -289,7 +306,7 @@ class _Stream(RunFrameStream["tuple[SubagentSnapshot, LiveDocs]"]):
         return self.envelope(snapshot.delegation_id, meta, delta=delta)
 
     def _fitted_snapshot(self, snapshot: SubagentSnapshot, fits: Callable[[_Frame], bool]) -> tuple[_Frame, LiveDocs]:
-        """Return a snapshot frame within the size limit: without progress, then previews, then the oldest text.
+        """Fit a snapshot by dropping progress, previews, the oldest text, and finally shortening the task.
 
         Running progress is dropped before any text is cut. After that, the run's usage never costs the previews: a
         frame that would fit with previews if it left the usage out keeps both, without that much of the oldest text
@@ -315,17 +332,21 @@ class _Stream(RunFrameStream["tuple[SubagentSnapshot, LiveDocs]"]):
 
             return built(previews, progress, bisect_left(range(text_length + 1), True, lo=1, key=fits_cut))
 
-        if not self.previews:
-            return cut(False, False)
-        has_progress = any("progress" in tool for tool in docs.tools)
-        if has_progress:
-            frame, docs = built(True, False, 0)
-        if not fits(frame) and fits({**frame, "meta": _run_meta(snapshot, full=True)}):
-            frame, docs = cut(True, not has_progress)
-        if not fits(frame):
-            frame, docs = built(False, False, 0)
-        # The frame without any text always fits, as the caps bound the rest.
-        return (frame, docs) if fits(frame) else cut(False, False)
+        if self.previews:
+            has_progress = any("progress" in tool for tool in docs.tools)
+            if has_progress:
+                frame, docs = built(True, False, 0)
+            if not fits(frame) and fits({**frame, "meta": _run_meta(snapshot, full=True)}):
+                frame, docs = cut(True, not has_progress)
+            if not fits(frame):
+                frame, docs = built(False, False, 0)
+            if fits(frame):
+                return frame, docs
+
+        # Uncapped tool names can still make the frame too large after cutting all the text.
+        frame, docs = cut(False, False)
+        _fit_snapshot_task(frame, snapshot.task, fits)
+        return frame, docs
 
 
 class _Publisher:
