@@ -82,20 +82,19 @@ def _retained_viewed_images(messages: Sequence[Message]) -> set[tuple[int, int]]
 def project_history_media_for_replay(messages: Sequence[Message]) -> list[Message]:
     """Drop the media of replayed history except batch-pruned viewed images, noting the viewed images left out.
 
-    Attachments replay as the text that names them; only images ``image_result`` marks as viewed replay, pruned
-    in batches by count and byte size. Messages without media are returned as they are; the others are copies, so stored runs
-    never change.
+    Keep viewed images in batches and audio items for the provider to render the same omission note as in the turn.
+    Other attachments replay as the text that names them. Stored runs never change.
     """
     retained = _retained_viewed_images(messages)
     projected: list[Message] = []
     for message_index, message in enumerate(messages):
-        if not (message.images or message.audio or message.videos or message.files):
+        if not (message.images or message.videos or message.files):
             projected.append(message)
             continue
         images = message.images or ()
         kept = [image for image_index, image in enumerate(images) if (message_index, image_index) in retained]
         omitted = sum(_is_viewed_image(image) for image in images) - len(kept)
-        copy = replace(message, images=kept or None, audio=None, videos=None, files=None)
+        copy = replace(message, images=kept or None, videos=None, files=None)
         if omitted:
             copy = replace(copy, content=_content_with_viewed_image_omission(message, omitted), compressed_content=None)
         projected.append(copy)

@@ -2,8 +2,7 @@
 
 Media a route never accepts (``Capabilities.omitted_media``) and media a route rejected earlier in this
 process are replaced up front by a note telling the model the attachment was not inspected. On routes that
-accept audio, inline audio on any message followed by an assistant message is also replaced up front by a
-byte-stable note so later requests of a turn do not resend audio the model already heard. Routes that earlier
+accept audio, replayed or answered inline audio is replaced up front by a byte-stable note rather than resent. Routes that earlier
 accepted transcoded WebP after an image format/MIME rejection also transcode local WebP images to PNG/JPEG up
 front. When the provider then rejects the request before the attempt committed (no visible output and no hosted
 tool that acts), an image format/MIME rejection first retries once after transcoding local WebP images to
@@ -139,10 +138,8 @@ def _note(
 
 
 def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
-    """Return copies dropping inline audio from messages followed by an assistant message, leaving a stable note."""
+    """Replace audio in history or before an assistant message with a stable note."""
     last_assistant = max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
-    if last_assistant <= 0 or not any(message.audio for message in messages[:last_assistant]):
-        return list(messages)
     return [
         replace(
             message,
@@ -156,7 +153,7 @@ def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
                 ),
             ),
         )
-        if index < last_assistant and message.audio
+        if message.audio and (message.from_history or index < last_assistant)
         else message
         for index, message in enumerate(messages)
     ]

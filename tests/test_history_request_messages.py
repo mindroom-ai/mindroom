@@ -137,10 +137,10 @@ def _stored_scope(golden: dict[str, Any]) -> HistoryScope:
 
 
 def _as_replayed(stored: dict[str, Any]) -> Message:
-    """Return a stored message dict as history replays it: a history copy whose only media are viewed images."""
+    """Return a stored message dict as history replays it: a history copy with viewed images and audio omission inputs."""
     message = Message.from_dict(stored)
     viewed = [image for image in message.images or () if image.id.startswith(VIEWED_IMAGE_ID_PREFIX)]
-    return replace(message, images=viewed or None, audio=None, videos=None, files=None, from_history=True)
+    return replace(message, images=viewed or None, videos=None, files=None, from_history=True)
 
 
 def _selection_cases() -> list[Any]:
@@ -502,19 +502,21 @@ def test_history_viewed_images_fit_the_aggregate_byte_cap(monkeypatch: pytest.Mo
     assert history[0].compressed_content is None
 
 
-def test_history_drops_every_other_media_kind() -> None:
+@pytest.mark.parametrize("content", [b"audio", b""])
+def test_history_preserves_voice_metadata_but_drops_other_attachments(content: bytes) -> None:
     stored = Message(
         role="user",
         content="voice note",
-        audio=[Audio(content=b"audio", mime_type="audio/ogg")],
+        audio=[Audio(content=content, mime_type="audio/ogg")],
         images=[Image(content=b"photo"), _viewed_image(1, b"viewed")],
         files=[File(content=b"file", mime_type="text/plain")],
         videos=[Video(content=b"video")],
     )
 
-    (replayed,) = _replay([_agent_run("run", messages=[stored])])
+    (replayed,) = _replay([_agent_run("run", messages=[Message.from_dict(stored.to_dict())])])
 
-    assert (replayed.audio, replayed.files, replayed.videos) == (None, None, None)
+    assert replayed.audio == stored.audio
+    assert (replayed.files, replayed.videos) == (None, None)
     assert [image.id for image in replayed.images or []] == [f"{VIEWED_IMAGE_ID_PREFIX}1"]
     assert replayed.content == "voice note"
     assert stored.audio

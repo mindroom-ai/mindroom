@@ -23,7 +23,7 @@ from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.media import Image
+from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
 from mindroom.media_inputs import MediaInputs
@@ -323,6 +323,63 @@ async def test_viewed_pictures_extend_a_warm_hold_until_one_batch_is_dropped(
     assert count_pictures(fourteenth) == 5
     [next_turn] = await conversation.turn("Describe what you can still see.")
     _extends(next_turn, fourteenth, _assistant())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model_id"), [("anthropic", _DIRECT_OPUS), ("openrouter", "example/listener")])
+@pytest.mark.parametrize("file_disappears", [False, True])
+async def test_voice_replay_extends_the_last_request_and_keeps_its_usage_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
+    file_disappears: bool,
+) -> None:
+    """The first request can hear the clip; later requests agree on what they send and size."""
+    claude = provider == "anthropic"
+    arguments = {"action": "add", "a": 2, "b": 3}
+    tool_use = {"type": "tool_use", "id": "call_1", "name": "calculate", "input": arguments}
+    chat_call = {
+        "index": 0,
+        "type": "function",
+        "id": "call_1",
+        "function": {"name": "calculate", "arguments": json.dumps(arguments)},
+    }
+    call = (
+        sse_reply([tool_use], stop_reason="tool_use") if claude else _reply({"tool_calls": [chat_call]}, "tool_calls")
+    )
+    conversation = _Conversation.start(tmp_path, monkeypatch, call, provider=provider, model_id=model_id)
+    seen = _observe_last_request(conversation, monkeypatch)
+    wav = b"RIFF....WAVE"
+    path = tmp_path / "voice.wav"
+    path.write_bytes(wav)
+    clip = Audio(filepath=str(path), format="wav") if file_disappears else Audio(content=wav, format="wav")
+
+    initial, final = await conversation.turn("What is my voice note asking?", media=MediaInputs(audio=(clip,)))
+    marker = "[Inline media unavailable for this model]" if claude else "[Earlier inline audio omitted]"
+    assert ("input_audio" in json.dumps(initial)) is not claude
+    assert (marker in json.dumps(initial)) is claude
+    assert marker in json.dumps(final)
+    assert "input_audio" not in json.dumps(final)
+    if file_disappears:
+        path.unlink()
+    [replayed] = await conversation.turn("Now explain your answer.")
+    if claude:
+        assert _plain(replayed["system"]) == _plain(final["system"])
+    _extends(replayed, final, _assistant() if claude else {"role": "assistant", "content": "ok"})
+    model, answered = seen[-1]
+    request = replace(answered, messages=answered.messages[:-1])
+    assert any(message.audio for message in request.messages if message.from_history)
+    anchor = RequestSizer(model, provider).size(request).anchor_index
+    assert anchor == len(seen[-2][1].messages) - 1
+    larger = replace(
+        request,
+        messages=[
+            replace(message, audio=[Audio(id=clip.id, content=wav * 1024, format="wav")]) if message.audio else message
+            for message in request.messages
+        ],
+    )
+    assert model.request_tokens(request) == model.request_tokens(larger)
 
 
 @pytest.mark.asyncio

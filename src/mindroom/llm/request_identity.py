@@ -2,7 +2,7 @@
 
 A request's identity before message ``i`` digests the route's context key (``ModelProvider.context_key``: the cache
 route and what it renders besides the messages) and each message before ``i``: its fields a route can send, and the
-content of its media rather than their references. A queued-message notice adds nothing, since a reply only removes
+content of its media rather than their references, except audio (only its omission note can anchor a later request). A queued-message notice adds nothing, since a reply only removes
 one, or moves it last, after the request that held it. An unknown context has no identities; a URL media item or a
 local file that is gone makes identities unknown from that message on.
 """
@@ -134,7 +134,7 @@ def matching_answer_indices(
 def message_digest(message: Message, *, count_queued_notices: bool = False) -> bytes | None:
     """Return the digest of what ``message`` can give a model, empty for a queued notice unless counted by text.
 
-    None when its content cannot be known here: a media item at a URL, or a local file that is gone.
+    None when non-audio media cannot be identified here: an item at a URL, or a local file that is gone.
     """
     if is_queued_notice_message(message):
         if not count_queued_notices:
@@ -144,7 +144,8 @@ def message_digest(message: Message, *, count_queued_notices: bool = False) -> b
     fields = {key: value for key, value in without_media.to_dict().items() if key not in _UNSENT_FIELDS}
     media: list[object] = []
     for kind, item in media_items(message):
-        identity = _media_identity(item)
+        # An answer that heard inline audio cannot anchor a later request. The omission note uses only the clip ID.
+        identity = item.id if kind == "audio" else _media_identity(item)
         if identity is None:
             return None
         media.append([kind, identity])
