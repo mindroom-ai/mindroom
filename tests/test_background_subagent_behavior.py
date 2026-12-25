@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom import ai
 from mindroom.agent_loop import run as agent_loop_run
 from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
@@ -46,6 +47,7 @@ from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT
 from mindroom.hooks.context import HookBindings
 from mindroom.hooks.decorators import hook
 from mindroom.live_frames.subagents import _run_meta
+from mindroom.llm.events import RunFinished
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.orchestration import tool_job_runtime as tool_job_coordinator
 from mindroom.prompts import BACKGROUND_JOBS_CONTINUED_NOTICE, SUBAGENT_RESTART_CONTINUATION_PROMPT
@@ -109,6 +111,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.delegation.targets import _FollowUpLookup
     from mindroom.hooks.context import AfterAnswerContext
+    from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelRequest
     from mindroom.reply_scope import SpanHandle
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
@@ -3217,7 +3220,10 @@ async def test_peer_wait_ends_without_polling(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["thread", "requester", "silent", "workflow", "sandbox", "ended", "revoked"])
+@pytest.mark.parametrize(
+    "scope",
+    ["thread", "requester", "silent", "workflow", "sandbox", "ended", "finishing", "revoked"],
+)
 async def test_peer_lookup_respects_conversation_and_live_grants(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3240,7 +3246,17 @@ async def test_peer_lookup_respects_conversation_and_live_grants(
         await held.wait()
 
     conversation.grant = grant
-    await conversation.open([Await(block), *answer("Done")])
+    if scope == "finishing":
+
+        async def hold_finished(event: RunEvent) -> None:
+            if isinstance(event, RunFinished) and event.record.agent_id == "code":
+                await block()
+            await delegation_lifecycle.observe_child_event(event)
+
+        monkeypatch.setattr(ai, "observe_child_event", hold_finished)
+        await conversation.open(answer("Done"))
+    else:
+        await conversation.open([Await(block), *answer("Done")])
     owner = {
         "thread": replace(_IDENTITY, thread_id="$other", resolved_thread_id="$other"),
         "requester": replace(_IDENTITY, requester_id=other),
@@ -3281,7 +3297,7 @@ async def test_peer_lookup_respects_conversation_and_live_grants(
         assert '{"peers": []}' in text
         expected = (
             "no longer runs. Its starter (chat) can continue it."
-            if scope == "ended"
+            if scope in {"ended", "finishing"}
             else "not available in this conversation."
         )
         assert expected in text
@@ -3291,7 +3307,12 @@ async def test_peer_lookup_respects_conversation_and_live_grants(
 
 
 @pytest.mark.asyncio
-async def test_peer_pending_limits_are_per_sender(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_peer_pending_limits_are_per_sender(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delivered: bool,
+) -> None:
     """One full sender cannot stop a second worker from writing to the same receiver."""
     config = _swarm_config()
     config.agents["leader"].delegate_to = ["code", "review", "research"]
@@ -3327,8 +3348,13 @@ async def test_peer_pending_limits_are_per_sender(tmp_path: Path, monkeypatch: p
         assert _request_text(conversation, "review").count('"status": "queued"') == 5
         assert "already have 5 pending messages" in _request_text(conversation, "review")
         assert '"status": "queued"' in _request_text(conversation, "research")
-        release.set()
-        await wait_for_status(conversation.runtime, receiver.job_id, "completed")
+        if delivered:
+            release.set()
+            await wait_for_status(conversation.runtime, receiver.job_id, "completed")
+        else:
+            cancel = tool_call("job", "cancel", action="cancel", job_id=receiver.job_id)
+            await conversation.reply(calls(cancel), answer("Stopped"))
+            await wait_for_status(conversation.runtime, receiver.job_id, "cancelled")
         events = [
             json.loads(line)
             for log in tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl")
@@ -3336,7 +3362,7 @@ async def test_peer_pending_limits_are_per_sender(tmp_path: Path, monkeypatch: p
         ]
         notes = [event["data"] for event in events if event["kind"] == "peer_message"]
         assert len(notes) == 6
-        assert all(note["delivered"] for note in notes)
+        assert all(note["delivered"] == delivered for note in notes)
         assert {note["caller_agent_name"] for note in notes} == {"review", "research"}
     finally:
         await conversation.close()

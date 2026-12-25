@@ -2123,7 +2123,7 @@ class ToolJobRuntime:
                 continue
             channel = (
                 find_owned_steering_channel(storage_root, subagent_id, owner=job.owner, caller_depth=job.depth)
-                if job.status in _RUNNING_STATUSES
+                if job.status in _RUNNING_STATUSES and not entry.cancel_in_flight
                 else None
             )
             live = channel if isinstance(channel, SteeringChannel) and not channel.closed else None
