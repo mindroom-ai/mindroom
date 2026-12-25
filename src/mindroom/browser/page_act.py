@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from mindroom.browser.browser_settle import browser_settle_scope
 from mindroom.browser.cdp_targeting import (
     cdp_evaluate,
+    cdp_fill,
+    cdp_select,
+    cdp_type,
     dispatch_click,
     dispatch_drag,
-    dispatch_fill,
     dispatch_hover,
     dispatch_scroll,
-    dispatch_select,
-    dispatch_type,
 )
 from mindroom.browser.input_authority import (
     BROWSER_INPUT_GUARD,
@@ -60,9 +60,7 @@ class _BrowserEvaluateSyntaxError(ValueError, BrowserActionNotSentError):
 async def _evaluate_script(
     tab: BrowserTabState,
     fn: str,
-    selector: str | None,
-    *,
-    target: ResolvedRef | None = None,
+    target: ResolvedRef | None,
 ) -> Any:  # noqa: ANN401 - JS value
     """Evaluate a JS expression or arrow function on the page or one selected element."""
     # A nested eval can raise the same syntax error after the supplied script has already run.
@@ -75,9 +73,9 @@ async def _evaluate_script(
         raise _BrowserEvaluateSyntaxError(msg)
     if target is not None and target.needs_cdp_targeting:
         return await cdp_evaluate(tab.page, target, fn, warm_cdp=tab.cdp_session)
-    if selector is None:
+    if target is None or target.selector is None:
         return await dispatch_browser_input(tab.page.evaluate, fn)
-    return await dispatch_browser_input(tab.page.eval_on_selector, selector, fn)
+    return await dispatch_browser_input(tab.page.eval_on_selector, target.selector, fn)
 
 
 _DIALOG_ACCEPT_KEYS = frozenset({"enter", "return", "numpadenter"})
@@ -247,7 +245,7 @@ async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -
     slowly = request.get("slowly") is True
     submit = request.get("submit") is True
     if target.needs_cdp_targeting:
-        await dispatch_type(tab.page, target, text=text, slowly=slowly, submit=submit, warm_cdp=tab.cdp_session)
+        await cdp_type(tab.page, target, text=text, slowly=slowly, submit=submit, warm_cdp=tab.cdp_session)
         return {"text": text}
     assert target.selector is not None
     await resilient_fill(tab.page, target.selector, text, slowly=slowly)
@@ -288,7 +286,7 @@ async def _dispatch_fill_act(tab: BrowserTabState, request: Mapping[str, Any]) -
         value = str(item.get("value", ""))
         if target.needs_cdp_targeting:
             try:
-                await dispatch_fill(tab.page, target, value, warm_cdp=tab.cdp_session)
+                await cdp_fill(tab.page, target, value, warm_cdp=tab.cdp_session)
             except BrowserActionNotSentError as exc:
                 if not updated:
                     raise
@@ -334,7 +332,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
         assert isinstance(values, list)
         str_values = [str(v) for v in values]
         if target.needs_cdp_targeting:
-            await dispatch_select(tab.page, target, str_values, warm_cdp=tab.cdp_session)
+            await cdp_select(tab.page, target, str_values, warm_cdp=tab.cdp_session)
         else:
             assert target.selector is not None
             await resilient_select(tab.page, target.selector, str_values)
@@ -353,7 +351,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
     fn = clean_str(request.get("fn"))
     assert fn is not None
     target = resolve_ref(tab, clean_str(request.get("ref")))
-    return {"result": await _evaluate_script(tab, fn, target.selector if target is not None else None, target=target)}
+    return {"result": await _evaluate_script(tab, fn, target)}
 
 
 async def _execute_batch(
