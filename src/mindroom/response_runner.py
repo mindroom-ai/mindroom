@@ -534,14 +534,14 @@ class ResponseRunner:
             payload = model_payload(self.deps.runtime.config, model_name) if model_name is not None else None
             handle.set_reply_model(payload)
 
-    def _agent_placeholder_model_name(
+    def _placeholder_model_name(
         self,
         target: MessageTarget,
         *,
         requester_id: str | None,
         explicit: str | None,
     ) -> str:
-        """Apply the requester's budget without logging fallback to pick the agent placeholder's model."""
+        """Apply the requester's budget without logging fallback to pick the placeholder's model."""
         return resolve_turn_model(
             self.deps.runtime.config,
             self.deps.runtime_paths,
@@ -559,14 +559,14 @@ class ResponseRunner:
         ).model_name
 
     def placeholder_ai_run_content(self, target: MessageTarget, *, requester_id: str | None) -> dict[str, Any]:
-        """Return the provisional run metadata of an agent reply's placeholder that another owner sends.
+        """Return the provisional run metadata of a reply's placeholder that another owner sends.
 
         An interactive selection's acknowledgement is that placeholder, which the answer then edits instead of
         sending its own; it names the model the answer's turn resolves for ``requester_id``.
         """
-        if has_turn_planners(self.deps.tool_runtime):
+        if self.deps.agent_name not in self.deps.runtime.config.teams and has_turn_planners(self.deps.tool_runtime):
             return {}
-        model_name = self._agent_placeholder_model_name(target, requester_id=requester_id, explicit=None)
+        model_name = self._placeholder_model_name(target, requester_id=requester_id, explicit=None)
         return build_streaming_ai_run_metadata_content(self.deps.runtime.config, model_name)
 
     @property
@@ -1010,7 +1010,7 @@ class ResponseRunner:
             # The child can finish before the queued turn runs; then the normal collect prompt applies.
             blocker = bool(active) and (blocker or not ended)
         request = self._job_follow_up_request(key, event.event_id, blocker=blocker, workflow_control=workflow_control)
-        fate = await self._generate_job_follow_up(request)
+        fate = await self.generate_owner_response(request)
         if isinstance(fate, Unclaimed):
             await self.deps.settle_ignored_sources((event.event_id,))
 
@@ -1207,14 +1207,6 @@ class ResponseRunner:
             # The follow-up's runs name it as their source, so the replay of one a restart cut short continues them.
             matrix_run_metadata={MATRIX_SOURCE_EVENT_IDS_METADATA_KEY: [follow_up_id]},
         )
-
-    async def _generate_job_follow_up(self, request: ResponseRequest) -> SourceFate:
-        """Answer as this agent, or as this team, which owns the jobs its members started."""
-        config = self.deps.runtime.config
-        team = config.teams.get(self.deps.agent_name)
-        if team is None:
-            return await self.generate_response(request)
-        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
 
     def _build_compaction_lifecycle(
         self,
@@ -1870,6 +1862,14 @@ class ResponseRunner:
         )
         return claimed
 
+    async def generate_owner_response(self, request: ResponseRequest) -> SourceFate:
+        """Answer as this configured team or individual agent, without choosing a new owner."""
+        config = self.deps.runtime.config
+        team = config.teams.get(self.deps.agent_name)
+        if team is None:
+            return await self.generate_response(request)
+        return await self.generate_team_response_helper(request, member_names=team.agents, team_mode=team.mode)
+
     async def generate_team_response_helper(
         self,
         request: ResponseRequest,
@@ -2113,7 +2113,7 @@ class ResponseRunner:
                 ),
                 None,
             )
-            placeholder_model_name: str | None = self._agent_placeholder_model_name(
+            placeholder_model_name: str | None = self._placeholder_model_name(
                 target,
                 requester_id=request.response_envelope.requester_id,
                 explicit=runtime_model.model_name,

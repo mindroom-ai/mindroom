@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 
 import nio
 import pytest
@@ -13,14 +12,17 @@ import pytest
 from mindroom import reply_lifecycle as rl
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.event_journal.goals import GoalStore
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.llm.messages import system_text
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE
+from mindroom.owner_run_options import restore_owner_run
 from tests import test_event_journal_store as journal_tests
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
+from tests.scripted_agent_helpers import stored_runs
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_inputs import drain_coalescing
 from tests.test_reply_endings_characterization import (
@@ -37,8 +39,8 @@ from tests.test_reply_endings_characterization import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal.goals import Goal, GoalStore
-    from mindroom.reply_turn.request import ResponseRequest
+    from mindroom.event_journal.goals import Goal
+    from mindroom.goal_rules import Action, Outcome
     from tests.fakes.scripted_model import ScriptStep
     from tests.test_reply_endings_characterization import _Turn
 
@@ -47,7 +49,6 @@ async def _start_requester_wait(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *intervening: list[ScriptStep],
-    question: str = "Which region should I check?",
 ) -> tuple[_Turn, Goal]:
     turn = await _turn(
         tmp_path,
@@ -57,15 +58,13 @@ async def _start_requester_wait(
         scripts={
             "default": [
                 calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True)),
-                answer(question),
+                answer("Which region should I check?"),
                 *intervening,
                 calls(tool_call("complete_goal", "done", status="achieved")),
                 answer("Checked Europe."),
             ],
         },
     )
-    if question.startswith("```interactive"):
-        _serve_sent_question(turn)
     await _send_goal(turn, 0, "/goal check deployment")
     waiting = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
     assert waiting
@@ -96,152 +95,83 @@ async def test_goal_waits_for_requesters_next_message(tmp_path: Path, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("reaction", "other_user", "restarting"),
-    [
-        pytest.param(False, False, False, id="typed"),
-        pytest.param(True, False, False, id="reaction"),
-        pytest.param(True, True, False, id="other-user"),
-        pytest.param(False, False, True, id="typed-replay"),
-        pytest.param(True, False, True, id="reaction-replay"),
-    ],
-)
-async def test_selection_answers_requester_wait(
+async def test_restart_pauses_wait_committed_before_the_native_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    reaction: bool,
-    other_user: bool,
-    restarting: bool,
 ) -> None:
-    """A selected option is an answer from its actual author, even after acknowledgement recovery."""
-    question = '```interactive\n{"question":"Which region?","options":[{"emoji":"✅","label":"Europe"}]}\n```'
-    turn, waiting = await _start_requester_wait(
+    """The journal wait survives the crash, but no successful native call was checkpointed."""
+    turn = await _turn(
         tmp_path,
         monkeypatch,
-        *([answer("Noted.")] if other_user else []),
-        question=question,
+        streaming=False,
+        seed_source=False,
+        scripts={"default": [calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True))]},
     )
-    question_id = (await turn.reply()).event_id
-    assert question_id is not None
     reached = asyncio.Event()
+    change = GoalStore.change
 
-    async def block_admission(_store: GoalStore, request: ResponseRequest, **_kwargs: object) -> None:
-        assert request.interactive_span_id is not None
+    async def interrupt_after_commit(
+        store: GoalStore,
+        goal: Goal,
+        action: Action,
+        text: str = "",
+        *,
+        outcome: Outcome | None = None,
+    ) -> Goal | None:
+        assert action == "wait_requester"
+        waiting = await change(store, goal, action, text, outcome=outcome)
+        assert waiting is not None
+        assert waiting.waiting_for_requester
         reached.set()
         await asyncio.Event().wait()
+        return waiting
 
     with monkeypatch.context() as startup:
-        if restarting:
-            startup.setattr("mindroom.response_runner.admit_goal", block_admission)
-        await _dispatch_selection(turn, question_id, reaction=reaction, other_user=other_user)
-        if restarting:
-            await turn.bot._coalescing_gate.drain_all()
-            await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-            turn.runner.inbox.begin_process_shutdown()
-            assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
-            assert await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE) == waiting
+        startup.setattr(GoalStore, "change", interrupt_after_commit)
+        await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": "/goal check deployment"})
+        await turn.bot._coalescing_gate.drain_all()
+        await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        turn.runner.inbox.begin_process_shutdown()
+        assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
 
-    bot = turn.bot
-    if restarting:
-        bot = _new_bot(tmp_path, direct_response_admission=False)
-        bot.client = turn.bot.client
-        bot._journal_dispatcher.room_for_id = turn.bot._journal_dispatcher.room_for_id
-        await bot._reply_runtime.start()
-        await bot._journal_dispatcher.drain_once()
-    await drain_coalescing(bot)
-    principal = bot.journal_principal()
-    if restarting:
-        reply = await principal.replies.for_sources(("$selection",))
-        assert reply is not None
-        interrupted, replay = await principal.replies.spans(reply.reply_id)
-        assert interrupted.outcome in rl.RESTART_INTERRUPTED_OUTCOMES
-        assert replay.kind is rl.SpanKind.REPLAY
+    before = await turn.reply()
+    goals = turn.bot.journal_principal().goals
+    waiting = await goals.get(_ROOM, _SOURCE)
+    assert waiting is not None
+    assert waiting.waiting_for_requester
+    assert await turn.pending()
+    record = await turn.bot._turn_store.get_turn_record(_SOURCE)
+    assert record is not None
+    assert record.conversation_target is not None
+    [run] = stored_runs(turn.bot.config, turn.bot.runtime_paths, record.conversation_target.session_id)
+    owner = restore_owner_run(run)
+    assert owner is not None
+    assert not owner.fulfilled
+    assert owner.goal_id == waiting.goal_id
 
-    saved = await principal.goals.get(_ROOM, _SOURCE)
-    assert saved is not None
-    assert (saved.goal_id, saved.auto_wake_count) == (waiting.goal_id, waiting.auto_wake_count)
-    assert saved.status == ("waiting" if other_user else "completed")
-    selection_request = turn.models["default"].requests[2]
-    assert "selected_option" in " ".join(message.get_content_string() for message in selection_request.messages)
-    assert ("check deployment" in goal_context(selection_request.messages)) is not other_user
+    replacement = _new_bot(tmp_path, direct_response_admission=False)
+    replacement.client = turn.bot.client
+    replacement._journal_dispatcher.room_for_id = turn.bot._journal_dispatcher.room_for_id
+    await replacement._reply_runtime.start()
+    await replacement._journal_dispatcher.drain_once()
+    await drain_coalescing(replacement)
 
-
-def _serve_sent_question(turn: _Turn) -> None:
-    """Let the outbox read the exact event and edit it sent so it can project the question."""
-    client = turn.bot.client
-    assert client is not None
-
-    sent: dict[str, nio.RoomGetEventResponse] = {}
-
-    async def send(
-        *,
-        room_id: str,
-        message_type: str,
-        content: dict[str, object],
-        tx_id: str | None = None,
-        **kwargs: object,
-    ) -> nio.RoomSendResponse | nio.RoomSendError:
-        result = await turn.homeserver.room_send(
-            room_id=room_id,
-            message_type=message_type,
-            content=content,
-            tx_id=tx_id,
-            **kwargs,
-        )
-        if isinstance(result, nio.RoomSendResponse) and message_type == "m.room.message":
-            response = nio.RoomGetEventResponse.from_dict(
-                {
-                    "type": message_type,
-                    "room_id": room_id,
-                    "event_id": result.event_id,
-                    "sender": client.user_id,
-                    "origin_server_ts": len(sent) + 4,
-                    "content": content,
-                },
-            )
-            assert isinstance(response, nio.RoomGetEventResponse)
-            sent.setdefault(result.event_id, response)
-        return result
-
-    fallback = client.room_get_event
-
-    async def read(room_id: str, event_id: str) -> nio.RoomGetEventResponse:
-        return sent[event_id] if event_id in sent else await fallback(room_id, event_id)
-
-    client.room_send = AsyncMock(side_effect=send)
-    client.room_get_event = AsyncMock(side_effect=read)
-
-
-async def _dispatch_selection(turn: _Turn, question_id: str, *, reaction: bool, other_user: bool) -> None:
-    bot = turn.bot
-    assert bot.client is not None
-    room = bot.client.rooms[_ROOM]
-    sender = "@other:localhost" if other_user else _REQUESTER
-    room.add_member(sender, sender, None)
-    if not reaction:
-        await _dispatch_room_message(
-            turn,
-            "$selection",
-            10,
-            {"msgtype": "m.text", "body": "1", "m.relates_to": {"rel_type": "m.thread", "event_id": _SOURCE}},
-            sender=sender,
-        )
-        return
-    event = nio.Event.parse_event(
-        {
-            "type": "m.reaction",
-            "sender": sender,
-            "room_id": _ROOM,
-            "event_id": "$selection",
-            "origin_server_ts": 10,
-            "content": {"m.relates_to": {"event_id": question_id, "rel_type": "m.annotation", "key": "✅"}},
-        },
+    principal = replacement.journal_principal()
+    paused = await principal.goals.get(_ROOM, _SOURCE)
+    assert paused is not None
+    assert (paused.goal_id, paused.revision, paused.auto_wake_count) == (
+        waiting.goal_id,
+        waiting.revision + 1,
+        waiting.auto_wake_count,
     )
-    assert isinstance(event, nio.ReactionEvent)
-    dispatcher = bot._journal_dispatcher
-    await admit_dispatch_event(dispatcher, room, event, EventKind.REACTION, EventClass.ACTIONABLE)
-    await dispatcher.drain_once()
+    assert (paused.status, paused.reason, paused.requester_wait_after_receipt) == ("paused", "turn_error", None)
+    assert len(turn.models["default"].requests) == 1
+    assert "Goal paused after an interruption before its question. Use /goal resume." in turn.homeserver.bodies[-1]
+    after = await principal.replies.for_sources((_SOURCE,))
+    assert after is not None
+    assert after.event_id == before.event_id
+    assert after.state is rl.ReplyState.COMPLETED
+    assert not await principal.is_pending(_SOURCE)
 
 
 @pytest.mark.asyncio

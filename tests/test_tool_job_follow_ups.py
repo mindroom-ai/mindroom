@@ -1090,7 +1090,7 @@ async def test_a_teams_follow_up_runs_as_the_team(tmp_path: Path) -> None:
     key = replace(_runner_key(bot), recipient="crew")
     request = runner._job_follow_up_request(key, "job-follow-up:1")
     with patch.object(runner, "generate_team_response_helper", team_response):
-        assert await runner._generate_job_follow_up(request) == Owned()
+        assert await runner.generate_owner_response(request) == Owned()
     team_response.assert_awaited_once()
     assert team_response.await_args.args == (request,)
     assert team_response.await_args.kwargs["member_names"] == ["general"]
@@ -1115,7 +1115,7 @@ async def test_a_follow_up_waits_for_the_running_reply_and_skips_what_it_collect
         await runtime.acknowledge_wait("work", collected.claim)
         request = runner._job_follow_up_request(key, "job-follow-up:1")
         # Nothing claimed a reply for it, so its source settles.
-        assert await runner._generate_job_follow_up(request) == Unclaimed(UnclaimedReason.NOT_DUE)
+        assert await runner.generate_owner_response(request) == Unclaimed(UnclaimedReason.NOT_DUE)
         await runner._run_job_follow_up(event)
         assert await bot._reply_runtime.store.replies.for_sources(("job-follow-up:1",)) is None
         assert not await bot.journal_principal().is_pending("job-follow-up:1")
@@ -1201,7 +1201,7 @@ async def test_an_open_reply_holds_its_ended_jobs_until_it_ends(  # noqa: PLR091
             if not capped:
                 event = await _follow_up(principal, key, "job-follow-up:already-admitted")
                 request = runner._job_follow_up_request(key, event.event_id)
-                assert await runner._generate_job_follow_up(request) == Unclaimed(UnclaimedReason.NOT_DUE)
+                assert await runner.generate_owner_response(request) == Unclaimed(UnclaimedReason.NOT_DUE)
 
                 await _ended(
                     runtime,
@@ -1801,7 +1801,7 @@ async def test_follow_up_yields_while_human_turn_prepares_before_lock(tmp_path: 
                 assert lifecycle.has_waiting_messages_from(target, key.requester_id)
                 follow_up_request = runner._job_follow_up_request(key, "job-follow-up:1", blocker=blocker)
                 assert not await runner._follow_up_due(follow_up_request)
-                assert await runner._generate_job_follow_up(follow_up_request) == Unclaimed(UnclaimedReason.NOT_DUE)
+                assert await runner.generate_owner_response(follow_up_request) == Unclaimed(UnclaimedReason.NOT_DUE)
                 assert prompts == []
                 assert notice.active
             finally:

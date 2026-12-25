@@ -91,6 +91,7 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
     room, thread = request.room_id, request.thread_id
     invocation = request.owner_run_invocation
     recovered = request.owner_run
+    owner = (entity, kind, origin.requester_id)
     goal = await store.get(room, thread)
     start = request.disposition is SourceDisposition.GOAL
     resume = request.disposition is SourceDisposition.GOAL_RESUME
@@ -105,6 +106,16 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         # A native receipt leaves only the final answer to replay, with no goal tools, enrichment or wake.
         if recovered.fulfilled and (goal is None or goal.goal_id == recovered.goal_id):
             return replace(request, recovered_owner_run=recovered), None
+        # The wait committed before the native receipt; this reply cannot safely reconstruct its question.
+        if (
+            goal is not None
+            and goal.goal_id == recovered.goal_id
+            and goal.bound_reply_id == reply_id
+            and (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) == owner
+            and goal.waiting_for_requester
+            and await store.change(goal, "pause", "turn_error", reply_id=reply_id) is not None
+        ):
+            return request, FixedReply("Goal paused after an interruption before its question. Use /goal resume.")
         if not goal or goal.goal_id != recovered.goal_id or goal.status != "active" or goal.bound_reply_id != reply_id:
             return request, FixedReply("Goal no longer active for this reply. Check /goal.")
     elif start:
@@ -130,7 +141,6 @@ async def admit_goal(  # noqa: C901, PLR0911, PLR0912 - start, replay, resume an
         )
         if not goal:
             return request, _CONFLICT
-    owner = (entity, kind, origin.requester_id)
     if not goal or (goal.owner_entity, goal.owner_entity_kind, goal.requester_id) != owner:
         return request, FixedReply("Only the requester can resume their goal here.") if resume else None
     if resume and not (goal.status == "active" and goal.bound_reply_id == reply_id):
