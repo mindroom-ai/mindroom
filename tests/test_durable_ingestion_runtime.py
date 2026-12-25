@@ -1710,7 +1710,7 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
     request = _encrypted_room_homeserver(bot.agent_user.user_id, mode, unanswered=unanswered, waiting=waiting)
 
     @asynccontextmanager
-    async def joining() -> AsyncIterator[None]:
+    async def joining() -> AsyncIterator[asyncio.Task[bool]]:
         async with _owned_session(bot, config) as session:
             assert bot.client is not None
             monkeypatch.setattr(bot.client, "request_room_key", AsyncMock())
@@ -1720,7 +1720,7 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
             await invited.wait()
             join = asyncio.create_task(AgentBot.change_local_membership(bot, ROOM, "join"))
             try:
-                yield
+                yield join
             finally:
                 join.cancel()
                 sync.cancel()
@@ -1731,7 +1731,8 @@ async def test_a_message_from_before_the_join_gets_no_decrypt_notice(
             async with joining():
                 await waiting.wait()
             unanswered.clear()
-        async with joining():
+        async with joining() as join:
+            assert await join is True
             before, after = await undecrypted.get(), await undecrypted.get()
             assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
