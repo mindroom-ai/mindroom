@@ -24,10 +24,10 @@ def disables_tools(tool_choice: ToolChoice | None) -> bool:
 
 
 def is_one_off(request: ModelRequest) -> bool:
-    """Return whether ``request`` is a one-off decision or summary.
+    """Return whether ``request`` forbids tools or turns the prompt cache off, as decisions and summaries do.
 
-    Its adapter skips taking over the conversation's resting sessions and does not leave the new one idle. A full
-    registry can still evict a resting session to start it.
+    When its adapter has to start a new session, it does not supersede the conversation's resting sessions and does
+    not keep the new one idle. A full registry can still evict a resting session to make room.
     """
     return disables_tools(request.tool_choice) or request.overrides.prompt_cache is False
 
