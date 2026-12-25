@@ -18,8 +18,8 @@ from mindroom.path_confinement import resolve_path_within_root
 from mindroom.tool_system.worker_routing import (
     requires_explicit_private_agent_visibility,
     visible_workspace_roots,
-    worker_dir_name,
     worker_log_id,
+    worker_root_path,
 )
 from mindroom.workers.backends.local import (
     LocalWorkerStatePaths,
@@ -166,7 +166,7 @@ def _prepare_worker(
     dedicated_worker_key = sandbox_exec.runner_dedicated_worker_key(runtime_paths)
     if dedicated_worker_key is None:
         worker_kind = "worker"
-        state_root = runtime_paths.storage_root.resolve() / "workers" / worker_dir_name(worker_key)
+        state_root = worker_root_path(runtime_paths.storage_root, worker_key)
     else:
         if worker_key != dedicated_worker_key:
             msg = f"Dedicated sandbox worker is pinned to '{worker_log_id(dedicated_worker_key)}' but received '{worker_log_id(worker_key)}'."
