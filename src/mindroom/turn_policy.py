@@ -47,13 +47,14 @@ from mindroom.thread_utils import (
     explicit_team_request_members,
     get_agents_in_thread,
     has_multiple_non_agent_users_in_thread,
+    is_uncontested_responder,
     thread_requires_explicit_agent_targeting,
 )
 from mindroom.timing import timed
 from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     import nio
     import structlog
@@ -68,7 +69,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
-    from mindroom.turn_record import SourceEventRevision
 
 __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
@@ -105,7 +105,6 @@ class PreparedDispatch:
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
     source_disposition: SourceDisposition | None = None
-    source_event_revisions: Mapping[str, SourceEventRevision] | None = None
 
     def __post_init__(self) -> None:
         """Require the prepared envelope and dispatch target to describe the same delivery."""
@@ -791,33 +790,8 @@ class TurnPolicy:
             dispatch.requester_user_id,
             room_id=room.room_id,
         )
-        # A judge can stop a reply without changing who owns the follow-up.
-        # Only bypass normal planning when this responder has no competition.
-        if (
-            dispatch.stopped_reply
-            and self._is_unmentioned(context)
-            and explicit_members is None
-            and (disposition is None or disposition.fixed_reply is None)
-            and not is_router
-            and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
-        ):
-            candidates = self._only_the_contact_answerer(
-                dispatch,
-                self._classify_candidates(room, dispatch.requester_user_id),
-            )
-            available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
-            competitors = set(available) - {self.deps.matrix_id}
-            if context.is_thread and competitors:
-                competitors.intersection_update(
-                    get_agents_in_thread(
-                        context.planning_thread_history,
-                        self.deps.runtime.config,
-                        self.deps.runtime_paths,
-                        room_id=room.room_id,
-                    ),
-                )
-            if self.deps.matrix_id in available and not competitors:
-                return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
+        if self._owns_unmentioned_stopped_follow_up(room, dispatch, explicit_members=explicit_members):
+            return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
         if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
@@ -839,6 +813,39 @@ class TurnPolicy:
             if action.kind != "skip":
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
+
+    def _owns_unmentioned_stopped_follow_up(
+        self,
+        room: nio.MatrixRoom,
+        dispatch: PreparedDispatch,
+        *,
+        explicit_members: list[MatrixID] | None,
+    ) -> bool:
+        """Bypass ordinary planning only if this agent stopped and still owns the unmentioned follow-up."""
+        context = dispatch.context
+        disposition = dispatch.source_disposition
+        if (
+            not dispatch.stopped_reply
+            or not self._is_unmentioned(context)
+            or explicit_members is not None
+            or (disposition is not None and disposition.fixed_reply is not None)
+            or self.deps.agent_name == ROUTER_AGENT_NAME
+            or not self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
+        ):
+            return False
+        candidates = self._only_the_contact_answerer(
+            dispatch,
+            self._classify_candidates(room, dispatch.requester_user_id),
+        )
+        available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
+        return is_uncontested_responder(
+            available,
+            self.deps.matrix_id.full_id,
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            room_id=room.room_id,
+            thread_history=context.planning_thread_history if context.is_thread else None,
+        )
 
     async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
         """Address resume to the saved owner, not the model router."""

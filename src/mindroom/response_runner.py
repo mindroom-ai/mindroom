@@ -1504,26 +1504,7 @@ class ResponseRunner:
             return Unclaimed(UnclaimedReason.REVOKED)
         if request.on_lifecycle_lock_acquired is not None:
             request.on_lifecycle_lock_acquired()
-        try:
-            prepared = await self._prepare_locked_source(request)
-        except RevisionSnapshotChangedError:
-            # A redaction in history does not undo the dispatch decision or the notice of what stopped the last reply.
-            refreshed = await self.locked.refresh_model_history(
-                request,
-                include_cross_room_forks=not request.can_refresh_route,
-            )
-            # An edited source needs a fresh dispatch decision, not terminal settlement.
-            revisions = request.source_event_revisions or {}
-            if any(
-                message.event_id in request.sources.logical_source_event_ids
-                and (message.edited_timestamp or 0, message.latest_event_id)
-                > revisions.get(message.event_id, (0, message.event_id))
-                for message in refreshed.thread_history
-            ):
-                raise
-            if not await self.locked.request_remains_authorized(refreshed, reply_entity_names=reply_entity_names):
-                return Unclaimed(UnclaimedReason.REVOKED)
-            prepared = await self._prepare_locked_source(refreshed)
+        prepared = await self._prepare_source_with_history_retry(request, reply_entity_names=reply_entity_names)
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
@@ -1540,6 +1521,33 @@ class ResponseRunner:
             runtime_paths=self.deps.runtime_paths,
         )
         return claimed
+
+    async def _prepare_source_with_history_retry(
+        self,
+        request: ResponseRequest,
+        *,
+        reply_entity_names: tuple[str, ...],
+    ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
+        """Refresh a stale history once without giving up the dispatch decision or prior stop."""
+        try:
+            return await self._prepare_locked_source(request)
+        except RevisionSnapshotChangedError:
+            refreshed = await self.locked.refresh_model_history(
+                request,
+                include_cross_room_forks=not request.can_refresh_route,
+            )
+            # An edited source needs a fresh dispatch decision, not terminal settlement.
+            revisions = request.source_event_revisions or {}
+            if any(
+                message.event_id in request.sources.logical_source_event_ids
+                and (message.edited_timestamp or 0, message.latest_event_id)
+                > revisions.get(message.event_id, (0, message.event_id))
+                for message in refreshed.thread_history
+            ):
+                raise
+            if not await self.locked.request_remains_authorized(refreshed, reply_entity_names=reply_entity_names):
+                return Unclaimed(UnclaimedReason.REVOKED)
+            return await self._prepare_locked_source(refreshed)
 
     async def _with_interrupted_attempt(
         self,

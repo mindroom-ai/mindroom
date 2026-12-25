@@ -1065,6 +1065,7 @@ class TurnDispatcher:
                 payload_inputs,
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
+                source_event_revisions=turn.handled_turn.source_event_revisions,
                 matrix_run_metadata=matrix_run_metadata,
                 on_lifecycle_reserved=lifecycle_reserved
                 if handoff_on_reservation or claim.replay_preparations
@@ -1448,7 +1449,6 @@ class TurnDispatcher:
             envelope=envelope,
             current_prompt_is_structured=turn.current_prompt_is_structured,
             stopped_reply=turn.stopped_reply,
-            source_event_revisions=turn.handled_turn.source_event_revisions,
             mid_turn_mode=turn.mid_turn_mode,
             routed_team=bool(facts.routed_event_ids) and ROUTE_TEAM_OWNER_KEY in event.source,
             source_thread_id=EventInfo.from_event(event.source).thread_id,
@@ -1493,6 +1493,7 @@ class TurnDispatcher:
         *,
         dispatch_started_at: float,
         handled_turn: TurnRecord,
+        source_event_revisions: Mapping[str, SourceEventRevision] | None = None,
         matrix_run_metadata: dict[str, Any] | None = None,
         on_lifecycle_reserved: Callable[[], None] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
@@ -1529,6 +1530,7 @@ class TurnDispatcher:
             turn_id = uuid4().hex
             team = action.form_team if action.kind == "team" else None
             route_ids = tuple(event.source.get(ROUTE_EVENT_TYPE, ()))
+            selected_revision_ids = tuple(revision[1] for revision in (source_event_revisions or {}).values())
             prompt = event.body
             routed_revision = event.source.get("content", {}).get(ROUTE_REVISION_KEY)
             commit_routed_edit = None
@@ -1593,11 +1595,12 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
-                source_event_revisions=dispatch.source_event_revisions,
+                source_event_revisions=source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,
                     thread_history=history,
+                    selected_revision_ids=() if route_ids else selected_revision_ids,
                 ),
             )
             fate = await run_response_action(self.deps.response_runner, response_request, action)

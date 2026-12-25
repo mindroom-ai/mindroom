@@ -1031,15 +1031,17 @@ class TestAgentBot(AgentBotTestBase):
         ):
             ticket = bot._turn_ingress.reserve_prompt_ingress_order(room, "@user:localhost")
             await bot._turn_ingress._enqueue_for_dispatch(
-                PreparedIngress(
-                    sender=event.sender,
-                    event_id=event.event_id,
-                    body=event.body,
-                    source=event.source,
-                    server_timestamp=event.server_timestamp,
+                PendingEvent(
+                    event=PreparedIngress(
+                        sender=event.sender,
+                        event_id=event.event_id,
+                        body=event.body,
+                        source=event.source,
+                        server_timestamp=event.server_timestamp,
+                    ),
+                    room=room,
+                    facts=bot._ingress_validator.classify(event, room_id=room.room_id),
                 ),
-                room,
-                facts=bot._ingress_validator.classify(event, room_id=room.room_id),
                 ticket=ticket,
                 coalescing_key=requester_coalescing_key(room.room_id, None, "@user:localhost"),
             )

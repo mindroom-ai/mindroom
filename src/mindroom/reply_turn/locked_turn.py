@@ -80,7 +80,7 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
-from mindroom.thread_utils import get_agents_in_thread
+from mindroom.thread_utils import is_uncontested_responder
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
@@ -505,7 +505,10 @@ class LockedTurns:
         """Bind who can steer the running reply and what public history the mid-turn judge may read."""
         bind_mid_turn_conversation_context(
             lambda: self.judgment_context(request),
-            unmentioned_steer=self._answers_unmentioned(request),
+            # Room competition follows live membership; thread participation follows the locked history and receipts.
+            unmentioned_steer=partial(self._answers_unmentioned, request)
+            if request.thread_id is None
+            else self._answers_unmentioned(request),
         )
 
     def _answers_unmentioned(self, request: ResponseRequest) -> bool:
@@ -520,14 +523,19 @@ class LockedTurns:
             paths,
             runtime.agent_reply_memberships,
         )
-        if candidates.pending or not any(r.full_id == self.deps.matrix_full_id for r in candidates.allowed):
+        if candidates.pending or (
+            request.thread_id is not None
+            and (request.requires_model_history_refresh or is_thread_history_degraded(request.thread_history))
+        ):
             return False
-        if request.thread_id is None:
-            return len(candidates.allowed) == 1
-        if request.requires_model_history_refresh or is_thread_history_degraded(request.thread_history):
-            return False
-        participants = get_agents_in_thread(request.thread_history, runtime.config, paths, room_id=request.room_id)
-        return not any(r in participants and r.full_id != self.deps.matrix_full_id for r in candidates.allowed)
+        return is_uncontested_responder(
+            candidates.allowed,
+            self.deps.matrix_full_id,
+            runtime.config,
+            paths,
+            room_id=request.room_id,
+            thread_history=request.thread_history if request.thread_id is not None else None,
+        )
 
     def judgment_context(self, request: ResponseRequest) -> tuple[JudgmentMessage, ...] | None:
         """Return the public thread text judges read, or None until the history is refreshed."""

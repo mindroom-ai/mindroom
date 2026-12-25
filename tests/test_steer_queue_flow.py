@@ -40,6 +40,7 @@ from mindroom.event_journal.models import (
 from mindroom.hooks.decorators import hook
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
+from mindroom.matrix.client_visible_messages import RawRoomEventResponse
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -63,6 +64,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_record import RevisionSnapshotChangedError, SourceDisposition, TurnRecord
 from mindroom.turn_store import TurnStore
+from mindroom.turns.ingress import TurnIngress
 from mindroom.usage.storage import run_usage_snapshot
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
@@ -831,6 +833,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         target: MessageTarget,
         source_event_ids: tuple[str, ...],
         thread_history: Sequence[ResolvedVisibleMessage] = (),
+        selected_revision_ids: tuple[str, ...] = (),
     ) -> SourcePreparation:
         first_check = source_event_ids == (_STEER,) and not errors
         if first_check:
@@ -842,7 +845,13 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
             assert removed in {message.event_id for message in thread_history}
             await redact(removed)
         try:
-            return await prepare(store, target=target, source_event_ids=source_event_ids, thread_history=thread_history)
+            return await prepare(
+                store,
+                target=target,
+                source_event_ids=source_event_ids,
+                thread_history=thread_history,
+                selected_revision_ids=selected_revision_ids,
+            )
         except RevisionSnapshotChangedError as exc:
             errors.append(str(exc))
             if first_check and case == "deleted":
@@ -937,6 +946,247 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         assert not await helper.bot.journal_principal().is_pending("$route")
     assert helper.homeserver.statuses.count("completed") == 1
     assert helper.homeserver.bodies[-1] == delivered
+
+
+@pytest.mark.parametrize("redact_edit", [False, True], ids=["edit-kept", "edit-redacted"])
+async def test_edit_redacted_after_dispatch_uses_original_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    redact_edit: bool,
+) -> None:
+    """A queued edit selected by dispatch must not reach the model after it is redacted."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Done.")]}, seed_source=False)
+    room = _room()
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    thread, edit_id = "$thread", "$edit"
+    original_text, edited_text = "Original question", "Withdrawn question"
+    original = {"msgtype": "m.text", "body": original_text, "m.mentions": {"user_ids": [_AGENT_ID]}}
+    threaded = original | {"m.relates_to": {"rel_type": "m.thread", "event_id": thread}}
+    edited = original | {"body": edited_text}
+    raw_original = nio.Event.parse_event(
+        {
+            "type": "m.room.message",
+            "room_id": _ROOM,
+            "sender": _REQUESTER,
+            "event_id": _SOURCE,
+            "origin_server_ts": 2,
+            "content": threaded,
+        },
+    )
+    turn.bot.client._send = AsyncMock(return_value=RawRoomEventResponse(raw_original))
+    dispatch = turn.bot._journal_dispatcher
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        store = resolver.deps.conversation_reader.store
+        page = await store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
+        if page.refresh_pending:
+            # The homeserver's point refetch finds the original after the edit was withdrawn.
+            [refresh] = page.refresh_pending
+            assert refresh.logical_event_id == _SOURCE
+            assert await store.install_refetched_revision(
+                refresh,
+                revision_event_id=_SOURCE,
+                revision_ts=2,
+                revision_sender=_REQUESTER,
+                content=threaded,
+            )
+            page = await store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
+        return thread_history_result(projected_visible_messages(page), is_full_history=True)
+
+    prepare = TurnStore.prepare_pending_response_source
+    selected: list[str] = []
+
+    async def redact_after_snapshot(
+        store: TurnStore,
+        *,
+        target: MessageTarget,
+        source_event_ids: tuple[str, ...],
+        thread_history: Sequence[ResolvedVisibleMessage] = (),
+        selected_revision_ids: tuple[str, ...] = (),
+    ) -> SourcePreparation:
+        if not selected:
+            selected.extend(message.latest_event_id for message in thread_history if message.event_id == _SOURCE)
+            assert selected == [edit_id]
+            if redact_edit:
+                await admit_dispatch_event(
+                    dispatch,
+                    room,
+                    _redaction(edit_id),
+                    EventKind.REDACTION,
+                    EventClass.ACTIONABLE,
+                )
+        return await prepare(
+            store,
+            target=target,
+            source_event_ids=source_event_ids,
+            thread_history=thread_history,
+            selected_revision_ids=selected_revision_ids,
+        )
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    monkeypatch.setattr(TurnStore, "prepare_pending_response_source", redact_after_snapshot)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(
+            turn,
+            thread,
+            1,
+            original | {"body": "Earlier context"},
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+        await _dispatch_room_message(turn, _SOURCE, 2, threaded)
+        assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
+        await _dispatch_room_message(
+            turn,
+            edit_id,
+            3,
+            edited | {"m.new_content": edited, "m.relates_to": {"rel_type": "m.replace", "event_id": _SOURCE}},
+        )
+        await drain_coalescing(turn.bot)
+        await dispatch.drain_once()
+        if retry := dispatch._worker._room_retries.get(_ROOM):
+            await retry.task
+            await dispatch.drain_once()
+        await drain_coalescing(turn.bot)
+
+    assert selected == [edit_id]
+    [request] = turn.models["default"].requests
+    contents = _contents(request)
+    assert any((original_text if redact_edit else edited_text) in text for text in contents), contents
+    assert all((edited_text if redact_edit else original_text) not in text for text in contents), contents
+    await _assert_settled(turn, _SOURCE)
+
+
+@pytest.mark.usefixtures("tools")
+async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A route's address to its chosen responder cannot turn unknown audio into direct Steer."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    router, _writer = _thread_observers(turn)
+    turn.bot.orchestrator.steward = ROUTER_AGENT_NAME
+    for name in ("general", "writer"):
+        turn.bot.config.agents[name].thread_mode = "room"
+    room = _room(_RELAY_SENDER)
+    room.add_member(router.bot.matrix_id.full_id, "Router", None)
+    room.members_synced = True
+    for observer in (turn, router):
+        observer.bot.client.rooms[_ROOM] = room
+    monkeypatch.setattr("mindroom.voice.handler._download_audio", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("general")),
+    )
+    sent_modes: list[object] = []
+
+    async def arrive() -> None:
+        audio = {"msgtype": "m.audio", "body": "note.ogg", "url": "mxc://localhost/audio", MID_TURN_MODE_KEY: "steer"}
+        await _dispatch_room_message(turn, "$audio", 2, audio, kind=EventKind.MEDIA)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            while not queue.pending_message_snapshot():  # noqa: ASYNC110 - voice readiness has its own task
+                await asyncio.sleep(0.001)
+        [original] = queue.pending_message_snapshot()
+        assert original.mode is MidTurnMode.AUTO
+        await _dispatch_room_message(router, "$audio", 2, audio, kind=EventKind.MEDIA)
+        await drain_coalescing(router.bot)
+        [content] = [
+            call.kwargs["content"]
+            for call in router.bot.client.room_send.await_args_list
+            if call.kwargs["message_type"] == ROUTE_EVENT_TYPE
+        ]
+        sent_modes.append(content[MID_TURN_MODE_KEY])
+        dispatch = turn.bot._journal_dispatcher
+        await admit_dispatch_event(
+            dispatch,
+            room,
+            parsed_route(content, sender=router.bot.matrix_id.full_id, origin_server_ts=3),
+            EventKind.ROUTE,
+            EventClass.ACTIONABLE,
+        )
+        await dispatch.drain_once()
+
+    model = turn.models["default"]
+    model.turns.extend(
+        [[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Audio follow-up.")],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert (sent_modes, _completed_run_metadata(final).get("ended_for")) == (["auto"], None)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("arrival", ["join", "post", "already-joined", "no-competitor"])
+async def test_room_follow_up_does_not_steer_when_responder_becomes_eligible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arrival: str,
+) -> None:
+    """Room-level steering follows current responders, even if no other bot was joined at the start."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
+    room = _room(_RELAY_SENDER if arrival == "already-joined" else _REQUESTER)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.agents["writer"].rooms = [_ROOM]
+    turn.bot.orchestrator.steward = "writer"
+
+    async def arrive() -> None:
+        if arrival in {"join", "post"}:
+            source = {
+                "type": "m.room.member",
+                "state_key": _RELAY_SENDER,
+                "event_id": "$join",
+                "sender": _RELAY_SENDER,
+                "origin_server_ts": 2,
+                "room_id": _ROOM,
+                "content": {"membership": "join", "displayname": "Writer"},
+            }
+            member = nio.RoomMemberEvent.from_dict(source)
+            assert isinstance(member, nio.RoomMemberEvent)
+            room.handle_membership(member)
+            if arrival == "post":
+                # The room cache can learn about Writer from state before its next live message.
+                source = source | {
+                    "type": "m.room.message",
+                    "event_id": "$writer",
+                    "origin_server_ts": 3,
+                    "content": {"msgtype": "m.text", "body": "I am here."},
+                }
+                del source["state_key"]
+            provenance = nio.TimelineEventProvenance.LIVE
+            views = ingestion_timeline_views(room_id=_ROOM, source=source, provenance=provenance)
+            assert views is not None
+            event, projected = views
+            await turn.bot.journal_principal().admit(event, projected)
+            await turn.bot._after_ingestion_admission(
+                IngestionRecordAdmission(IngestionRecordDisposition.SEMANTIC_EVENT, event=event, projected=projected),
+                AdmissionFacts(receipt_new=True, semantic_event_new=False),
+                provenance,
+            )
+        await _dispatch_room_message(turn, _STEER, 4, {"msgtype": "m.text", "body": _STEER_TEXT})
+
+    model = turn.models["default"]
+    model.turns.extend(
+        [[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Follow-up.")],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+    alone = arrival == "no-competitor"
+    follow_up = await turn.bot.journal_principal().replies.for_sources((_STEER,))
+    assert (follow_up is not None) is alone
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if alone else None)
+    assert ("Finished." in visible_content_from_content(final)["body"]) is not alone
 
 
 @pytest.mark.usefixtures("tools")

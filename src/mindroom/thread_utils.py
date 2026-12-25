@@ -56,6 +56,7 @@ __all__ = [
     "get_last_thread_responder",
     "has_multiple_non_agent_users_in_thread",
     "history_mentioned_user_ids",
+    "is_uncontested_responder",
     "local_thread_history",
     "mentions_another_participant",
     "mentions_owner_alone",
@@ -420,6 +421,26 @@ def get_agents_in_thread(
         for member in members or ():
             names.setdefault(member)
     return [registry.current_id(name) for name in names]
+
+
+def is_uncontested_responder(
+    candidates: Sequence[MatrixID],
+    responder_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    room_id: str,
+    thread_history: Sequence[ResolvedVisibleMessage] | None,
+) -> bool:
+    """Require an eligible responder with no competition in the room or, when given, the thread."""
+    competitors = {candidate for candidate in candidates if candidate.full_id != responder_id}
+    return any(candidate.full_id == responder_id for candidate in candidates) and (
+        not competitors
+        or (
+            thread_history is not None
+            and competitors.isdisjoint(get_agents_in_thread(thread_history, config, runtime_paths, room_id=room_id))
+        )
+    )
 
 
 def get_last_thread_responder(

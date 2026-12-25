@@ -255,14 +255,13 @@ class _WaitingEntry:
     signaling: bool = True
     followed_response: bool = False  # Waiting for preparation alone does not count.
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
-    retained_stop: bool = False  # Earlier signaling cycles affect the follow-up, not the live steering badge.
+    previously_stopped_reply: bool = False  # Direct Steer or a stop carried from an earlier signaling cycle.
     admitted_for_active_requester: bool = False
-    steered: bool = False  # Latched even if an edit clears the badge's requester admission.
     hidden: bool = False
 
     @property
     def has_stopped_reply(self) -> bool:
-        return self.stopped_reply or self.steered or self.retained_stop
+        return self.stopped_reply or self.previously_stopped_reply
 
 
 @dataclass
@@ -283,7 +282,7 @@ class _Conversation:
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
     active_source_ids: frozenset[str] = frozenset()
-    unmentioned_steers: bool = False
+    unmentioned_steers: bool | Callable[[], bool] = False
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
@@ -355,10 +354,14 @@ class _Conversation:
             message.mode is MidTurnMode.STEER
             and self.active_requester_id is not None
             and message.requester_id == self.active_requester_id
-            and (not message.mentions_nobody or (self.unmentioned_steers and message.text is not None))
+            and (not message.mentions_nobody or (message.text is not None and self._allows_unmentioned_steer()))
         )
 
-    def bind_unmentioned_steer(self, allowed: bool) -> None:
+    def _allows_unmentioned_steer(self) -> bool:
+        allowed = self.unmentioned_steers
+        return allowed() if callable(allowed) else allowed
+
+    def bind_unmentioned_steer(self, allowed: bool | Callable[[], bool]) -> None:
         self.unmentioned_steers = allowed
         self.bind_active_requester(self.active_requester_id)
 
@@ -380,7 +383,7 @@ class _Conversation:
             and not self._already_answering(entry)
         ):
             entry.admitted_for_active_requester = True
-            entry.steered = entry.steered or self._steers_directly(entry.message)
+            entry.previously_stopped_reply |= self._steers_directly(entry.message)
 
     @property
     def pending_human_messages(self) -> int:
@@ -452,7 +455,7 @@ class _Conversation:
             # An edit displays under its original message but its revision is new work.
             (visible_event_ids if is_route else None) or (source_event_id,),
             followed_response=entry is not None and entry.followed_response,
-            retained_stop=entry is not None and entry.has_stopped_reply,
+            previously_stopped_reply=entry is not None and entry.has_stopped_reply,
         )
         self._remember_requester_message(entry)
         self._notify_changed()
@@ -866,7 +869,6 @@ class ResponseLifecycleCoordinator:
         response_envelope: MessageEnvelope,
         mentions_nobody: bool = False,
         transcript: str | None = None,
-        unknown_addressing: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
     ) -> QueuedHumanNoticeReservation | None:
@@ -882,7 +884,7 @@ class ResponseLifecycleCoordinator:
             text=transcript if transcript is not None else message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
             mentions_nobody=mentions_nobody,
-            mode=MidTurnMode.AUTO if unknown_addressing and mode is MidTurnMode.STEER else mode,
+            mode=mode,
             visible_event_ids=visible_event_ids,
             is_route=response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF,
             requester_reply_candidate=_requester_reply_candidate(response_envelope, visible_event_ids),

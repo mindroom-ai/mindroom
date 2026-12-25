@@ -798,6 +798,7 @@ depends_on = [
 visibility = [
     "mindroom.journal_dispatch",
     "mindroom.matrix.durable_ingestion",
+    "mindroom.turns.ingress",
 ]
 
 [[modules]]
@@ -12108,6 +12109,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.coalescing.batch"
 depends_on = [
+    "mindroom.constants",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
@@ -12143,9 +12145,7 @@ depends_on = [
     "mindroom.coalescing.cleanup",
     "mindroom.coalescing.ingress_lanes",
     "mindroom.coalescing.policy",
-    "mindroom.constants",
     "mindroom.dispatch_recovery_context",
-    "mindroom.model_selection",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
@@ -12357,6 +12357,7 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_info",
     "mindroom.matrix.guarded_rooms",
+    "mindroom.matrix.journal_ingress",
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",
