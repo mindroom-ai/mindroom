@@ -290,8 +290,10 @@ A key belongs to one prompt, and sending it with another is an error.
 A second script cannot open the same conversation while the first runs.
 A cost limit also counts what was spent before the crash, except for the model request or subagent that was cut off.
 A failed answer is not saved, so running the script again tries again.
-An answer that stopped at a limit is saved like any other, and a new key goes on from there.
+An answer that stopped at a limit or was interrupted is saved like any other, and a new key goes on from there.
+`max_model_calls` counts from zero each time you run the script.
 A send that was cut short stays out of the conversation until you send it again.
+With PostgreSQL, always use the same `storage` for the same key, and do not share one schema between projects.
 
 ## Let an agent run a workflow
 
