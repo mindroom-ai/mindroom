@@ -2668,7 +2668,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.api.connections",
-    "mindroom.api.connections_native",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.api.github_requests",
     "mindroom.api.oauth",
@@ -2816,7 +2815,6 @@ visibility = ["mindroom.orchestration.storage_preparation"]
 path = "mindroom.oauth.state"
 depends_on = ["mindroom.oauth.providers", "mindroom.durable_write", "mindroom.file_locks", "mindroom.logging_config"]
 visibility = [
-    "mindroom.api.connections_native",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.oauth.reset",
     "mindroom.oauth.service",
@@ -3538,19 +3536,6 @@ depends_on = [
 visibility = ["mindroom.api.main"]
 
 [[modules]]
-path = "mindroom.api.connections_native"
-depends_on = [
-    "mindroom.api.config_lifecycle",
-    "mindroom.api.connection_agents",
-    "mindroom.api.connections_session",
-    "mindroom.api.connections_session_cookie",
-    "mindroom.matrix_openid",
-    "mindroom.oauth.providers",
-    "mindroom.oauth.state",
-    "mindroom.origins",
-]
-
-[[modules]]
 path = "mindroom.api.connections_api_session"
 depends_on = [
     "mindroom.api.app_state",
@@ -3807,7 +3792,6 @@ depends_on = [
     "mindroom.api.connections_api_session",
     "mindroom.api.connections_contacts",
     "mindroom.api.connections_model_accounts",
-    "mindroom.api.connections_native",
     "mindroom.api.connections_session",
     "mindroom.api.thread_exports",
     "mindroom.agent_policy",
