@@ -4674,6 +4674,20 @@
       "title": "MatrixSyncConfig",
       "type": "object"
     },
+    "MatrixUserConfig": {
+      "additionalProperties": false,
+      "description": "Deployment settings for Matrix access as a personal agent's owner.",
+      "properties": {
+        "encrypted_rooms": {
+          "default": false,
+          "description": "Allow owners to enable encrypted rooms for matrix_user",
+          "title": "Encrypted Rooms",
+          "type": "boolean"
+        }
+      },
+      "title": "MatrixUserConfig",
+      "type": "object"
+    },
     "MemoryAutoFlushConfig": {
       "additionalProperties": false,
       "description": "Background memory auto-flush configuration.",
@@ -8181,6 +8195,13 @@
         "expected_generation": null
       },
       "description": "Workflow run database settings, pinned at startup"
+    },
+    "matrix_user": {
+      "$ref": "#/$defs/MatrixUserConfig",
+      "default": {
+        "encrypted_rooms": false
+      },
+      "description": "Matrix access as an owner"
     },
     "matrix_sync": {
       "$ref": "#/$defs/MatrixSyncConfig",

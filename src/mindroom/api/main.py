@@ -42,6 +42,7 @@ from mindroom.api.connections_api_session import (
     router as connections_api_session_router,
 )
 from mindroom.api.connections_contacts import router as connections_contacts_router
+from mindroom.api.connections_matrix_device import router as connections_matrix_device_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
 from mindroom.api.connections_native import router as connections_native_router
 from mindroom.api.connections_session import router as connections_session_router
@@ -631,6 +632,7 @@ app.include_router(connections_api_session_router)
 app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)
+app.include_router(connections_matrix_device_router)
 app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)
