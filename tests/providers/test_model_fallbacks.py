@@ -401,30 +401,36 @@ async def test_cooling_codex_routes_do_not_take_over_from_a_billed_refusal() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure",
-    [None, ProviderUnavailable("upstream unavailable", provider="P"), _quota()],
-    ids=["success", "unavailable", "sent-quota"],
+    "outcome",
+    [None, ProviderUnavailable("upstream unavailable", provider="P"), _quota(), "refusal"],
+    ids=["success", "unavailable", "sent-quota", "terminal-refusal"],
 )
-async def test_a_route_after_refusal_and_codex_exhaustion_takes_over(failure: ProviderError | None) -> None:
+async def test_codex_exhaustion_after_a_refusal_resets_reasoning_once(
+    outcome: ProviderError | Literal["refusal"] | None,
+) -> None:
     thought = ReasoningDelta("Abandoned thought.")
-    primary = _Model("primary", [[thought, ModelSafeguardRefusal(provider="primary-provider")]])
+    refusal = ModelSafeguardRefusal(provider="primary-provider")
+    primary = _Model("primary", [[thought, refusal]])
     exhausted = CodexIncludedUsageExhausted("Included usage exhausted; request not sent", provider="Codex")
-    codex = _Model("codex", [[exhausted]])
-    last = _Model("last", [[failure] if failure is not None else _answer("last")])
+    fallbacks = [_Model("codex", [[exhausted]])]
+    transitions = [ModelSelected(primary.identity, primary.name, primary.capabilities), thought, ReasoningReset()]
+    if outcome == "refusal":
+        outcome = refusal
+    else:
+        last = _Model("last", [[outcome] if outcome is not None else _answer("last")])
+        fallbacks.append(last)
+        transitions.append(ModelSelected(last.identity, last.name, last.capabilities))
     events: list[StreamEvent] = []
 
-    with pytest.raises(type(failure)) if failure is not None else nullcontext() as raised:
-        await drain_into(events, _with_fallbacks(primary, codex, last), _request())
+    with pytest.raises(type(outcome)) if outcome is not None else nullcontext() as raised:
+        await drain_into(events, _with_fallbacks(primary, *fallbacks), _request())
 
     if raised is not None:
-        assert raised.value is failure
-    assert [event for event in events if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)] == [
-        ModelSelected(primary.identity, primary.name, primary.capabilities),
-        thought,
-        ReasoningReset(),
-        ModelSelected(last.identity, last.name, last.capabilities),
-    ]
-    assert _text(events) == ("answer" if failure is None else "")
+        assert raised.value is outcome
+    assert [
+        event for event in events if isinstance(event, ModelSelected | ReasoningDelta | ReasoningReset)
+    ] == transitions
+    assert _text(events) == ("answer" if outcome is None else "")
 
 
 @pytest.mark.parametrize(

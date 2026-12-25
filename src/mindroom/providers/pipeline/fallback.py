@@ -385,6 +385,9 @@ async def fallback_stream(  # noqa: C901, PLR0912, PLR0915 - one linear loop ove
                 and _is_refusal(failure[1])
             ):
                 _remember_reset(member.cooldown_key, error)
+                if saw_reasoning:
+                    yield ReasoningReset()
+                    saw_reasoning = False
                 continue
             if selection:
                 _log_fallback(failure, to_model=member.name)
