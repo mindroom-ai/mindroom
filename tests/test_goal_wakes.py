@@ -203,7 +203,8 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
     await journal_tests.admit(principal, "$stale", room_id=request.room_id, thread_id=request.thread_id)
     waiting = await store.change(woken, "wait_requester", "Need a region")
     assert waiting
-    assert (waiting.status, waiting.reason) == ("waiting", None)
+    assert waiting.waiting_for_requester
+    assert waiting.reason == "Need a region"
     assert await store.change(waiting, "wake", reply_id="check", max_wakes=1) is None
     await journal_tests.admit(principal, "$event", room_id=request.room_id, thread_id=request.thread_id)
 

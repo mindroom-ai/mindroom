@@ -69,7 +69,8 @@ async def _start_requester_wait(
     await _send_goal(turn, 0, "/goal check deployment")
     waiting = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
     assert waiting
-    assert (waiting.status, waiting.reason) == ("waiting", None)
+    assert waiting.waiting_for_requester
+    assert waiting.reason == "Need the region"
     return turn, waiting
 
 
@@ -81,6 +82,7 @@ async def test_goal_waits_for_requesters_next_message(tmp_path: Path, monkeypatc
     assert "Which region should I check?" in turn.homeserver.bodies[-1]
     await _send_goal(turn, 1, "/goal")
     assert "waiting for requester reply" in turn.homeserver.bodies[-1]
+    assert "Reason: Need the region" in turn.homeserver.bodies[-1]
     assert await goals.get(_ROOM, _SOURCE) == waiting
     await _send_goal(turn, 2, "Europe")
     completed = await goals.get(_ROOM, _SOURCE)
@@ -388,23 +390,30 @@ async def test_restart_uses_original_answer_receipt(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team", [False, True])
-async def test_requester_wait_on_last_model_call_pauses_for_budget(
+@pytest.mark.parametrize(
+    ("team", "final_answer", "expected"),
+    [
+        pytest.param(False, None, ("paused", "budget_limit"), id="agent-budget"),
+        pytest.param(True, None, ("paused", "budget_limit"), id="team-budget"),
+        pytest.param(True, "NO_REPLY", ("paused", "empty_replies"), id="team-no-reply"),
+        pytest.param(True, "Which region?", ("waiting", "Need the region"), id="team-question"),
+    ],
+)
+async def test_requester_wait_requires_a_question(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     team: bool,
+    final_answer: str | None,
+    expected: tuple[str, str],
 ) -> None:
-    """A tool-only reply at the request cap cannot park the goal waiting for an undelivered question."""
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        seed_source=False,
-        scripts={"default": [calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True))]},
-        team=team,
-    )
-    turn.bot.config.defaults.max_model_calls_per_turn = 1
+    """Neither a tool-only reply at the cap nor a formatted NO_REPLY can leave a requester wait."""
+    steps = [calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True))]
+    if final_answer is not None:
+        steps.append(answer(final_answer))
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, seed_source=False, scripts={"default": steps}, team=team)
+    if final_answer is None:
+        turn.bot.config.defaults.max_model_calls_per_turn = 1
     if team:
         assert turn.bot.client is not None
         room = turn.bot.client.rooms[_ROOM]
@@ -428,10 +437,50 @@ async def test_requester_wait_on_last_model_call_pauses_for_budget(
         await drain_coalescing(turn.bot)
     else:
         await _send_goal(turn, 0, "/goal check deployment")
-    assert len(turn.models["default"].requests) == 1
+    assert len(turn.models["default"].requests) == len(steps)
     goal = await turn.bot.journal_principal().goals.get(_ROOM, _SOURCE)
     assert goal is not None
-    assert (goal.status, goal.reason) == ("paused", "budget_limit")
+    assert (goal.status, goal.reason) == expected
+    assert goal.waiting_for_requester is (expected[0] == "waiting")
+
+
+@pytest.mark.asyncio
+async def test_permanently_refused_question_pauses_requester_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A question owed by the outbox can still keep its wait until recovery rules out delivery."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        seed_source=False,
+        scripts={
+            "default": [
+                calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True)),
+                answer("Which region?"),
+            ],
+        },
+    )
+    turn.homeserver.fail_completed = 1
+    await _send_goal(turn, 0, "/goal check deployment")
+    principal = turn.bot.journal_principal()
+    waiting = await principal.goals.get(_ROOM, _SOURCE)
+    assert waiting is not None
+    assert waiting.waiting_for_requester
+    final = await turn.final()
+    assert final is not None
+    assert final.acknowledged_event_id is None
+
+    await principal.record_permanent_matrix_delivery_failure(
+        delivery_id=final.delivery_id,
+        stage=final.stage,
+        reason="Matrix permanently refused the question",
+    )
+
+    paused = await principal.goals.get(_ROOM, _SOURCE)
+    assert paused is not None
+    assert (paused.status, paused.reason, paused.requester_wait_after_receipt) == ("paused", "turn_error", None)
 
 
 @pytest.mark.asyncio

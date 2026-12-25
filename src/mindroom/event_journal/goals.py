@@ -59,8 +59,8 @@ class Goal:
 
     @property
     def waiting_for_requester(self) -> bool:
-        """A waiting goal without a reason awaits the requester; event waits require a nonblank reason."""
-        return self.status == "waiting" and self.reason is None
+        """Only a wait with a receipt boundary awaits the requester."""
+        return self.status == "waiting" and self.requester_wait_after_receipt is not None
 
     def transition(  # noqa: PLR0911 - one arm per legal edge
         self,
@@ -95,8 +95,7 @@ class Goal:
                     new = replace(new, auto_wake_count=self.auto_wake_count + 1, last_wake_at=now)
                 return replace(new, status="active", reason=None)
             case "wait" | "wait_requester" if self.status == "active" and text:
-                reason = text if action == "wait" else None
-                return replace(new, status="waiting", reason=reason, consecutive_empty_replies=0)
+                return replace(new, status="waiting", reason=text, consecutive_empty_replies=0)
             case "complete" if self.status == "active" and outcome in OUTCOMES:
                 return replace(new, status="completed", outcome=outcome, completed_at=now, reason=text or None)
             case "empty" | "progress" if self.status == "active":
@@ -173,12 +172,12 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
 
 
 def pause_bound(tx: Transaction, reply: Reply, reason: Literal["stopped_by_user", "turn_error"]) -> None:
-    """Only a user Stop can interrupt a parked goal; failures settle active work on this reply."""
+    """Pause failed work or undeliverable questions; only a Stop interrupts an event wait."""
     tx.execute(
         """UPDATE conversation_goals SET status='paused', reason=?, revision=revision+1, updated_at=?,
             requester_wait_after_receipt=NULL
         WHERE room_id=? AND thread_id=? AND bound_reply_id=?
-          AND (status='active' OR (status='waiting' AND ?='stopped_by_user'))""",
+          AND (status='active' OR (status='waiting' AND (?='stopped_by_user' OR requester_wait_after_receipt IS NOT NULL)))""",
         (
             reason,
             datetime.now(UTC).isoformat(),

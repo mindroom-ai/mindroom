@@ -5177,7 +5177,14 @@ async def test_model_limit_pauses_goal(
 
 @pytest.mark.parametrize(
     ("action", "status"),
-    [(None, "active"), ("complete", "completed"), ("wait", "waiting"), ("pause", "paused"), ("wait", None)],
+    [
+        (None, "active"),
+        ("complete", "completed"),
+        ("wait", "waiting"),
+        ("wait_requester", "waiting"),
+        ("pause", "paused"),
+        ("wait", None),
+    ],
 )
 async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa: PLR0915
     tmp_path: Path,
@@ -5200,9 +5207,12 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
         assert require_tool_runtime_context().turn_restrictions == policy
 
     fulfilled = action is not None
-    transition = action or "complete"
-    arguments = {"status": "achieved"} if transition == "complete" else {"reason": "Pending review"}
+    transition = "wait" if action == "wait_requester" else action or "complete"
+    arguments: dict[str, object] = {"status": "achieved"} if transition == "complete" else {"reason": "Pending review"}
     checkpoint = "Done." if transition == "complete" else "Awaiting review."
+    if action == "wait_requester":
+        arguments["requester_only"] = True
+        checkpoint = "Which region should I review?"
     script = [
         calls(tool_call(f"{transition}_goal", "finish", **arguments)),
         [Await(check_recovered_policy), *answer(checkpoint)],
@@ -5251,6 +5261,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
         assert await goals.clear(goal)
     else:
         assert goal.status == status
+        assert goal.waiting_for_requester is (action == "wait_requester")
 
     replacement = _new_bot(tmp_path, direct_response_admission=False)
     replacement.config.agents["general"].tools = [_ECHO_TOOL]

@@ -114,8 +114,12 @@ def _upgrade_history_generation(transaction: Transaction, inspector: SchemaInspe
         transaction.execute("ALTER TABLE room_membership ADD COLUMN history_generation BIGINT NOT NULL DEFAULT 0")
 
 
+# LEGACY_COMPAT: persistent goals written before requester-only waits.
+# Legacy format: conversation_goals stored event waits and pauses without a receipt boundary.
+# Last legacy release: all releases before requester-only goal waits.
+# Handling: add a nullable boundary; do not reclassify existing waits or alter paused goals.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_preserves_legacy_goal_states.
 def _upgrade_goal_wait_receipt(transaction: Transaction, inspector: SchemaInspector) -> None:
-    """Keep existing goals; waits without an ordering boundary still support explicit resume."""
     columns = inspector.columns("conversation_goals")
     if columns and "requester_wait_after_receipt" not in columns:
         transaction.execute("ALTER TABLE conversation_goals ADD COLUMN requester_wait_after_receipt BIGINT")
