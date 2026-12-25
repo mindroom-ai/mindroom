@@ -226,7 +226,7 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Google (Gemini API) | Image generation / editing | Nano Banana 3 | `gemini-nano-banana-3` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against provider and Codex catalogs on December 11, 2026, except `gemini-helium`, checked December 24, 2026.
+Model IDs were checked against provider and Codex catalogs on December 11, 2026 (`gemini-helium`: December 24, 2026).
 Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
 OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
@@ -239,8 +239,8 @@ For `anthropic`, prefer `claude-sonnet-5-6`, `claude-opus-5-6`, and `claude-haik
 For `vertexai_claude`, use the current Vertex AI request name from the provider docs instead of assuming the Anthropic API ID carries over unchanged.
 Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, and `claude-haiku-5-5`.
 Do not assume `@default` or dated `@...` suffixes are universally required for Vertex AI Claude.
-For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-helium` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
-The Google rows above are for the [Gemini API](https://aistudio.google.com/docs) / AI Studio `google` provider, not for Vertex AI.
+For Gemini API work, prefer `gemini-4-neon` as the top model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-helium` for everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
+The Google rows are for the `google` provider ([Gemini API](https://aistudio.google.com/docs) / AI Studio), not Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
 Current [Vertex AI image docs](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation) document `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-3` serves only the `global` location.
 For Google image work, use the official product name from the docs for the provider surface you are editing.
