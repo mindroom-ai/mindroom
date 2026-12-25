@@ -18583,6 +18583,7 @@ depends_on = [
 visibility = [
     "mindroom.api.run_service",
     "mindroom.detached_run",
+    "mindroom.headless",
     "mindroom.skill_learning.transcript",
     "mindroom.agent_cli.checkpoint",
     "mindroom.conversation_state_writer",
@@ -22432,6 +22433,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.file_locks",
     "mindroom.history.session_context",
+    "mindroom.history.run_checkpoint",
     "mindroom.history.turn_recorder",
     "mindroom.history.types",
     "mindroom.hooks.context",

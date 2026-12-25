@@ -82,6 +82,7 @@ from mindroom.delegation.lifecycle import detached_child_run_scope, running_chil
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
+from mindroom.history.run_checkpoint import recover_failed_run
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
@@ -109,7 +110,7 @@ from mindroom.private_storage.legacy_private_storage import migrate_private_stor
 from mindroom.providers.live_sessions import temporary_storage_live_sessions
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.redaction import redact_sensitive_text
-from mindroom.response_turn import TurnSinks, detached_turn_context
+from mindroom.response_turn import TurnSinks, detached_turn_context, is_recoverable_failure_error
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.session_storage.agent_storage import session_database_settings
 from mindroom.session_storage.codec import source_event_ids
@@ -152,6 +153,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.response_turn import HandledAttempt
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.authoring import Toolkit
@@ -834,6 +836,29 @@ def _recover_send(
     return detached_run.recover(store, session_id, key, identity), saved
 
 
+async def _persist_keyed_result(
+    opened: _OpenSession,
+    control: _TurnControl,
+    reply: HeadlessResult,
+    failure: HandledAttempt | None,
+) -> None:
+    run_id = control.turn_recorder.run_id
+    if run_id is None or not (reply.completed or (failure and is_recoverable_failure_error(failure.reply.error))):
+        return
+
+    def write(store: ConversationStore, session_id: str) -> None:
+        if reply.completed:
+            saved = {
+                "reply": _SAVED_RESULT.dump_python(reply, mode="json", exclude={"parsed"}),
+                "final_text_at_cost_limit": control.final_text_at_cost_limit,
+            }
+            store.patch_run_metadata(session_id, run_id, {keys.HEADLESS_RESULT_METADATA_KEY: saved})
+        elif (session := store.load_session(session_id)) is not None:
+            recover_failed_run(store, session, run_id, None)
+
+    await detached_run.with_agent_store(opened.identity, control.config, opened.authority.runtime_paths, write)
+
+
 async def _prepare_persistent_storage(paths: RuntimePaths) -> None:
     root = paths.storage_root
     while await run_blocking_until_complete(needs_agent_state_migration, paths):
@@ -1084,6 +1109,9 @@ class HeadlessSession:
         _validate_model_call_limit(max_model_calls)
         _validate_approval(on_approval, approval_timeout, minimal=minimal)
         if key is not None:
+            if not key:
+                msg = "A conversation key must be non-empty"
+                raise ValueError(msg)
             if storage is None or session_id is not None:
                 msg = "A conversation key requires explicit storage and excludes session_id"
                 raise ValueError(msg)
@@ -1366,7 +1394,6 @@ class HeadlessSession:
         undelivered: tuple[str, ...] | None = None
         try:
             turn_metadata = None
-            recovered_calls = 0
             if key is not None:
                 digest = sha256(prompt.encode()).hexdigest()
                 read = partial(_recover_send, key=key, digest=digest, identity=identity)
@@ -1379,7 +1406,6 @@ class HeadlessSession:
                         if structured is None
                         else structured.validate(reply, final_text_at_cost_limit=saved.get("final_text_at_cost_limit"))
                     )
-                recovered_calls = recovered.attempt.model_calls
                 calls = [call for run in recovered.records for call in checkpoint_tool_trace(run, config)]
                 prompt, turn_metadata = await detached_run.continuation(
                     recovered,
@@ -1446,7 +1472,6 @@ class HeadlessSession:
                                 preserve_raw_prompt=structured is not None,
                                 owner_run=owner_run,
                                 matrix_run_metadata=turn_metadata,
-                                recovered_model_calls=recovered_calls,
                             ),
                             paths,
                             config,
@@ -1487,19 +1512,8 @@ class HeadlessSession:
                     )
                     if structured is not None:
                         reply = structured.validate(reply, final_text_at_cost_limit=control.final_text_at_cost_limit)
-                    if key is not None and reply.completed and (run_id := control.turn_recorder.run_id) is not None:
-                        changes = {
-                            keys.HEADLESS_RESULT_METADATA_KEY: {
-                                "reply": _SAVED_RESULT.dump_python(reply, mode="json", exclude={"parsed"}),
-                                "final_text_at_cost_limit": control.final_text_at_cost_limit,
-                            },
-                        }
-                        await detached_run.with_agent_store(
-                            identity,
-                            config,
-                            paths,
-                            lambda store, session_id: store.patch_run_metadata(session_id, run_id, changes),
-                        )
+                    if key is not None:
+                        await _persist_keyed_result(opened, control, reply, result.failed)
                     if on_result is not None:
                         on_result(reply)
         finally:

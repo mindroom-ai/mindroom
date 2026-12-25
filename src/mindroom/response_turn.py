@@ -140,6 +140,7 @@ __all__ = [
     "detached_turn_context",
     "discard_empty_reply_messages",
     "is_empty_reply",
+    "is_recoverable_failure_error",
     "paused_attempt_from_response",
     "publish_error_run_metadata",
     "replays_as_turn",
@@ -913,7 +914,7 @@ async def _record_interrupted(
     )
 
 
-def _is_recoverable_failure_error(error: Exception) -> bool:
+def is_recoverable_failure_error(error: Exception) -> bool:
     """Allow native replay only for typed failures that do not call for rewriting the request."""
     if isinstance(error, ProviderUnavailable):
         return error.code != QUOTA_EXHAUSTED
@@ -1014,7 +1015,7 @@ async def _settle_failure(
         run,
         continuation,
         RunStatus.error,
-        recover_failure=_is_recoverable_failure_error(failure.reply.error),
+        recover_failure=is_recoverable_failure_error(failure.reply.error),
     )
     if sinks.on_failed is not None:
         sinks.on_failed(failure)
