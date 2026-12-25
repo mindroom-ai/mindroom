@@ -33,7 +33,8 @@ def has_in_turn_fallback(messages: Sequence[Message]) -> bool:
     )
 
 
-# Reserve 12 slots for the current turn: Claude allows at most 20 images when one exceeds 2000 px.
+# Budget 8 + 12 viewed pictures against Claude's 20-image limit when one exceeds 2000 px.
+# Attached images and other tool images count against Claude's limit too, but not this viewed-picture budget.
 _HISTORY_VIEWED_IMAGE_TRIGGER_COUNT = 8
 _HISTORY_VIEWED_IMAGE_TRIGGER_BYTES = 10 * 1024 * 1024
 _HISTORY_VIEWED_IMAGE_TARGET_COUNT = 4
