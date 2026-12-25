@@ -357,11 +357,11 @@ class OwnerDevices:
         try:
             if device.client is None:
                 device.client = await self._open(device)
-            await device.client.upload_identity()
             if not device.ready:
+                await device.client.upload_identity()
                 device.failure_reason = None
-            device.ready = True
-            device.attempted.set()
+                device.ready = True
+                device.attempted.set()
             while True:
                 await device.client.sync_keys()
                 device.failure_reason = None
