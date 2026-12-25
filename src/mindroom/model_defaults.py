@@ -26,6 +26,7 @@ __all__ = (
     "DEEPSEEK_BASE_URL_DEFAULT",
     "ELEVENLABS_TTS",
     "FAL_VIDEO",
+    "GEMINI_DECISIONS_MODEL",
     "GOOGLE_IMAGE",
     "GOOGLE_VEO",
     "GROQ_HOST_DEFAULT",
@@ -115,6 +116,7 @@ _OPENAI_GPT_SOL = "gpt-6.2-sol"
 _OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.
 OPENAI_DECISIONS_MODEL = "gpt-6-luna"
+GEMINI_DECISIONS_MODEL = "gemini-decision-2"
 OPENAI_AVATAR_PROMPT = _OPENAI_GPT
 _AZURE_OPENAI_DEFAULT_DEPLOYMENT = "your-azure-openai-deployment"
 
