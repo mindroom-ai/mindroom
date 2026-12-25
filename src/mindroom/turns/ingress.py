@@ -60,6 +60,7 @@ from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, ROUTE_TEAM_OWNER_KEY
+from mindroom.mid_turn import MidTurnMode
 from mindroom.model_selection import model_selection_names_runtime, model_selection_targets_other_runtime
 from mindroom.thread_utils import (
     analyze_message_mentions,
@@ -276,13 +277,20 @@ class TurnIngress:
                 conversations.hold_interrupted_replay(ticket.claim, room.room_id, event.event_id)
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
-        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope)
+        mode = facts.mid_turn_mode(event)
+        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
+            room,
+            event.source,
+            target,
+            envelope,
+            steering=mode is MidTurnMode.STEER and conversations.is_answering_requester(envelope),
+        )
         if may_be_for_me:
             ticket.notice = conversations.reserve_waiting_human_message(
                 target=target,
                 response_envelope=envelope,
                 mentions_nobody=self._mentions_another_participant(room, event.source, facts) is None,
-                mode=facts.mid_turn_mode(event),
+                mode=mode,
                 visible_event_ids=facts.routed_event_ids or None,
             )
         await self._enqueue_for_dispatch(
@@ -493,7 +501,14 @@ class TurnIngress:
             event_source=event.source,
         )
         envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
-        if self.deps.turn_policy.not_for_this_agent(room, event.source, target, envelope):
+        mode = pending_event.facts.mid_turn_mode(event)
+        if self.deps.turn_policy.not_for_this_agent(
+            room,
+            event.source,
+            target,
+            envelope,
+            steering=mode is MidTurnMode.STEER and conversations.is_answering_requester(envelope),
+        ):
             if (notice := pending_event.notice) is not None:
                 if notice.active:
                     notice.release()
@@ -509,7 +524,7 @@ class TurnIngress:
                 response_envelope=envelope,
                 mentions_nobody=mentions_nobody,
                 # The gate kept the mode the message was sent with on its edited content.
-                mode=pending_event.facts.mid_turn_mode(event),
+                mode=mode,
                 visible_event_ids=pending_event.facts.routed_event_ids or None,
             )
         else:

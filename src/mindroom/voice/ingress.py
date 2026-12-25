@@ -18,6 +18,7 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active
 from mindroom.matrix.guarded_rooms import send_refused
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.mid_turn import MidTurnMode
 from mindroom.thread_utils import mentions_another_participant
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -153,11 +154,14 @@ class VoiceIngress:
                     dispatch_timing=dispatch_timing,
                 )
                 envelope = self.deps.resolver.build_envelope(event=normalized_event, facts=facts, target=voice_target)
+                conversations = self.deps.response_runner.lifecycle_coordinator
+                mode = facts.mid_turn_mode(normalized_event)
                 may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
                     room,
                     normalized_event.source,
                     voice_target,
                     envelope,
+                    steering=mode is MidTurnMode.STEER and conversations.is_answering_requester(envelope),
                 )
                 for_another_participant = mentions_another_participant(
                     normalized_event.source,
@@ -173,13 +177,12 @@ class VoiceIngress:
                 # transcript. Without one, what the message says and whom it mentions stay unknown.
                 transcribed = normalized_event.source["content"].get(VOICE_RAW_AUDIO_FALLBACK_KEY) is not True
                 if may_be_for_me:
-                    conversations = self.deps.response_runner.lifecycle_coordinator
                     queued_notice_reservation = conversations.reserve_waiting_human_message(
                         target=voice_target,
                         response_envelope=envelope,
                         mentions_nobody=transcribed and for_another_participant is None,
                         transcript=normalized_event.body if transcribed else None,
-                        mode=facts.mid_turn_mode(normalized_event),
+                        mode=mode,
                     )
                 ready = ReadyPendingEvent(
                     pending_event=PendingEvent(

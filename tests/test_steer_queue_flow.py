@@ -30,18 +30,14 @@ from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.models import (
-    AdmissionFacts,
     EventClass,
     EventKind,
     InboundEvent,
-    IngestionRecordAdmission,
-    IngestionRecordDisposition,
 )
 from mindroom.hooks.decorators import hook
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.conversation_reads import projected_visible_messages
-from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
@@ -49,7 +45,6 @@ from mindroom.matrix_content_keys import (
     REASONING_CONTENT_KEY,
     ROUTE_EVENT_TYPE,
     STREAM_STATUS_KEY,
-    THREAD_SUMMARY_CONTENT_KEY,
 )
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
@@ -63,6 +58,7 @@ from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_record import RevisionSnapshotChangedError, SourceDisposition, TurnRecord
 from mindroom.turn_store import TurnStore
+from mindroom.turns.ingress import TurnIngress
 from mindroom.usage.storage import run_usage_snapshot
 from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
@@ -585,14 +581,11 @@ async def test_explicit_auto_then_keyless_in_one_tool_batch_steers_live_and_coal
 @pytest.mark.parametrize(
     ("case", "steers"),
     [
-        ("room", False),
-        ("shared-thread", False),
-        ("other-only-thread", False),
-        ("solo-thread", True),
         ("team-thread", True),
         ("team-owned-by-other", False),
         ("self-mention", True),
         ("image", False),
+        ("captioned-image", True),
         ("edit", False),
     ],
 )
@@ -612,8 +605,6 @@ async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - re
         else await _flow(tmp_path, monkeypatch, scripts=scripts, judge=True)
     )
     thread_id = "$thread" if case.endswith("thread") else None
-    if thread_id is not None and not team:
-        turn.bot.config.agents["general"].thread_mode = "thread"
     assert turn.bot.client is not None
     room = _room()
     responder = turn.bot.matrix_id.full_id
@@ -635,13 +626,7 @@ async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - re
     if team:
         request = replace(request, response_envelope=replace(request.response_envelope, agent_name="check_team"))
     if thread_id is not None:
-        prior_responders = (
-            (responder, other) if case == "shared-thread" else (other if case == "other-only-thread" else responder,)
-        )
-        history = [
-            make_visible_message(sender=sender, body="Earlier reply", thread_id=thread_id)
-            for sender in prior_responders
-        ]
+        history = [make_visible_message(sender=responder, body="Earlier reply", thread_id=thread_id)]
         history.extend(request.thread_history)
         refreshed = thread_history_result(history, is_full_history=True)
         monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(return_value=refreshed))
@@ -665,6 +650,10 @@ async def test_steer_requires_the_running_responder(  # noqa: C901, PLR0915 - re
             # A caption to someone else may arrive while the upload is still waiting.
             room.add_member(other, "Research", None)
             content["m.mentions"] = {"user_ids": [other]}
+        if case == "captioned-image":
+            content |= {"msgtype": "m.image", "filename": "photo.png", "url": "mxc://localhost/photo"}
+            await _dispatch_room_message(turn, _STEER, 3, content, kind=EventKind.MEDIA)
+            return
         await _dispatch_room_message(turn, _STEER, 3, content)
         if case == "edit":
             await _dispatch_room_message(
@@ -1001,220 +990,172 @@ async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("arrival", ["join", "post", "already-joined", "no-competitor"])
-async def test_room_follow_up_does_not_steer_when_responder_becomes_eligible(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    arrival: str,
-) -> None:
-    """Room-level steering follows current responders, even if no other bot was joined at the start."""
-    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []})
-    room = _room(_RELAY_SENDER if arrival == "already-joined" else _REQUESTER)
-    room.members_synced = True
-    turn.bot.client.rooms[_ROOM] = room
-    turn.bot.config.agents["writer"].rooms = [_ROOM]
-    turn.bot.orchestrator.steward = "writer"
-
-    async def arrive() -> None:
-        if arrival in {"join", "post"}:
-            source = {
-                "type": "m.room.member",
-                "state_key": _RELAY_SENDER,
-                "event_id": "$join",
-                "sender": _RELAY_SENDER,
-                "origin_server_ts": 2,
-                "room_id": _ROOM,
-                "content": {"membership": "join", "displayname": "Writer"},
-            }
-            member = nio.RoomMemberEvent.from_dict(source)
-            assert isinstance(member, nio.RoomMemberEvent)
-            room.handle_membership(member)
-            if arrival == "post":
-                # The room cache can learn about Writer from state before its next live message.
-                source = source | {
-                    "type": "m.room.message",
-                    "event_id": "$writer",
-                    "origin_server_ts": 3,
-                    "content": {"msgtype": "m.text", "body": "I am here."},
-                }
-                del source["state_key"]
-            provenance = nio.TimelineEventProvenance.LIVE
-            views = ingestion_timeline_views(room_id=_ROOM, source=source, provenance=provenance)
-            assert views is not None
-            event, projected = views
-            await turn.bot.journal_principal().admit(event, projected)
-            await turn.bot._after_ingestion_admission(
-                IngestionRecordAdmission(IngestionRecordDisposition.SEMANTIC_EVENT, event=event, projected=projected),
-                AdmissionFacts(receipt_new=True, semantic_event_new=False),
-                provenance,
-            )
-        await _dispatch_room_message(turn, _STEER, 4, {"msgtype": "m.text", "body": _STEER_TEXT})
-
-    model = turn.models["default"]
-    model.turns.extend(
-        [[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Follow-up.")],
-    )
-    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await turn.runner.generate_response(_first_request())
-        await drain_coalescing(turn.bot)
-    alone = arrival == "no-competitor"
-    follow_up = await turn.bot.journal_principal().replies.for_sources((_STEER,))
-    assert (follow_up is not None) is alone
-    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
-    assert _completed_run_metadata(final).get("ended_for") == ("steer" if alone else None)
-    assert ("Finished." in visible_content_from_content(final)["body"]) is not alone
-
-
-@pytest.mark.usefixtures("tools")
 @pytest.mark.parametrize(
-    ("writer_event", "judge_stops"),
+    "case",
     [
-        pytest.param("text", False, id="text-judge-waits"),
-        pytest.param("text", True, id="text-judge-stops"),
-        pytest.param("notice", False, id="notice-placeholder"),
-        pytest.param("file", False, id="file"),
-        pytest.param("summary", False, id="summary-notice"),
-        pytest.param("join", False, id="prior-participant-joins"),
-        pytest.param("leave", False, id="prior-participant-leaves-after-admission"),
-        pytest.param("leave-preoutput", False, id="prior-participant-leaves-before-first-output"),
-        pytest.param("explicit", False, id="explicit-after-other-agent-posts"),
+        "thread",
+        "before-output",
+        "joins",
+        "posts",
+        "final-text",
+        "room",
+        "mentions",
+        "multi-human",
+        "retarget",
+        "both",
+        "route-race",
+        "mixed-route",
     ],
 )
-async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(  # noqa: C901, PLR0915 - both responders run
+async def test_the_agent_steered_owns_the_follow_up(  # noqa: C901, PLR0912, PLR0915 - real ingress variants share observers
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    writer_event: str,
-    judge_stops: bool,
+    case: str,
 ) -> None:
-    """Live eligibility and thread replies change who may take an unmentioned follow-up."""
-    writer_event, _, stall_before_output = writer_event.partition("-")
-    steers = writer_event in {"summary", "explicit"}
-    general = await _flow(
-        tmp_path / "general",
-        monkeypatch,
-        scripts={"default": [], "judge": [answer(_CANNOT_WAIT if judge_stops else _WAIT)]},
-        judge=True,
-    )
-    writer = await _turn(
-        tmp_path / "writer",
-        monkeypatch,
-        streaming=True,
-        scripts={"writer-model": [answer("Here is my fact."), answer("My follow-up.")]},
-        seed_source=False,
-        agent_name="writer",
-    )
+    """A competing responder, room setting, or steward does not take the steer away."""
+    general = await _flow(tmp_path, monkeypatch, scripts={"default": [], "writer-model": []})
+    router, writer = _thread_observers(general)
+    general.bot.orchestrator.steward = ROUTER_AGENT_NAME
     writer_id = writer.bot.matrix_id.full_id
-    thread_id = "$thread"
-    threaded = {"msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": thread_id}}
-    for observer in (general, writer):
-        observer.bot.orchestrator.steward = "writer"
-        observer.bot.config.agents["general"].thread_mode = "thread"
-        observer.bot.config.agents["writer"].rooms = [_ROOM]
+    writer.bot.config.agents["writer"].model = "writer-model"
+    await writer.bot._reply_runtime.start()
+    if case in {"retarget", "mixed-route"}:
+        monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    thread_id = None if case in {"room", "mentions"} else "$thread"
+    if thread_id is None:
+        for name in ("general", "writer"):
+            general.bot.config.agents[name].thread_mode = "room"
+    if case == "mentions":
+        general.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
+    follow_up: dict[str, Any] = {"msgtype": "m.text", "body": _STEER_TEXT}
+    if thread_id is not None:
+        follow_up["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread_id}
+    for observer in (general, router, writer):
         room = _room()
-        if observer is writer or writer_event != "join":
+        room.add_member(router.bot.matrix_id.full_id, "Router", None)
+        if case != "joins":
             room.add_member(writer_id, "Writer", None)
         room.members_synced = True
         observer.bot.client.rooms[_ROOM] = room
 
+    request = _first_request(thread_id=thread_id)
     history = [
         make_visible_message(sender=_AGENT_ID, body="First fact", thread_id=thread_id),
-        *_first_request(thread_id=thread_id).thread_history,
+        make_visible_message(sender=writer_id, body="Earlier fact", thread_id=thread_id),
+        *request.thread_history,
     ]
-
-    if writer_event in {"join", "leave"}:
-        history.append(make_visible_message(sender=writer_id, body="Earlier fact", thread_id=thread_id))
-    follow_up_content = threaded | {"body": _STEER_TEXT}
-    if writer_event == "explicit":
-        follow_up_content["m.mentions"] = {"user_ids": [_AGENT_ID]}
+    if case == "multi-human":
+        history.append(make_visible_message(sender="@another:localhost", body="Another question", thread_id=thread_id))
 
     async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
         return thread_history_result(history, is_full_history=True)
 
     monkeypatch.setattr(ConversationResolver, "fetch_thread_history", read_history)
     monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", read_history)
-    pick = AsyncMock(return_value=ResponderSelection("writer"))
+
+    async def pick_writer(*_args: object, **_kwargs: object) -> ResponderSelection:
+        assert case in {"route-race", "mixed-route"}
+        if case == "route-race":
+            await _dispatch_room_message(general, _STEER, 4, follow_up)
+        return ResponderSelection("writer")
+
+    pick = AsyncMock(side_effect=pick_writer)
     monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", pick)
 
     async def arrive() -> None:
-        room = general.bot.client.rooms[_ROOM]
-        if writer_event in {"join", "leave"}:
-            await _dispatch_room_message(general, _STEER, 4, follow_up_content)
-            if writer_event == "join":
-                room.add_member(writer_id, "Writer", None)
-            else:
-                room.remove_member(writer_id)
+        if case != "route-race":
+            await _dispatch_room_message(general, _STEER, 4, follow_up)
+        if case in {"retarget", "both"}:
+            await _dispatch_room_message(writer, _STEER, 4, follow_up)
+        if case == "retarget":
             return
-        if writer_event == "summary":
-            content = threaded | {
-                "msgtype": "m.notice",
-                "body": "Thread summary",
-                THREAD_SUMMARY_CONTENT_KEY: {"summary": "Thread summary"},
+        if case == "joins":
+            for observer in (general, router, writer):
+                observer.bot.client.rooms[_ROOM].add_member(writer_id, "Writer", None)
+        if case == "posts":
+            history.append(make_visible_message(sender=writer_id, body="A new fact", thread_id=thread_id))
+            await _dispatch_room_message(
+                general,
+                "$writer-reply",
+                3,
+                follow_up | {"body": "A new fact"},
+                sender=writer_id,
+                event_class=EventClass.CONTEXT_ONLY,
+            )
+        await _dispatch_room_message(router, _STEER, 4, follow_up)
+        if case == "mixed-route":
+            await _dispatch_room_message(router, "$router-only", 5, follow_up | {"body": "One more thing."})
+        await drain_coalescing(router.bot)
+
+    @hook("message:after_response")
+    async def retarget_after_stop(ctx: AfterResponseContext) -> None:
+        if ctx.result.envelope.source_event_id == _SOURCE:
+            retargeted = follow_up | {"m.mentions": {"user_ids": [writer_id]}}
+            edit = retargeted | {
+                "m.new_content": retargeted,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": _STEER},
             }
-        elif writer_event == "file":
-            content = threaded | {"msgtype": "m.file", "body": "findings.txt", "url": "mxc://localhost/findings"}
-        else:
-            question = threaded | {"body": "Writer, what did you find?", "m.mentions": {"user_ids": [writer_id]}}
-            await _dispatch_room_message(general, "$question", 2, question)
-            await _dispatch_room_message(writer, "$question", 2, question)
-            await drain_coalescing(writer.bot)
-            assert (await _reply(writer, "$question")).state is rl.ReplyState.COMPLETED
-            # Sync sees the threaded placeholder, not its terminal edit; unattended replies use m.notice.
-            content = writer.homeserver.writes[0] | {"msgtype": f"m.{writer_event}"}
-        source = {
-            "type": "m.room.message",
-            "event_id": "$writer-reply",
-            "origin_server_ts": 3,
-            "sender": writer_id,
-            "content": content,
-        }
-        provenance = nio.TimelineEventProvenance.LIVE
-        views = ingestion_timeline_views(room_id=_ROOM, source=source, provenance=provenance)
-        assert views is not None
-        event, projected = views
-        await general.bot.journal_principal().admit(event, projected)
-        await general.bot._after_ingestion_admission(
-            IngestionRecordAdmission(IngestionRecordDisposition.SEMANTIC_EVENT, event=event, projected=projected),
-            AdmissionFacts(receipt_new=True, semantic_event_new=False),
-            provenance,
-        )
-        history.append(make_visible_message(sender=writer_id, content=content, thread_id=thread_id))
-        await _dispatch_room_message(general, _STEER, 4, follow_up_content)
+            for observer in (general, writer):
+                await _dispatch_room_message(observer, "$retarget", 5, edit)
+
+    if case == "retarget":
+        general.activate_plugin("retarget-steer", [retarget_after_stop])
 
     model = general.models["default"]
-    first_batch = (
-        [Await(arrive), *_FIRST_BATCH] if stall_before_output else [*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]]
-    )
-    model.turns.extend([first_batch, answer("Finished."), answer("Follow-up.")])
-    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await general.runner.generate_response(_first_request(thread_id=thread_id))
+    if case == "final-text":
+        model.turns.append([*answer("Finished.")[:-1], Await(arrive), answer("Finished.")[-1]])
+    elif case == "before-output":
+        model.turns.append([Await(arrive), *_FIRST_BATCH])
+    else:
+        model.turns.append([*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]])
+    model.turns.append(answer("Follow-up."))
+    writer_model = general.models["writer-model"]
+    writer_model.turns.append(answer("Writer answers."))
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+        if case == "both":
+            writer_waiting, release_writer = asyncio.Event(), asyncio.Event()
+
+            async def writer_batch() -> None:
+                writer_waiting.set()
+                await release_writer.wait()
+
+            writer.bot.config.agents["writer"].tools = [_TOOL]
+            writer_model.turns.insert(0, [*_FIRST_BATCH[:-1], Await(writer_batch), _FIRST_BATCH[-1]])
+            tagged_writer = follow_up | {"m.mentions": {"user_ids": [writer_id]}, "body": "Writer, start."}
+            await _dispatch_room_message(writer, "$writer-start", 2, tagged_writer)
+            tasks.create_task(drain_coalescing(writer.bot))
+            await writer_waiting.wait()
+        await general.runner.generate_response(request)
+        if case == "both":
+            release_writer.set()
         await drain_coalescing(general.bot)
+        if case not in {"retarget", "both"}:
+            await _dispatch_room_message(writer, _STEER, 4, follow_up)
+        if case != "both":
+            await drain_coalescing(writer.bot)
 
     first = await _reply(general, _SOURCE)
-    final = _last_edit(general, first.event_id)
-    stopped = judge_stops or steers
-    assert _completed_run_metadata(final).get("ended_for") == ("steer" if stopped else None)
-    assert ("Finished." in visible_content_from_content(final)["body"]) is not stopped
-    assert len(general.models["judge"].requests) == (0 if steers else 1)
-    # Writer is also the steward and can deliver its own pick directly, if still joined.
-    if writer_event != "leave":
-        await _dispatch_room_message(writer, _STEER, 4, follow_up_content)
-        await drain_coalescing(writer.bot)
-    if steers or writer_event == "leave":
-        pick.assert_not_awaited()
+    if case != "before-output":
+        final = _last_edit(general, first.event_id)
+        assert _completed_run_metadata(final).get("ended_for") == (None if case == "final-text" else "steer")
+    assert pick.await_count == (1 if case in {"route-race", "mixed-route"} else 0)
+    if case == "mixed-route":
+        router.bot.client.room_send.assert_awaited_once()
+        route = router.bot.client.room_send.await_args.kwargs["content"][ROUTE_EVENT_TYPE]
+        assert route["event_ids"] == [_STEER, "$router-only"]
+    else:
+        router.bot.client.room_send.assert_not_awaited()
+    if case in {"retarget", "both"}:
+        assert (await _reply(writer, _STEER)).state is rl.ReplyState.COMPLETED
+        assert len(writer_model.requests) == (2 if case == "both" else 1)
+    else:
         assert await writer.bot.journal_principal().replies.for_sources((_STEER,)) is None
-        assert (await _reply(general, _STEER)).state is rl.ReplyState.COMPLETED
-        assert len(model.requests) == (2 if steers else 3)
-        follow_up = _contents(model.requests[-1])
-        assert any(_STEER_TEXT in text for text in follow_up)
-        assert any(_STEER_CONTINUATION_LINE in text for text in follow_up) is steers
+    if case == "retarget":
+        assert await general.bot.journal_principal().replies.for_sources((_STEER,)) is None
         return
-    pick.assert_awaited_once()
-    assert (await _reply(writer, _STEER)).state is rl.ReplyState.COMPLETED
-    assert await general.bot.journal_principal().replies.for_sources((_STEER,)) is None
-    assert len(writer.models["writer-model"].requests) == (1 if writer_event in {"file", "join"} else 2)
-    follow_up = writer.models["writer-model"].requests[-1]
-    assert any(_STEER_TEXT in text for text in _contents(follow_up))
-    assert all(_STEER_CONTINUATION_LINE not in text for text in _contents(follow_up))
+    assert (await _reply(general, _STEER)).state is rl.ReplyState.COMPLETED
+    assert len(model.requests) == 2
+    assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
 
 
 @pytest.mark.parametrize("post_tool", [False, True], ids=["first request", "after tool"])
@@ -1451,7 +1392,7 @@ async def test_removing_mention_after_steer_stops_reply_keeps_continuation(
 ) -> None:
     """An edit after delivery removes the live address, not the reason the follow-up must carry on."""
     turn = await _flow(tmp_path, monkeypatch, scripts={"default": [_FIRST_BATCH, answer("Carried on.")]})
-    # Writer's membership prevents unmentioned steering, but only General is running to answer the edit.
+    # Writer has joined, but only General is running when the mention is removed.
     room = _room()
     room.add_member("@mindroom_writer:localhost", "Writer", None)
     room.members_synced = True

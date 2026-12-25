@@ -3758,7 +3758,7 @@ If another agent answers, it receives a note when the message mentions an absent
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
-If a message already stopped an agent's reply and no other agent there could answer it, that agent answers even if a mention would normally be required.
+If a message already stopped an agent's reply, that agent answers even if a mention would normally be required.
 
 ### Bot accounts
 
@@ -3914,11 +3914,11 @@ There is no config setting for this; the mode travels on each message.
 {"msgtype": "m.text", "body": "Also print the date.", "io.mindroom.mid_turn": "steer"}
 ```
 
-**Steer** redirects the running reply only when the person it answers sends a message that the same agent or team will answer next.
-A message can steer if it names that responder or if that responder is already answering in a thread without competing responders, or is the only visible responder in the room outside a thread.
-Other Steer messages are handled as Auto, including an upload without a mention or a voice message without a transcript.
+**Steer** redirects the running reply when the person it answers sends a message that does not address someone else.
+The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
+Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
 If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
-The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
+The agent whose reply took the Steer answers it next and carries on with the task, unless the message is deleted, edited to address another agent, or no longer authorized.
 The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.
 That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
 A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
@@ -18725,7 +18725,8 @@ Tools that run long in a [worker](https://docs.mindroom.chat/deployment/sandbox-
 
 Negative, nonnumeric, boolean, and nonfinite values are rejected before execution.
 A newer human message in the conversation releases the wait without pausing or cancelling the work, so the agent answers the new message while the job runs on.
-For an agent with [`mid_turn`](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing), the reply's requester can release the wait with a [Steer](https://docs.mindroom.chat/configuration/threads/#steer-queue-and-auto) that the agent will answer, or the judge can release it for a message that cannot wait.
+For an agent with [`mid_turn`](https://docs.mindroom.chat/configuration/threads/#mid-turn-coalescing), the reply's requester can release the wait with a [Steer](https://docs.mindroom.chat/configuration/threads/#steer-queue-and-auto) directed at that reply, or the judge can release it for a message that cannot wait.
+The agent that takes the Steer answers it next, even without a mention.
 A message the judge says can wait gets the `defer_reaction`, if configured, and the call keeps waiting.
 A `job` wait with no other call of the reply running is the exception: any newer message releases it at once, without a judgment, so the agent answers while the jobs run on.
 Scheduled turns and other agents' messages queued behind the reply wait for it instead.

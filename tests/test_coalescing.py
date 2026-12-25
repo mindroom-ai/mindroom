@@ -2860,7 +2860,6 @@ async def test_held_follow_ups_keep_their_indicators_and_fifo_order_across_reque
     if active_requester_id is None:
         # Alice resumes the approval after both people queued messages; her requester was unbound on admission.
         conversation.bind_active_requester(alice)
-    conversation.bind_unmentioned_steer(lambda: True)
     judge = None
     if mode is MidTurnMode.AUTO and addressing is None and active_requester_id == bob:
         judge = MidTurnGate(
@@ -4077,6 +4076,20 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     await gate.drain_all()
     assert dispatch.await_args is not None
     assert dispatch.await_args.args[0].mid_turn_mode is expected_mode
+
+
+def test_textless_upload_keeps_auto_for_handoff() -> None:
+    """The steward's relay must not make a captionless upload directly steer its recipient."""
+    room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
+    image = _image_event("$image:localhost", 1_774_019_700_000)
+    image.source["content"][MID_TURN_MODE_KEY] = "steer"
+    facts = replace(make_ingress_facts(image.sender, source_kind=IMAGE_SOURCE_KIND), physical_sender_is_human=True)
+    batch = build_prepared_turn(
+        requester_coalescing_key(room.room_id, None, image.sender),
+        [make_pending_event(image, room, source_kind=IMAGE_SOURCE_KIND, facts=facts)],
+        queues_other_run=nothing_else_queued,
+    )
+    assert batch.mid_turn_mode is MidTurnMode.AUTO
 
 
 def test_batch_facts_take_latest_evidence_priority_modality_and_deepest_hook_chain() -> None:

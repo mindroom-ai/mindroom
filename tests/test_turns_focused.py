@@ -262,6 +262,9 @@ class _RecordingConversations:
     notice_requests: list[str] = field(default_factory=list)
     continued_replies: dict[str, ResponseLifecycleKey | None] = field(default_factory=dict, init=False)
 
+    def is_answering_requester(self, envelope: MessageEnvelope) -> bool:  # noqa: ARG002
+        return False
+
     def has_active_response_for_target(self, target: MessageTarget) -> bool:  # noqa: ARG002
         return False
 
@@ -561,8 +564,8 @@ class _SpyTurnPolicy:
     async def aims_command_at_me(self, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         return await self.inner.aims_command_at_me(*args, **kwargs)
 
-    def not_for_this_agent(self, *args: Any) -> bool:  # noqa: ANN401
-        return self.inner.not_for_this_agent(*args)
+    def not_for_this_agent(self, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+        return self.inner.not_for_this_agent(*args, **kwargs)
 
     def effective_response_action(self, action: ResponseAction) -> ResponseAction:
         return self.inner.effective_response_action(action)
@@ -10798,7 +10801,6 @@ async def test_voice_ingress_preserves_mid_turn_mode(
     queue = lifecycle._conversation_for(active_target)
     queue.begin_response_turn()
     queue.bind_active_requester(_SENDER)
-    queue.bind_unmentioned_steer(lambda: True)
 
     event = _thread_upload_event("m.audio", event_id=f"$voice-{mode_value}:localhost", origin_server_ts=1_000_000)
     event.source["content"][constants.MID_TURN_MODE_KEY] = mode_value

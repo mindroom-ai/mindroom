@@ -399,7 +399,12 @@ async def _voice_transcripts(deps: _RouterRelaySupport, event_ids: list[str]) ->
     }
 
 
-async def execute_router_relay(  # noqa: PLR0911
+def _locally_answered(deps: _RouterRelaySupport, room_id: str, sources: tuple[str, ...]) -> bool:
+    bots = deps.runtime.orchestrator.agent_bots.values()
+    return all(any(bot.owes_source_answer(room_id, source) for bot in bots) for source in sources)
+
+
+async def execute_router_relay(  # noqa: C901, PLR0911
     deps: _RouterRelaySupport,
     room: nio.MatrixRoom,
     event: DispatchEvent,
@@ -424,6 +429,9 @@ async def execute_router_relay(  # noqa: PLR0911
     if replayed is not None:
         return replayed if replayed is not False else None
 
+    if _locally_answered(deps, room.room_id, source_turn.source_event_ids):
+        await deps.visible_responses.settle_source_events_ignored(source_turn)
+        return None
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
     selection = await _select_responder(
         deps,
@@ -520,6 +528,9 @@ async def execute_router_relay(  # noqa: PLR0911
         max_bytes=MXC_TEXT_MAX_BYTES,
         provenance=provenance,
     )
+    if _locally_answered(deps, room.room_id, turn.source_event_ids):
+        await deps.visible_responses.settle_source_events_ignored(turn)
+        return None
     event_id = await deps.delivery_gateway.send_route(room.room_id, content, provenance=provenance)
     with bound_log_context(**resolved_target.log_context):
         if event_id is None:

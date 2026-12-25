@@ -49,6 +49,10 @@ Codex keeps one turn; MindRoom starts a new one at that point (decision 3), beca
 4. **Who can steer.**
    Only the person the running reply answers (its requester) can end it, because a steer changes a task someone else started.
    A Steer message from anyone else is handled as Auto.
+   The responder that took the Steer answers it next rather than predicting who would ordinarily answer an unmentioned message.
+   Editing it to address another agent, deleting it, or losing access still takes precedence.
+   A steward avoids routing a source already owed a local answer, but two agents can both yield to a Steer when both are answering the same person.
+   The stop is not recovered if the process restarts before the follow-up.
 5. **Fallbacks.**
    If the reply ends before another tool batch completes (the model was writing its final text), the Steer message simply runs next as its own turn, like a queued one, still without the participation check and still with the carry-on line.
    A Steer message that arrives when no reply is running is an ordinary message.

@@ -588,7 +588,5 @@ def build_prepared_turn(
         queued_follow_up_notices=queued_follow_up_notices,
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
-        mid_turn_mode=coalesced_mid_turn_mode(
-            pending.facts.mid_turn_mode(pending.event) for pending in ordered_pending_events
-        ),
+        mid_turn_mode=coalesced_mid_turn_mode(p.facts.mid_turn_mode(p.event) for p in ordered_pending_events),
     )

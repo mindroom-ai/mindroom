@@ -760,7 +760,7 @@ async def _admit_voice(
         response_runner=cast("Any", SimpleNamespace(lifecycle_coordinator=ResponseLifecycleCoordinator())),
         delivery_gateway=cast("Any", SimpleNamespace()),
         readiness=cast("Any", readiness),
-        turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a: not may_be_for_me)),
+        turn_policy=cast("Any", SimpleNamespace(not_for_this_agent=lambda *_a, **_kw: not may_be_for_me)),
         room_send_guard=lambda _room_id: nullcontext(),
         active_runs=active_runs,
         **extra_deps,

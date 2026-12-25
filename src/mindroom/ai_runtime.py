@@ -54,8 +54,6 @@ class _SupportsQueuedMessageState(Protocol):
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]: ...
 
-    def bind_unmentioned_steer(self, allowed: Callable[[], bool]) -> None: ...
-
     async def wait_for_requester_steer(self) -> None: ...
 
 
@@ -100,13 +98,9 @@ def bind_mid_turn_gate(state: _SupportsQueuedMessageState, gate: MidTurnGate | N
 
 def bind_mid_turn_conversation_context(
     context_factory: Callable[[], tuple[JudgmentMessage, ...] | None],
-    *,
-    unmentioned_steer: Callable[[], bool],
 ) -> None:
-    """Bind addressing and build refreshed public context for an active judge."""
+    """Build refreshed public context only when this task has an active judge."""
     notice = _queued_message_notice_context.get()
-    if notice is not None and notice.state is not None:
-        notice.state.bind_unmentioned_steer(unmentioned_steer)
     if notice is not None and notice.mid_turn_gate is not None:
         notice.mid_turn_gate.bind_conversation_context(context_factory())
 

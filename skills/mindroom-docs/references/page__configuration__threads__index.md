@@ -148,7 +148,7 @@ If another agent answers, it receives a note when the message mentions an absent
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
-If a message already stopped an agent's reply and no other agent there could answer it, that agent answers even if a mention would normally be required.
+If a message already stopped an agent's reply, that agent answers even if a mention would normally be required.
 
 ### Bot accounts
 
@@ -304,11 +304,11 @@ There is no config setting for this; the mode travels on each message.
 {"msgtype": "m.text", "body": "Also print the date.", "io.mindroom.mid_turn": "steer"}
 ```
 
-**Steer** redirects the running reply only when the person it answers sends a message that the same agent or team will answer next.
-A message can steer if it names that responder or if that responder is already answering in a thread without competing responders, or is the only visible responder in the room outside a thread.
-Other Steer messages are handled as Auto, including an upload without a mention or a voice message without a transcript.
+**Steer** redirects the running reply when the person it answers sends a message that does not address someone else.
+The person being answered can steer without a mention, even when several agents are present or new conversations require a mention.
+Other Steer messages are handled as Auto, including an upload without text or a mention, or a voice message without a transcript.
 If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
-The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
+The agent whose reply took the Steer answers it next and carries on with the task, unless the message is deleted, edited to address another agent, or no longer authorized.
 The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.
 That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
 A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.

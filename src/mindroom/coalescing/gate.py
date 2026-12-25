@@ -332,13 +332,8 @@ class CoalescingGate:
                 content = dict(new_content)
                 # An edit changes neither the original send choices nor whether audio was transcribed.
                 original_content = event.source.get("content", {})
-                for kept_key in (
-                    "m.relates_to",
-                    MID_TURN_MODE_KEY,
-                    SUBMISSION_CONTENT_KEY,
-                    THREAD_MODEL_CONTENT_KEY,
-                    VOICE_RAW_AUDIO_FALLBACK_KEY,
-                ):
+                composer_keys = ("m.relates_to", MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, THREAD_MODEL_CONTENT_KEY)
+                for kept_key in (*composer_keys, VOICE_RAW_AUDIO_FALLBACK_KEY):
                     content.pop(kept_key, None)
                     if kept_key in original_content:
                         content[kept_key] = original_content[kept_key]

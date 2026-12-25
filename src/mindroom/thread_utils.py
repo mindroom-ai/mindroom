@@ -49,14 +49,12 @@ __all__ = [
     "RoomMentionAnalysis",
     "analyze_message_mentions",
     "command_mention_names",
-    "counts_as_thread_participation",
     "decide_agent_response",
     "explicit_team_request_members",
     "get_agents_in_thread",
     "get_last_thread_responder",
     "has_multiple_non_agent_users_in_thread",
     "history_mentioned_user_ids",
-    "is_uncontested_responder",
     "local_thread_history",
     "mentions_another_participant",
     "mentions_owner_alone",
@@ -367,21 +365,6 @@ def local_thread_history(
     return (msg for msg in history if room_id is None or msg.room_id in (None, room_id))
 
 
-def counts_as_thread_participation(content: Mapping[str, object], *, managed_sender: bool) -> bool:
-    """Count conversation messages, not member notifications or managed runtime bookkeeping."""
-    if is_member_notification(content):
-        return False
-    return not managed_sender or not (
-        source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-        or content.get(VOICE_TRANSCRIPT_KEY)
-        or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
-        or any(
-            key in content
-            for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
-        )
-    )
-
-
 def thread_participation_messages(
     history: Iterable[ResolvedVisibleMessage],
     config: Config,
@@ -392,11 +375,22 @@ def thread_participation_messages(
     """Yield local conversation messages with their managed sender and, only for ad hoc replies, member names."""
     for msg in local_thread_history(history, room_id):
         content = msg.content
-        sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
-        if not counts_as_thread_participation(content, managed_sender=sender is not None):
+        if is_member_notification(content):
             continue
+        sender = registry.current_entity_name_for_user_id(msg.sender, include_router=True)
         if sender is None:
             yield msg, None, None
+            continue
+        # Only a managed sender can mark a message as runtime bookkeeping or an ad hoc team reply.
+        if (
+            source_kind_from_content(content) == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+            or content.get(VOICE_TRANSCRIPT_KEY)
+            or content.get(VISIBLE_ROUTER_VOICE_ECHO_KEY)
+            or any(
+                key in content
+                for key in (THREAD_SUMMARY_CONTENT_KEY, TODO_POKE_CONTENT_KEY, *NON_TURN_META_NOTICE_CONTENT_KEYS)
+            )
+        ):
             continue
         members = content.get(TEAM_MEMBERS_CONTENT_KEY)
         team = None
@@ -421,26 +415,6 @@ def get_agents_in_thread(
         for member in members or ():
             names.setdefault(member)
     return [registry.current_id(name) for name in names]
-
-
-def is_uncontested_responder(
-    candidates: Sequence[MatrixID],
-    responder_id: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    *,
-    room_id: str,
-    thread_history: Sequence[ResolvedVisibleMessage] | None,
-) -> bool:
-    """Require an eligible responder with no competition in the room or, when given, the thread."""
-    competitors = {candidate for candidate in candidates if candidate.full_id != responder_id}
-    return any(candidate.full_id == responder_id for candidate in candidates) and (
-        not competitors
-        or (
-            thread_history is not None
-            and competitors.isdisjoint(get_agents_in_thread(thread_history, config, runtime_paths, room_id=room_id))
-        )
-    )
 
 
 def get_last_thread_responder(

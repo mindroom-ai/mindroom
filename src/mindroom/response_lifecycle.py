@@ -256,16 +256,12 @@ class _WaitingEntry:
     followed_response: bool = False  # Waiting for preparation alone does not count.
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
     previously_stopped_reply: bool = False  # Direct Steer or a stop carried from an earlier signaling cycle.
-    admitted_steer: bool | None = None  # None until admitted for the requester; otherwise unmentioned eligibility.
+    admitted_for_active_requester: bool = False
     hidden: bool = False
 
     @property
     def has_stopped_reply(self) -> bool:
         return self.stopped_reply or self.previously_stopped_reply
-
-
-def _never_allows_unmentioned_steer() -> bool:
-    return False
 
 
 @dataclass
@@ -286,7 +282,6 @@ class _Conversation:
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
     active_source_ids: frozenset[str] = frozenset()
-    unmentioned_steers: Callable[[], bool] = _never_allows_unmentioned_steer
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
@@ -327,7 +322,7 @@ class _Conversation:
                 or entry.stopped_reply
                 or (gate is not None and gate.is_stopping_message(message))
             )
-            kept = entry.has_stopped_reply or entry.admitted_steer is not None
+            kept = entry.has_stopped_reply or entry.admitted_for_active_requester
             if message.is_ambient_for(self.active_requester_id) and not (steering or kept):
                 continue
             for display_id in message.display_event_ids:
@@ -353,18 +348,13 @@ class _Conversation:
         return any(message.mode is not MidTurnMode.QUEUE for message in self._signaling_messages())
 
     def _steers_directly(self, entry: _WaitingEntry) -> bool:
-        message, admitted = entry.message, entry.admitted_steer
+        message = entry.message
         return (
-            admitted is not None
-            and self._signals(entry)
+            self._signals(entry)
             and message.mode is MidTurnMode.STEER
+            and self.active_requester_id is not None
             and message.requester_id == self.active_requester_id
-            and (not message.mentions_nobody or (admitted and message.text is not None and self.unmentioned_steers()))
         )
-
-    def bind_unmentioned_steer(self, allowed: Callable[[], bool]) -> None:
-        self.unmentioned_steers = allowed
-        self.bind_active_requester(self.active_requester_id)
 
     def bind_active_requester(self, requester_id: str | None) -> None:
         """Bind the reply's requester and remember which of their messages were already waiting."""
@@ -372,15 +362,11 @@ class _Conversation:
         if requester_id is not None:
             for entry in self._waiting_entries.values():
                 self._remember_requester_message(entry)
-        else:
-            self.unmentioned_steers = _never_allows_unmentioned_steer
 
-    def _remember_requester_message(self, entry: _WaitingEntry, *, edited: bool = False) -> None:
+    def _remember_requester_message(self, entry: _WaitingEntry) -> None:
         requester = self.active_requester_id
         if requester is not None and entry.message.requester_id == requester and self._signals(entry):
-            if not edited:
-                steer_text = entry.message.mode is MidTurnMode.STEER and entry.message.text is not None
-                entry.admitted_steer = steer_text and self.unmentioned_steers()
+            entry.admitted_for_active_requester = True
             entry.previously_stopped_reply |= self._steers_directly(entry)
 
     @property
@@ -435,14 +421,19 @@ class _Conversation:
         requester_reply_candidate: bool = False,
     ) -> bool:
         entry = self._waiting_entries.get(source_event_id)
-        if entry is not None and (entry.signaling or not rearm_held):
+        if entry is not None and (entry.signaling or entry.hidden or not rearm_held):
             return False
+        if rearm_held:
+            # A remark now ready to dispatch is not ambient to another requester's reply.
+            mentions_nobody = (entry.message.mentions_nobody if entry else mentions_nobody) and (
+                self.active_requester_id in (None, requester_id)
+            )
         message = QueuedMessage(
             event_id=source_event_id,
             text=text,
             visible_response=self.mid_turn_gate.visible_response_text if self.mid_turn_gate is not None else "",
             requester_id=requester_id,
-            mentions_nobody=entry.message.mentions_nobody if entry is not None else mentions_nobody,
+            mentions_nobody=mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
             requester_reply_candidate=requester_reply_candidate,
@@ -473,7 +464,7 @@ class _Conversation:
         # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
         entry.stopped_reply = entry.hidden = False
         if entry.signaling:
-            self._remember_requester_message(entry, edited=True)
+            self._remember_requester_message(entry)
             self._notify_changed()
 
     def mark_stopped_reply(self, judged: tuple[QueuedMessage, ...]) -> None:
@@ -618,7 +609,7 @@ class QueuedHumanNoticeReservation:
         """Hide a held follow-up's badge after an edit addresses another agent."""
         if (entry := self._entry) is not None:
             entry.hidden = True
-            entry.admitted_steer = None
+            entry.admitted_for_active_requester = False
 
     def release(self) -> None:
         """Close the waiting entry whether or not it is still signaling; idempotent."""
@@ -718,10 +709,19 @@ class ResponseLifecycleCoordinator:
             or conversation.pins > 0
         )
 
-    def clear_unmentioned_steer(self, room_id: str, thread_id: str) -> None:
-        """Leave a newly shared thread to Auto unless addressed."""
-        if (conversation := self._conversations.get(ResponseLifecycleKey(room_id, thread_id))) is not None:
-            conversation.unmentioned_steers = _never_allows_unmentioned_steer
+    def is_answering_requester(self, envelope: MessageEnvelope) -> bool:
+        """Tell whether this conversation has a running reply for this message's requester."""
+        state = self._conversations.get(envelope.target.lifecycle_key)
+        return state is not None and state.active_requester_id == envelope.requester_id
+
+    def owes_source_answer(self, room_id: str, source_id: str) -> bool:
+        """See whether a running reply answers this source, or its queue records a stop for it."""
+        for key, state in self._conversations.items():
+            if key.room_id == room_id:
+                entry = state._waiting_entries.get(source_id)
+                if source_id in state.active_source_ids or (entry and entry.has_stopped_reply and not entry.hidden):
+                    return True
+        return False
 
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
@@ -770,6 +770,7 @@ class ResponseLifecycleCoordinator:
         *,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        mentions_nobody: bool = False,
         visible_event_ids: tuple[str, ...] | None = None,
     ) -> _ResponseLifecycleReservation:
         """Begin one reply's turn on its conversation; a newer human message tells the running reply it waits."""
@@ -783,6 +784,7 @@ class ResponseLifecycleCoordinator:
                 response_envelope=response_envelope,
                 signal_queued_message=signal_queued_message,
                 mid_turn_mode=mid_turn_mode,
+                mentions_nobody=mentions_nobody,
                 visible_event_ids=visible_event_ids,
             ),
         )
@@ -897,6 +899,7 @@ class ResponseLifecycleCoordinator:
         response_envelope: MessageEnvelope,
         signal_queued_message: bool,
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        mentions_nobody: bool = False,
         visible_event_ids: tuple[str, ...] | None = None,
     ) -> str | None:
         existing_turn = conversation.begin_response_turn()
@@ -908,6 +911,7 @@ class ResponseLifecycleCoordinator:
             response_envelope.source_event_id,
             text=message_text_for_judgment(response_envelope),
             requester_id=response_envelope.requester_id,
+            mentions_nobody=mentions_nobody,
             mode=mid_turn_mode,
             visible_event_ids=visible_event_ids,
             is_route=response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF,
@@ -982,6 +986,7 @@ class ResponseLifecycleCoordinator:
         mid_turn_gate: MidTurnGate | None = None,
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+        mentions_nobody: bool = False,
         visible_event_ids: tuple[str, ...] | None = None,
         source_event_ids: tuple[str, ...] = (),
         notify_response_finished: bool = True,
@@ -1006,6 +1011,7 @@ class ResponseLifecycleCoordinator:
                     response_envelope,
                     signal_queued_message=signal_queued_message,
                     mid_turn_mode=mid_turn_mode,
+                    mentions_nobody=mentions_nobody,
                     visible_event_ids=visible_event_ids,
                 )
             else:

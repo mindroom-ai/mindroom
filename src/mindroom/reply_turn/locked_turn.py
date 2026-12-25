@@ -17,10 +17,10 @@ from mindroom import reply_lifecycle as rl
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context, follow_up_sources
-from mindroom.authorization import classify_responder_candidates_from_cached_room
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
 from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
+from mindroom.config.judgment_resolution import mid_turn
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
@@ -43,7 +43,6 @@ from mindroom.final_delivery import (
 from mindroom.goal_admission import finish_goal_turn
 from mindroom.judgment.conversation import conversation_context_before_sources
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
-from mindroom.matrix.thread_diagnostics import is_thread_history_degraded
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
 from mindroom.memory.contracts import MemoryBackendUnavailableError, MemoryPolicyError
 from mindroom.memory.functions import (
@@ -80,7 +79,6 @@ from mindroom.response_turn import ResponsePausedForApproval
 from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
-from mindroom.thread_utils import is_uncontested_responder
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
@@ -498,39 +496,15 @@ class LockedTurns:
         )
 
     async def refresh_mid_turn_context_for_approval(self, request: ResponseRequest) -> None:
-        """Refresh steering eligibility and judge context because approvals bypass ordinary payload preparation."""
-        self.bind_mid_turn_context(await self.refresh_model_history(request))
+        """Approval resumptions bypass ordinary payload preparation."""
+        if mid_turn(self.deps.runtime.config, request.response_envelope.agent_name) is not None:
+            # Refresh only the judge's public context; native continuation input stays unchanged.
+            refreshed = await self.refresh_model_history(request)
+            self.bind_mid_turn_context(refreshed)
 
     def bind_mid_turn_context(self, request: ResponseRequest) -> None:
-        """Bind who can steer the running reply and what public history the mid-turn judge may read."""
-        bind_mid_turn_conversation_context(
-            lambda: self.judgment_context(request),
-            unmentioned_steer=partial(self._answers_unmentioned, request),
-        )
-
-    def _answers_unmentioned(self, request: ResponseRequest) -> bool:
-        """Use cached reply access and the locked history; never guess an ambiguous responder."""
-        runtime, paths = self.deps.runtime, self.deps.runtime_paths
-        if runtime.client is None or (room := runtime.client.rooms.get(request.room_id)) is None:
-            return False
-        history = request.thread_history if request.thread_id is not None else None
-        if history is not None and (request.requires_model_history_refresh or is_thread_history_degraded(history)):
-            return False
-        candidates = classify_responder_candidates_from_cached_room(
-            room,
-            request.response_envelope.requester_id,
-            runtime.config,
-            paths,
-            runtime.agent_reply_memberships,
-        )
-        return not candidates.pending and is_uncontested_responder(
-            candidates.allowed,
-            self.deps.matrix_full_id,
-            runtime.config,
-            paths,
-            room_id=request.room_id,
-            thread_history=history,
-        )
+        """Only successfully refreshed public history may authorize continuing tools."""
+        bind_mid_turn_conversation_context(lambda: self.judgment_context(request))
 
     def judgment_context(self, request: ResponseRequest) -> tuple[JudgmentMessage, ...] | None:
         """Return the public thread text judges read, or None until the history is refreshed."""

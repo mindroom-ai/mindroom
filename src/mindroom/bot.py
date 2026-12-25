@@ -119,7 +119,6 @@ from .steward_duties import (
     room_state_response_as_steward,
 )
 from .thread_tags import THREAD_TAGS_EVENT_TYPE
-from .thread_utils import counts_as_thread_participation
 from .tool_jobs.client_cancel import cancel_room_jobs, cancel_stopped_reply_jobs, handle_job_cancel_event
 from .tool_jobs.follow_ups import follow_up_event, has_working_jobs_for_reply
 from .turn_policy import TurnPolicy, TurnPolicyDeps
@@ -1085,6 +1084,10 @@ class AgentBot:
             return "team"
         return "agent"
 
+    def owes_source_answer(self, room_id: str, source_id: str) -> bool:
+        """Read this bot's live ownership of a source, including its stopped follow-ups."""
+        return self._response_runner.lifecycle_coordinator.owes_source_answer(room_id, source_id)
+
     def has_active_response_for_target(self, target: MessageTarget) -> bool:
         """Return whether one canonical conversation target currently has an active turn."""
         return self._response_runner.lifecycle_coordinator.has_active_response_for_target(target)
@@ -1787,19 +1790,8 @@ class AgentBot:
             nio.TimelineEventProvenance.LIVE,
             nio.TimelineEventProvenance.RECOVERED,
         }
-        if facts.receipt_new and ((projected := admission.projected) is not None or member_activity):
+        if facts.receipt_new and (admission.projected is not None or member_activity):
             self.orchestrator.observe_room_activity(event.room_id)
-            # The initial message carries the thread root, even when the terminal replacement does not.
-            if projected and projected.thread_id and timeline_provenance is not nio.TimelineEventProvenance.HISTORY:
-                author = self._ingress_validator.managed_entity_name_for_sender(event.sender)
-                if author not in (None, self.agent_name, ROUTER_AGENT_NAME) and counts_as_thread_participation(
-                    projected.content,
-                    managed_sender=True,
-                ):
-                    self._response_runner.lifecycle_coordinator.clear_unmentioned_steer(
-                        event.room_id,
-                        projected.thread_id,
-                    )
         if live_member:
             parsed = nio.RoomMemberEvent.from_dict(dict(event.source))
             assert isinstance(parsed, nio.RoomMemberEvent)

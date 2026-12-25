@@ -47,7 +47,6 @@ from mindroom.thread_utils import (
     explicit_team_request_members,
     get_agents_in_thread,
     has_multiple_non_agent_users_in_thread,
-    is_uncontested_responder,
     thread_requires_explicit_agent_targeting,
 )
 from mindroom.timing import timed
@@ -783,8 +782,6 @@ class TurnPolicy:
         if dispatch.source_disposition is SourceDisposition.GOAL_RESUME:
             return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
-        if self._owns_unmentioned_stopped_follow_up(room, dispatch):
-            return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
         if await self._reply_mode_awaits_mention(
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
@@ -811,28 +808,6 @@ class TurnPolicy:
             if action.kind != "skip":
                 return DispatchPlan(kind="respond", response_action=action)
         return await self._plan_routing(room, dispatch, has_explicit_team_request=explicit_members is not None)
-
-    def _owns_unmentioned_stopped_follow_up(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> bool:
-        """Bypass ordinary planning only if this agent stopped and still owns the unmentioned follow-up."""
-        context = dispatch.context
-        if not dispatch.stopped_reply or not self._is_unmentioned(context) or self.deps.agent_name == ROUTER_AGENT_NAME:
-            return False
-        if dispatch.source_disposition is not None and dispatch.source_disposition.fixed_reply is not None:
-            return False
-        requester = dispatch.requester_user_id
-        explicit_team = self._context_team_mentions(context, requester, room_id=room.room_id) is not None
-        if explicit_team or not self.can_reply_to_sender_in_room(requester, room.room_id):
-            return False
-        candidates = self._only_the_contact_answerer(dispatch, self._classify_candidates(room, requester))
-        available = self._filter_materializable_responders(candidates.allowed, self._responder_availability())
-        return is_uncontested_responder(
-            available,
-            self.deps.matrix_id.full_id,
-            self.deps.runtime.config,
-            self.deps.runtime_paths,
-            room_id=room.room_id,
-            thread_history=context.planning_thread_history if context.is_thread else None,
-        )
 
     async def _plan_goal_resume(self, room: nio.MatrixRoom, dispatch: PreparedDispatch) -> DispatchPlan:
         """Address resume to the saved owner, not the model router."""
@@ -870,6 +845,8 @@ class TurnPolicy:
         wrote follow the room's ordinary rules.
         """
         context = dispatch.context
+        if self._stopped_follow_up(dispatch):
+            return False
         read, client = None, self.deps.runtime.client
         # A room whose read before this turn's event failed is not waited for again: the runtime's copy decides. It
         # does for a bot that left the room too, which would read the room as it left it.
@@ -911,13 +888,15 @@ class TurnPolicy:
         source: dict[str, Any],
         target: MessageTarget,
         envelope: MessageEnvelope,
+        *,
+        steering: bool = False,
     ) -> bool:
         """Return whether this agent is sure not to answer this arriving message, before any thread is read.
 
         It is not this agent's when it mentions only other agents or people, or when a `mentions` room leaves it to
         nobody: it mentions no one and is outside any thread, so no agent took part in it and it is no follow-up.
-        Ingress asks this so such a message neither asks this agent's running response to wrap up nor shows that it
-        waits for this agent's approval. Nor does a message of someone this agent may not answer, which it only routes.
+        Ingress skips that room-mode check for a Steer from this reply's requester, but still checks authorization
+        and whom the message addresses.
         """
         if not self.can_reply_to_sender_in_room(envelope.requester_id, target.room_id):
             return True
@@ -930,7 +909,8 @@ class TurnPolicy:
             trust_skip_mentions=envelope.origin.sender_entity_name is not None,
         )
         if (
-            not analysis.mentioned_agents
+            not steering
+            and not analysis.mentioned_agents
             and target.source_thread_id is None
             and self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
         ):
@@ -943,7 +923,8 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
-        return not analysis.am_i_mentioned and bool(analysis.mentioned_agents or analysis.has_non_agent_mentions)
+        mentions_agent = analysis.raw_mentioned_agents if steering else analysis.mentioned_agents
+        return not analysis.am_i_mentioned and bool(mentions_agent or analysis.has_non_agent_mentions)
 
     def _surfaces_requested_team(
         self,
@@ -1026,6 +1007,7 @@ class TurnPolicy:
         if (
             (participation is None and not fixed_reply)
             or explicit_team
+            or self._stopped_follow_up(dispatch)
             or not self._is_unmentioned(dispatch.context)
             or not self._is_multi_human_thread(
                 dispatch.context,
@@ -1066,7 +1048,18 @@ class TurnPolicy:
         # The agent stopped its running response for this message, so it answers it and carries on.
         return ResponseAction(kind="individual", participation=None if dispatch.stopped_reply else participation)
 
-    async def _resolve_response_action(  # noqa: PLR0911
+    def _stopped_follow_up(self, dispatch: PreparedDispatch) -> bool:
+        """Admit a stopped follow-up without overriding fixed replies or raw addressing intent."""
+        disposition = dispatch.source_disposition
+        context = dispatch.context
+        return (
+            dispatch.stopped_reply
+            and self._is_unmentioned(context)
+            and not context.unjoined_mentioned_agents
+            and (disposition is None or disposition.fixed_reply is None)
+        )
+
+    async def _resolve_response_action(  # noqa: C901, PLR0911
         self,
         dispatch: PreparedDispatch,
         room: nio.MatrixRoom,
@@ -1101,7 +1094,9 @@ class TurnPolicy:
             candidates.allowed,
             availability,
         )
-        if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
+        stopped_follow_up = self._stopped_follow_up(dispatch)
+        ambient = self._is_unmentioned(context) and explicit_members is None
+        if context.planning_thread_history_unavailable and ambient and not stopped_follow_up:
             should_continue_active_thread = (
                 agent_is_responder_candidate
                 and self._should_queue_follow_up_in_active_response_thread(
@@ -1158,6 +1153,8 @@ class TurnPolicy:
             )
         if team_action is not None:
             return team_action
+        if stopped_follow_up and agent_is_responder_candidate:
+            return ResponseAction(kind="individual")
 
         agent_response_decision = decide_agent_response(
             agent_name=self.deps.agent_name,

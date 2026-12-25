@@ -7024,9 +7024,6 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
-    "mindroom.authorization",
-    "mindroom.matrix.thread_diagnostics",
-    "mindroom.thread_utils",
     "mindroom.goal_admission",
     "mindroom.ai_policy",
     "mindroom.memory.contracts",
@@ -7038,6 +7035,7 @@ depends_on = [
     "mindroom.conversation_resolver",
     "mindroom.ai_runtime",
     "mindroom.automations.steps",
+    "mindroom.config.judgment_resolution",
     "mindroom.run_metadata_keys",
     "mindroom.contacts.turns",
     "mindroom.conversation_state_writer",
@@ -9944,7 +9942,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.bot"
 depends_on = [
-    "mindroom.thread_utils",
     "mindroom.matrix.provenance",
     "mindroom.turn_rerun",
     "mindroom.active_runs",
@@ -12324,6 +12321,7 @@ visibility = [
 [[modules]]
 path = "mindroom.voice.ingress"
 depends_on = [
+    "mindroom.mid_turn",
     "mindroom.ai_policy",
     "mindroom.delivery_gateway",
     "mindroom.matrix.guarded_rooms",
@@ -12342,6 +12340,7 @@ visibility = ["mindroom.bot"]
 [[modules]]
 path = "mindroom.turns.ingress"
 depends_on = [
+    "mindroom.mid_turn",
     "mindroom.constants",
     "mindroom.config.judgment_resolution",
     "mindroom.matrix_content_keys",
@@ -17819,6 +17818,8 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.turns.ingress",
+    "mindroom.voice.ingress",
     "mindroom.ai_runtime",
     "mindroom.mid_turn_judgment",
     "mindroom.reply_turn.request",
@@ -23083,7 +23084,7 @@ depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.turns.facts"
-depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.mid_turn", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.matrix.media", "mindroom.mid_turn", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.usage.stats_storage"
