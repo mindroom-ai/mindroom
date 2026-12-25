@@ -237,7 +237,7 @@ async def test_invalid_body_is_not_echoed_or_dispatched(api: _Api, overrides: di
     assert not api.requests
 
 
-def test_submitted_text_does_not_outlive_its_request() -> None:
+async def test_submitted_text_does_not_outlive_its_request() -> None:
     """Parsing the same text twice yields two strings, not one from Pydantic's process-wide cache."""
     raw = json.dumps({"purpose": "query", "texts": [_TEXT], "expectedSignature": "signature"})
     first, second = (recall._EmbedRequest.model_validate_json(raw).texts[0] for _ in range(2))
