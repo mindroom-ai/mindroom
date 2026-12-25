@@ -7,7 +7,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import nio
 import pytest
 
 from mindroom.background_tasks import wait_for_background_tasks
@@ -148,22 +147,6 @@ async def test_old_departure_receipt_cannot_clear_a_new_membership(
     ):
         await bot._after_ingestion_admission(admission, AdmissionFacts(False, False), None)
     forget.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_completed_frame_clears_join_notice_fences_for_joined_rooms(tmp_path: Path) -> None:
-    """A successful source frame restores later actionable decrypt-failure notices."""
-    bot = _agent_bot(tmp_path)
-    room_id = "!joined:localhost"
-    await bot._room_lifecycle._add_join_decrypt_notice_fence(room_id)
-    assert bot._room_lifecycle.decrypt_notice_is_fenced(room_id)
-    client = MagicMock(spec=nio.AsyncClient)
-    client.rooms = {room_id: nio.MatrixRoom(room_id, bot.matrix_id.full_id)}
-    bot.client = client
-    with patch.object(bot, "_run_sync_response_side_effects", new=AsyncMock()):
-        await _complete_frame(bot)
-    assert not bot._room_lifecycle.decrypt_notice_is_fenced(room_id)
-    assert bot._sync_continuity_store.load().pending_join_decrypt_fences == frozenset()
 
 
 @pytest.mark.asyncio

@@ -687,7 +687,6 @@ def _runner_routes_responder(runner_runtime_paths: RuntimePaths) -> Callable[[st
         response = sandbox_runner_module._execute_request_subprocess_sync(
             execute_call(
                 runner_runtime_paths,
-                runner_token=_TEST_AUTH_TOKEN,
                 credential_overrides=credential_overrides,
                 **request.model_dump(exclude={"protocol"}),
             ),
@@ -1664,16 +1663,6 @@ async def test_worker_redirect_uses_agent_workspace_not_worker_scratch(tmp_path:
     worker_paths = local_worker_state_paths_for_root(tmp_path / "worker-scratch")
     worker_paths.workspace.mkdir(parents=True, exist_ok=True)
     prepared_worker = sandbox_worker_prep.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=_TEST_AUTH_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=worker_paths.workspace,
     )
@@ -4094,7 +4083,7 @@ def test_proxy_shell_preserves_explicit_uv_active_for_prepared_worker(
     paths.workspace.mkdir(parents=True)
     call = execute_call(
         runner,
-        prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(handle, paths, paths.workspace),
+        prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(paths, paths.workspace),
         **request.model_dump(exclude={"protocol"}),
     )
     launch, _ = sandbox_runner_module._shell_launch(

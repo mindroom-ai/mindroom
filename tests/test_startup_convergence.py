@@ -48,7 +48,6 @@ from mindroom.knowledge_graph.store import GraphStore
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.state import MatrixState
-from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import _FlushPlan, _MemoryAutoFlushWorker, migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
@@ -113,7 +112,6 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert not external_trigger_replay_store(paths.control_state_root).migrate_legacy_shared_file()
     assert not migrate_existing_gateway_oauth_store(root)
     assert await migrate_legacy_spotify_credentials(paths, Config()) == 0
-    assert migrate_legacy_sync_continuity_files(root) == 0
     assert await migrate_legacy_auto_flush_state(paths, Config()) == 0
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
     await prepare_configured_conversation_storage(paths, Config())
@@ -196,24 +194,9 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
             "CREATE TABLE clients (client_id TEXT PRIMARY KEY, metadata TEXT NOT NULL, expires_at REAL NOT NULL)",
         )
         db.execute("INSERT INTO clients VALUES ('registered', '{}', 1000)")
-    previous = {
-        "version": "mindroom-sync-continuity-v3",
-        "revision": 2,
-        "checkpoint": None,
-        "pending_join_decrypt_fences": ["!room:localhost"],
-    }
-    removed = _write(root / "sync_continuity" / "removed.json", previous)
-    disabled = _write(
-        root / "sync_continuity" / "disabled.json",
-        {**previous, "version": "mindroom-sync-continuity-v2"},
-    )
-    _write(root / "sync_continuity" / "broken.json", {**previous, "revision": False})
-    linked_record = _write(tmp_path / "outside.json", previous)
-    removed.with_name("linked.json").symlink_to(linked_record)
 
     def retire_mounts(_paths: RuntimePaths) -> None:
         assert shared.is_file()
-        assert json.loads(removed.read_bytes()) == previous
         with closing(sqlite3.connect(gateway)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (0,)
 
@@ -226,18 +209,9 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
     with closing(sqlite3.connect(gateway)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (3,)
         assert db.execute("SELECT client_id FROM clients").fetchall() == [("registered",)]
-    current = {
-        "version": "mindroom-sync-continuity-v4",
-        "revision": 3,
-        "pending_join_decrypt_fences": ["!room:localhost"],
-    }
-    assert json.loads(removed.read_bytes()) == json.loads(disabled.read_bytes()) == current
-    assert json.loads(linked_record.read_bytes()) == previous
-    removed.with_suffix(".json.lock").unlink()
-    mtimes = {path: path.stat().st_mtime_ns for path in (gateway, removed, disabled)}
+    gateway_mtime = gateway.stat().st_mtime_ns
     await prepare_runtime_storage(paths)
-    assert not removed.with_suffix(".json.lock").exists()
-    assert {path: path.stat().st_mtime_ns for path in mtimes} == mtimes
+    assert gateway.stat().st_mtime_ns == gateway_mtime
 
 
 async def test_storage_preparation_converts_released_v3_gateway_selections(tmp_path: Path) -> None:

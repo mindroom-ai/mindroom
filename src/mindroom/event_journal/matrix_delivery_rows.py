@@ -92,10 +92,8 @@ def enqueue_delivery(
     An already-attempted row remains recoverable, and deliberately so. Its
     outcome is unknown -- the homeserver may be holding it -- and refusing the
     retry would strand it unacknowledged forever while leaving whatever it
-    sent visible. Same-device recovery can reuse the frozen transaction ID;
-    changed-device recovery first reconciles exact room history and then
-    follows the delivery type's explicit replay-or-retain policy.
-
+    sent visible. Recovery looks in the room for what an ended membership's
+    attempt left, adopts it, or retires the row.
     """
     admitted_owner = journal.admitted_membership_owner(transaction, principal_id, admitted_event_id)
     attempted = outbox.is_attempted(

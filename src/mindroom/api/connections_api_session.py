@@ -77,8 +77,8 @@ def is_connections_data_path(path: str) -> bool:
 
 
 def _origin_allowed(paths: RuntimePaths, origin: str, public: str) -> bool:
-    # iOS and Electron use the one bundled app origin and the strict native sign-in policy. Android's WebView
-    # uses https://localhost, an ordinary HTTP(S) origin: don't implicitly allow it on remote deployments.
+    # iOS and Electron share the one bundled app origin. Android's WebView uses https://localhost, an ordinary
+    # HTTP(S) origin: don't implicitly allow it on remote deployments.
     return connections_sign_in_enabled(paths) and (
         origin == BUNDLED_CONNECTIONS_ORIGIN or connections_client_origin_allowed(paths, origin, public)
     )

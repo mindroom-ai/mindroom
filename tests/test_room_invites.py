@@ -49,7 +49,6 @@ from mindroom.matrix.invited_rooms_store import (
     should_accept_invites,
 )
 from mindroom.matrix.room_cleanup import cleanup_all_orphaned_bots
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.thread_snooze_runtime import ThreadSnoozeRuntimeCoordinator
 from mindroom.thread_summary import notices
@@ -216,7 +215,6 @@ def _invitee_room_lifecycle(
             agent_user=_invitee_user(),
             runtime=SimpleNamespace(client=client, config=config, agent_reply_memberships=MagicMock()),
             runtime_paths=runtime_paths,
-            continuity_store=SyncContinuityStore(runtime_paths.storage_root, _INVITEE),
             get_logger=lambda: get_logger("tests.room_invites"),
             get_configured_rooms=list,
             get_retained_room_ids=set,
@@ -421,6 +419,39 @@ async def test_invitation_list_controls_join(
         assert bot._room_lifecycle.invited_room_ids() == set()
 
 
+@asynccontextmanager
+async def _held_invite_join(
+    bot: AgentBot,
+    room: nio.MatrixInvitedRoom,
+    event: nio.InviteMemberEvent,
+) -> AsyncIterator[None]:
+    """Handle an invite whose authorized join waits, while the body runs, before anything checks its authorization."""
+    change_membership = bot._room_lifecycle.deps.change_membership
+    requested = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held(
+        room_id: str,
+        target_membership: str,
+        *,
+        is_authorized: Callable[[], bool] | None = None,
+    ) -> bool:
+        requested.set()
+        await release.wait()
+        return await change_membership(room_id, target_membership, is_authorized=is_authorized)
+
+    bot._room_lifecycle.deps = replace(bot._room_lifecycle.deps, change_membership=held)
+    task = asyncio.create_task(_handle_invite(bot, room, event))
+    try:
+        await asyncio.wait_for(requested.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        yield
+        release.set()
+        await asyncio.wait_for(task, timeout=SETTLE_TIMEOUT_SECONDS)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.asyncio
 async def test_invitation_list_uses_current_inviter_at_join_boundary(
     monkeypatch: pytest.MonkeyPatch,
@@ -433,41 +464,15 @@ async def test_invitation_list_uses_current_inviter_at_join_boundary(
     config.agents[_INVITEE].accept_invites = [allowed_sender]
     join_room = AsyncMock(return_value=RoomJoinOutcome.JOINED)
     monkeypatch.setattr("mindroom.matrix.client_room_admin.join_room", join_room)
-    update_join_fences = bot._sync_continuity_store.update_join_fences
-    fence_started = threading.Event()
-    release_fence = threading.Event()
 
-    def block_fence_persistence(
-        *,
-        add: tuple[str, ...] = (),
-        remove: tuple[str, ...] = (),
-        retain: tuple[str, ...] | None = None,
-    ) -> object:
-        if add:
-            fence_started.set()
-            assert release_fence.wait(timeout=SETTLE_TIMEOUT_SECONDS)
-        return update_join_fences(add=add, remove=remove, retain=retain)
-
-    monkeypatch.setattr(bot._sync_continuity_store, "update_join_fences", block_fence_persistence)
-    task = asyncio.create_task(_handle_invite(bot, room, event))
-    try:
-        assert await asyncio.to_thread(fence_started.wait, SETTLE_TIMEOUT_SECONDS)
+    async with _held_invite_join(bot, room, event):
         room.inviter = replacement_sender
         await bot._room_lifecycle._record_pending_room_invite(room.room_id, replacement_sender)
-    except BaseException:
-        release_fence.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        raise
-
-    release_fence.set()
-    await asyncio.wait_for(task, timeout=SETTLE_TIMEOUT_SECONDS)
 
     join_room.assert_not_awaited()
     assert _pending_room_invites(config, _INVITEE) == {
         room.room_id: replacement_sender,
     }
-    assert not bot._room_lifecycle.decrypt_notice_is_fenced(room.room_id)
 
 
 @pytest.mark.asyncio
@@ -475,45 +480,18 @@ async def test_authoritative_departure_revokes_current_invite_before_join(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A leave observed while invite fencing is pending must prevent the join from starting."""
+    """A leave observed while the join waits for command ownership must prevent the join from starting."""
     config, bot, room, event = _live_invite_scenario(tmp_path)
     join_room = AsyncMock(return_value=RoomJoinOutcome.JOINED)
     monkeypatch.setattr("mindroom.matrix.client_room_admin.join_room", join_room)
-    update_join_fences = bot._sync_continuity_store.update_join_fences
-    invite_fence_started = threading.Event()
-    release_invite_fence = threading.Event()
 
-    def block_invite_fence_persistence(
-        *,
-        add: tuple[str, ...] = (),
-        remove: tuple[str, ...] = (),
-        retain: tuple[str, ...] | None = None,
-    ) -> object:
-        if add:
-            invite_fence_started.set()
-            assert release_invite_fence.wait(timeout=SETTLE_TIMEOUT_SECONDS)
-        return update_join_fences(add=add, remove=remove, retain=retain)
-
-    monkeypatch.setattr(bot._sync_continuity_store, "update_join_fences", block_invite_fence_persistence)
-    invite_task = asyncio.create_task(_handle_invite(bot, room, event))
-    try:
-        assert await asyncio.to_thread(invite_fence_started.wait, SETTLE_TIMEOUT_SECONDS)
+    async with _held_invite_join(bot, room, event):
         # Owned nio publishes authoritative room membership before notifying consumers.
         bot.client.invited_rooms.pop(room.room_id)
 
-        release_invite_fence.set()
-        await asyncio.wait_for(invite_task, timeout=SETTLE_TIMEOUT_SECONDS)
-
-        join_room.assert_not_awaited()
-        client = bot.client
-        assert client is not None
-        assert room.room_id not in client.invited_rooms
-        assert _pending_room_invites(config, _INVITEE) == {}
-    except BaseException:
-        release_invite_fence.set()
-        invite_task.cancel()
-        await asyncio.gather(invite_task, return_exceptions=True)
-        raise
+    join_room.assert_not_awaited()
+    assert room.room_id not in bot.client.invited_rooms
+    assert _pending_room_invites(config, _INVITEE) == {}
 
 
 @pytest.mark.asyncio
@@ -861,8 +839,6 @@ async def test_join_configured_rooms_retries_when_membership_inventory_is_unavai
         "!room1:localhost",
         "!room2:localhost",
     }
-    assert bot._room_lifecycle.decrypt_notice_is_fenced("!room1:localhost")
-    assert bot._room_lifecycle.decrypt_notice_is_fenced("!room2:localhost")
 
 
 @pytest.mark.asyncio
@@ -900,7 +876,6 @@ async def test_stale_client_room_after_leave_cannot_reopen_cache(
     assert raised.value is failure
     join_room.assert_awaited_once_with(bot.client, room_id)
     assert await membership_position(bot.journal_principal(), room_id) == RoomMembershipPosition("leave", 1)
-    assert bot._room_lifecycle.decrypt_notice_is_fenced(room_id)
 
 
 @pytest.mark.asyncio
@@ -1022,7 +997,6 @@ async def test_startup_prunes_only_unreachable_invited_rooms(
 
     assert lifecycle.invited_room_ids() == (set() if pruned else {room_id})
     assert (room_id in lifecycle._welcomed_room_ids) is not pruned
-    assert lifecycle.decrypt_notice_is_fenced(room_id) is not pruned
     expected_pending = {other_room: sender} if protection == "unrelated-pending" else {}
     if protection == "pending":
         expected_pending[room_id] = sender
@@ -1137,7 +1111,6 @@ async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_uns
     }
     assert attempts == expected[prune_blocker]
     assert restricted in lifecycle.invited_room_ids()
-    assert lifecycle.decrypt_notice_is_fenced(restricted)
     assert any(
         entry["event"] == "Failed to join room" and entry["room_id"] == restricted and entry["log_level"] == "warning"
         for entry in logs
@@ -1145,11 +1118,9 @@ async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_uns
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failed_write", ["invited-rooms", "join-fences"])
 async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    failed_write: str,
 ) -> None:
     """A prune write failure preserves the saved room without blocking other cleanup."""
     config = _invitee_config(tmp_path)
@@ -1171,23 +1142,12 @@ async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fai
 
     change_membership = AsyncMock(side_effect=join)
     lifecycle = _invitee_room_lifecycle(config, change_membership)
-    if failed_write == "invited-rooms":
-        save = invited_rooms_store._save_invited_rooms
-        monkeypatch.setattr(
-            invited_rooms_store,
-            "_save_invited_rooms",
-            lambda path, rooms: stale in rooms and save(path, rooms),
-        )
-    else:
-        clear = lifecycle._clear_join_decrypt_notice_fence
-
-        async def clear_fence(room_id: str) -> None:
-            if room_id == stale:
-                msg = "read-only fence store"
-                raise OSError(msg)
-            await clear(room_id)
-
-        monkeypatch.setattr(lifecycle, "_clear_join_decrypt_notice_fence", clear_fence)
+    save = invited_rooms_store._save_invited_rooms
+    monkeypatch.setattr(
+        invited_rooms_store,
+        "_save_invited_rooms",
+        lambda path, rooms: stale in rooms and save(path, rooms),
+    )
 
     with capture_logs() as logs:
         await lifecycle.join_configured_rooms()
@@ -1225,13 +1185,7 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     bot.client = AsyncMock()
     bot.client.rooms = {}
 
-    fenced_during_join: list[bool] = []
-
-    async def join_room_while_sync_is_live(_client: object, room_id: str) -> RoomJoinOutcome:
-        fenced_during_join.append(bot._room_lifecycle.decrypt_notice_is_fenced(room_id))
-        return RoomJoinOutcome.JOINED
-
-    join_room = AsyncMock(side_effect=join_room_while_sync_is_live)
+    join_room = AsyncMock(return_value=RoomJoinOutcome.JOINED)
     monkeypatch.setattr("mindroom.matrix.client_room_admin.join_room", join_room)
     welcome_message = AsyncMock()
     monkeypatch.setattr(bot._room_lifecycle, "send_welcome_message_if_empty", welcome_message)
@@ -1246,9 +1200,7 @@ async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
 
     join_room.assert_awaited_once_with(bot.client, "!agent-invited:localhost")
     restore_room.assert_awaited_once_with(bot, "!agent-invited:localhost", on_full_state=ANY)
-    assert fenced_during_join == [True]
     welcome_message.assert_not_awaited()
-    assert bot._room_lifecycle.decrypt_notice_is_fenced("!agent-invited:localhost")
     assert bot._room_lifecycle.invited_room_ids() == {"!agent-invited:localhost"}
     assert _invited_rooms_path(config, _INVITEE).read_text(encoding="utf-8") == ('[\n  "!agent-invited:localhost"\n]\n')
 
@@ -1288,7 +1240,6 @@ async def test_live_invite_forbidden_join_remains_retryable(
     assert _pending_room_invites(config, _INVITEE) == {
         "!failed:localhost": "@owner:localhost",
     }
-    assert bot._room_lifecycle.decrypt_notice_is_fenced("!failed:localhost")
 
 
 @pytest.mark.asyncio
@@ -1316,7 +1267,6 @@ async def test_unconfirmed_invite_join_failure_retains_retry_state(
 
     bot.client.join.assert_awaited_once_with("!invalid-state:localhost")
     assert await bot._journal_dispatcher.store.pending() == ()
-    assert bot._room_lifecycle.decrypt_notice_is_fenced("!invalid-state:localhost")
     assert "!invalid-state:localhost" in _pending_room_invites(config, _INVITEE)
 
 
@@ -1338,7 +1288,6 @@ async def test_recovered_invite_without_current_invite_is_forgotten_without_join
 
     bot.client.join.assert_not_awaited()
     assert _pending_room_invites(config, _INVITEE) == {}
-    assert not bot._room_lifecycle.decrypt_notice_is_fenced(room_id)
 
 
 @pytest.mark.asyncio

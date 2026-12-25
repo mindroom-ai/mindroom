@@ -57,25 +57,14 @@ PRINCIPAL = "agent@alice"
 
 @dataclass
 class FakeHomeserver:
-    """A Matrix server that deduplicates by transaction ID, like a real one.
+    """A Matrix server that deduplicates by transaction ID, like a real one does for the one device a bot keeps."""
 
-    Like a real one means the idempotency key includes the *device*. A Matrix
-    transaction ID is unique per device rather than per user, so the same ID
-    replayed after a re-login is one this server has never seen and it accepts
-    the message again. A fake that deduplicated on the ID alone would be kinder
-    than any homeserver, and would pass a resend that duplicates an answer in
-    production.
-    """
-
-    # (device, transaction id) -> the event that pair produced.
-    events: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Transaction ID -> the event it produced.
+    events: dict[str, str] = field(default_factory=dict)
     # What the room holds, as (turn, event). This is what a history scan reads,
     # and the only place a duplicated answer is visible.
     room_events: list[tuple[str, str]] = field(default_factory=list)
     accepted_stages: list[DeliveryStage] = field(default_factory=list)
-    # Changing this is a re-login: a new device, and an empty transaction-ID
-    # namespace to go with it.
-    device_id: str = "DEVICE1"
     sends: int = 0
     room_scans: int = 0
     fail_next_send: bool = False
@@ -85,7 +74,7 @@ class FakeHomeserver:
     lose_acknowledgement: bool = False
 
     async def send(self, delivery: MatrixDelivery) -> str:
-        """Accept one delivery, collapsing a transaction ID this device reused."""
+        """Accept one delivery, collapsing a reused transaction ID."""
         self.sends += 1
         if self.sends <= self.fail_sends_until:
             msg = "connection reset"
@@ -94,11 +83,10 @@ class FakeHomeserver:
             self.fail_next_send = False
             msg = "connection reset"
             raise CrashError(msg)
-        key = (self.device_id, delivery.transaction_id)
-        event_id = self.events.get(key)
+        event_id = self.events.get(delivery.transaction_id)
         if event_id is None:
             event_id = f"$sent{len(self.room_events)}"
-            self.events[key] = event_id
+            self.events[delivery.transaction_id] = event_id
             self.room_events.append((delivery.delivery_id, event_id))
             self.accepted_stages.append(delivery.stage)
         if self.lose_acknowledgement:
@@ -143,17 +131,11 @@ class TurnRuntime:
 
     @property
     def delivery(self) -> MatrixDeliveryWorker:
-        """Return a fresh delivery view, as a restart would.
-
-        The device is read from the homeserver each time rather than held, so
-        a test that re-logs in gets a delivery bound to the new device exactly
-        as a restarted process would.
-        """
+        """Return a fresh delivery view, as a restart would."""
         return MatrixDeliveryWorker(
             store=self.store,
             send=self.homeserver.send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id=self.homeserver.device_id,
             resolve_delivered=self.homeserver.find_delivered,
         )
 
@@ -194,7 +176,6 @@ class TurnRuntime:
             store=self._outbox(),
             send=self.homeserver.send,
             observe_delivered=ignore_delivered_projection,
-            sending_device_id=self.homeserver.device_id,
             resolve_delivered=self.homeserver.find_delivered,
             # A turn here answers exactly one source, and hands over exactly that one: with no stored turn, its
             # FINAL settles only the delivery's own source.
@@ -247,20 +228,6 @@ async def admit(store: PrincipalStore, event: nio.Event | None = None) -> None:
     await store.admit(
         _inbound_event(ROOM, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
         projected_event(ROOM, event),
-    )
-
-
-async def _forget_the_sending_device(runtime: TurnRuntime) -> None:
-    """Blank the recorded device, as a database predating the column holds it.
-
-    Written as a real UPDATE rather than a patched read, because the thing
-    under test is how the delivery path reads a column that is NULL on disk.
-    """
-    await runtime.crashing_backend.inner.write(
-        lambda transaction: transaction.execute(
-            "UPDATE matrix_delivery_outbox SET sending_device_id = NULL WHERE principal_id = ?",
-            (PRINCIPAL,),
-        ),
     )
 
 
@@ -899,11 +866,6 @@ class TestInitialAndFinalStages:
         )
         claimed = await runtime.store.claim_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.INITIAL)
         assert claimed is not None
-        await runtime.store.record_matrix_delivery_device(
-            delivery_id=SOURCE,
-            stage=DeliveryStage.INITIAL,
-            device_id=runtime.homeserver.device_id,
-        )
         remote_started = asyncio.Event()
         accept_initial = asyncio.Event()
 
@@ -976,119 +938,14 @@ class TestInitialAndFinalStages:
         assert runtime.homeserver.accepted_stages == [DeliveryStage.FINAL]
 
 
-class TestARelogInCannotDuplicateTheAnswer:
-    """The transaction ID's guarantee ends at the device that holds it.
-
-    Everything else in this file rests on one sentence: a resend under the
-    frozen transaction ID collapses onto the event the first attempt produced.
-    That sentence has a scope, and it is the device. Between the attempt and
-    the retry a process can restart into a fresh login -- cleared state, a
-    rotated credential, a re-provisioned account -- and the ID it kept is then
-    one the homeserver has never seen from the device now using it.
-    """
-
-    async def test_the_transaction_id_stops_deduplicating_across_a_relogin(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """The premise, asserted against the fake rather than assumed of it.
-
-        If this ever fails the rest of the class proves nothing, because the
-        duplicate those tests prevent would not be reachable in the first
-        place.
-        """
-        await runtime.store.enqueue_matrix_delivery(
-            delivery_id=SOURCE,
-            stage=DeliveryStage.FINAL,
-            room_id=ROOM,
-            thread_id=None,
-            payload={"msgtype": "m.text", "body": "answer"},
-        )
-        claimed = await runtime.store.claim_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert claimed is not None
-
-        first = await runtime.homeserver.send(claimed)
-        same_device = await runtime.homeserver.send(claimed)
-        assert same_device == first
-        assert runtime.homeserver.visible_messages == 1
-
-        runtime.homeserver.device_id = "DEVICE2"
-        after_relogin = await runtime.homeserver.send(claimed)
-
-        assert after_relogin != first
-        assert runtime.homeserver.visible_messages == 2
-
-    async def test_a_resend_after_a_relogin_adopts_the_answer_already_sent(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """The bug this closes: the answer is in the room, and stays one answer.
-
-        Matrix accepted the message and the process died before recording the
-        event ID, so the row is unacknowledged and looks exactly like one that
-        never arrived. Recovery then runs under a different device, where the
-        frozen transaction ID buys nothing. Resending blind would post the
-        answer a second time.
-        """
-        await admit(runtime.store)
-        runtime.homeserver.lose_acknowledgement = True
-        await runtime.worker().drain_once()
-
-        stored = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert stored is not None
-        assert stored.acknowledged_event_id is None
-        assert stored.sending_device_id == "DEVICE1"
-        assert runtime.homeserver.visible_messages == 1
-        delivered_event_id = runtime.homeserver.room_events[0][1]
-
-        runtime.homeserver.device_id = "DEVICE2"
-        sends_before = runtime.homeserver.sends
-        outcome = await runtime.delivery.recover()
-
-        assert outcome.failed == 0
-        assert runtime.homeserver.visible_messages == 1, "the answer was posted twice"
-        assert runtime.homeserver.sends == sends_before, "recovery sent again instead of adopting"
-        settled = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert settled is not None
-        assert settled.acknowledged_event_id == delivered_event_id
-
-    async def test_a_resend_after_a_relogin_still_sends_what_never_arrived(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """The other half: refusing to resend would silently drop the answer.
-
-        The device changed, but nothing was ever delivered -- the send failed
-        before the homeserver saw it. A guard that treats "cannot prove it
-        arrived" as "it arrived" would leave a user waiting forever, which is
-        strictly worse than the duplicate it is avoiding.
-        """
-        await admit(runtime.store)
-        runtime.homeserver.fail_next_send = True
-        await runtime.worker().drain_once()
-
-        assert runtime.homeserver.visible_messages == 0
-
-        runtime.homeserver.device_id = "DEVICE2"
-        outcome = await runtime.delivery.recover()
-
-        assert outcome.recovered == 1
-        assert outcome.failed == 0
-        assert runtime.homeserver.visible_messages == 1
-        assert runtime.homeserver.room_scans == 1, "the room is what decides, so it has to be read"
+class TestARestartResendsWithoutReadingTheRoom:
+    """The frozen transaction ID is all a restart needs to resend an attempted delivery safely."""
 
     async def test_the_ordinary_restart_never_scans_the_room(
         self,
         runtime: TurnRuntime,
     ) -> None:
-        """A restart that keeps its device pays nothing for this guard.
-
-        The overwhelmingly common recovery is the same process's own device
-        coming back. Its transaction ID is still good, so the resend collapses
-        on the homeserver and no history scan happens at all. A guard that
-        scanned unconditionally would put a backward pagination in front of
-        every recovered answer.
-        """
+        """The resend collapses onto the first attempt's event, so no recovered answer waits for a backward pagination."""
         await admit(runtime.store)
         runtime.homeserver.lose_acknowledgement = True
         await runtime.worker().drain_once()
@@ -1099,88 +956,11 @@ class TestARelogInCannotDuplicateTheAnswer:
         assert runtime.homeserver.room_scans == 0
         assert runtime.homeserver.visible_messages == 1
 
-    async def test_an_attempted_row_with_no_recorded_device_is_reconciled(
+    async def test_a_claimed_edit_that_was_never_sent_is_sent(
         self,
         runtime: TurnRuntime,
     ) -> None:
-        """Unknown is not "unchanged", and reading it that way duplicates.
-
-        A row written before the column existed is attempted by a device
-        nobody recorded. An earlier version of this guard called that safe and
-        resent blind, which is only correct if the device happens not to have
-        changed. Here it has: the answer is already in the room under the old
-        device, the frozen transaction ID means nothing to the new one, and a
-        blind resend posts it twice.
-
-        The room is what settles it, exactly as for a known device change.
-        """
-        await admit(runtime.store)
-        runtime.homeserver.lose_acknowledgement = True
-        await runtime.worker().drain_once()
-
-        await _forget_the_sending_device(runtime)
-        stored = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert stored is not None
-        assert stored.attempted
-        assert stored.sending_device_id is None
-        assert runtime.homeserver.visible_messages == 1
-        delivered_event_id = runtime.homeserver.room_events[0][1]
-
-        runtime.homeserver.device_id = "DEVICE2"
-        outcome = await runtime.delivery.recover()
-
-        assert outcome.failed == 0
-        assert runtime.homeserver.visible_messages == 1, "the answer was posted twice"
-        assert runtime.homeserver.room_scans == 1, "an unprovable device has to read the room"
-        settled = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert settled is not None
-        assert settled.acknowledged_event_id == delivered_event_id
-
-    async def test_a_delivery_nobody_has_attempted_never_scans(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """What bounds the cost of treating unknown as changed.
-
-        An unattempted row has no recorded device for the uninteresting
-        reason that nothing has sent it yet, so there is no earlier event for
-        a resend to collide with. Folding that into "unknown" would put a
-        backward pagination in front of every first delivery, which is the
-        common case rather than the rare one.
-        """
-        await admit(runtime.store)
-
-        await runtime.worker().drain_once()
-
-        assert runtime.homeserver.room_scans == 0
-        assert runtime.homeserver.visible_messages == 1
-
-    async def test_a_process_that_cannot_name_its_own_device_reconciles(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """The other unknown: this side of the comparison, not the row's.
-
-        A delivery that cannot name the device it is about to send from cannot
-        prove the row's device is the same one, so it is in exactly the
-        position the row-side unknown is in. Reconciling costs a scan; the
-        alternative asserts an identity nothing established.
-        """
-        await admit(runtime.store)
-        runtime.homeserver.lose_acknowledgement = True
-        await runtime.worker().drain_once()
-
-        outcome = await replace(runtime.delivery, sending_device_id=None).recover()
-
-        assert outcome.failed == 0
-        assert runtime.homeserver.room_scans == 1
-        assert runtime.homeserver.visible_messages == 1
-
-    async def test_an_absent_response_edit_is_replayed_across_a_relogin(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """A response edit whose first send never landed remains deliverable."""
+        """A crash between an edit's claim and its send leaves the edit deliverable."""
         await runtime.store.enqueue_matrix_delivery(
             delivery_id=SOURCE,
             stage=DeliveryStage.FINAL,
@@ -1191,17 +971,11 @@ class TestARelogInCannotDuplicateTheAnswer:
         )
         claimed = await runtime.store.claim_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
         assert claimed is not None
-        await runtime.store.record_matrix_delivery_device(
-            delivery_id=SOURCE,
-            stage=DeliveryStage.FINAL,
-            device_id="DEVICE1",
-        )
 
-        runtime.homeserver.device_id = "DEVICE2"
         outcome = await runtime.delivery.recover()
 
         assert outcome.recovered == 1
-        assert runtime.homeserver.room_scans == 1
+        assert runtime.homeserver.room_scans == 0
         delivered = await runtime.store.load_matrix_delivery(
             delivery_id=SOURCE,
             stage=DeliveryStage.FINAL,
@@ -1209,129 +983,6 @@ class TestARelogInCannotDuplicateTheAnswer:
         assert delivered is not None
         assert delivered.acknowledged_event_id is not None
         assert not delivered.retired
-
-    async def test_the_device_is_recorded_before_the_send_but_not_at_the_claim(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """Two different moments, and the gap between them is load-bearing.
-
-        The marker has to be committed before the network call, for the reason
-        `attempted` is: a crash during the send must leave behind the fact that
-        this device may already hold the transaction ID.
-
-        It must not be committed at the claim. Claiming does not mean this
-        device is going to send -- when the recorded device differs, delivery
-        reads the room first, and that read can fail. Stamping the marker
-        before knowing erases the evidence that the read is still owed, and the
-        next pass then sees its own device and sends blind.
-        """
-        await runtime.store.enqueue_matrix_delivery(
-            delivery_id=SOURCE,
-            stage=DeliveryStage.FINAL,
-            room_id=ROOM,
-            thread_id=None,
-            payload={"msgtype": "m.text", "body": "answer"},
-        )
-        before = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert before is not None
-        assert not before.attempted
-        assert before.sending_device_id is None
-
-        claimed = await runtime.store.claim_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert claimed is not None
-        assert not claimed.attempted, "a claim reports the state it took over, not the one it wrote"
-        assert claimed.sending_device_id is None
-
-        after_claim = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert after_claim is not None
-        assert after_claim.attempted, "the claim froze the payload"
-        assert after_claim.sending_device_id is None, "the claim stamped a device it had not committed to"
-
-        await runtime.store.record_matrix_delivery_device(
-            delivery_id=SOURCE,
-            stage=DeliveryStage.FINAL,
-            device_id="DEVICE1",
-        )
-        before_send = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert before_send is not None
-        assert before_send.sending_device_id == "DEVICE1"
-
-    async def test_a_room_scan_that_raises_leaves_the_lookup_still_owed(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """The marker must not move for a send that never happened.
-
-        Matrix accepted D1's answer and the acknowledgement was lost, so the
-        row looks exactly like one that never arrived. Recovery under D2 has to
-        read the room, and here the read fails -- the homeserver is briefly
-        unreachable.
-
-        If the claim had already stamped the row D2, the next pass would
-        compare D2 against D2, conclude the transaction ID still protects it,
-        and send. The user would see the answer twice. Leaving the marker where
-        it was keeps the lookup owed, and the cost is that the next pass scans
-        again.
-        """
-        await admit(runtime.store)
-        runtime.homeserver.lose_acknowledgement = True
-        await runtime.worker().drain_once()
-        assert runtime.homeserver.visible_messages == 1
-
-        scans = 0
-
-        async def unreachable(_delivery: MatrixDelivery) -> str | None:
-            nonlocal scans
-            scans += 1
-            msg = "the homeserver could not be reached"
-            raise CrashError(msg)
-
-        runtime.homeserver.device_id = "DEVICE2"
-        recovery = replace(runtime.delivery, resolve_delivered=unreachable)
-
-        assert (await recovery.recover()).failed == 1
-        stranded = await runtime.store.load_matrix_delivery(delivery_id=SOURCE, stage=DeliveryStage.FINAL)
-        assert stranded is not None
-        assert stranded.sending_device_id == "DEVICE1", "a failed lookup took ownership of the row"
-
-        assert (await recovery.recover()).failed == 1
-        assert scans == 2, "the second pass skipped the lookup it still owed"
-        assert runtime.homeserver.visible_messages == 1, "the answer was posted twice"
-
-    async def test_a_failing_resend_scans_the_room_once_per_relogin(
-        self,
-        runtime: TurnRuntime,
-    ) -> None:
-        """The scan is bounded by device changes, not by recovery passes.
-
-        Recovery runs after every sync response, so anything it does per
-        unacknowledged row it does forever until that row resolves. A backward
-        room pagination on that schedule would be a real cost, and a send that
-        keeps failing keeps the row in the set.
-
-        What bounds it is where the device is written: the row records the
-        device about to send, before the send, not the one that succeeded. The first pass after
-        a re-login sees a mismatch and scans; it also leaves the row naming the
-        current device, so every pass after that is an ordinary resend even
-        though the send is still failing.
-        """
-        await admit(runtime.store)
-        runtime.homeserver.fail_next_send = True
-        await runtime.worker().drain_once()
-
-        runtime.homeserver.device_id = "DEVICE2"
-        runtime.homeserver.fail_sends_until = runtime.homeserver.sends + 3
-
-        for _ in range(3):
-            assert (await runtime.delivery.recover()).failed == 1
-
-        assert runtime.homeserver.room_scans == 1, "the room was re-paginated on a later pass"
-        assert runtime.homeserver.visible_messages == 0
-
-        assert (await runtime.delivery.recover()).recovered == 1
-        assert runtime.homeserver.visible_messages == 1
-        assert runtime.homeserver.room_scans == 1
 
 
 class TestOneTurnStageIsOneMessage:

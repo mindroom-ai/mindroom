@@ -14,7 +14,6 @@ selection path.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, fields, replace
@@ -90,7 +89,6 @@ from mindroom.event_journal.models import (
     ConversationPage,
     EventClass,
     EventKind,
-    InboundEvent,
     RefreshRequest,
     SemanticConsumer,
     VisibleMessage,
@@ -132,7 +130,6 @@ from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
-from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -324,7 +321,6 @@ class _RecordingResponseRunner:
     fixed_replies: list[tuple[ResponseRequest, FixedReply]] = field(default_factory=list)
     response_started: asyncio.Event = field(default_factory=asyncio.Event)
     inbox_tasks: list[asyncio.Task[None]] = field(default_factory=list)
-    recovery_proof_checks: list[Callable[[], Awaitable[bool]]] = field(default_factory=list)
     # The room and exact sources each runner-owned task returns to the journal when it finishes.
     inbox_sources: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
     claims: list[TurnClaim] = field(default_factory=list)
@@ -346,7 +342,6 @@ class _RecordingResponseRunner:
         *,
         name: str,
         room_id: str,
-        recovery_proof_ready: Callable[[], Awaitable[bool]],
         claim: TurnClaim | None = None,
         source_event_ids: tuple[str, ...] = (),
     ) -> asyncio.Task[None]:
@@ -355,7 +350,6 @@ class _RecordingResponseRunner:
             if claim is not None:
                 claim.release()
             raise ResponseAdmissionRefusedError
-        self.recovery_proof_checks.append(recovery_proof_ready)
         self.inbox_sources.append((room_id, source_event_ids))
         task = asyncio.get_running_loop().create_task(response, name=name)
         if claim is not None:
@@ -808,7 +802,6 @@ def _build_harness(
             legacy_responses_file=None,
             state_writer=state_writer,
             tool_runtime=tool_runtime,
-            response_recovery_state=journal_principal.response_recovery_state,
             # Resolved late: the retry recorder is defined below, with the turn owners'.
             retry_dispatch_sources=lambda room_id, event_ids: _retry_dispatch_sources(room_id, event_ids),
         ),
@@ -1289,7 +1282,7 @@ async def test_room_root_hands_off_while_its_thread_lock_is_busy(
             assert executed == []
             if shutdown:
                 runner.inbox.begin_process_shutdown()
-                assert await runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+                await runner.inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
                 assert not runner.inbox.has_live_inbox_response(root.event_id)
                 assert await harness.journal_principal.is_pending(root.event_id)
             else:
@@ -6559,207 +6552,6 @@ async def test_room_mode_plain_user_message_keeps_room_session(tmp_path: Path) -
     target = harness.runner.requests[0].response_envelope.target
     assert target.resolved_thread_id is None
     assert target.session_id == _ROOM_ID
-
-
-@pytest.mark.asyncio
-async def test_handled_thread_alone_does_not_prove_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A durably handled turn is still not evidence that shutdown recovery is proven."""
-    config = _single_agent_config(tmp_path, "thread")
-    harness = _build_harness(config, tmp_path)
-    room = _room_with_members(config, "general")
-    event = _text_event("hello there")
-    response_started = asyncio.Event()
-    release_response = asyncio.Event()
-    generate_response = harness.runner.generate_response
-
-    async def generate_with_barrier(request: ResponseRequest) -> SourceFate:
-        response_started.set()
-        await release_response.wait()
-        return await generate_response(request)
-
-    monkeypatch.setattr(harness.runner, "generate_response", generate_with_barrier)
-    delivery = asyncio.create_task(harness.deliver(room, event))
-    await response_started.wait()
-
-    release_response.set()
-
-    await delivery
-
-    assert harness.runner.requests[0].response_envelope.target.resolved_thread_id == event.event_id
-    assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id)
-    assert await harness.runner.recovery_proof_checks[0]() is False
-
-
-@pytest.mark.asyncio
-async def test_response_recovery_proof_uses_durable_owner_callback(
-    config: Config,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The inbox owner asks the durable journal/outbox boundary after it exits."""
-    harness = _build_harness(config, tmp_path)
-    durable_recovery_ready = AsyncMock(return_value=True)
-    monkeypatch.setattr(harness.turn_store, "response_recovery_ready", durable_recovery_ready)
-    event = _text_event("recover me after process shutdown")
-
-    await harness.deliver(_room_with_members(config, "general"), event)
-
-    recovery_check = harness.runner.recovery_proof_checks[0]
-    ready = recovery_check()
-    assert inspect.isawaitable(ready)
-    assert await ready is True
-    durable_recovery_ready.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_recovery_requires_exact_journal_or_outbox_owner(
-    config: Config,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A terminal response is safe only while one durable owner still owes it."""
-    harness = _build_harness(config, tmp_path)
-    store = harness.turn_store
-    diagnostics = MagicMock()
-    monkeypatch.setattr("mindroom.turn_store.logger", diagnostics)
-
-    journal_source_id = "$journal-owned:localhost"
-    journal_turn = _in_room(TurnRecord.create([journal_source_id]))
-    await harness.turn_store.record_pending_turn(journal_turn)
-    await harness.journal_principal.admit(
-        InboundEvent(
-            event_id=journal_source_id,
-            room_id=_ROOM_ID,
-            thread_id=journal_source_id,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender=_SENDER,
-            origin_server_ts=1_000,
-            source={"event_id": journal_source_id, "content": {"msgtype": "m.text", "body": "journal"}},
-        ),
-    )
-    journal_claim = await harness.turn_store.claim(journal_turn)
-    assert isinstance(journal_claim, TurnClaim)
-    assert await store.response_recovery_ready(journal_turn) is False
-    journal_claim.release()
-    assert await store.response_recovery_ready(journal_turn) is True
-
-    await harness.journal_principal.settle(journal_source_id)
-    assert await store.response_recovery_ready(journal_turn) is False
-    assert await store.response_recovery_ready(replace(journal_turn, anchor_event_id=None)) is False
-
-    mixed_source_ids = ("$mixed-pending:localhost", "$mixed-settled:localhost")
-    mixed_turn = _in_room(TurnRecord.create(mixed_source_ids))
-    await harness.turn_store.record_pending_turn(mixed_turn)
-    for index, source_id in enumerate(mixed_source_ids):
-        await harness.journal_principal.admit(
-            InboundEvent(
-                event_id=source_id,
-                room_id=_ROOM_ID,
-                thread_id=mixed_source_ids[0],
-                kind=EventKind.MESSAGE,
-                event_class=EventClass.ACTIONABLE,
-                sender=_SENDER,
-                origin_server_ts=3_000 + index,
-                source={"event_id": source_id, "content": {"msgtype": "m.text", "body": "mixed"}},
-            ),
-        )
-    await harness.journal_principal.settle(mixed_source_ids[1])
-    assert await store.response_recovery_ready(mixed_turn) is False
-
-    outbox_source_id = "$outbox-owned:localhost"
-    outbox_pending = await harness.turn_store.record_pending_turn(_in_room(TurnRecord.create([outbox_source_id])))
-    assert outbox_pending is not None
-    outbox_turn = outbox_pending.record
-    outbox_turn_id = outbox_turn.anchor_event_id
-    assert outbox_turn_id is not None
-    assert outbox_turn.turn_key is not None
-    await harness.journal_principal.admit(
-        InboundEvent(
-            event_id=outbox_source_id,
-            room_id=_ROOM_ID,
-            thread_id=outbox_source_id,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender=_SENDER,
-            origin_server_ts=2_000,
-            source={"event_id": outbox_source_id, "content": {"msgtype": "m.text", "body": "outbox"}},
-        ),
-    )
-    assert (
-        await harness.journal_principal.enqueue_final_answer(
-            delivery_id=outbox_turn_id,
-            room_id=_ROOM_ID,
-            thread_id=outbox_source_id,
-            payload={"msgtype": "m.text", "body": "recoverable answer"},
-            turn_key=outbox_turn.turn_key,
-        )
-        is not None
-    )
-    assert await store.response_recovery_ready(outbox_turn) is True
-    await harness.journal_principal.claim_matrix_delivery(
-        delivery_id=outbox_turn_id,
-        stage=DeliveryStage.FINAL,
-    )
-    await harness.journal_principal.acknowledge_matrix_delivery(
-        delivery_id=outbox_turn_id,
-        stage=DeliveryStage.FINAL,
-        event_id="$acknowledged:localhost",
-        delivered_projections=(),
-    )
-    assert await store.response_recovery_ready(outbox_turn) is False
-    await harness.turn_store.record_responded_turn(
-        replace(
-            outbox_turn,
-            completed=True,
-            response_event_id="$different:localhost",
-        ),
-    )
-    assert await store.response_recovery_ready(outbox_turn) is False
-    diagnostic_calls = [
-        call for call in diagnostics.info.call_args_list if call.args == ("response_recovery_proof_not_ready",)
-    ]
-    assert [call.kwargs["reason"] for call in diagnostic_calls] == [
-        "live_turn_claim",
-        "missing_final_delivery",
-        "missing_turn_anchor",
-        "mixed_source_pending",
-        "terminal_turn_mismatch",
-    ]
-    terminal_mismatch = diagnostic_calls[-1]
-    assert terminal_mismatch.kwargs == {
-        "agent": "general",
-        "reason": "terminal_turn_mismatch",
-        "source_event_ids": ("$outbox-owned:localhost",),
-        "anchor_event_id": "$outbox-owned:localhost",
-        "source_count": 1,
-        "pending_source_count": 0,
-        "missing_completed_turn_count": 0,
-        "incomplete_completed_turn_count": 1,
-        "source_identity_mismatch_count": 0,
-        "anchor_mismatch_count": 0,
-        "response_event_mismatch_count": 1,
-    }
-    assert all(
-        set(call.kwargs)
-        <= {
-            "agent",
-            "reason",
-            "source_event_ids",
-            "anchor_event_id",
-            "source_count",
-            "pending_source_count",
-            "missing_completed_turn_count",
-            "incomplete_completed_turn_count",
-            "source_identity_mismatch_count",
-            "anchor_mismatch_count",
-            "response_event_mismatch_count",
-        }
-        for call in diagnostic_calls
-    )
 
 
 @pytest.mark.asyncio

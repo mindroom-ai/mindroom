@@ -49,8 +49,6 @@ _SUPERVISOR_HANDLE = f"shell:{'a' * 32}"
 
 def _use_fake_local_workers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(local_workers_module, "_create_local_worker_venv", fake_local_worker_venv_create)
-    monkeypatch.setattr(local_workers_module, "_local_worker_manager", None)
-    monkeypatch.setattr(local_workers_module, "_local_worker_manager_config", None)
 
 
 @pytest.fixture
@@ -97,7 +95,6 @@ def runner_client(
         base_dir=None,
         runtime_paths=runtime_paths,
         agent_policies={},
-        runner_token=_TOKEN,
     )
     return TestClient(sandbox_runner_app), prepared.paths.workspace
 
@@ -138,7 +135,6 @@ def _dedicated_scripts_app(
         runtime_paths=runtime_paths,
         agent_policies={},
         private_agent_names=private_agent_names,
-        runner_token=_TOKEN,
     )
     return app, prepared.paths.workspace
 
@@ -456,7 +452,6 @@ def test_worker_script_hook_sees_worker_resource_limits(
         base_dir=None,
         runtime_paths=runtime_paths,
         agent_policies={},
-        runner_token=_TOKEN,
     )
     client, workspace = TestClient(sandbox_runner_app), prepared.paths.workspace
     monkeypatch.setenv("MINDROOM_KUBERNETES_POD_CPU_LIMIT", "4")

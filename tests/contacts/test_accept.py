@@ -27,7 +27,6 @@ from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_inv
 from mindroom.matrix.personal_room_store import personal_room_record_path
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.matrix.sync_continuity import SyncContinuityStore
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.contacts.test_tools import (
@@ -162,7 +161,6 @@ def _room_lifecycle(
             ),
             runtime=SimpleNamespace(client=make_matrix_client_mock(user_id=user_id), config=config),
             runtime_paths=paths,
-            continuity_store=SyncContinuityStore(paths.storage_root, agent_name),
             get_logger=lambda: get_logger("tests.contacts"),
             get_configured_rooms=list,
             get_retained_room_ids=set,

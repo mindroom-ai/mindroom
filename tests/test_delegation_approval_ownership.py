@@ -118,7 +118,6 @@ async def _job_stack(
         prepare_approval_event=AsyncMock(side_effect=lambda _room, _thread, content, _agent: content),
         send_approval_delivery=send,
         sender_bot=lambda _sender, _room: object(),
-        sender_device_id=AsyncMock(return_value="TEST"),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: manager)
     try:

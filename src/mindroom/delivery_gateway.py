@@ -83,7 +83,6 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnO
 from mindroom.matrix.room_history_reads import (
     find_outbox_delivery_event_id_via_room_messages,
     find_route_event_id_via_room_messages,
-    missing_outbox_delivery_copy_indices_via_room_messages,
 )
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
@@ -666,10 +665,6 @@ class DeliveryGatewayDeps:
     # true. Everything after it is the outbox's to recover. Told the sources the
     # outbox took over, after their commit.
     turn_handoff: Callable[[tuple[str, ...]], None]
-    # The Matrix device this process sends as, asked for rather than held: the
-    # gateway is built before login, and a re-login replaces it. ``None`` means
-    # no login has completed, which the outbox reads as "device unknown".
-    sending_device_id: Callable[[], str | None] = lambda: None
     # Runs what committed reply transitions left for after their commit:
     # cancelling a span a Stop reached, waking an approval source.
     reply_effects: Callable[[tuple[PostCommitEffect, ...]], Awaitable[None]] | None = None
@@ -918,9 +913,7 @@ class DeliveryGateway:
             send=send,
             observe_delivered=self._observe_delivered,
             event_type="m.room.message",
-            sending_device_id=self.deps.sending_device_id(),
             resolve_delivered=self._find_delivered_event,
-            repair_delivered=self._deliver_missing_continuations,
             handoff=handoff,
             completes_turns=True,
             process_shutdown_requested=current_task_is_process_shutdown,
@@ -941,7 +934,6 @@ class DeliveryGateway:
             event_type=content_keys.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             completes_turns=False,
             observe_delivered=None,
-            repair_delivered=None,
         )
 
     async def _find_delivered_event(self, claimed: MatrixDelivery) -> str | None:
@@ -960,51 +952,6 @@ class DeliveryGateway:
             delivery_event_type=claimed.event_type,
         )
 
-    async def _deliver_missing_continuations(self, claimed: MatrixDelivery) -> None:
-        """Send the continuation events an earlier device never got into the room.
-
-        Adopting a segmented delivery keys on the primary event alone, so a
-        crash between the primary and its continuations would acknowledge the
-        row with most of the answer never sent. Reconciliation counts copies
-        rather than checking existence: long homogeneous responses can repeat
-        a byte-identical continuation payload, and one observed event must not
-        satisfy several positions. Found copies are consumed as credits across
-        the expected positions, so exactly the missing ones are sent -- a
-        blind resend from this device would duplicate them, because
-        transaction IDs are scoped to the device that used them. A failed
-        lookup or send raises, leaving the row unacknowledged so the next
-        recovery pass resumes exactly here.
-        """
-        continuations = _continuation_payloads(claimed.result)
-        if not continuations:
-            return
-        client = self._ready_client()
-        response_sender = client.user_id
-        assert response_sender, "continuation reconciliation requires a logged-in client"
-        missing_indices = await missing_outbox_delivery_copy_indices_via_room_messages(
-            client,
-            claimed.room_id,
-            delivery_sender=response_sender,
-            delivery_contents=continuations,
-            delivery_event_type=claimed.event_type,
-        )
-        for index in missing_indices:
-            if claimed.membership_epoch != await self.deps.outbox.membership_epoch(claimed.room_id):
-                return
-            await self._send_frozen(
-                claimed,
-                continuations[index],
-                transaction_id=_segment_transaction_id(claimed.transaction_id, index + 1),
-                what=f"continuation {index + 1}",
-            )
-        if missing_indices:
-            self.deps.logger.info(
-                "Recovered segmented Matrix response continuations",
-                delivery_id=claimed.delivery_id,
-                stage=claimed.stage.value,
-                continuation_count=len(missing_indices),
-            )
-
     async def recover_deliveries(self) -> RecoveryOutcome:
         """Resend every delivery whose Matrix outcome this process cannot know.
 
@@ -1012,9 +959,6 @@ class DeliveryGateway:
         transaction ID and collapses back onto the same event, so recovery
         cannot duplicate a visible answer -- which is what makes resending
         unconditionally the safe choice over trying to work out what happened.
-        That holds for as long as the device holding the transaction ID's
-        namespace is the one retrying, so this pass carries the current device
-        and the room lookup that covers the case where it is not.
 
         A send that fails again leaves its row unacknowledged and is counted in
         the returned outcome, which is how the caller knows to come back.

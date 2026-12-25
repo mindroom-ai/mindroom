@@ -107,7 +107,7 @@ from mindroom.tool_system.worker_routing import (
 from mindroom.workers.backends import local as local_workers_module
 from mindroom.workers.backends.dedicated_launch import DedicatedWorkerLayout, dedicated_worker_startup_runtime_paths
 from mindroom.workers.backends.kubernetes_resources import worker_auth_token
-from mindroom.workers.models import WorkerHandle, WorkerSpec
+from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import (
     WORKER_PROTOCOL_VERSION,
     ExecuteRequest,
@@ -170,9 +170,7 @@ def test_execute_response_json_accepts_plain_json_error() -> None:
 
 
 @pytest.fixture(autouse=True)
-def _reset_worker_manager(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(local_workers_module, "_local_worker_manager", None)
-    monkeypatch.setattr(local_workers_module, "_local_worker_manager_config", None)
+def _use_temporary_storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("MINDROOM_STORAGE_PATH", str(tmp_path / ".mindroom"))
 
 
@@ -504,7 +502,6 @@ def test_startup_manifest_rewritten_after_startup_changes_nothing(
     call = execute_call(
         runtime_paths,
         sandbox_runner_module.app_runtime_config(app),
-        runner_token=SANDBOX_TOKEN,
         tool_name="shell",
         function_name="run_shell_command",
         args=[["bash", "-lc", "printf ok"]],
@@ -1061,7 +1058,6 @@ async def test_dedicated_worker_inprocess_shell_does_not_see_runner_local_env(
     call = execute_call(
         startup_runtime,
         sandbox_runner_module._runtime_config_or_empty(startup_runtime),
-        runner_token=SANDBOX_TOKEN,
         tool_name="shell",
         function_name="run_shell_command",
         args=[
@@ -1135,7 +1131,6 @@ def test_public_startup_runtime_still_allows_shell_execution_env(
         execute_call(
             child_runtime,
             sandbox_runner_module._runtime_config_or_empty(child_runtime),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["bash", "-c", 'printf "%s|%s" "$OPENAI_API_KEY" "$TEST_EXECUTION_ENV"']],
@@ -1399,7 +1394,6 @@ def test_execute_request_subprocess_sync_marks_subprocess_timeouts_as_worker_fai
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="calculator",
             function_name="calculate",
             args=["add", 1, 2],
@@ -1568,7 +1562,6 @@ def test_subprocess_shell_runtime_payload_omits_credentials_encryption_key(
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["printf", "ok"]],
@@ -1641,7 +1634,6 @@ async def test_inprocess_execution_tool_uses_encrypted_persisted_config_after_ke
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["bash", "-c", 'printf "%s|%s" "$PWD" "$MINDROOM_CREDENTIALS_ENCRYPTION_KEY"']],
@@ -1696,7 +1688,6 @@ def test_subprocess_execution_preloads_encrypted_persisted_config_without_runtim
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["pwd"]],
@@ -1873,7 +1864,6 @@ def test_sandbox_runner_subprocess_shell_excludes_dotenv_by_default(
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["bash", "-lc", 'printf \'%s|%s\' "$TEST_EXECUTION_ENV" "$OPENAI_API_KEY"']],
@@ -1906,7 +1896,6 @@ def test_sandbox_runner_subprocess_shell_sees_explicit_execution_env(
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["bash", "-lc", "printf '%s' \"$TEST_EXECUTION_ENV\""]],
@@ -2282,7 +2271,6 @@ def test_sandbox_execution_env_passes_through_extra_env_passthrough_only(
         execute_call(
             runtime_paths,
             sandbox_runner_module._runtime_config_or_empty(runtime_paths),
-            runner_token=SANDBOX_TOKEN,
             tool_name="shell",
             function_name="run_shell_command",
             args=[["bash", "-lc", 'printf "%s|%s" "$MY_SAFE_VAR" "$MY_SECRET"']],
@@ -2541,16 +2529,6 @@ def test_prepare_execute_request_preserves_dedicated_worker_runtime_contract(
 
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared_worker = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key="v1:default:shared:code",
-            endpoint="http://127.0.0.1:8766",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="docker",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=worker_paths.workspace,
     )
@@ -2560,6 +2538,7 @@ def test_prepare_execute_request_preserves_dedicated_worker_runtime_contract(
             prepared_worker=prepared_worker,
             tool_name="shell",
             function_name="run_command",
+            worker_key="v1:default:shared:code",
             execution_env=sandbox_exec_module.request_execution_env("shell", None, runtime_paths),
         ),
     )
@@ -2603,16 +2582,6 @@ def test_prepared_dedicated_shell_request_preserves_explicit_execution_env(tmp_p
     )
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared_worker = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key="v1:default:unscoped:code",
-            endpoint="http://127.0.0.1:8766",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="docker",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=worker_paths.workspace,
     )
@@ -2662,16 +2631,6 @@ def test_prepared_shell_execution_env_resolved_env_wins_over_extra_passthrough(t
     )
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared_worker = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key="v1:default:unscoped:code",
-            endpoint="http://127.0.0.1:8766",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="docker",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=worker_paths.workspace,
     )
@@ -2925,12 +2884,6 @@ def test_cancelling_a_running_request_stops_it_without_blaming_the_worker(
     _set_sandbox_token(monkeypatch)
     monkeypatch.setenv("MINDROOM_SANDBOX_RUNNER_EXECUTION_MODE", execution_mode)
     _refresh_runner_app_from_env()
-    failures: list[object] = []
-    monkeypatch.setattr(
-        sandbox_worker_prep_module,
-        "record_worker_failure",
-        lambda *args: failures.append(args),
-    )
     request_id = uuid4().hex
     pid_file = tmp_path / "command.pid"
     request = {
@@ -2971,7 +2924,6 @@ def test_cancelling_a_running_request_stops_it_without_blaming_the_worker(
         "counts_as_tool_failure": True,
         "shell_backgrounded": False,
     }
-    assert not failures
 
 
 def test_request_cancelled_while_its_worker_is_prepared_never_starts(
@@ -4768,15 +4720,10 @@ def test_sandbox_runner_prepares_worker_once_before_subprocess_dispatch(
     prepare_calls = 0
     original_prepare = sandbox_worker_prep_module._prepare_worker
 
-    def _counting_prepare(
-        worker_key: str,
-        runtime_paths: object,
-        *,
-        runner_token: str | None = None,
-    ) -> object:
+    def _counting_prepare(worker_key: str, runtime_paths: object) -> object:
         nonlocal prepare_calls
         prepare_calls += 1
-        return original_prepare(worker_key, runtime_paths, runner_token=runner_token)
+        return original_prepare(worker_key, runtime_paths)
 
     async def _fake_execute_request_subprocess(call: sandbox_runner_module._ExecuteCall) -> ExecuteResponse:
         prepared_worker = call.route.worker
@@ -5191,15 +5138,9 @@ def test_prepare_worker_request_shared_worker_does_not_read_private_agent_names(
     """Shared workers should not consult private-agent config visibility."""
     worker_key = "v1:tenant-123:shared:general"
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    worker_handle = SimpleNamespace()
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "workers" / "general")
 
-    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_handle)
-    monkeypatch.setattr(
-        sandbox_worker_prep_module,
-        "local_worker_state_paths_from_handle",
-        lambda _handle: worker_paths,
-    )
+    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_paths)
 
     prepared = sandbox_worker_prep_module.prepare_worker_request(
         worker_key=worker_key,
@@ -5208,7 +5149,7 @@ def test_prepare_worker_request_shared_worker_does_not_read_private_agent_names(
         agent_policies={},
     )
 
-    assert prepared.handle is worker_handle
+    assert prepared.paths is worker_paths
 
 
 def test_prepare_worker_request_user_agent_private_visibility_comes_from_explicit_names(
@@ -5231,15 +5172,9 @@ def test_prepare_worker_request_user_agent_private_visibility_comes_from_explici
         agent_name="mind",
     )
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    worker_handle = SimpleNamespace()
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "workers" / "mind")
 
-    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_handle)
-    monkeypatch.setattr(
-        sandbox_worker_prep_module,
-        "local_worker_state_paths_from_handle",
-        lambda _handle: worker_paths,
-    )
+    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_paths)
 
     prepared = sandbox_worker_prep_module.prepare_worker_request(
         worker_key=worker_key,
@@ -5251,7 +5186,7 @@ def test_prepare_worker_request_user_agent_private_visibility_comes_from_explici
         private_agent_names=frozenset({"mind"}),
     )
 
-    assert prepared.handle is worker_handle
+    assert prepared.paths is worker_paths
 
 
 @pytest.mark.parametrize("target", [("other_agent",), ("mind",), ("mind", "sessions"), ()])
@@ -5276,15 +5211,9 @@ def test_prepare_worker_request_rejects_sibling_private_agent_root_for_user_agen
         agent_name="mind",
     )
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    worker_handle = SimpleNamespace()
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "workers" / "mind")
 
-    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_handle)
-    monkeypatch.setattr(
-        sandbox_worker_prep_module,
-        "local_worker_state_paths_from_handle",
-        lambda _handle: worker_paths,
-    )
+    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_paths)
 
     with pytest.raises(
         sandbox_worker_prep_module.WorkerRequestPreparationError,
@@ -5308,21 +5237,10 @@ def test_prepare_worker_request_requires_explicit_private_visibility_for_user_ag
     """User-agent workers should fail closed without explicit private visibility."""
     worker_key = "v1:tenant-123:user_agent:mind:@alice:example.org"
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
-    worker_handle = SimpleNamespace()
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "workers" / "mind")
 
-    def _prepare_worker(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        return worker_handle
+    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", lambda *_args, **_kwargs: worker_paths)
 
-    def _local_worker_state_paths_from_handle(_handle: object) -> local_workers_module.LocalWorkerStatePaths:
-        return worker_paths
-
-    monkeypatch.setattr(sandbox_worker_prep_module, "_prepare_worker", _prepare_worker)
-    monkeypatch.setattr(
-        sandbox_worker_prep_module,
-        "local_worker_state_paths_from_handle",
-        _local_worker_state_paths_from_handle,
-    )
     with pytest.raises(
         sandbox_worker_prep_module.WorkerRequestPreparationError,
         match="user_agent workers require explicit private-agent visibility",
@@ -5960,89 +5878,6 @@ def test_local_runner_drops_per_call_kubernetes_pod_limit_marker_assignment(
     assert _shell_command_output(data["result"]) == "unset|unset|unset"
 
 
-@requires_linux(reason=LINUX_LOCAL_WORKER_REASON, timeout=LINUX_LOCAL_WORKER_TIMEOUT_SECONDS)
-def test_sandbox_runner_lists_known_workers(
-    runner_client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Sandbox runner should expose worker metadata for debugging and observability."""
-    _set_sandbox_token(monkeypatch)
-
-    execute_response = runner_client.post(
-        "/api/sandbox-runner/execute",
-        headers=SANDBOX_HEADERS,
-        json={
-            "protocol": WORKER_PROTOCOL_VERSION,
-            "tool_name": "file",
-            "function_name": "write_file",
-            "args": ["note.txt", "hello from worker A"],
-            "kwargs": {},
-            "worker_key": "worker-a",
-        },
-    )
-    assert execute_response.status_code == 200
-    assert execute_response.json()["ok"] is True
-
-    workers_response = runner_client.get("/api/sandbox-runner/workers", headers=SANDBOX_HEADERS)
-    assert workers_response.status_code == 200
-
-    worker = next(worker for worker in workers_response.json()["workers"] if worker["worker_key"] == "worker-a")
-    assert worker["status"] == "ready"
-    assert worker["backend_name"] == "local_sandbox_runner"
-    assert worker["startup_count"] == 1
-    worker_root = tmp_path / ".mindroom" / "workers"
-    assert worker["debug_metadata"]["state_root"] == str((worker_root / worker_dir_name("worker-a")).resolve())
-
-
-@requires_linux(reason=LINUX_LOCAL_WORKER_REASON, timeout=LINUX_LOCAL_WORKER_TIMEOUT_SECONDS)
-def test_sandbox_runner_cleanup_marks_idle_workers_without_deleting_state(
-    runner_client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Idle cleanup should evict the live worker handle but keep its persisted state."""
-    _set_sandbox_token(monkeypatch)
-    monkeypatch.setenv("MINDROOM_SANDBOX_WORKER_IDLE_TIMEOUT_SECONDS", "60")
-    _refresh_runner_app_from_env()
-
-    save_response = runner_client.post(
-        "/api/sandbox-runner/execute",
-        headers=SANDBOX_HEADERS,
-        json={
-            "protocol": WORKER_PROTOCOL_VERSION,
-            "tool_name": "file",
-            "function_name": "write_file",
-            "args": ["note.txt", "hello from worker A"],
-            "kwargs": {},
-            "worker_key": "worker-a",
-        },
-    )
-    assert save_response.status_code == 200
-    assert save_response.json()["ok"] is True
-
-    worker_root = tmp_path / ".mindroom" / "workers"
-    metadata_path = worker_root / worker_dir_name("worker-a") / "metadata" / "worker.json"
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    metadata["last_used_at"] = 0.0
-    metadata["status"] = "ready"
-    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
-
-    cleanup_response = runner_client.post("/api/sandbox-runner/workers/cleanup", headers=SANDBOX_HEADERS)
-    workers_response = runner_client.get("/api/sandbox-runner/workers", headers=SANDBOX_HEADERS)
-
-    assert cleanup_response.status_code == 200
-    cleaned_worker = cleanup_response.json()["cleaned_workers"][0]
-    assert cleaned_worker["worker_key"] == "worker-a"
-    assert cleaned_worker["status"] == "idle"
-
-    listed_worker = next(worker for worker in workers_response.json()["workers"] if worker["worker_key"] == "worker-a")
-    assert listed_worker["status"] == "idle"
-
-    worker_file = worker_root / worker_dir_name("worker-a") / "workspace" / "note.txt"
-    assert worker_file.read_text(encoding="utf-8") == "hello from worker A"
-
-
 def test_dedicated_worker_mode_uses_mounted_root(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -6279,78 +6114,14 @@ def test_prepare_worker_uses_explicit_runtime_storage_root_for_local_workers(
     )
 
     with patch("mindroom.workers.backends.local._create_local_worker_venv", new=fake_local_worker_venv_create):
-        worker = sandbox_worker_prep_module._prepare_worker("worker-a", runtime_paths)
+        paths = sandbox_worker_prep_module._prepare_worker("worker-a", runtime_paths)
 
-    assert worker.debug_metadata["state_root"] == str(
-        tmp_path / "explicit-storage" / "workers" / worker_dir_name("worker-a"),
-    )
+    assert paths.root == tmp_path / "explicit-storage" / "workers" / worker_dir_name("worker-a")
 
 
-def test_get_local_worker_manager_singleton_creation_is_thread_safe(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Concurrent access should build the local worker manager only once per config."""
-    monkeypatch.setattr(local_workers_module, "_local_worker_manager", None)
-    monkeypatch.setattr(local_workers_module, "_local_worker_manager_config", None)
-    runtime_paths = resolve_primary_runtime_paths(
-        config_path=tmp_path / "config.yaml",
-        storage_path=tmp_path / ".mindroom",
-    )
-
-    first_init_started = threading.Event()
-    allow_first_init_to_finish = threading.Event()
-    init_count_lock = threading.Lock()
-    init_count = 0
-    managers: list[object] = []
-    exceptions: list[Exception] = []
-
-    class FakeBackend:
-        backend_name = "fake_local_backend"
-        idle_timeout_seconds = 60.0
-
-        def __init__(self, *, worker_root: Path, api_root: str, idle_timeout_seconds: float) -> None:
-            del worker_root, api_root, idle_timeout_seconds
-            nonlocal init_count
-            with init_count_lock:
-                init_count += 1
-                call_number = init_count
-            if call_number == 1:
-                first_init_started.set()
-                assert allow_first_init_to_finish.wait(timeout=1.0)
-
-    def load_manager() -> None:
-        try:
-            managers.append(local_workers_module.get_local_worker_manager(runtime_paths))
-        except Exception as exc:  # pragma: no cover - surfaced by assertion below
-            exceptions.append(exc)
-
-    monkeypatch.setattr(local_workers_module, "_LocalWorkerBackend", FakeBackend)
-
-    first_thread = threading.Thread(target=load_manager)
-    second_thread = threading.Thread(target=load_manager)
-
-    first_thread.start()
-    assert first_init_started.wait(timeout=1.0)
-    second_thread.start()
-    assert init_count == 1
-    allow_first_init_to_finish.set()
-    first_thread.join(timeout=1.0)
-    second_thread.join(timeout=1.0)
-
-    assert exceptions == []
-    assert init_count == 1
-    assert len(managers) == 2
-    assert managers[0] is managers[1]
-
-
-def test_local_worker_backend_serializes_same_worker_initialization(tmp_path: Path) -> None:
+def test_shared_runner_serializes_same_worker_initialization(tmp_path: Path) -> None:
     """Concurrent requests for one worker key should not initialize the venv twice."""
-    backend = local_workers_module._LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=60.0,
-    )
+    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     first_create_started = threading.Event()
     allow_first_create_to_finish = threading.Event()
     second_create_started = threading.Event()
@@ -6376,7 +6147,7 @@ def test_local_worker_backend_serializes_same_worker_initialization(tmp_path: Pa
 
     def ensure_worker() -> None:
         try:
-            backend.ensure_worker(WorkerSpec("worker-race"))
+            sandbox_worker_prep_module._prepare_worker("worker-race", runtime_paths)
         except Exception as exc:  # pragma: no cover - surfaced by test assertion below
             exceptions.append(exc)
 
@@ -6394,20 +6165,15 @@ def test_local_worker_backend_serializes_same_worker_initialization(tmp_path: Pa
 
     assert exceptions == []
     assert create_call_count == 1
-    worker = backend.list_workers()[0]
-    assert worker.startup_count == 1
-    assert worker.status == "ready"
 
 
-def test_local_worker_backend_and_preparer_share_initialization_lock(tmp_path: Path) -> None:
-    """The local backend and direct preparer helper must serialize the same worker root."""
-    backend = local_workers_module._LocalWorkerBackend(
-        worker_root=tmp_path / "workers",
-        api_root="/api/sandbox-runner",
-        idle_timeout_seconds=60.0,
-    )
+def test_shared_runner_and_direct_setup_share_initialization_lock(tmp_path: Path) -> None:
+    """A shared-runner request and a direct setup call must serialize the same worker root."""
+    runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "storage")
     worker_key = "worker-race"
-    paths = local_workers_module.local_worker_state_paths_for_root(backend.worker_root / worker_dir_name(worker_key))
+    paths = local_workers_module.local_worker_state_paths_for_root(
+        tmp_path / "storage" / "workers" / worker_dir_name(worker_key),
+    )
     first_create_started = threading.Event()
     allow_first_create_to_finish = threading.Event()
     second_create_started = threading.Event()
@@ -6436,7 +6202,7 @@ def test_local_worker_backend_and_preparer_share_initialization_lock(tmp_path: P
 
     def ensure_worker() -> None:
         try:
-            backend.ensure_worker(WorkerSpec(worker_key))
+            sandbox_worker_prep_module._prepare_worker(worker_key, runtime_paths)
         except Exception as exc:  # pragma: no cover - surfaced by test assertion below
             exceptions.append(exc)
 
@@ -6456,11 +6222,11 @@ def test_local_worker_backend_and_preparer_share_initialization_lock(tmp_path: P
     assert create_call_count == 1
 
 
-def test_sandbox_runner_records_worker_initialization_failures(
+def test_sandbox_runner_returns_worker_initialization_failures(
     runner_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Worker bootstrap failures should be returned to callers and exposed in worker metadata."""
+    """Worker bootstrap failures should be returned to callers without the raw worker key."""
     _set_sandbox_token(monkeypatch)
 
     with patch("mindroom.workers.backends.local._create_local_worker_venv", side_effect=OSError("boom")):
@@ -6484,14 +6250,6 @@ def test_sandbox_runner_records_worker_initialization_failures(
     assert f"Failed to initialize worker '{worker_log_id('worker-fail')}'" in payload["error"]
     assert "worker-fail" not in payload["error"]
     assert "boom" in payload["error"]
-
-    workers_response = runner_client.get("/api/sandbox-runner/workers", headers=SANDBOX_HEADERS)
-    assert workers_response.status_code == 200
-
-    worker = next(worker for worker in workers_response.json()["workers"] if worker["worker_key"] == "worker-fail")
-    assert worker["status"] == "failed"
-    assert "boom" in worker["failure_reason"]
-    assert worker["failure_count"] == 1
 
 
 # ----------------------------------------------------------------------------
@@ -6578,16 +6336,6 @@ def test_workspace_home_contract_overrides_request_env_for_platform_and_worker_n
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=workspace,
     )
@@ -6645,16 +6393,6 @@ def test_workspace_home_contract_uses_prepared_default_worker_workspace_without_
     worker_key = "worker-a"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=worker_paths.workspace,
     )
@@ -6697,16 +6435,6 @@ def test_workspace_home_contract_protects_owned_names_after_hook_overlay(tmp_pat
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=workspace,
     )
@@ -6775,16 +6503,6 @@ def test_workspace_home_contract_keys_match_shared_constant(tmp_path: Path) -> N
     """The constructed workspace contract must stay synced with the shared env-name set."""
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key="worker-key",
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=tmp_path / "workspace",
     )
@@ -6812,16 +6530,6 @@ async def test_subprocess_child_preserves_parent_workspace_home_env(
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=workspace,
     )
@@ -6829,7 +6537,6 @@ async def test_subprocess_child_preserves_parent_workspace_home_env(
         runtime_paths,
         config,
         prepared_worker=prepared,
-        runner_token=SANDBOX_TOKEN,
         tool_name="shell",
         function_name="run_shell_command",
         worker_key=worker_key,
@@ -6903,16 +6610,6 @@ def test_worker_routed_shell_subprocess_cwd_is_agent_workspace(
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=workspace,
     )
@@ -6971,16 +6668,6 @@ def test_worker_routed_shell_subprocess_creates_missing_workspace_cwd(
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     workspace = worker_paths.root / "custom-workspace"
     prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
-        handle=WorkerHandle(
-            worker_id="worker-1",
-            worker_key=worker_key,
-            endpoint="/api/sandbox-runner/execute",
-            auth_token=SANDBOX_TOKEN,
-            status="ready",
-            backend_name="local",
-            last_used_at=0.0,
-            created_at=0.0,
-        ),
         paths=worker_paths,
         base_dir=workspace,
     )

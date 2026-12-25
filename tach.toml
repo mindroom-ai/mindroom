@@ -2676,7 +2676,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.api.connections",
-    "mindroom.api.connections_native",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.api.github_requests",
     "mindroom.api.oauth",
@@ -2824,7 +2823,6 @@ visibility = ["mindroom.orchestration.storage_preparation"]
 path = "mindroom.oauth.state"
 depends_on = ["mindroom.oauth.providers", "mindroom.durable_write", "mindroom.file_locks", "mindroom.logging_config"]
 visibility = [
-    "mindroom.api.connections_native",
     "mindroom.api.credentials_oauth_flows",
     "mindroom.oauth.reset",
     "mindroom.oauth.service",
@@ -3566,19 +3564,6 @@ depends_on = [
 visibility = ["mindroom.api.main"]
 
 [[modules]]
-path = "mindroom.api.connections_native"
-depends_on = [
-    "mindroom.api.config_lifecycle",
-    "mindroom.api.connection_agents",
-    "mindroom.api.connections_session",
-    "mindroom.api.connections_session_cookie",
-    "mindroom.matrix_openid",
-    "mindroom.oauth.providers",
-    "mindroom.oauth.state",
-    "mindroom.origins",
-]
-
-[[modules]]
 path = "mindroom.api.connections_api_session"
 depends_on = [
     "mindroom.api.app_state",
@@ -3837,7 +3822,6 @@ depends_on = [
     "mindroom.api.connections_api_session",
     "mindroom.api.connections_contacts",
     "mindroom.api.connections_model_accounts",
-    "mindroom.api.connections_native",
     "mindroom.api.connections_session",
     "mindroom.api.thread_exports",
     "mindroom.agent_policy",
@@ -4224,7 +4208,6 @@ depends_on = [
     "mindroom.api.sandbox_protocol",
     "mindroom.api.sandbox_request_cancellation",
     "mindroom.api.sandbox_worker_prep",
-    "mindroom.api.worker_responses",
     "mindroom.config.main",
     "mindroom.config.yaml_includes",
     "mindroom.constants",
@@ -4313,11 +4296,9 @@ path = "mindroom.api.sandbox_worker_prep"
 depends_on = [
     "mindroom.path_confinement",
     "mindroom.api.sandbox_exec",
-    "mindroom.tool_system.placement",
     "mindroom.tool_system.worker_routing",
     "mindroom.config.worker_backend",
     "mindroom.workers.backends.local",
-    "mindroom.workers.models",
     "mindroom.logging_config",
 ]
 
@@ -8131,23 +8112,6 @@ path = "mindroom.matrix.thread_history_result"
 depends_on = []
 
 [[modules]]
-path = "mindroom.matrix.sync_continuity"
-depends_on = [
-    "mindroom.matrix.legacy_sync_continuity",
-    "mindroom.durable_write",
-    "mindroom.file_locks",
-]
-visibility = [
-    "mindroom.bot",
-    "mindroom.orchestration.storage_preparation",
-]
-
-[[modules]]
-path = "mindroom.matrix.legacy_sync_continuity"
-depends_on = ["mindroom.logging_config"]
-visibility = ["mindroom.matrix.sync_continuity"]
-
-[[modules]]
 path = "mindroom.bot_runtime_view"
 depends_on = ["mindroom.response_admission"]
 visibility = [
@@ -9080,18 +9044,8 @@ visibility = [
 [[modules]]
 path = "mindroom.desktop.command_journal"
 depends_on = [
-    "mindroom.desktop.legacy_command_journal",
     "mindroom.desktop.protocol",
 ]
-
-[[modules]]
-path = "mindroom.desktop.legacy_command_journal"
-depends_on = ["mindroom.desktop.protocol"]
-visibility = ["mindroom.desktop.command_journal"]
-
-[[interfaces]]
-from = ["mindroom.desktop.legacy_command_journal"]
-expose = ["parse_legacy_records"]
 
 [[modules]]
 path = "mindroom.desktop.media"
@@ -10024,7 +9978,6 @@ depends_on = [
     "mindroom.matrix.conversation_reads",
     "mindroom.matrix.personal_rooms",
     "mindroom.matrix.state",
-    "mindroom.matrix.sync_continuity",
     "mindroom.matrix.sync_loop",
     "mindroom.matrix.users",
     "mindroom.matrix_rtc.call_manager",
@@ -13511,7 +13464,6 @@ expose = [
     "find_outbox_delivery_event_id_via_room_messages",
     "find_response_event_ids_via_room_messages",
     "find_route_event_id_via_room_messages",
-    "missing_outbox_delivery_copy_indices_via_room_messages",
     "recent_sender_messages",
 ]
 from = ["mindroom.matrix.room_history_reads"]
@@ -14404,7 +14356,7 @@ depends_on = [
     "mindroom.atomic_file",
     "mindroom.path_confinement",
 ]
-visibility = ["mindroom.workers.backends.docker", "mindroom.workers.backends.local"]
+visibility = ["mindroom.workers.backends.docker"]
 
 [[modules]]
 path = "mindroom.workers.backends.dedicated_launch"
@@ -14562,12 +14514,7 @@ visibility = ["mindroom.workers.backends.docker"]
 path = "mindroom.workers.backends.local"
 depends_on = [
     "mindroom.config.worker_backend",
-    "mindroom.tool_system.worker_routing",
-    "mindroom.workers.backend",
     "mindroom.workers.backends._lifecycle",
-    "mindroom.workers.backends._metadata_store",
-    "mindroom.workers.models",
-    "mindroom.runtime_env_policy",
 ]
 
 [[modules]]
@@ -16842,7 +16789,6 @@ depends_on = [
     "mindroom.knowledge_graph.ingestion",
     "mindroom.legacy_state_root_records",
     "mindroom.logging_config",
-    "mindroom.matrix.sync_continuity",
     "mindroom.mcp_gateway.store",
     "mindroom.memory.auto_flush",
     "mindroom.memory.legacy_team_memory",
