@@ -719,7 +719,7 @@ class SystemEnrichContext(HookContext):
         *,
         cache_policy: EnrichmentCachePolicy = "volatile",
     ) -> None:
-        """Append one system-prompt enrichment item."""
+        """Append one instruction to this turn."""
         self._items.append(EnrichmentItem(key=key, text=text, cache_policy=cache_policy))
 
 
