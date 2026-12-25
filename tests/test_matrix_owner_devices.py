@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import shutil
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -335,10 +336,7 @@ async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server)
         async with first.client(AGENT, "@other:example.com") as client:
             assert client is None
         await first.close()
-        leftover = record.parent / "import-interrupted.keys"
-        leftover.touch(mode=0o600)
         await second.sync(config)
-        assert not leftover.exists()
         assert await second.turn_on(AGENT, OWNER) == on
         assert server.ids == [on.device_id]
         server.removed = True
@@ -866,14 +864,12 @@ async def test_sync_uses_one_attempt_but_owner_tools_keep_normal_timeouts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cleanup", ["turn_off", "reload"])
 async def test_record_stays_deleted_if_folder_cleanup_fails(
     tmp_path: Path,
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
-    cleanup: str,
 ) -> None:
-    """An orphaned store cannot restart a device, and local cleanup can be retried."""
+    """A failed folder deletion cannot restart a device, and sync removes the orphan."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
     try:
@@ -881,20 +877,17 @@ async def test_record_stays_deleted_if_folder_cleanup_fails(
         await devices.turn_on(AGENT, OWNER)
         with monkeypatch.context() as fault:
 
-            def cannot_erase(_service: OwnerDevices, _directory: Path) -> None:
+            def cannot_erase(_directory: Path) -> None:
                 msg = "Device store busy"
                 raise OSError(msg)
 
-            fault.setattr(OwnerDevices, "_delete_directory", cannot_erase)
+            fault.setattr(shutil, "rmtree", cannot_erase)
             with pytest.raises(OSError, match="busy"):
                 await devices.turn_off(AGENT, OWNER)
         assert list(paths.storage_root.rglob("olm.db"))
         assert not list(paths.storage_root.rglob("device.json"))
         assert server.logout_attempts == 0
-        if cleanup == "turn_off":
-            assert (await devices.turn_off(AGENT, OWNER)).state == "off"
-        else:
-            await devices.sync(config)
+        await devices.sync(config)
         assert not list(paths.storage_root.rglob("olm.db"))
     finally:
         await devices.close()

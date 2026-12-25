@@ -54,7 +54,6 @@ logger = get_logger(__name__)
 
 _RECORD = "device.json"
 _CRYPTO = "crypto"
-_IMPORT_PREFIX = "import-"
 _bound: dict[Path, OwnerDevices] = {}
 
 
@@ -172,14 +171,8 @@ class OwnerDevices:
         """Publish current eligibility and reconcile devices without waiting for a call or the homeserver."""
         self._config = config
         _bound[self._paths.storage_root] = self
-        try:
-            for directory in self._root.iterdir():
-                if directory.is_dir() and not directory.is_symlink():
-                    self._restore(directory)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.warning("matrix_owner_device_scan_failed")
+        for directory in self._root.glob("*/"):
+            self._restore(directory)
         for device in self._devices.values():
             agent, owner = device.record.agent, device.record.owner
             reason = self._allowed_reason(agent, owner, check_secrets=False)
@@ -190,28 +183,15 @@ class OwnerDevices:
 
     def _restore(self, directory: Path) -> None:
         try:
-            if self._discard_orphan(directory):
+            path = directory / _RECORD
+            if not path.exists():
+                shutil.rmtree(directory)
                 return
-            record = _Record.model_validate_json((directory / _RECORD).read_bytes())
+            record = _Record.model_validate_json(path.read_bytes())
             if directory.name == _directory_name(record.agent) and record.agent not in self._devices:
-                for export in directory.glob(f"{_IMPORT_PREFIX}*.keys"):
-                    export.unlink(missing_ok=True)
                 self._register(directory, record)
         except (OSError, ValueError):
             logger.warning("matrix_owner_device_restore_failed")
-
-    def _delete_directory(self, directory: Path) -> None:
-        shutil.rmtree(directory)
-        fsync_directory_durable(self._root)
-
-    def _discard_orphan(self, directory: Path) -> bool:
-        try:
-            (directory / _RECORD).lstat()
-        except FileNotFoundError:
-            if directory.is_dir():
-                self._delete_directory(directory)
-                return True
-        return False
 
     def _register(self, directory: Path, record: _Record) -> _Device:
         device = _Device(directory, record)
@@ -224,17 +204,12 @@ class OwnerDevices:
         if reason := self._allowed_reason(agent, owner):
             raise OwnerDeviceError(reason)
         device = self._devices.get(agent)
-        if device is not None and not device.matches(owner, self._homeserver):
-            msg = "The device is not ready; MindRoom will retry in the background."
-            raise OwnerDeviceError(msg)
         if device is None:
             directory = self._root / _directory_name(agent)
-            self._discard_orphan(directory)
+            if directory.exists():
+                shutil.rmtree(directory)
             create_directory_durable(self._root, mode=0o700)
             create_directory_durable(directory, mode=0o700)
-            if (directory / _RECORD).exists():
-                msg = "The Matrix device store is unavailable."
-                raise OwnerDeviceError(msg)
             record = _Record(agent=agent, owner=owner, device_id=uuid4().hex, homeserver=self._homeserver)
             write_json_file_durable(directory / _RECORD, record.model_dump(), strict_atomic_replace=True)
             device = self._register(directory, record)
@@ -255,10 +230,7 @@ class OwnerDevices:
         if not self.owns(agent, owner):
             msg = "Only the personal agent's owner can turn off its device."
             raise OwnerDeviceError(msg)
-        device = self._devices.get(agent)
-        if device is None:
-            self._discard_orphan(self._root / _directory_name(agent))
-        elif device.record.owner == owner:
+        if (device := self._devices.get(agent)) is not None and device.record.owner == owner:
             await run_coroutine_until_complete(self._remove(device))
         return self.status(agent)
 
@@ -278,9 +250,9 @@ class OwnerDevices:
                 return
             await self._stop(device)
             (device.directory / _RECORD).unlink()
-            self._devices.pop(agent, None)
             fsync_directory_durable(device.directory)
-            self._delete_directory(device.directory)
+            self._devices.pop(agent, None)
+            shutil.rmtree(device.directory)
             try:
                 async with asyncio.timeout(10):
                     await self._logout(device.record)
@@ -296,12 +268,7 @@ class OwnerDevices:
                 raise OwnerDeviceError(msg)
             directory = self._devices[agent].directory
             try:
-                with NamedTemporaryFile(
-                    dir=directory,
-                    prefix=_IMPORT_PREFIX,
-                    suffix=".keys",
-                    delete_on_close=False,
-                ) as export:
+                with NamedTemporaryFile(dir=directory, suffix=".keys", delete_on_close=False) as export:
                     await run_blocking_until_complete(export.write, file_text.encode())
                     export.close()
                     return await run_coroutine_until_complete(client.import_keys(export.name, passphrase))
