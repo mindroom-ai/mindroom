@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.turn_record import SourceEventRevision
     from mindroom.turn_store import SourcePreparation
 
 __all__ = [
@@ -162,6 +163,9 @@ class ResponseRequest:
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
     notices: tuple[QueuedHumanNoticeReservation, ...] = ()
+    # The source revisions that chose this response before any locked history retry.
+    source_event_revisions: Mapping[str, SourceEventRevision] | None = None
+    validate_source_revisions: bool = False
     # Which sources became terminal while the request waited for its lock: deleted, or answered elsewhere.
     prepare_source_turn: Callable[[Sequence[ResolvedVisibleMessage]], Coroutine[Any, Any, SourcePreparation]] | None = (
         None

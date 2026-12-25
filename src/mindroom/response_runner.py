@@ -172,6 +172,7 @@ from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turn_plan import has_turn_planners, resolve_turn_plan
 from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions, restamp_derived_turn_restrictions
+from mindroom.turn_store import SourcePreparation
 from mindroom.usage.turn_storage import prior_provider_calls
 
 from .delivery_gateway import (
@@ -1504,7 +1505,17 @@ class ResponseRunner:
             return Unclaimed(UnclaimedReason.REVOKED)
         if request.on_lifecycle_lock_acquired is not None:
             request.on_lifecycle_lock_acquired()
-        prepared = await self._prepare_locked_source(request)
+        try:
+            prepared = await self._prepare_locked_source(request)
+        except RevisionSnapshotChangedError:
+            # A redaction in history does not undo the dispatch decision or the notice of what stopped the last reply.
+            refreshed = await self.locked.refresh_model_history(
+                replace(request, validate_source_revisions=True),
+                include_cross_room_forks=not request.can_refresh_route,
+            )
+            if not await self.locked.request_remains_authorized(refreshed, reply_entity_names=reply_entity_names):
+                return Unclaimed(UnclaimedReason.REVOKED)
+            prepared = await self._prepare_locked_source(refreshed)
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared
@@ -1628,6 +1639,18 @@ class ResponseRunner:
             if request.prepare_source_turn is not None
             else None
         )
+        if request.validate_source_revisions and preparation is not None and not preparation.invalid:
+            # An edited source cannot use the plan for the original, even if the history redaction was unrelated.
+            revisions = request.source_event_revisions or {}
+            superseded = {
+                message.event_id
+                for message in request.thread_history
+                if message.latest_event_id != revisions.get(message.event_id, (0, message.event_id))[1]
+            }
+            preparation = SourcePreparation(
+                invalid=tuple(source for source in preparation.surviving if source in superseded),
+                surviving=tuple(source for source in preparation.surviving if source not in superseded),
+            )
         if preparation is None or not preparation.invalid:
             return request
         handle = current_span()

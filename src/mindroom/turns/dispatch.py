@@ -1448,6 +1448,7 @@ class TurnDispatcher:
             envelope=envelope,
             current_prompt_is_structured=turn.current_prompt_is_structured,
             stopped_reply=turn.stopped_reply,
+            source_event_revisions=turn.handled_turn.source_event_revisions,
             mid_turn_mode=turn.mid_turn_mode,
             routed_team=bool(facts.routed_event_ids) and ROUTE_TEAM_OWNER_KEY in event.source,
             source_thread_id=EventInfo.from_event(event.source).thread_id,
@@ -1592,6 +1593,7 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
+                source_event_revisions=dispatch.source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,

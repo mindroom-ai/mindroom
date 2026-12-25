@@ -53,7 +53,7 @@ from mindroom.timing import timed
 from mindroom.turn_record import SourceDisposition
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     import nio
     import structlog
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
+    from mindroom.turn_record import SourceEventRevision
 
 __all__ = ["DispatchPlan", "PreparedDispatch", "ResponseAction", "TurnPolicy", "TurnPolicyDeps"]
 
@@ -104,6 +105,7 @@ class PreparedDispatch:
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     scheduled_model: str | None = None
     source_disposition: SourceDisposition | None = None
+    source_event_revisions: Mapping[str, SourceEventRevision] | None = None
 
     def __post_init__(self) -> None:
         """Require the prepared envelope and dispatch target to describe the same delivery."""
