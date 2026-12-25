@@ -69,7 +69,9 @@ depends_on = [
     "mindroom.embeddings.ollama_embedder",
     "mindroom.embeddings.openai_embedder",
     "mindroom.embeddings.sentence_transformers_embedder",
+    "mindroom.embeddings.signatures",
     "mindroom.embeddings.vertex_ai_embedder",
+    "mindroom.model_defaults",
     "mindroom.constants",
     "mindroom.providers.google_adc",
     "mindroom.credentials.environment",
@@ -133,6 +135,7 @@ path = "mindroom.embeddings.openai_embedder"
 depends_on = [
     "mindroom.embeddings.errors",
     "mindroom.model_defaults",
+    "mindroom.providers.errors",
     "mindroom.providers.model_http_client",
 ]
 
@@ -3791,6 +3794,7 @@ depends_on = [
     "mindroom.api.dictation",
     "mindroom.api.github_requests",
     "mindroom.api.plugin_routes",
+    "mindroom.api.recall",
     "mindroom.api.reminders",
     "mindroom.api.request_body_limit",
     "mindroom.api.room_triggers",
@@ -7534,6 +7538,7 @@ depends_on = [
     "mindroom.config.personal_agents",
     "mindroom.config.personal_rooms",
     "mindroom.config.plugin",
+    "mindroom.config.recall",
     "mindroom.config.triggers",
     "mindroom.config.validation",
     "mindroom.config.voice",
@@ -18946,7 +18951,25 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.requester_identity",
 ]
-visibility = ["mindroom.api.composer", "mindroom.api.dictation"]
+visibility = ["mindroom.api.composer", "mindroom.api.dictation", "mindroom.api.recall"]
+
+[[modules]]
+path = "mindroom.api.recall"
+depends_on = [
+    "mindroom.ai_policy",
+    "mindroom.api.app_state",
+    "mindroom.api.client_sessions",
+    "mindroom.api.composer_access",
+    "mindroom.api.config_lifecycle",
+    "mindroom.embeddings.base",
+    "mindroom.embeddings.errors",
+    "mindroom.embeddings.factory",
+    "mindroom.logging_config",
+    "mindroom.origins",
+    "mindroom.requester_identity",
+    "mindroom.runtime_env_policy",
+]
+visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.dictation"
@@ -22054,6 +22077,11 @@ depends_on = ["mindroom.config.legacy_fields", "mindroom.config.schema_hints"]
 [[modules]]
 path = "mindroom.config.validation"
 depends_on = ["mindroom.credentials.service_names"]
+
+[[modules]]
+path = "mindroom.config.recall"
+depends_on = []
+visibility = ["mindroom.config.main"]
 
 [[modules]]
 path = "mindroom.config.voice"

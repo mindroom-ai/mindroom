@@ -55,6 +55,10 @@ A link from an encrypted room to an unencrypted room stores the encrypted roomâ€
 Unlink markers carry no peer selectors.
 Contact rooms are excluded.
 
+[Find anything](https://docs.mindroom.chat/memory/#find-anything-embeddings) separately requires operator enablement, a client session for a human requester, composer eligibility, and embedding policy approval.
+The API checks a room ID only for eligibility and does not fetch events, store submitted text or vectors, or log submitted text.
+It only dispatches to the configured destination for the signature supplied by the client, and does not follow provider redirects or substitute a different provider or its credentials.
+
 ## Encrypted history sharing
 
 An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.

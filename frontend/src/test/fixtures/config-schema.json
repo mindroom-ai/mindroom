@@ -5991,6 +5991,20 @@
       "title": "ReasoningConfig",
       "type": "object"
     },
+    "RecallConfig": {
+      "additionalProperties": false,
+      "description": "Expose only the configured embedder, without giving the client access to MindRoom history.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Allow authorized Chat clients to use the configured embedder",
+          "title": "Enabled",
+          "type": "boolean"
+        }
+      },
+      "title": "RecallConfig",
+      "type": "object"
+    },
     "RerankerConfig": {
       "discriminator": {
         "mapping": {
@@ -7925,6 +7939,13 @@
         }
       },
       "description": "Memory configuration"
+    },
+    "recall": {
+      "$ref": "#/$defs/RecallConfig",
+      "default": {
+        "enabled": false
+      },
+      "description": "Find anything embedding service"
     },
     "knowledge_graph": {
       "$ref": "#/$defs/KnowledgeGraphConfig",

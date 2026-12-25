@@ -144,6 +144,7 @@ logger = get_logger(__name__)
 _CALL_TRANSCRIPTS_PATH = "/api/call-transcripts"
 _DICTATION_PATH = "/api/dictation"
 _COMPOSER_PATH = "/api/composer"
+_RECALL_PATH = "/api/recall/v1"
 _CLIENT_ORIGIN_PATHS = (
     "/api/audit",
     "/api/computers",
@@ -158,6 +159,7 @@ _CLIENT_ORIGIN_PATHS = (
     "/api/calls",
     _DICTATION_PATH,
     _COMPOSER_PATH,
+    _RECALL_PATH,
     "/api/reminders",
     "/api/rooms",
     "/api/github",
@@ -187,7 +189,7 @@ def _is_client_origin_path(path: str) -> bool:
 
 def _client_origin_expose_headers(path: str) -> tuple[str, ...]:
     """Return the headers a client on another origin may read, including retry timing on rate-limited features."""
-    if path.startswith((f"{_CALL_TRANSCRIPTS_PATH}/", f"{_DICTATION_PATH}/", f"{_COMPOSER_PATH}/")):
+    if path.startswith((f"{_CALL_TRANSCRIPTS_PATH}/", f"{_DICTATION_PATH}/", f"{_COMPOSER_PATH}/", f"{_RECALL_PATH}/")):
         return ("WWW-Authenticate", "Retry-After")
     return ("WWW-Authenticate",)
 
@@ -457,6 +459,7 @@ def initialize_api_app(api_app: FastAPI, runtime_paths: constants.RuntimePaths) 
         app_state.external_trigger_runtime = None
         app_state.dictation_limiter = None
         app_state.composer_limiter = None
+        app_state.recall_limiter = None
         withdraw_computer_runtime(api_app)
     config_lifecycle.register_api_app(api_app)
 
@@ -505,6 +508,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
             yield
     finally:
         app_state.connections_sessions = None
+        app_state.recall_limiter = None
         withdraw_computer_runtime(_app)
         stop_event.set()
         worker_cleanup.cancel()
