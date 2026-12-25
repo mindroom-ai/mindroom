@@ -2,6 +2,8 @@
 
 Participation decisions and judgments expect JSON; a draft reply does not. An adapter may also need to turn off
 provider-managed tools where its provider does not reliably honour a disabled selection.
+
+Adapters that keep live sessions also ask here whether a request is one-off.
 """
 
 from __future__ import annotations
@@ -11,14 +13,23 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any
 
-    from mindroom.llm.provider import ToolChoice
+    from mindroom.llm.provider import ModelRequest, ToolChoice
 
-__all__ = ["disable_tool_selection", "disables_tools"]
+__all__ = ["disable_tool_selection", "disables_tools", "is_one_off"]
 
 
 def disables_tools(tool_choice: ToolChoice | None) -> bool:
     """Return whether a request with ``tool_choice`` must prevent tool selection and provider-managed execution."""
     return tool_choice == "none"
+
+
+def is_one_off(request: ModelRequest) -> bool:
+    """Return whether ``request`` forbids tools or turns the prompt cache off, as decisions and summaries do.
+
+    When its adapter has to start a new session, it does not supersede the conversation's resting sessions and does
+    not keep the new one idle. A full registry can still evict a resting session to make room.
+    """
+    return disables_tools(request.tool_choice) or request.overrides.prompt_cache is False
 
 
 def disable_tool_selection(

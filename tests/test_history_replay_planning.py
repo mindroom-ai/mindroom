@@ -1190,6 +1190,7 @@ def test_plan_replay_that_fits_reduces_replay_for_non_authored_scope() -> None:
     assert replay_plan.mode == "limited"
     assert replay_plan.num_history_runs == 1
     assert replay_plan.num_history_messages is None
+    assert replay_plan.cut_to_fit
 
 
 @pytest.mark.asyncio
@@ -1427,6 +1428,7 @@ def test_a_history_size_that_fits_replays_even_where_the_summary_estimate_does_n
     )
 
     assert (plan.mode, plan.estimated_tokens) == ("configured", 4_000)
+    assert not plan.cut_to_fit
 
 
 def test_replay_planner_rejects_summary_that_exceeds_budget_without_changing_history() -> None:
@@ -1486,6 +1488,7 @@ def test_replay_planner_retains_fitting_summary_when_raw_history_cannot_fit() ->
     )
     assert plan.mode == "disabled"
     assert 0 < plan.estimated_tokens <= 100
+    assert plan.cut_to_fit
     assert session.summary.text == "Project facts"
 
 

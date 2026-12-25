@@ -95,11 +95,7 @@ _STORED_TOOL_KEYS = {"is_error": "tool_call_error", "stop_after_call": "stop_aft
 
 @dataclass(kw_only=True)
 class ToolExecution:
-    """One tool call the model requested, with its outcome, or its pause state and the decision a resume runs it by.
-
-    A paused call is stored only here: ``confirmed`` and ``confirmation_note`` hold the requester's decision, and
-    ``result`` an externally executed call's answer, until the resumed loop answers the call with them.
-    """
+    """A tool call with its outcome or the confirmation state a resume uses to answer it."""
 
     tool_call_id: str
     tool_name: str
@@ -115,13 +111,11 @@ class ToolExecution:
     requires_confirmation: bool | None = None
     confirmed: bool | None = None
     confirmation_note: str | None = None
-    external_execution_required: bool | None = None
     approval_type: str | None = None
     # Internal proof that this native dispatch was bound to an owner-run completion tool.
     owner_run_option: str | None = None
-    # The id a delegation call's child and hooks are kept under, given by the driver the first time it advances the
-    # call (``_advance_delegation_call``), or kept from its requirement for a call an earlier release paused
-    # (``legacy_run_requirements``); a provider may reuse a call id within one run, so the call id cannot be it.
+    # A confirmation gets a pause ID when the call is planned, so a child job can distinguish approval cards even
+    # if a provider reuses a call ID. Older pauses may lack this field.
     pause_id: str | None = None
     # Whether an errored call counts toward the consecutive-tool-failure circuit breaker; transient (not persisted).
     counts_as_tool_failure: bool = field(default=True, compare=False, repr=False)
@@ -134,12 +128,19 @@ class ToolExecution:
     @property
     def is_paused(self) -> bool:
         """Whether the run must wait before this call runs or resumes."""
-        return bool(self.requires_confirmation or self.external_execution_required)
+        return bool(self.requires_confirmation)
+
+    @property
+    def answer(self) -> str | None:
+        """Return the recorded result, or the requester's reason if the call was denied."""
+        if self.result is None and self.confirmed is False:
+            return self.confirmation_note
+        return self.result
 
     @property
     def call(self) -> ReportedCall:
-        """The call as a tool event reports it now: id, name, arguments, and any result."""
-        return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.result, self.is_error)
+        """The call as a tool event reports it now: id, name, arguments, and any answer."""
+        return ReportedCall(self.tool_call_id, self.tool_name, self.tool_args, self.answer, self.is_error)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict: each field not at its default under its stored key, as ``from_dict`` reads it."""
@@ -164,16 +165,11 @@ class ToolExecution:
         # Handling: the keys are ignored on read and never written again, so a rewritten row drops them.
         # Coverage: tests/llm/test_codecs.py::test_tool_execution_round_trips_agno_dict_minus_dropped_keys,
         #   tests/llm/test_codecs.py::test_stored_fixture_dicts_round_trip_minus_dropped_keys
-        # LEGACY_COMPAT: Tool executions carry Agno's silence flag for a call executed outside the run.
-        # Legacy format: a stored tool execution holds ``external_execution_silent``, in run rows, summary-row
-        # segments, delegation state, and CLI approval payloads; it is true on a paused delegation, which kept Agno's
-        # pause notice out of the reply text, and no MindRoom code read it.
-        # Last legacy release: v2026.10.750, which wrote it for every paused delegation as every earlier release did;
-        # replacement: the next release, whose tool executions do not store it.
-        # Handling: the key is ignored on read and never written again, so a paused delegation stored with it resumes
-        # as one stored without it, and a rewritten row drops it.
-        # Coverage: tests/llm/test_codecs.py::test_a_paused_delegation_stored_with_agnos_silence_flag_still_loads,
-        #   tests/llm/test_codecs.py::test_tool_execution_round_trips_agno_dict_minus_dropped_keys
+        # LEGACY_COMPAT: Tool executions from the native delegation driver.
+        # Legacy format: `external_execution_required` or `external_execution_silent` on tool execution rows.
+        # Last legacy release: v2026.12.646 at removal (`external_execution_silent` last shipped in v2026.10.750).
+        # Handling: ignore both keys; completed tool results still load, but external waits are not resumed.
+        # Coverage: tests/llm/test_codecs.py::test_completed_delegation_drops_retired_fields
         values = {_TOOL_FIELDS[key]: value for key, value in data.items() if key in _TOOL_FIELDS}
         # LEGACY_COMPAT: Tool executions stored without a call id.
         # Legacy format: a stored tool execution whose ``tool_call_id`` is null, empty, or absent. Agno 2.4.7 stored
@@ -219,7 +215,7 @@ def denial_note_for(reason: str | None) -> str:
 
 @dataclass(frozen=True)
 class RunRequirement:
-    """One call a paused run waits on: a confirmation or an external execution result, read from its tool entry.
+    """One confirmation a paused run waits on, read from its tool entry.
 
     A requirement is never stored: an agent run's are its paused tool entries, and a team run's add its paused member
     runs', naming the member (``requirements``). Its decision is recorded on the entry itself, which is what the run
@@ -235,15 +231,6 @@ class RunRequirement:
     def needs_confirmation(self) -> bool:
         """Whether a confirmation decision is still outstanding."""
         return bool(self.tool_execution.requires_confirmation) and self.tool_execution.confirmed is None
-
-    @property
-    def needs_external_execution(self) -> bool:
-        """Whether an external execution result is still outstanding."""
-        return bool(self.tool_execution.external_execution_required) and self.tool_execution.result is None
-
-    def is_resolved(self) -> bool:
-        """Whether nothing is outstanding."""
-        return not self.needs_confirmation and not self.needs_external_execution
 
     @property
     def confirmation(self) -> bool | None:
@@ -274,14 +261,8 @@ class RunRequirement:
             msg = "This requirement does not require confirmation"
             raise ValueError(msg)
         self.tool_execution.confirmed = False
+        self.tool_execution.is_error = True
         self.tool_execution.confirmation_note = denial_note_for(note)
-
-    def set_external_execution_result(self, result: str) -> None:
-        """Record the result an external executor produced for the call."""
-        if not self.needs_external_execution:
-            msg = "This requirement does not require external execution"
-            raise ValueError(msg)
-        self.tool_execution.result = result
 
 
 @dataclass(kw_only=True)
@@ -474,6 +455,13 @@ def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> d
     tools = data.get("tools")
     metrics = data.get("metrics")
     messages = [Message.from_dict(message) for message in data.get("messages") or []]
+    metadata = data.get("metadata")
+    # LEGACY_COMPAT: Run rows could carry the native delegation driver's snapshot under `mindroom_delegation`.
+    # Last legacy release: v2026.12.646 at removal; the replacement writes no driver state.
+    # Handling: discard only that key; preserve other metadata and refuse approvals that no longer match.
+    # Coverage: tests/llm/test_codecs.py::test_completed_delegation_drops_retired_fields
+    if isinstance(metadata, dict) and "mindroom_delegation" in metadata:
+        metadata = {key: value for key, value in metadata.items() if key != "mindroom_delegation"}
     values: dict[str, Any] = {
         "run_id": data["run_id"],
         "session_id": data.get("session_id"),
@@ -495,7 +483,7 @@ def _common_from_dict(data: Mapping[str, Any], calls: ProviderCalls | None) -> d
         "metrics": None if metrics is None else RunMetrics.from_dict(metrics),
         "provider_calls": list(decode_provider_calls(data).value if calls is None else calls),
         "model_calls": data.get("model_calls"),
-        "metadata": data.get("metadata"),
+        "metadata": metadata,
     }
     if "created_at" in data:
         values["created_at"] = data["created_at"]
@@ -523,10 +511,6 @@ def provider_calls_from_dicts(value: object) -> ProviderCalls | None:
     return decode_provider_calls({"provider_calls": value}).value or None
 
 
-class ThreadWorkerPlacementChangedError(ValueError):
-    """A paused run cannot continue on a different automatic thread route."""
-
-
 @dataclass(kw_only=True)
 class RunRecord(_RunRecordCommon):
     """A persisted agent run; a team member run carries the team run as ``parent_run_id``."""
@@ -540,7 +524,7 @@ class RunRecord(_RunRecordCommon):
         """Refuse to continue a run on, off, or between automatic thread workers."""
         if self.thread_worker_key != current_key:
             msg = "The thread worker placement changed while this run was paused; retry the request."
-            raise ThreadWorkerPlacementChangedError(msg)
+            raise ValueError(msg)
 
     @property
     def child_budget_stop(self) -> Literal["wrap_up", "stop"] | None:
@@ -723,7 +707,6 @@ __all__ = [
     "RunRequirement",
     "RunStatus",
     "TeamRunRecord",
-    "ThreadWorkerPlacementChangedError",
     "ToolExecution",
     "decode_provider_calls",
     "denial_note_for",

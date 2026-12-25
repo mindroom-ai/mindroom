@@ -59,6 +59,16 @@ A link from an encrypted room to an unencrypted room stores the encrypted roomâ€
 Unlink markers carry no peer selectors.
 Contact rooms are excluded.
 
+## Encrypted history sharing
+
+An inviter's Matrix app or agent can share encrypted history in rooms set to `shared` or `world_readable`, and only cross-signed devices send and receive the key bundles.
+The received keys are the inviter's word: they never mark a message as verified.
+Messages from before the join never start work.
+Personal rooms and the rooms of agents people create use `invited` history visibility.
+Ordinary managed rooms inherit the homeserver's default, `shared` on Synapse and Tuwunel.
+[Email invites](../email-invites.md) follow the same history visibility rules as other invitations.
+Agents mark each message key as shareable according to the room's history setting when using it; keys for messages agents sent before MindRoom supported this have no mark and are not shared.
+
 ## Protecting the primary from worker code
 
 Hardening that protects the primary runtime and other tenants from untrusted worker code is always in scope.
@@ -97,6 +107,11 @@ Neither Docker nor Kubernetes backend settings reach a dedicated worker's startu
 Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, credential seeds) are read only by the primary, under the credentials saved in its store, and never stored; every runner establishes runner mode at startup and never reads them, and a worker receives one only as a granted mirror copy or in a per-call credential lease.
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the owner of the personal agent making the call.
+Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
+Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
+Turning it off waits for an active call or import, deletes the device and its local keys, then tries to sign out once.
+If sign-out fails, remove the device in your Matrix client. Older backups may still hold keys.
+The tool returns decrypted content to the owner's turn, so ordinary model, history, and attachment handling can retain that content even after the device is removed.
 OAuth app client configurations (`*_oauth_client`) live in the primary's own store for every worker scope, so a worker's store never supplies one.
 A secret tool setting the primary reads from its `.env` configures only the toolkit the primary builds; a worker-routed call rebuilds the toolkit from its leased saved settings and the worker's own environment.
 A Docker dedicated worker's environment includes the non-secret startup names it receives from the primary's environment and `.env`, so the tool settings among them, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_LOCATION`, also configure the toolkit it rebuilds.

@@ -55,15 +55,13 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
+from mindroom.tool_system.call_record import format_recorded_tool_call, recording_tool_calls, tool_call_summary_only
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import (
     ToolTraceEntry,
     deserialize_tool_trace,
-    format_tool_combined,
     serialize_tool_trace,
 )
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_restrictions import UNRESTRICTED
 
 if TYPE_CHECKING:
@@ -293,6 +291,7 @@ async def recorded_pending_tool_calls(
     shown: Presentation,
     *,
     spans: Sequence[rl.Span] | None = None,
+    unapproved: Mapping[tuple[str, str], str] | None = None,
 ) -> dict[str, tuple[ToolTraceEntry, ...]]:
     """Read pending cards' outcomes across the spans that share each shown segment."""
     span_ids = pending_span_ids(shown)
@@ -313,8 +312,12 @@ async def recorded_pending_tool_calls(
         span_id: deserialize_tool_trace([json.loads(entry) for entry in entries])
         for span_id, entries in (await store.tool_calls_by_span(query_span_ids)).items()
     }
+    refusals = tuple(
+        ToolTraceEntry("tool_call_completed", name, result_preview=reason, tool_call_id=call_id, is_error=True)
+        for (call_id, name), reason in (unapproved or {}).items()
+    )
     return {
-        span_id: tuple(entry for member in group_ids for entry in recorded.get(member, ()))
+        span_id: (*refusals, *(entry for member in group_ids for entry in recorded.get(member, ())))
         for span_id, group_ids in pending_groups.items()
     }
 
@@ -331,7 +334,7 @@ class _SpanToolCalls:
         if handle is None:
             return None
         call_id = _new_id()
-        _, entry = format_tool_combined(tool_name, dict(args), None, preview_limits=self.preview_limits)
+        entry = format_recorded_tool_call(tool_name, args, None, self.preview_limits)
         if not await self.runtime.store.replies.start_tool_call(
             span_id=handle.span_id,
             call_id=call_id,
@@ -347,19 +350,7 @@ class _SpanToolCalls:
         handle = current_span()
         if handle is None:
             return
-        if isinstance(result, BaseException):
-            result, is_error = f"{type(result).__name__}: {result}", True
-        else:
-            # A value that carries text and media is recorded as the text the model reads.
-            is_error = isinstance(result, ToolOutcome) and result.is_error
-            result = result.content if isinstance(result, ToolValue) else result
-        _, entry = format_tool_combined(
-            tool_name,
-            dict(args),
-            result,
-            is_error=is_error,
-            preview_limits=self.preview_limits,
-        )
+        entry = format_recorded_tool_call(tool_name, args, result, self.preview_limits)
         try:
             await self.runtime.store.replies.record_tool_call(
                 span_id=handle.span_id,

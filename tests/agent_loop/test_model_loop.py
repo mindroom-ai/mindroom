@@ -87,7 +87,6 @@ from tests.agent_loop.helpers import (
     collect,
     context,
     echo,
-    external,
     gated,
     run_loop,
     run_record,
@@ -841,7 +840,6 @@ async def test_nested_calls_share_the_native_budget_through_an_approval_resume(g
             build_resume_request(paused=stored.messages, summary=None, history=[]),
             approved=approved,
             denied={},
-            external_results={},
             context=context,
             hooks=NO_HOOKS,
             persist=None,
@@ -951,7 +949,7 @@ async def test_no_tools_run_cannot_bind_or_dispatch_tools_even_on_resume(tmp_pat
         turn_restrictions=TurnRestrictions(no_tools=True),
     )
     with detached_requester_context(authority):
-        _, finished = await collect(
+        events, finished = await collect(
             drive_run(
                 spec(model, tools),
                 record,
@@ -976,6 +974,10 @@ async def test_no_tools_run_cannot_bind_or_dispatch_tools_even_on_resume(tmp_pat
     assert len(finished.tools) == 1
     assert finished.tools[0].is_error
     assert finished.tools[0].result == (NO_TOOLS_DENIAL_MESSAGE if resume else MISSING_TOOL_ERROR_TEXT)
+    if resume:
+        assert [event for event in events if isinstance(event, ToolStarted | ToolCompleted)] == [
+            ToolCompleted(finished.tools[0].call),
+        ]
     assert model.requests
     for request in model.requests:
         assert request.tools == ()
@@ -1325,7 +1327,7 @@ async def test_a_denied_call_answers_with_its_note_as_a_failed_call_that_keeps_i
 
 
 async def test_a_resume_keeps_refusing_a_tool_that_was_failing_before_the_pause() -> None:
-    # A delegation's result resumes its parent without anyone deciding, so the count lives on the stored record.
+    # A resume reads the streak saved before the pause.
     model = ScriptedModel([calls(tool_call("boom", "c1", reason="again")), answer("done")])
     paused = run_record()
     paused.status = RunStatus.paused
@@ -1342,14 +1344,14 @@ async def test_a_resume_keeps_refusing_a_tool_that_was_failing_before_the_pause(
 
 
 async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_resume_answers_it() -> None:
-    # A model that pairs the refused tool with a delegation every time would otherwise loop through resumes.
+    # A model that pairs the refused tool with a gated call could otherwise loop through resumes.
     model = ScriptedModel(
         [
             calls(tool_call("boom", "refused", reason="again"), tool_call("echo", "delegated", text="hi")),
             answer("never sent"),
         ],
     )
-    agent = spec(model, toolkit(boom), external(echo))
+    agent = spec(model, toolkit(boom), gated(echo))
     record = run_record()
     record.failing_tools = {"boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES, last_error="bad", refusals=1)}
     messages = _prompt()
@@ -1362,11 +1364,11 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
 
     stored = RunRecord.from_dict(record.to_dict())
     [requirement] = stored.requirements
-    requirement.set_external_execution_result("Try the mirror.")
+    requirement.reject("Try the mirror.")
     with capture_logs() as logs:
         events, resumed = await run_loop(agent, messages, record=stored, resumed=[requirement])
 
-    # The resume answers the delegation, then ends with the line that says why, without another request.
+    # The resume answers the denied call, then ends with the line that says why, without another request.
     assert len(model.requests) == 1
     assert [message.content for message in messages if message.role == "tool"][-1] == "Try the mirror."
     stop = f"Stopped: tool boom failed in {MAX_CONSECUTIVE_TOOL_FAILURES} requests with no success in between."
@@ -1380,31 +1382,35 @@ async def test_a_batch_that_ignores_a_refusal_and_pauses_ends_the_run_once_its_r
 
 
 async def test_the_calls_a_resume_answers_count_toward_their_tools_failures() -> None:
-    # The paused batch counted none of them, and a delegation's result resumes its parent without anyone deciding.
-    model = ScriptedModel([answer("done")])
-    approved = ToolExecution(tool_call_id="c1", tool_name="boom", tool_args={"reason": "still broken"})
-    approved.requires_confirmation = True
-    failed = ToolExecution(tool_call_id="d1", tool_name="delegate_task", tool_args={}, is_error=True)
-    failed.external_execution_required = True
-    succeeded = ToolExecution(tool_call_id="d2", tool_name="ask_agent", tool_args={}, is_error=False)
-    succeeded.external_execution_required = True
-    requirements = [RunRequirement(approved), RunRequirement(failed), RunRequirement(succeeded)]
-    requirements[0].confirm()
-    requirements[1].set_external_execution_result("the child failed")
-    requirements[2].set_external_execution_result("the child answered")
+    """An approved failure increments its streak and an approved success clears its own."""
+    model = ScriptedModel(
+        [
+            calls(tool_call("boom", "bad", reason="still broken"), tool_call("flaky", "good", ok=True)),
+            answer("done"),
+        ],
+    )
+    agent = spec(model, gated(boom, flaky))
     record = run_record()
-    record.tools = [approved, failed, succeeded]
     record.failing_tools = {
-        "boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES - 1, last_error="bad"),
-        "ask_agent": FailingTool(failures=3, last_error="earlier"),
+        tool: FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES - 1, last_error="earlier")
+        for tool in ("boom", "flaky")
     }
+    messages = _prompt()
+    events, paused = await run_loop(agent, messages, record=record)
+    assert events[-1] == LoopEnded(paused=True)
+    paused.status = RunStatus.paused
+    restored = resumed_record(RunRecord.from_dict(paused.to_dict()))
+    requirements = restored.requirements
+    assert len(requirements) == 2
+    for requirement in requirements:
+        requirement.confirm()
 
-    _, record = await run_loop(spec(model, gated(boom)), _prompt(), record=record, resumed=requirements)
+    _, finished = await run_loop(agent, messages, record=restored, resumed=requirements)
 
-    assert record.failing_tools == {
+    assert finished.failing_tools == {
         "boom": FailingTool(failures=MAX_CONSECUTIVE_TOOL_FAILURES, last_error="still broken"),
-        "delegate_task": FailingTool(failures=1, last_error="the child failed"),
     }
+    assert [message.content for message in messages if message.role == "tool"] == ["still broken", "fine"]
 
 
 async def test_a_batch_that_stops_the_run_skips_the_batch_hooks() -> None:
@@ -1541,7 +1547,7 @@ async def test_after_batch_stop_leaves_a_paused_batch_paused_with_its_requiremen
     assert events[-1] == LoopEnded(paused=True)
     assert len(model.requests) == 1
     [requirement] = record.requirements
-    assert (requirement.tool_execution.tool_call_id, requirement.is_resolved()) == ("c2", False)
+    assert (requirement.tool_execution.tool_call_id, requirement.needs_confirmation) == ("c2", True)
     assert record.tools is not None
     assert [(t.tool_call_id, t.result, t.stop_after_call) for t in record.tools] == [
         ("c1", "fine", False),
@@ -1601,7 +1607,9 @@ async def test_a_confirmation_pause_announces_the_call_records_a_requirement_and
         tool_args={"a": 6, "b": 7},
         requires_confirmation=True,
         approval_type="mindroom_policy",
+        pause_id=paused.pause_id,
     )
+    assert paused.pause_id
     [requirement] = record.requirements
     assert requirement.tool_execution is paused
     assert requirement.needs_confirmation
@@ -1658,18 +1666,6 @@ async def test_a_resume_that_leaves_the_record_waiting_ends_paused_before_any_re
 
     assert events == [LoopEnded(paused=True)]
     assert model.requests == []
-
-
-async def test_a_delegation_pause_waits_for_the_external_result() -> None:
-    model = ScriptedModel([calls(tool_call("echo", "c1", text="task"), metrics=usage(1, 1))])
-
-    events, record = await run_loop(spec(model, external(echo)), _prompt())
-
-    assert events[-1] == LoopEnded(paused=True)
-    assert record.tools is not None
-    [paused] = record.tools
-    assert (paused.external_execution_required, paused.requires_confirmation) == (True, None)
-    assert record.requirements[0].needs_external_execution
 
 
 # --- hooks -----------------------------------------------------------------------------------------------------------

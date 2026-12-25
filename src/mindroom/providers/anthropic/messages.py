@@ -56,7 +56,11 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.logging_config import get_logger
-from mindroom.model_defaults import ANTHROPIC_BASE_URL_DEFAULT, ANTHROPIC_OPENROUTER_BASE_URL
+from mindroom.model_defaults import (
+    ANTHROPIC_BASE_URL_DEFAULT,
+    ANTHROPIC_OPENROUTER_BASE_URL,
+    ANTHROPIC_SYSTEM_UPDATE_MODELS,
+)
 from mindroom.native_compaction import native_compaction_route
 from mindroom.providers.anthropic.native_compaction import (
     COMPACTION_BETA,
@@ -665,6 +669,7 @@ class ClaudeProvider:
             append_trailing_user_message=trailing_user,
             earlier_thinking=earlier_thinking,
             provider=self.identity.provider,
+            cache_anchor_id=request.cache_anchor_id,
         )
         body: dict[str, Any] = {"model": self.identity.id, "messages": conversation.messages, **params}
         if tools:
@@ -680,6 +685,7 @@ class ClaudeProvider:
             cache_system_prompt=settings.cache_system_prompt and overrides.prompt_cache,
             automatic_breakpoint=settings.effective_cache_control() is not None,
             prompt_cache_ttl=overrides.prompt_cache_ttl,
+            anchor_turn=conversation.cache_anchor_turn,
         )
         if overrides.plain_text:
             _drop_output_format(body)
@@ -1186,12 +1192,18 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, sent_model_id, settings)
     provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
-    if not checks_thinking_prefix(sent_model_id, route):
-        return provider
-    return replace(
-        provider,
-        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
-    )
+    if checks_thinking_prefix(sent_model_id, route):
+        capabilities = replace(capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix)
+    if (
+        route == "anthropic"
+        and endpoint == ANTHROPIC_BASE_URL_DEFAULT
+        and sent_model_id in ANTHROPIC_SYSTEM_UPDATE_MODELS
+        and settings.cache_system_prompt
+        and settings.effective_cache_ttl() == "1h"
+        and not settings.has_body_overrides(("system", "messages", "cache_control"))
+    ):
+        capabilities = replace(capabilities, system_updates=lambda request: request.overrides.prompt_cache)
+    return replace(provider, capabilities=capabilities)
 
 
 def _warn_unrecognized_claude(route: ClaudeRouteKind, model_id: str) -> None:

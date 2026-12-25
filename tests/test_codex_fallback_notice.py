@@ -38,7 +38,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_lifecycle import SpanOutcome
 from mindroom.response_sources import Owned
-from mindroom.response_turn import CompletedAttempt, TurnResume, TurnSinks
+from mindroom.response_turn import CompletedAttempt, TurnSinks
 from mindroom.run_metadata_keys import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ShutdownBudget
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
@@ -169,9 +169,8 @@ async def test_same_turn_retry_preserves_login_fallback(*, empty: bool) -> None:
     final = CompletedAttempt(response_text="final answer")
     completed: list[CompletedAttempt] = []
     chunks = await _collect_turn(
-        _streamed(AsyncMock(return_value=final)),
+        _streamed(AsyncMock(side_effect=[spent, final])),
         sinks=TurnSinks(on_completed=completed.append),
-        resume=TurnResume(attempt=spent),
     )
     assert chunks == ["notice:final answer"]
     assert completed == [replace(final, login_fallback=fallback)]

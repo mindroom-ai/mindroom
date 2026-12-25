@@ -203,8 +203,10 @@ const navLinkClass = 'text-[0.9375rem] font-[550] whitespace-nowrap hover:underl
 const titleClass = 'font-display font-bold leading-[1.02] tracking-[-0.035em] text-balance'
 const ctaClass = 'items-center justify-center gap-2 whitespace-nowrap font-[650] transition-colors'
 const primaryCtaClass = 'bg-brand-600 text-white hover:bg-brand-700 dark:bg-brand-400 dark:text-brand-950 dark:hover:bg-brand-300'
-const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:bg-white/10 dark:ring-1 dark:ring-white/20 dark:ring-inset dark:hover:bg-white/15'
+const secondaryCtaClass = 'bg-white/55 hover:bg-white/75 dark:ring-1 dark:ring-white/20 dark:ring-inset'
 const heroCtaClass = `inline-flex ${ctaClass} h-[50px] rounded-[14px] px-[22px]`
+// At night these buttons lie on moonlit waves and rocks, so their ground is dark.
+const heroSecondaryCtaClass = `${heroCtaClass} ${secondaryCtaClass} dark:bg-brand-950/60 dark:hover:bg-brand-950/75`
 // Pixel spacing keeps the nav within a phone viewport when browser text is enlarged.
 const navContainerClass = 'mx-auto max-w-7xl px-[20px] lg:px-8'
 const navCtaClass = `${ctaClass} h-10 rounded-xl px-[12px] text-[0.9375rem] sm:px-4`
@@ -512,7 +514,7 @@ export default function LandingPage() {
             <Link href="/auth/login" className="hidden whitespace-nowrap rounded-md px-3 py-2 text-[0.9375rem] font-[550] hover:bg-white/55 dark:hover:bg-white/10 md:inline-flex">
               Sign in
             </Link>
-            <a href={chatHref} className={`hidden sm:inline-flex ${navCtaClass} ${secondaryCtaClass}`}>
+            <a href={chatHref} className={`hidden sm:inline-flex ${navCtaClass} ${secondaryCtaClass} dark:bg-white/10 dark:hover:bg-white/15`}>
               <MessageSquare className="h-4 w-4" />
               Open Chat
             </a>
@@ -525,10 +527,10 @@ export default function LandingPage() {
         </div>
       </nav>
 
-      <section className="paint relative -mt-[72px] overflow-hidden bg-[#b99ed4] [--house-ground:#382c26] dark:bg-[#10102e] dark:[--house-ground:#251e1c]">
+      <section className="paint relative -mt-[72px] overflow-hidden bg-[#bfaad6] dark:bg-[#17204a]">
         <div className="relative flow-root lg:min-h-[max(49.5vw,min(100svh_-_62px,72vw))]">
-          <div className={`${containerClass} pointer-events-none relative z-10`}>
-            <div className="pointer-events-auto pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
+          <div className={`${containerClass} relative z-10`}>
+            <div className="pt-28 lg:w-[min(590px,42vw)] lg:pb-10">
               <h1 className={`${titleClass} text-[clamp(2.6rem,4.45vw,4.35rem)]`}>
                 AI agents that know you and your work, in a chat app anyone can use.
               </h1>
@@ -545,16 +547,16 @@ export default function LandingPage() {
                   Get started
                   <ArrowRight className="h-4 w-4" />
                 </a>
-                <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={`${heroCtaClass} ${secondaryCtaClass}`}>
+                <a href={githubUrl} target="_blank" rel="noopener noreferrer" className={heroSecondaryCtaClass}>
                   View on GitHub
                 </a>
-                <HouseFilm className={`${heroCtaClass} ${secondaryCtaClass}`} />
+                <HouseFilm className={heroSecondaryCtaClass} />
               </div>
             </div>
           </div>
           <PaintedHouse />
         </div>
-        <div className="paint bg-(--house-ground) text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)]">
+        <div className="paint bg-[#2f5566] text-[0.9375rem] font-[550] text-cream [--focus-ring:var(--color-cream)] dark:bg-[#0c2446]">
           <div className={`${containerClass} flex flex-wrap items-center justify-between gap-x-7 gap-y-2 pt-[18px] pb-[22px]`}>
             <ul className="flex flex-wrap gap-x-7 gap-y-2">
               {heroFacts.map((fact) => <li key={fact}>{fact}</li>)}
@@ -637,7 +639,7 @@ export default function LandingPage() {
       </section>
 
       <section className="grid overflow-hidden bg-dusk-ground text-cream [--focus-ring:var(--color-cream)]">
-        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-1 h-[680px] w-full object-cover object-[77%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:aspect-[3024/1296] lg:h-auto" />
+        <img src="/house/dusk.avif" alt="" width={2560} height={1097} loading="lazy" decoding="async" className="col-start-1 row-start-2 -mt-[100px] h-[560px] w-full object-cover object-[86%_100%] [mask-image:linear-gradient(transparent,#000_16%,#000_88%,transparent)] lg:row-start-1 lg:mt-0 lg:aspect-[3024/1296] lg:h-auto" />
         <div className="relative col-start-1 row-start-1 self-start">
           <div className={`${containerClass} pt-14 lg:pt-[4vw]`}>
             <h2 className={`${titleClass} text-[clamp(2.6rem,5.4vw,5rem)]`}>
@@ -658,9 +660,15 @@ export default function LandingPage() {
 
       <footer className="paint bg-dusk-ground pt-7 pb-12 text-[0.9375rem] text-cream/75 [--focus-ring:var(--color-cream)]">
         <div className={`${containerClass} flex flex-wrap items-center justify-between gap-6`}>
-          <div className="flex items-center gap-3">
-            <MindRoomLogo size={24} />
-            <span>MindRoom is open source under the Apache 2.0 license.</span>
+          <div className="flex flex-col items-start gap-3">
+            <div className="flex items-center gap-3">
+              <MindRoomLogo size={24} />
+              <span>MindRoom is open source under the Apache 2.0 license.</span>
+            </div>
+            <a href="https://allpurpose.com/" rel="noreferrer" className="ml-9 flex items-center gap-2 text-sm hover:text-cream">
+              Supported by
+              <img src="/res/branding/all-purpose-light.svg" alt="All Purpose" width={136} className="my-1" />
+            </a>
           </div>
           <div className="flex flex-wrap gap-x-6 gap-y-2">
             {footerLinks.map((link) => (

@@ -456,7 +456,7 @@ async def test_bot_observes_room_members_only_while_its_receive_loop_has_caught_
     monkeypatch.setattr("mindroom.orchestration.runtime.retry_delay_seconds", lambda *_args, **_kwargs: 17)
     monkeypatch.setattr("mindroom.orchestration.runtime.asyncio.sleep", retry_sleep)
 
-    await asyncio.wait_for(sync_forever_with_restart(bot, max_retries=2), 5)
+    await asyncio.wait_for(sync_forever_with_restart(bot), 5)
 
     own_id = [bot.matrix_id.full_id]
     assert observers == {

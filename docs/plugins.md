@@ -224,6 +224,9 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.73 adds [model request and answer hooks](hooks.md#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](hooks.md#gate).
+A plugin that uses any of these declares `"mindroom_plugin_api": "1.73"` in its manifest.
+
 Plugin API 1.72 adds [`tool_approval_arguments`](#deciding-approvals-from-a-plugin), [`answer_interactive_question`](#answering-interactive-questions-from-a-plugin), and [`ResponseResult.interactive_prompt` and `revision_event_id`](hooks.md#message-objects).
 Plugin API 1.71 adds optional `ProviderCall.codex_usage_scope`, an opaque key for retained personal Codex usage attribution.
 It does not contain requester IDs, connection names, or credentials.
@@ -719,7 +722,8 @@ Inside a Matrix-connected agent run, `mindroom.plugin_api.get_tool_runtime_conte
 It carries `room_id`, `thread_id`, `resolved_thread_id`, `requester_id`, `agent_name`, the Matrix client, the active config, and runtime paths.
 `thread_id` is the thread the inbound message named, while `resolved_thread_id` is the conversation thread after plain replies are resolved to their thread.
 `context.execution_identity` names who the call runs for: the agent, inside a team the member that called the tool, the account that answers, the requester, and the conversation.
-`mindroom.plugin_api.current_execution_identity()` returns that identity also for calls without a Matrix conversation, such as OpenAI-compatible API and MCP gateway calls, or `None` outside a tool call.
+`mindroom.plugin_api.current_execution_identity()` also returns the identity in model-loop hooks and in runs without a Matrix conversation, such as headless turns, OpenAI-compatible API calls, and MCP gateway calls.
+It returns `None` when no execution identity is bound.
 `context.hooks` is a `HookBindings` with the turn's hook capabilities, such as `message_sender`, `room_state_querier`, `room_state_putter`, and `matrix_admin`, each `None` when the turn has none.
 `await context.hooks.message_sender(room_id, body, thread_id, source_hook, extra_content, *, trigger_dispatch=False, mentions=None, wake_mentioned=True)` sends a message from the turn's bot, with `source_hook` such as `"my-plugin:my-tool"` naming what sent it; `extra_content`, `trigger_dispatch`, `mentions`, and `wake_mentioned` work as in a hook's [`ctx.send_message`](hooks.md#sending-messages), but the message does not carry the turn's requester.
 `context.turn_id` names the agent turn the call belongs to, which that turn's hooks carry as `ctx.turn_id`, or is `None` for a call outside a turn, such as a background script's; in a delegated subagent's turn, `context.parent_turn_id` names the turn that delegated it.

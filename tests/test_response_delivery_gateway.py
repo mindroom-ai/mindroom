@@ -199,6 +199,7 @@ def _delivered_event_response(
     event.event_id = event_id
     event.sender = _AGENT_USER_ID
     event.server_timestamp = timestamp
+    event.transaction_id = None
     event.source = {
         "event_id": event_id,
         "room_id": room_id,
@@ -1777,12 +1778,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         claimed = await outbox.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.FINAL)
         assert claimed is not None
         gateway = _gateway(tmp_path, outbox)
-        gateway.deps.runtime.client.room_get_event.return_value = _delivered_event_response(
-            _ROOM_ID,
-            "$sent",
-            content=held,
-        )
-        gateway.deps.runtime.client.room_get_event.side_effect = None
+        # Only an agent's account sends its replies without their markers.
+        client = gateway.deps.runtime.client
+        client.user_id = "@mindroom_agent:localhost"
+        response = _delivered_event_response(_ROOM_ID, "$sent", content=held)
+        response.event.sender = client.user_id
+        client.room_get_event.return_value = response
+        client.room_get_event.side_effect = None
 
         projections = await gateway._observe_delivered(claimed, "$sent")
 
@@ -1988,6 +1990,31 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             outcome = await final_in_span(gateway, alice, self._final_request(interactive_text))
 
         assert outcome.event_id == "$sent"
+
+    async def test_a_delivery_that_comes_back_empty_acknowledges_and_projects_nothing(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """An event without content shows no message, so the outbox settles it and the conversation gains none."""
+        gateway = _gateway(tmp_path, alice)
+        gateway.deps.runtime.client.room_get_event.return_value = _delivered_event_response(
+            _ROOM_ID,
+            "$sent",
+            content={},
+        )
+        gateway.deps.runtime.client.room_get_event.side_effect = None
+        interactive_text = """```interactive
+{"question":"Pick","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}
+```"""
+        delivered = DeliveredMatrixEvent("$sent", {"msgtype": "m.text", "body": "Pick"})
+
+        with patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(return_value=delivered)):
+            await final_in_span(gateway, alice, self._final_request(interactive_text))
+
+        assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$sent"
+        page = await alice.read_conversation(room_id=_ROOM_ID, thread_id=None, limit=10)
+        assert (page.messages, page.refresh_pending) == ((), ())
 
     async def test_a_send_with_no_turn_behind_it_stays_out_of_the_outbox(
         self,

@@ -37,15 +37,18 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.identity import MatrixID
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix.relation_lookup import RelationLookup
+from mindroom.matrix.thread_diagnostics import THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC
 from mindroom.matrix.thread_forks import has_deferred_cross_room_fork
-from mindroom.matrix.thread_history_result import ThreadHistoryResult
+from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
 from mindroom.thread_utils import get_agents_in_thread
 from mindroom.turn_origin import TurnTrust
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import record_room_history_recovery
 from tests.matrix_state_helpers import room_state_from_room
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -102,7 +105,6 @@ def _conversation_reader(*messages: VisibleMessage) -> ConversationReader:
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(return_value=page),
             read_strict=AsyncMock(return_value=page),
         ),
@@ -220,8 +222,8 @@ async def test_dispatch_repairs_pending_refresh_before_counting_participants(con
         if incomplete == "refresh"
         else (),
         next_cursor=ConversationCursor(500, "$older") if incomplete == "cursor" else None,
+        hydration_truncated=incomplete == "truncated",
     )
-    reader.hydration_was_truncated.return_value = incomplete == "truncated"  # type: ignore[attr-defined]
     resolver = _resolver(config, conversation_reader=reader)
 
     context = await resolver.extract_dispatch_context(_room(), _threaded_event(), thread_id=_THREAD_ROOT)
@@ -772,7 +774,7 @@ async def _resolver_on_a_cold_journal(
         reply = _parse(_reply_event().source)
         await principal.admit(
             _inbound_event(_ROOM_ID, reply, EventKind.MESSAGE, EventClass.ACTIONABLE),
-            _projected_event(_ROOM_ID, reply, EventKind.MESSAGE, self_sender=_BOT_USER_ID),
+            projected_event(_ROOM_ID, reply),
         )
         runtime = _RuntimeStub(
             client=cast("nio.AsyncClient", client if client is not None else _HomeserverWithAThread()),
@@ -850,7 +852,7 @@ async def test_wake_waiters_share_only_a_fresh_successful_read(  # noqa: PLR0915
             event = _parse({**source, "origin_server_ts": timestamp})
             await principal.admit(
                 _inbound_event(_ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE),
-                _projected_event(_ROOM_ID, event, EventKind.MESSAGE, self_sender=agent),
+                projected_event(_ROOM_ID, event),
             )
 
         async def first_check() -> int | None:
@@ -902,6 +904,34 @@ async def test_wake_waiters_share_only_a_fresh_successful_read(  # noqa: PLR0915
         await write("$another-person:localhost", _HUMAN_USER_ID, 5_000_000)
         assert await count() == 0
         assert reads == 8
+
+
+@pytest.mark.asyncio
+async def test_dispatch_counts_the_thread_responder_after_truncated_room_recovery(
+    config: Config,
+    tmp_path: Path,
+) -> None:
+    """A complete thread walk can prove participation even when older room history is missing."""
+    client = _HomeserverWithAThread()
+    async with _resolver_on_a_cold_journal(config, tmp_path, client=client) as resolver:
+        client._child["sender"] = resolver.deps.matrix_id.full_id
+        principal = cast("PrincipalStore", resolver.deps.conversation_reader.store)
+        recovery = await record_room_history_recovery(principal, _ROOM_ID)
+        assert recovery is not None
+        await principal.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=True,
+            attempted_policy_rank=1,
+            expected_membership_epoch=await principal.membership_epoch(_ROOM_ID),
+        )
+
+        context = await resolver.extract_dispatch_context(_room(), _reply_event(), thread_id=_PARENT)
+
+        assert get_agents_in_thread(context.planning_thread_history, config, runtime_paths_for(config)) == [
+            resolver.deps.matrix_id,
+        ]
+        assert not await principal.conversation_is_complete(room_id=_ROOM_ID, thread_id=None)
 
 
 @pytest.mark.asyncio
@@ -1123,7 +1153,6 @@ def _per_thread_reader(pages: dict[str, tuple[VisibleMessage, ...]]) -> Conversa
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(side_effect=read),
             read_strict=AsyncMock(side_effect=read),
         ),
@@ -1278,17 +1307,25 @@ async def test_prefix_message_edited_in_the_parent_shows_its_edit_in_the_fork(co
 _SOURCE_ROOM_ID = "!source:localhost"
 
 
-def _room_aware_reader(pages: dict[tuple[str, str], tuple[VisibleMessage, ...]]) -> ConversationReader:
+def _room_aware_reader(
+    pages: dict[tuple[str, str], tuple[VisibleMessage, ...]],
+    *,
+    truncated_room: str | None = None,
+) -> ConversationReader:
     """Return a reader that serves one fixed page per (room_id, thread_id)."""
 
     async def read(*, room_id: str, thread_id: str, **_: object) -> ConversationPage:
-        return ConversationPage(messages=pages.get((room_id, thread_id), ()), refresh_pending=(), next_cursor=None)
+        return ConversationPage(
+            messages=pages.get((room_id, thread_id), ()),
+            refresh_pending=(),
+            next_cursor=None,
+            room_recovery_truncated=room_id == truncated_room,
+        )
 
     return cast(
         "ConversationReader",
         SimpleNamespace(
             may_have_unread_history=AsyncMock(return_value=False),
-            hydration_was_truncated=AsyncMock(return_value=False),
             read=AsyncMock(side_effect=read),
             read_strict=AsyncMock(side_effect=read),
         ),
@@ -1377,7 +1414,7 @@ async def test_dispatch_defers_cross_room_fork_without_discarding_local_history(
 @pytest.mark.parametrize("authorized", [True, False])
 async def test_strict_cross_room_fork_uses_authoritative_state(config: Config, *, authorized: bool) -> None:
     """A strict read includes authorized history even with an unsynced cache, but never leaks a denied prefix."""
-    reader = _room_aware_reader(_cross_room_fork_pages())
+    reader = _room_aware_reader(_cross_room_fork_pages(), truncated_room=_SOURCE_ROOM_ID)
     resolver = _resolver(config, conversation_reader=reader)
     client = resolver.deps.runtime.client
     assert client is not None
@@ -1403,4 +1440,11 @@ async def test_strict_cross_room_fork_uses_authoritative_state(config: Config, *
     assert [(m.room_id, m.event_id) for m in context.thread_history] == [*expected_prefix, (None, _FORK)]
     assert not context.requires_model_history_refresh
     assert not context.planning_thread_history_unavailable
+    assert isinstance(context.thread_history, ThreadHistoryResult)
+    assert context.thread_history.is_full_history
+    assert (
+        context.thread_history.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC, False) is authorized
+    )
+    copied = thread_history_result(context.thread_history, is_full_history=True, diagnostics={"extra": True})
+    assert copied.diagnostics.get(THREAD_HISTORY_ROOM_RECOVERY_TRUNCATED_DIAGNOSTIC, False) is authorized
     assert reader.read_strict.await_count == (2 if authorized else 1)  # type: ignore[attr-defined]

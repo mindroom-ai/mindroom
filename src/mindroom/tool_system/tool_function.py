@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from mindroom.llm.media import File, named_by_resource
 from mindroom.llm.provider import ToolSpec
@@ -161,8 +162,6 @@ class ToolGate(StrEnum):
     POLICY = "policy"
     # An approval rule asks a human as the first phase of the background job the call runs as; its run goes on.
     JOB = "job"
-    # The delegation driver runs the call's child agent outside the loop; its run pauses until the child answers.
-    DELEGATION = "delegation"
 
 
 # Authored confirmation that neither a timed grant nor an auto-approve window can satisfy.
@@ -237,7 +236,6 @@ class ToolFunction:
     compat_parameters: frozenset[str] = frozenset()
     strict: bool | None = None
     gate: ToolGate | None = None
-    project_delegation_arguments: Callable[[dict[str, Any]], dict[str, Any] | str] | None = None
     require_explicit_approval: bool = False
     stop_after_call: bool = False
     may_stop_run: bool = False
@@ -285,7 +283,7 @@ class ToolFunction:
         return self.read_only and normalize_output_path_argument((arguments or {}).get(OUTPUT_PATH_ARGUMENT)) is None
 
     def planned_execution(self, call_id: str, arguments: dict[str, Any] | None) -> ToolExecution:
-        """Return the initial execution, with a result only if planning refuses the call.
+        """Create the execution record before the call runs.
 
         A call whose gate pauses its run starts paused. A confirmation an approval rule asks for stores
         ``POLICY_CONFIRMATION_APPROVAL_TYPE``, which decides how it is approved.
@@ -297,13 +295,7 @@ class ToolFunction:
         execution = ToolExecution(tool_call_id=call_id, tool_name=self.name, tool_args=arguments)
         if self.gate in CONFIRMATION_GATES:
             execution.requires_confirmation = True
-        if self.gate is ToolGate.DELEGATION:
-            if self.project_delegation_arguments is not None:
-                projected = self.project_delegation_arguments(arguments or {})
-                if isinstance(projected, str):
-                    return replace(execution, is_error=True, result=projected)
-                execution.tool_args = projected
-            execution.external_execution_required = True
+            execution.pause_id = str(uuid4())
         if self.gate is ToolGate.POLICY:
             execution.approval_type = POLICY_CONFIRMATION_APPROVAL_TYPE
         elif self.gate is ToolGate.CONFIRM and self.require_explicit_approval:

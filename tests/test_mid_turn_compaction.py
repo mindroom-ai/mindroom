@@ -31,7 +31,7 @@ from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.compaction import compact_running_turn
-from mindroom.history.compaction_status import carry_live_compaction_request, settle_compaction_at_loop_end
+from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.replay import (
@@ -117,7 +117,6 @@ from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.store import persist_to, watch_session_row
-from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.tool_jobs import notices as job_notices
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context, job_notice_hook
@@ -352,7 +351,6 @@ async def _run(
             before_dispatch=checkpoint.before_dispatch if checkpoint else None,
             optional_input=optional_input,
             after_turn=(consume,),
-            on_run_start=carry_live_compaction_request,
             on_loop_end=settle_compaction_at_loop_end,
         ),
         persist=persist,
@@ -1151,10 +1149,12 @@ async def test_model_switch_and_empty_retry_keep_the_wake_and_handoff_not_replay
         events = [message.meta.runtime_event for message in request.messages if is_consumable_runtime_event(message)]
         assert events == ([] if scoped else ["wake", "handoff"])
         texts = [message.get_content_string() for message in request.messages]
-        [prompt] = [text for text in texts if "MODEL SWITCH" in text]
-        assert (BACKGROUND_JOBS_FOLLOW_UP_PROMPT in prompt) is not scoped
+        [notice] = [m for m in request.messages if '<item key="model_switch"' in m.get_content_string()]
+        assert notice.meta.runtime_event == "attempt"
+        assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in notice.get_content_string()
+        assert any(BACKGROUND_JOBS_FOLLOW_UP_PROMPT in text for text in texts) is not scoped
         assert any(handoff in text for text in texts) is not scoped
-        assert all("EMPTY RESPONSE RETRY" not in text for text in texts)
+        assert any("HISTORY COMPACTED" in text for text in texts) is scoped
 
 
 @pytest.mark.asyncio
@@ -1197,16 +1197,21 @@ async def test_interrupted_switch_attempt_keeps_its_own_compacted_prompt(
         await ai_response(ctx, paths, config, sinks=TurnSinks(turn_recorder=recorder))
 
     assert recorder.prompt_folded
-    _, compacted = alternate.requests
-    prompt, standing, summary, *_ = [message for message in compacted.messages if message.role != "system"]
-    assert "MODEL SWITCH TOOL CALL COMPLETED" in prompt.get_content_string()
+    switched, compacted = alternate.requests
+    assert switched.messages[-1].meta.runtime_event == "attempt"
+    assert "MODEL SWITCH TOOL CALL COMPLETED" in switched.messages[-1].get_content_string()
+    stand_in, standing, switch_note, summary, *_ = [m for m in compacted.messages if m.role != "system"]
+    assert "HISTORY COMPACTED" in stand_in.get_content_string()
+    assert summary_follows(stand_in)
     assert standing.is_turn_context
-    assert summary_follows(prompt)
     assert summary_follows(standing)
     assert is_scope_summary(summary)
+    assert switch_note.content == switched.messages[-1].content
+    assert summary_follows(switch_note)
     snapshot = recorder.interrupted_snapshot()
-    assert snapshot.user_message == prompt.get_content_string()
+    assert snapshot.user_message == stand_in.get_content_string()
     assert snapshot.user_message_is_structured
+    assert snapshot.turn_input.standing_before_summary == (standing, switch_note)
     assert snapshot.turn_input.scope_summary_follows
     assert not snapshot.turn_input.prompt_folded
 
@@ -1255,10 +1260,12 @@ async def test_empty_retry_of_a_scoped_folded_wake_sends_a_neutral_prompt_at_the
     assert any(is_scope_summary(message) for message in retry.messages)
     prompt = retry.messages[-1]
     text = prompt.get_content_string()
-    assert "EMPTY RESPONSE RETRY" in text
-    assert "Use short prose." in text
+    assert (
+        text == "[SYSTEM NOTICE - HISTORY COMPACTED] Continue and complete your reply from the compacted history above."
+    )
+    assert "Use short prose." not in text
     assert BACKGROUND_JOBS_FOLLOW_UP_PROMPT not in text
-    assert 'event_id="$wake"' in text
+    assert "<msg" not in text
     assert prompt.meta == EMPTY_META
     assert not any(is_consumable_runtime_event(message) for message in retry.messages)
     assert all("A message after the wake." not in message.get_content_string() for message in retry.messages)
@@ -1352,11 +1359,9 @@ async def test_approval_resume_consumes_seen_wake_but_not_its_new_receipt(
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=[approval],
                 denied={},
-                external_results={},
                 context=lambda run_id: loop_context(run_id=run_id),
                 hooks=LoopHooks(
                     before_request=(approval_receipt_hook, _before_each_request(force), hook),
-                    on_run_start=carry_live_compaction_request,
                     on_loop_end=settle_compaction_at_loop_end,
                 ),
                 persist=None,
@@ -4090,12 +4095,12 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("squad_probe")
-async def test_compact_context_in_team_member_preserved_across_member_delegation_resume(
+async def test_member_compaction_request_survives_an_inline_delegation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
 ) -> None:
-    """LeaderRun preserves a team member's compaction request across a member delegation pause and resume."""
+    """The leader acts on a member's compaction request after the member delegates inline and finishes."""
     team = squad_turn(
         tmp_path,
         monkeypatch,
@@ -4114,21 +4119,9 @@ async def test_compact_context_in_team_member_preserved_across_member_delegation
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
     team.config.agents["helper"].tools = []
-    original_resume = LeaderRun.resume
-    resumed_runs: list[str] = []
-
-    def spy_resume(self: LeaderRun, paused: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        assert summary_calls.inputs == []
-        assert self.compaction_requests == {team.scope: MidTurnCompactionRequest(tool_call_ids=("call-compact",))}
-        resumed_runs.append(paused.run_id)
-        return original_resume(self, paused, *args, **kwargs)
-
-    monkeypatch.setattr(LeaderRun, "resume", spy_resume)
-
     chunks = await team.stream()
 
     assert chunks[-1].content.endswith("Leader finished.")
-    assert len(resumed_runs) == 1
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 3

@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.context_gauge import ChildMeterLimits
     from mindroom.history.request_size import RequestSize, RequestSizer
+    from mindroom.history.summarizer import Summarizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
@@ -483,6 +484,8 @@ async def _maybe_emit_meter_without_full_size(
     *,
     limit: int | None,
 ) -> None:
+    if state.last_request_rewritten:
+        return
     pricing = compaction._pricing
     # Skip periodic-only sizing on the first request, but replayed history can already be near a pricing cliff.
     if not state.record.model_calls and (pricing is None or not pricing.tiers):
@@ -801,8 +804,8 @@ async def _summarize(
     size_request: Callable[[list[Message]], int],
     *,
     on_committed: Callable[[], object],
-    hook_mode: CompactionMode = "auto",
-    focus: str | None = None,
+    hook_mode: CompactionMode,
+    focus: str | None,
 ) -> _Fold | str:
     """Fold the history and every exchange of the turn into a summary and rewrite the request.
 
@@ -822,90 +825,21 @@ async def _summarize(
             logger.warning("Request exceeds its window without history; not compacting", run_id=record.run_id)
             return "non-history turn content already fills the context window"
         if scope_fold is None:
-            budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
-            # Without a stored session to append a summary row to, replayed history is summarized with the turn's
-            # exchanges, each message as a snapshot of its own.
-            snapshots = [
-                *(_snapshot_run(record, [message], None) for message in layout.history),
-                *_snapshots(record, layout, inputs),
-            ]
-            prepared: tuple[list[Message], int] | None = None
-
-            def validate_final_summary(summary: str) -> None:
-                nonlocal prepared
-                summary_message = compaction_summary_message(summary, run_local=True)
-                rewritten = _rewritten_messages(messages, layout, summary_message)
-                rewritten_tokens = size_request(rewritten)
-                _require_fit(policy, rewritten_tokens, summary_message)
-                prepared = rewritten, rewritten_tokens
-
-            summary, summary_model = await summarize_runs(
-                await asyncio.to_thread(
-                    load_summarizer,
-                    plan,
-                    inputs.history_settings,
-                    config=policy.config,
-                    runtime_paths=compaction.runtime_paths,
-                    execution_identity=compaction.execution_identity,
-                    active_model=compaction.model,
-                    active_config=compaction.config,
-                    session_id=record.session_id or "",
-                    scope=compaction.scope,
-                    on_usage=_summary_usage_recorder(compaction, record),
-                    focus=focus,
-                ),
-                layout.previous_run_local_summary,
-                snapshots,
-                fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
-                max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
-                model=compaction.model,
-                validate_final_summary=validate_final_summary,
+            return await _compact_run_local(
+                compaction,
+                policy,
+                inputs,
+                layout,
+                messages,
+                record,
+                request_tokens,
+                live_request,
+                size_request,
+                kept_tokens=kept_tokens,
+                on_committed=on_committed,
+                hook_mode=hook_mode,
+                focus=focus,
             )
-            assert prepared is not None
-            rewritten, rewritten_tokens = prepared
-            compacted_run_count = 1 if (layout.folded and not layout.history) else None
-
-            async def commit_run_local() -> None:
-                session_runs = compaction.storage.session.runs if compaction.storage is not None else ()
-                transcript = (
-                    projected_messages_transcript(
-                        layout.history,
-                        layout.folded,
-                        record=record,
-                        session_runs=session_runs,
-                    )
-                    if compaction_hooks_registered()
-                    else ()
-                )
-                workspace_root = await emit_compaction_hook(
-                    event_name=EVENT_COMPACTION_BEFORE,
-                    scope=compaction.scope,
-                    transcript=transcript,
-                    session_id=record.session_id or "",
-                    token_count_before=request_tokens,
-                    kind="run_local",
-                    mode=hook_mode,
-                    compacted_run_count=compacted_run_count,
-                )
-                _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
-                on_committed()
-                await emit_compaction_hook(
-                    event_name=EVENT_COMPACTION_AFTER,
-                    scope=compaction.scope,
-                    transcript=transcript,
-                    session_id=record.session_id or "",
-                    token_count_before=request_tokens,
-                    token_count_after=rewritten_tokens,
-                    compaction_summary=summary,
-                    kind="run_local",
-                    mode=hook_mode,
-                    summary_model=summary_model,
-                    compacted_at=iso_utc_now(),
-                    compacted_run_count=compacted_run_count,
-                    workspace_root=workspace_root,
-                )
-
-            return _Fold(rewritten_tokens, commit=commit_run_local)
         store, session = scope_fold
         return await _compact_scope(
             compaction,
@@ -929,6 +863,105 @@ async def _summarize(
     except Exception as error:
         logger.exception("Mid-turn compaction failed; continuing without it", run_id=record.run_id)
         return compaction_failure_reason(error)
+
+
+async def _compact_run_local(
+    compaction: _MidTurnCompaction,
+    policy: _Policy,
+    inputs: HistoryPreparationInputs,
+    layout: _Layout,
+    messages: list[Message],
+    record: AnyRunRecord,
+    request_tokens: int,
+    live_request: ModelRequest,
+    size_request: Callable[[list[Message]], int],
+    *,
+    kept_tokens: int,
+    on_committed: Callable[[], object],
+    hook_mode: CompactionMode,
+    focus: str | None,
+) -> _Fold:
+    """Summarize the replayed history and this run's exchanges into a message of the run itself.
+
+    The request and record change only when the returned fold is committed.
+    """
+    plan = inputs.execution_plan
+    limit = plan.limit_tokens
+    budget_limit = limit if limit is not None and kept_tokens < limit else plan.fit_limit_tokens
+    # Without a stored session to append a summary row to, replayed history is summarized with the turn's
+    # exchanges, each message as a snapshot of its own.
+    snapshots = [
+        *(_snapshot_run(record, [message], None) for message in layout.history),
+        *_snapshots(record, layout, inputs),
+    ]
+    prepared: tuple[list[Message], int] | None = None
+
+    def validate_final_summary(summary: str) -> None:
+        nonlocal prepared
+        prepared = _fitted_rewrite(policy, layout, messages, size_request, summary, run_local=True)
+
+    summary, summary_model = await summarize_runs(
+        await _load_fold_summarizer(
+            compaction,
+            policy,
+            inputs,
+            session_id=record.session_id or "",
+            scope=compaction.scope,
+            focus=focus,
+            on_usage=_summary_usage_recorder(compaction, record),
+        ),
+        layout.previous_run_local_summary,
+        snapshots,
+        fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
+        max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
+        model=compaction.model,
+        validate_final_summary=validate_final_summary,
+    )
+    assert prepared is not None
+    rewritten, rewritten_tokens = prepared
+    compacted_run_count = 1 if (layout.folded and not layout.history) else None
+
+    async def commit_run_local() -> None:
+        session_runs = compaction.storage.session.runs if compaction.storage is not None else ()
+        transcript = (
+            projected_messages_transcript(
+                layout.history,
+                layout.folded,
+                record=record,
+                session_runs=session_runs,
+            )
+            if compaction_hooks_registered()
+            else ()
+        )
+        workspace_root = await emit_compaction_hook(
+            event_name=EVENT_COMPACTION_BEFORE,
+            scope=compaction.scope,
+            transcript=transcript,
+            session_id=record.session_id or "",
+            token_count_before=request_tokens,
+            kind="run_local",
+            mode=hook_mode,
+            compacted_run_count=compacted_run_count,
+        )
+        _apply_rewrite(messages, rewritten, layout, record, mark_stem=False)
+        on_committed()
+        await emit_compaction_hook(
+            event_name=EVENT_COMPACTION_AFTER,
+            scope=compaction.scope,
+            transcript=transcript,
+            session_id=record.session_id or "",
+            token_count_before=request_tokens,
+            token_count_after=rewritten_tokens,
+            compaction_summary=summary,
+            kind="run_local",
+            mode=hook_mode,
+            summary_model=summary_model,
+            compacted_at=iso_utc_now(),
+            compacted_run_count=compacted_run_count,
+            workspace_root=workspace_root,
+        )
+
+    return _Fold(rewritten_tokens, commit=commit_run_local)
 
 
 async def _select_scope_fold_fork(
@@ -980,8 +1013,8 @@ async def _compact_scope(
     session: ConversationSession,
     max_summary_tokens: int | None,
     on_committed: Callable[[], object],
-    hook_mode: CompactionMode = "auto",
-    focus: str | None = None,
+    hook_mode: CompactionMode,
+    focus: str | None,
 ) -> _Fold | str:
     """Append one summary row to ``session``'s scope, covering its runs after the latest row and this run's exchanges.
 
@@ -1009,13 +1042,8 @@ async def _compact_scope(
 
     def size_rewritten(summary: str) -> int:
         nonlocal prepared
-        summary_message = compaction_summary_message(summary, run_local=False)
-        rewritten = _rewritten_messages(messages, layout, summary_message)
-        rewritten_tokens = size_request(rewritten)
-        # Verify exact rewritten provider request fit before hooks, SQLite commit, live mutation, or notices.
-        _require_fit(policy, rewritten_tokens, summary_message)
-        prepared = rewritten
-        return rewritten_tokens
+        prepared, tokens = _fitted_rewrite(policy, layout, messages, size_request, summary, run_local=False)
+        return tokens
 
     def on_commit() -> None:
         # Runs together with the row's commit, so a stopped or failed reply's record leaves the folded calls out.
@@ -1046,15 +1074,10 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=await asyncio.to_thread(
-                    load_summarizer,
-                    inputs.execution_plan,
-                    inputs.history_settings,
-                    config=policy.config,
-                    runtime_paths=compaction.runtime_paths,
-                    execution_identity=compaction.execution_identity,
-                    active_model=compaction.model,
-                    active_config=compaction.config,
+                summarizer=await _load_fold_summarizer(
+                    compaction,
+                    policy,
+                    inputs,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,
@@ -1102,6 +1125,35 @@ async def _compact_scope(
     if result.outcome is None:
         return result.failure_reason or "no summary was committed"
     return _Fold(result.outcome.after_tokens)
+
+
+async def _load_fold_summarizer(
+    compaction: _MidTurnCompaction,
+    policy: _Policy,
+    inputs: HistoryPreparationInputs,
+    *,
+    session_id: str,
+    scope: HistoryScope,
+    focus: str | None,
+    on_usage: SummaryUsageRecorder | None,
+    on_model_attempt: Callable[[str], None] | None = None,
+) -> Summarizer:
+    """Load the summarizer from the live config; the active route keeps the provider and config the run started with."""
+    return await asyncio.to_thread(
+        load_summarizer,
+        inputs.execution_plan,
+        inputs.history_settings,
+        config=policy.config,
+        runtime_paths=compaction.runtime_paths,
+        execution_identity=compaction.execution_identity,
+        active_model=compaction.model,
+        active_config=compaction.config,
+        session_id=session_id,
+        scope=scope,
+        focus=focus,
+        on_usage=on_usage,
+        on_model_attempt=on_model_attempt,
+    )
 
 
 def _fold(record: AnyRunRecord, layout: _Layout) -> Fold:
@@ -1306,6 +1358,24 @@ def _summary_usage_recorder(
 def _rewritten_messages(messages: Sequence[Message], layout: _Layout, summary_message: Message) -> list[Message]:
     """Build the rewritten request without mutating any messages."""
     return [*messages[: layout.leading], *layout.before_summary, summary_message, *layout.after_summary]
+
+
+def _fitted_rewrite(
+    policy: _Policy,
+    layout: _Layout,
+    messages: list[Message],
+    size_request: Callable[[list[Message]], int],
+    summary: str,
+    *,
+    run_local: bool,
+) -> tuple[list[Message], int]:
+    """Return the rewritten request's messages and tokens, or raise when it exceeds the model's own window."""
+    summary_message = compaction_summary_message(summary, run_local=run_local)
+    rewritten = _rewritten_messages(messages, layout, summary_message)
+    rewritten_tokens = size_request(rewritten)
+    # Verify exact rewritten provider request fit before hooks, SQLite commit, live mutation, or notices.
+    _require_fit(policy, rewritten_tokens, summary_message)
+    return rewritten, rewritten_tokens
 
 
 def _apply_rewrite(

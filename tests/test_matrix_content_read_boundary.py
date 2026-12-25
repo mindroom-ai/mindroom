@@ -2,6 +2,7 @@
 
 Matrix holds an agent's reply without its tool marker lines. Sync has one way in, ``ingestion_timeline_views``; a
 fetch can be written anywhere, and three times a new one read the text as Matrix holds it.
+``projected_event`` restores the markers of the events it projects, so naming it counts too.
 """
 
 from __future__ import annotations
@@ -49,11 +50,11 @@ def _reads_content(node: ast.AST) -> bool:
 
 
 def _restores(node: ast.AST) -> bool:
-    return isinstance(node, ast.Name) and node.id == "tool_markers_in_text"
+    return isinstance(node, ast.Name) and node.id in {"tool_markers_in_text", "projected_event"}
 
 
 def test_a_module_that_fetches_events_reads_their_content_through_the_read_boundary() -> None:
-    """Restore an agent's content with ``tool_markers_in_text``, or say in ``_RAW_READERS`` why the module need not."""
+    """Restore an agent's content with ``tool_markers_in_text`` or ``projected_event``, or say in ``_RAW_READERS`` why the module need not."""
     raw_readers = set()
     for path in _SRC.rglob("*.py"):
         text = path.read_text(encoding="utf-8")

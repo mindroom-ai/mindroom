@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -225,6 +226,8 @@ async def test_structured_rejection_never_falls_back_to_body(tmp_path: Path, fai
         "thread_root_unreadable",
         "not_thread_root",
         "no_addressable_agent",
+        "churn_before_root",
+        "churn_after_root",
     ],
 )
 @pytest.mark.parametrize("operation", ["set", "reset"])
@@ -257,10 +260,19 @@ async def test_every_scope_denial_leaves_the_override_untouched(tmp_path: Path, 
         send_response=AsyncMock(return_value="$reply"),
         agent_reply_memberships=index,
     )
-    with patch(
-        "mindroom.commands.model_commands.validate_model_picker_scope",
-        new=AsyncMock(return_value=reason),
-    ):
+    root_reads = {"churn_before_root": 0, "churn_after_root": 1}.get(reason)
+    if root_reads is None:
+        scope_context = patch(
+            "mindroom.commands.model_commands.validate_model_picker_scope",
+            new=AsyncMock(return_value=reason),
+        )
+    else:
+        client.joined_members.side_effect = [
+            *([client.joined_members.return_value] * root_reads),
+            *(nio.RoomRecipientsChangedError("room membership changed during lookup") for _ in range(4)),
+        ]
+        scope_context = nullcontext()
+    with scope_context:
         await handle_command(
             context=context,
             room=client.rooms[ROOM],
@@ -269,7 +281,12 @@ async def test_every_scope_denial_leaves_the_override_untouched(tmp_path: Path, 
             requester_user_id=USER,
         )
     assert _helper_override(paths, config) == "default"
-    assert results[0][1]["io.mindroom.model_selection_result"]["status"] == "rejected"
+    result = results[0][1]["io.mindroom.model_selection_result"]
+    assert result["status"] == "rejected"
+    assert "override" not in result
+    if root_reads is not None:
+        assert client.room_get_event.await_count == root_reads
+        assert client.joined_members.await_count == root_reads + 4
 
 
 @pytest.mark.parametrize("wrong_target", ["runtime_user_id", "runtime_device_id"])

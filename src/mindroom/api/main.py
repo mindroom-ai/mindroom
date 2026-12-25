@@ -42,6 +42,7 @@ from mindroom.api.connections_api_session import (
     router as connections_api_session_router,
 )
 from mindroom.api.connections_contacts import router as connections_contacts_router
+from mindroom.api.connections_matrix_device import router as connections_matrix_device_router
 from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
 from mindroom.api.connections_native import router as connections_native_router
 from mindroom.api.connections_session import router as connections_session_router
@@ -69,6 +70,7 @@ from mindroom.api.provider_setup import router as provider_setup_router
 from mindroom.api.report_publishing import public_router as report_publishing_public_router
 from mindroom.api.request_body_limit import RequestBodyLimitMiddleware
 from mindroom.api.response_activity import router as response_activity_router
+from mindroom.api.runs import router as runs_router
 from mindroom.api.schedules import router as schedules_router
 from mindroom.api.script_gateway import bind_script_tool_broker
 from mindroom.api.script_gateway import router as script_gateway_router
@@ -630,6 +632,7 @@ app.include_router(connections_api_session_router)
 app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)
+app.include_router(connections_matrix_device_router)
 app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)
@@ -653,6 +656,7 @@ app.include_router(usage_router)  # Routes require dashboard, signed personal, o
 app.include_router(budgets_router)  # Routes require dashboard or dedicated budget-service authentication.
 app.include_router(workers_router, dependencies=[Depends(verify_user)])
 app.include_router(openai_compat_router)  # Uses its own bearer auth, not verify_user
+app.include_router(runs_router)
 app.include_router(report_publishing_public_router)
 app.include_router(external_triggers_router)
 app.include_router(event_sources_router)

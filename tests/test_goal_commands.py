@@ -236,7 +236,7 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A check-in does not replace the objective; ordinary tasks while paused inherit no tools."""
+    """A check-in keeps the objective; unrelated turns while paused can only get a refusal from start_goal."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -248,6 +248,7 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
                 answer("Waiting."),
                 calls(tool_call("pause_goal", "pause", reason="task switched")),
                 answer("Paused."),
+                calls(tool_call("start_goal", "start", goal="Replace the paused goal")),
                 answer("Unrelated answer."),
             ],
         },
@@ -262,10 +263,14 @@ async def test_wait_wakes_on_requester_then_pause_requires_resume(
     assert goal.objective == "watch deployment"
     await _send_goal(turn, 2, "How are you?")
     assert goal == await goals.get(_ROOM, _SOURCE)
-    first, _, wake, _, unrelated = turn.models["default"].requests
+    first, _, wake, _, unrelated, after_refusal = turn.models["default"].requests
     assert "watch deployment" in goal_context(wake.messages)
     assert "watch deployment" not in goal_context(unrelated.messages)
-    assert not any(tool.name.endswith("_goal") for tool in unrelated.tools)
+    assert [tool.name for tool in unrelated.tools if tool.name.endswith("_goal")] == ["start_goal"]
+    assert any(
+        message.role == "tool" and "This turn cannot start a goal." in message.get_content_string()
+        for message in after_refusal.messages
+    )
     assert system_text(first.messages) == system_text(wake.messages) == system_text(unrelated.messages)
 
 

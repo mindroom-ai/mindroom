@@ -42,15 +42,15 @@ Success: after a clean shutdown or a crash, every background subagent turn the r
    Never continued: a job with a saved cancel request, a job whose reply was stopped (the Stop is now saved on the job, where it lived only in memory), a job whose grant is revoked (the pass cancels it first, and the continuation rechecks the delegation), a child turn that completed, failed, or was cancelled on its own before the stop (its settlement stands), and a job that was `awaiting_approval`.
    A child that waited for an approval is not continued because the restart denies its card: continuing would either ask the person again about a call they saw denied or go on without the call the child was waiting to make, so its job ends as before and the parent decides.
    A job stopped before its child's first turn was reserved on the handle has no settled turn to continue from, so it also ends as before.
-   A child an approval resumed is continued like any working child: a live test showed that a crash during its approved call left the paused row, because an approved run's resume saved no checkpoint, so a job's child now checkpoints its approved resume, first before the approved calls run (`ResumeRunner.checkpoints`).
+   A child an approval resumed is continued like any working child: a live test showed that a crash during its approved call left the paused row, because an approved run's resume saved no checkpoint, so a job's child now checkpoints its approved resume, first before the approved calls run (`PausedRun.checkpoints`).
    A paused reply's approval keeps settling from its paused row, and its replay is told its recorded calls in prose; a child has no such record of its calls, so the checkpoint is its only account of them.
    A subagent job that a restart stopped and that is not continued now ends with the job status `interrupted`, as a tool's job does, where it ended `failed`; its result text is unchanged.
 6. **Crash-loop guard.**
    The job's adapter counts its continuations (`restart_continuations`), saved with the job before each launch, so the count survives further restarts.
    A job continued after `_RESTART_CONTINUATION_LIMIT` (2) restarts is not continued again and ends as before, interrupted with "send a follow-up".
 7. **Nesting.**
-   A child's own subagents run inline inside the child's job, so the restart settles them as before.
-   A child that was waiting for a nested subagent holds a paused run, which recovery cannot turn into history, so its job is not continued and ends as before.
+   A child's own subagents do not resume independently; the restarting child can continue them with their subagent IDs.
+   A child that was waiting for an inline subagent holds a paused run, which recovery cannot turn into history, so its job is not continued and ends as before.
 8. **Durability.**
    The saved job decides: its status `running`, its adapter's child and count, and the child's handle, whose current turn the restart settled.
    The pass saves the adapter with the follow-up child and the new count before the job's task starts, and the follow-up reserves its turn on the handle only against the settled turn it was prepared from.

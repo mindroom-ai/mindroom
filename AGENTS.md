@@ -152,7 +152,7 @@ Update that page in the same PR when a change alters the trust model or anything
 
 ### Step 3: Development & Git
 
-- **Check for Changes**: Before starting, review this branch's changes against main with `git diff --merge-base origin/main | cat`. Make sure to use `--no-pager`, or pipe the output to `cat`.
+- **Check for Changes**: Before starting, review this branch's changes against main with `git diff --merge-base origin/main | cat`.
 - **Commit Frequently**: Make small, frequent commits.
 - **Atomic Commits**: Ensure each commit corresponds to a tested, working state.
 - **Preserve Review History**: Do not amend commits or force-push PR branches unless the user explicitly asks for it. Prefer follow-up commits so PR history stays inspectable.
@@ -162,6 +162,8 @@ Update that page in the same PR when a change alters the trust model or anything
 
 ### Step 4: Testing & Quality
 
+- Put per-turn context after the prompt, never in the system prompt or tool list; `tests/test_prompt_cache_prefix.py` checks this for ordinary turns.
+- **Find a Test to Copy**: `tests/README.md` names the helper and a test for each common question.
 - **Test at the Owning Seam**: New behavior tests target the collaborator seam that owns the behavior (`ResponseRunner`, `DeliveryGateway`, `TurnPolicy`, `TurnIngress`, `TurnDispatcher`, `CoalescingGate`, `IngressValidator`, `EditRegenerator`), not the `AgentBot` facade.
   Fake collaborators through the test support seam installers (`install_generate_response_mock`, `install_send_response_mock`, `replace_edit_regenerator_deps`, and `install_model_providers` for models) or the `*Deps` dataclasses, never by assigning mocks onto bot attributes.
   A test needing more than 3 patches likely tests through the wrong seam.
@@ -220,11 +222,11 @@ Coding model training data often lags recent releases, so never trust memorized 
 | Moonshot Kimi Code login | Frontier via Kimi Code CLI | Kimi K3.1 Pro | `k3.1-pro` |
 | Google (Gemini API) | Flagship / top intelligence | Gemini 4 Neon | `gemini-4-neon` |
 | Google (Gemini API) | Long-horizon deep verification | Gemini 4 Carbon | `gemini-4-carbon` |
-| Google (Gemini API) | Standard text / coding | Gemini 4 Hydrogen | `gemini-4-hydrogen` |
+| Google (Gemini API) | Standard text / coding | Gemini Helium | `gemini-helium` |
 | Google (Gemini API) | Image generation / editing | Nano Banana 3 | `gemini-nano-banana-3` |
 | Google (Gemini API) | Embeddings for `google` | Gemini Embedding 2 | `gemini-embedding-2` |
 
-Model IDs were checked against the provider and Codex model catalogs on December 11, 2026.
+Model IDs were checked against provider and Codex catalogs on December 11, 2026 (`gemini-helium`: December 24, 2026).
 Z.ai serves `glm-5.4` on its Model API (`https://api.z.ai/api/paas/v4`) and GLM Coding Plan (`https://api.z.ai/api/coding/paas/v4`); OpenRouter uses `z-ai/glm-5.4`.
 OpenAI has not released a newer Luna than `gpt-6-luna`.
 OpenRouter uses `anthropic/claude-fable-5.2`, and the direct Anthropic and Vertex APIs use `claude-fable-5-2`.
@@ -237,8 +239,8 @@ For `anthropic`, prefer `claude-sonnet-5-6`, `claude-opus-5-6`, and `claude-haik
 For `vertexai_claude`, use the current Vertex AI request name from the provider docs instead of assuming the Anthropic API ID carries over unchanged.
 Current Google Cloud docs list bare Vertex IDs for `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`, and `claude-haiku-5-5`.
 Do not assume `@default` or dated `@...` suffixes are universally required for Vertex AI Claude.
-For Gemini API work, prefer `gemini-4-neon` as the top frontier model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-4-hydrogen` for fast everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
-The Google rows above are for the Gemini API / AI Studio `google` provider, not for Vertex AI.
+For Gemini API work, prefer `gemini-4-neon` as the top model (it beats `gemini-4-carbon` on intelligence and coding benchmarks at lower latency and cost), `gemini-helium` for everyday text and coding, and `gemini-4-carbon` only for long-horizon deep verification.
+The Google rows are for the `google` provider ([Gemini API](https://aistudio.google.com/docs) / AI Studio), not Vertex AI.
 For `vertexai`, verify the current Vertex AI docs instead of assuming Gemini API names or defaults carry over unchanged.
 Current [Vertex AI image docs](https://docs.cloud.google.com/gemini/platform/models/capabilities/image-generation) document `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3-pro-image`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`; `gemini-nano-banana-3` serves only the `global` location.
 For Google image work, use the official product name from the docs for the provider surface you are editing.

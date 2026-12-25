@@ -52,7 +52,7 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
@@ -65,7 +65,7 @@ from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.goal_mode import START_GOAL_TOOL_OFFER
+from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
@@ -929,14 +929,10 @@ def _apply_tool_approval_capability(
 ) -> AdaptedToolkit:
     """Apply the approval rules to the functions of ``adapted``, the toolkit ``toolkit`` was adapted to.
 
-    A caller with neither durable resume nor inline approval hides functions whose own rules or native
-    confirmation may ask, as well as alias-gated functions unless their approval alias explicitly opts into
-    non-resumable passthrough (wrapping those so only calls triggering approval rules are refused). Otherwise each
-    function an approval rule gates pauses the run for its approval, or, with ``approvals_as_jobs``, asks for it as
-    the first phase of its call's job when the call can become one. Without ``approvals_as_jobs`` the delegation
-    functions pause for their native driver, which owns the policy gate and the exact child wait; with it they are
-    ordinary calls whose subagents run as jobs. ``tools`` is the registry the toolkit was built from, whose approval
-    aliases let another function's rules gate its functions too.
+    Without approval support, hide functions that can ask for confirmation, including through an approval alias.
+    An alias that opts into non-resumable passthrough stays available but refuses calls that need approval.
+    When approvals are supported, a policy gate asks on the calling turn unless ``approvals_as_jobs`` lets the call
+    ask as its job's first phase. A subagent call's own approval stays with the calling turn.
     """
 
     def offered_non_resumable(function: ToolFunction, *, own_may_gate: bool, may_gate: bool) -> ToolFunction | None:
@@ -964,8 +960,6 @@ def _apply_tool_approval_capability(
         if not resumable and not inline_approval:
             return offered_non_resumable(function, own_may_gate=own_may_gate, may_gate=may_gate)
         delegation = is_delegation_function(function)
-        if delegation and resumable and not approvals_as_jobs:
-            return replace(function, gate=ToolGate.DELEGATION)
         # A function that asks for its own confirmation keeps it; a rule may gate any other.
         if function.gate is ToolGate.CONFIRM or not may_gate:
             return function
@@ -1306,19 +1300,19 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     """
     config = agent_tools.config
     agent_name = agent_tools.agent_name
-    # Only a top-level agent's own calls can become jobs: a nested subagent's run inside its parent's job, a minimal
-    # agent's return to the CLI command that made them, and a voice call's finish inside the call's turn.
     sandboxed = worker_sandbox is not None
-    calls_as_jobs = (
-        background_tool_jobs_enabled(config, runtime_paths)
-        and delegation_depth == 0
-        and not minimal_mode
-        and not inline_tools
-        and not sandboxed
+    # A chat agent's calls can become jobs. A managed subagent can run only delegations as jobs.
+    jobs_available = (
+        background_tool_jobs_enabled(config, runtime_paths) and not minimal_mode and not inline_tools and not sandboxed
     )
+    calls_as_jobs = jobs_available and delegation_depth == 0
+    leads_jobs = jobs_available and running_child_job_turn() is not None
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
+    # Roomless turns use inline approval because durable reply approval and jobs need a room.
+    resumable = supports_native_tool_approval and room_tools
+    inline_approval = inline_approval or (supports_native_tool_approval and not room_tools)
     detached = get_detached_requester_context()
     headless_workflow = (
         detached is not None
@@ -1403,7 +1397,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         tool_name = tool_entry.name
         authored_name = tool_entry.authored_name or tool_name
         toolkit_calls_as_jobs = (
-            calls_as_jobs
+            (calls_as_jobs or (tool_name == "delegate" and leads_jobs))
             and not headless_workflow
             and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
         )
@@ -1450,7 +1444,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             config,
             tools=agent_tools.tools,
             registered_tool_name=tool_name,
-            resumable=supports_native_tool_approval,
+            resumable=resumable,
             inline_approval=inline_approval,
             approvals_as_jobs=toolkit_calls_as_jobs,
             agent_name=agent_name,
@@ -1560,14 +1554,18 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     )
     if built_dynamic_tools is not None:
         entries.append(built_dynamic_tools)
-    # A build narrowed to an explicit tool list offers no job controls, which that list never names.
+    manages_children = (
+        leads_jobs
+        and not toolkit_is_background_excluded("delegate", config, runtime_paths)
+        and any(is_delegation_function(function) for entry in entries for function in entry.adapted.functions)
+    )
     controls = JobTools.build(
         {function.name for entry in entries for function in entry.adapted.functions},
         runtime_paths,
         execution_identity,
         depth=delegation_depth,
         enabled=not sandboxed
-        and narrowed_tools is None
+        and (manages_children if delegation_depth else narrowed_tools is None)
         and background_tool_jobs_enabled(config, runtime_paths)
         and (not headless_workflow or (calls_as_jobs and tool_function_filter is None)),
         output_file_policy=output_file_policy,
@@ -1592,7 +1590,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             config,
             tools=agent_tools.tools,
             registered_tool_name=peer_tools.name,
-            resumable=supports_native_tool_approval,
+            resumable=resumable,
             inline_approval=inline_approval,
             approvals_as_jobs=False,
             agent_name=agent_name,
@@ -1633,7 +1631,9 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     if owns_run_tools and (built or deferred_configs):
         owner_tool_offers = (*owner_tool_offers, tool_output_offer())
     else:
-        owner_tool_offers = tuple(offer for offer in owner_tool_offers if offer is not START_GOAL_TOOL_OFFER)
+        owner_tool_offers = tuple(
+            offer for offer in owner_tool_offers if offer not in (START_GOAL_TOOL_OFFER, REFUSED_GOAL_START_TOOL_OFFER)
+        )
     if tool_function_filter is not None:
         owner_tool_offers = tuple(
             replace(offer, toolkit=_keep_functions(offer.toolkit, tool_function_filter)) for offer in owner_tool_offers
@@ -1877,6 +1877,7 @@ def _subagent_context(
     *,
     channel: ExecutionChannel,
     minimal: bool = False,
+    peer_messages: bool = False,
     private_shell_scratch: bool = False,
 ) -> str:
     """Describe the immediate caller and the private channel this particular child can use."""
@@ -1896,6 +1897,8 @@ def _subagent_context(
             if minimal
             else ' Use `notify_parent` for updates or blockers and pass IDs from `attachment(action="register")` to hand off files.'
         )
+        if minimal and peer_messages:
+            guidance += " Use `subagent.list_peers` and `subagent.send_peer_message` to reach other running subagents."
     elif "workflow_peers" in toolkit_names:
         guidance += (
             " Use `mindroom-agent tools call workflow_peers.send_peer_message` to message the script or peers."
@@ -2786,6 +2789,7 @@ def create_agent(
                 tool_assembly.local_tool_names,
                 channel=channel,
                 minimal=True,
+                peer_messages="send_peer_message" in spec.functions,
                 private_shell_scratch=tool_assembly.private_shell_scratch,
             ),
             toolkit_names=tuple(dict.fromkeys(roster)),
@@ -2825,6 +2829,7 @@ def create_agent(
             depth=delegation_depth,
             tools=assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name)),
             inline_only=not jobs_enabled
+            or (delegation_depth > 0 and "job" not in spec.functions)
             or (
                 execution_identity is not None
                 and execution_identity.channel == "headless"

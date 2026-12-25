@@ -36,7 +36,8 @@ from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
-from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.projected_events import projected_event
 from mindroom.matrix_content_keys import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -56,6 +57,7 @@ from mindroom.reply_presentation import (
     note_segment,
     render_body,
     with_answer,
+    with_trailing_note,
 )
 from mindroom.reply_scope import current_span, recorded_pending_tool_calls
 from mindroom.response_sources import ResponseSources, Unclaimed, UnclaimedReason
@@ -716,7 +718,7 @@ async def test_deleting_the_message_of_a_paused_reply_cancels_its_approval_and_r
         assert isinstance(redaction, nio.RedactionEvent)
         await bot.journal_principal().admit(
             _inbound_event(room.room_id, redaction, EventKind.REDACTION, EventClass.ACTIONABLE),
-            _projected_event(room.room_id, redaction, EventKind.REDACTION, self_sender=room.own_user_id),
+            projected_event(room.room_id, redaction),
         )
         with _journal_wakes(bot) as wakes:
             await bot._on_redaction(room, redaction)
@@ -1049,6 +1051,26 @@ async def test_a_relabelled_approval_segment_reconciles_only_within_its_continua
         ("reused", True, "Interrupted before returning a result; outcome unknown."),
         ("reused", False, "from the replay"),
     ]
+
+
+async def test_a_call_nobody_approved_says_why_also_for_a_tool_with_private_results() -> None:
+    """The reason is no result of the tool, so the rules that hide such a tool's results do not reach it."""
+    pending = ToolTraceEntry(type="tool_call_started", tool_name="workflow_write", tool_call_id="start")
+    waiting = Segment(kind="answer", text="🔧 `workflow_write` [1] ⏳", span_id="turn", tool_trace=(pending,))
+    shown = Presentation(segments=(waiting,))
+    store = AsyncMock(spec=ReplyStore)
+    store.spans.return_value = ()
+    store.tool_calls_by_span.return_value = {}
+
+    recorded = await recorded_pending_tool_calls(
+        store,
+        "reply",
+        shown,
+        unapproved={("start", "workflow_write"): "Too early."},
+    )
+    _, (entry,) = render_body(with_trailing_note(shown, note_segment(NoteKind.CANCELLED), recorded_by_span=recorded))
+
+    assert (entry.type, entry.is_error, entry.result_preview) == ("tool_call_completed", True, "Too early.")
 
 
 async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> None:  # noqa: PLR0915

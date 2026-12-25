@@ -14,6 +14,8 @@ from mindroom import ai
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation import execution, lifecycle
+from mindroom.delegation.audit import open_child_audit
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import observe_child_event
 from mindroom.delegation.sessions import reserve_subagent_turn
@@ -23,6 +25,7 @@ from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.hooks.decorators import hook
 from mindroom.llm.events import RunFinished
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message, is_parent_steering_message
@@ -36,6 +39,7 @@ from tests.delegation_helpers import registered_report_tool, turn_tool_context
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.fakes.summary_model import summary_model
 from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
+from tests.support.plugins import publish_hook_plugin
 from tests.support.turn_mocks import install_model_providers
 from tests.test_background_subagent_behavior import _IDENTITY, _Conversation
 from tests.tool_job_helpers import JOB_TEST_TIMEOUT, JobApprovalCards, answer_of, delegating_config, wait_for_status
@@ -44,13 +48,21 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+    from mindroom.agent_loop.build import AgentBuild
+    from mindroom.delegation.audit import ChildAudit
+    from mindroom.delegation.state import DelegationChild
+    from mindroom.hooks.context import AfterAnswerContext
     from mindroom.llm.events import RunEvent
+    from mindroom.llm.provider import ModelProvider
+    from mindroom.memory.functions import MemoryPromptParts
+    from mindroom.response_turn import ResponseTurnContext
+    from mindroom.turn_model import TurnModel
 
 
 async def _start(conversation: _Conversation, agent_name: str = "code") -> tuple[str, str]:
     call = tool_call("run_subagent", "start", title="Report", task="Report", agent_name=agent_name, background_after=0)
     run = await conversation.reply(calls(call), answer("Parent free"))
-    handle = json.loads(str(answer_of(run, "start").content))
+    handle, _ = json.JSONDecoder().raw_decode(str(answer_of(run, "start").content))
     return handle["job_id"], handle["subagent_id"]
 
 
@@ -71,6 +83,102 @@ def _child_model(conversation: _Conversation) -> ScriptedModel:
 def _audit_events(root: Path) -> list[dict[str, Any]]:
     (path,) = root.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl")
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_start_slots_queue_live_children(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Queued jobs can be steered or stopped, and memory recall leaves room for more starts."""
+    waiting: asyncio.Queue[str] = asyncio.Queue()
+    starting: asyncio.Queue[str] = asyncio.Queue()
+    recalling: asyncio.Queue[None] = asyncio.Queue()
+    release_starts, release_memory = asyncio.Event(), asyncio.Event()
+    run_child, prepare_memory = execution._run_child, ai._prepare_turn_memory
+
+    async def enter_attempt(child: DelegationChild, **kwargs: Any) -> execution._ChildOutcome:  # noqa: ANN401 - Forward the real attempt arguments.
+        waiting.put_nowait(child.subagent_id)
+        return await run_child(child, **kwargs)
+
+    async def hold_start(child: DelegationChild, **kwargs: Any) -> ChildAudit:  # noqa: ANN401 - Forward the real audit arguments.
+        starting.put_nowait(child.subagent_id)
+        await release_starts.wait()
+        return await open_child_audit(child, **kwargs)
+
+    async def hold_memory(ctx: ResponseTurnContext, *args: Any) -> MemoryPromptParts:  # noqa: ANN401 - Forward the real memory arguments.
+        recalling.put_nowait(None)
+        await release_memory.wait()
+        return await prepare_memory(ctx, *args)
+
+    monkeypatch.setattr(ai, "_prepare_turn_memory", hold_memory)
+    monkeypatch.setattr(execution, "_run_child", enter_attempt)
+    monkeypatch.setattr(lifecycle, "open_child_audit", hold_start)
+    conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
+    await conversation.open(*(answer("Done") for _ in range(7)))
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            jobs = dict([await _start(conversation) for _ in range(7)])
+            arrived = [await waiting.get() for _ in jobs]
+            assert {await starting.get() for _ in range(4)} == set(arrived[:4])
+            assert starting.empty()
+            by_child = {child: job for job, child in jobs.items()}
+            stopped, steered, last = arrived[4:]
+            assert (await conversation.job(by_child[steered])).status == "running"
+            note = "Include the queued note"
+            assert json.loads(await _steer(conversation, steered, note))["status"] == "queued"
+            await conversation.runtime.cancel(by_child[stopped], owner=_IDENTITY, depth=0, drain=True)
+            assert (await conversation.job(by_child[stopped])).status == "cancelled"
+            assert starting.empty()
+
+            release_starts.set()
+            assert [await starting.get(), await starting.get()] == [steered, last]
+            for _ in range(6):
+                await recalling.get()
+            extra_job, extra_child = await _start(conversation)
+            assert await starting.get() == extra_child
+            await recalling.get()
+            release_memory.set()
+            for job_id in (*jobs, extra_job):
+                if job_id != by_child[stopped]:
+                    await wait_for_status(conversation.runtime, job_id, "completed")
+            notes = [
+                message.content
+                for request in _child_model(conversation).requests
+                for message in request.messages
+                if is_parent_steering_message(message)
+            ]
+            assert notes == [f"[PARENT STEERING UPDATE from leader]\n{note}"]
+    finally:
+        release_starts.set()
+        release_memory.set()
+        await conversation.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_setup_returns_start_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Subagents whose setup fails while they hold the start slots leave them to the next one."""
+    resolve = ai._turn_model_and_provider
+    failures = 0
+
+    async def fail_setup(ctx: ResponseTurnContext, *args: Any) -> tuple[TurnModel, ModelProvider, AgentBuild | None]:  # noqa: ANN401 - Forward the real setup arguments.
+        nonlocal failures
+        if ctx.entity_label == "code" and failures < 4:
+            failures += 1
+            msg = "Cannot set up child"
+            raise RuntimeError(msg)
+        return await resolve(ctx, *args)
+
+    monkeypatch.setattr(ai, "_turn_model_and_provider", fail_setup)
+    conversation = _Conversation(tmp_path, monkeypatch, config=delegating_config())
+    await conversation.open(answer("Done"))
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            for _ in range(4):
+                job, _ = await _start(conversation)
+                await wait_for_status(conversation.runtime, job, "failed")
+            job, _ = await _start(conversation)
+            await wait_for_status(conversation.runtime, job, "completed")
+            assert len(_child_model(conversation).requests) == 1
+    finally:
+        await conversation.close()
 
 
 @pytest.mark.asyncio
@@ -129,7 +237,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A steer that alone puts the next request over-budget must survive the fold it triggers."""
-    budget = 4_000
+    budget = 4_200
     config = delegating_config(child_tools=["report"])
     config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=budget)
     config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
@@ -197,8 +305,8 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("timing", ["streaming", "finishing", "cap"])
-async def test_steer_at_text_exit(  # noqa: PLR0915
+@pytest.mark.parametrize("timing", ["streaming", "finishing", "cap", "hook"])
+async def test_steer_at_text_exit(  # noqa: C901, PLR0915 - exercise four distinct steering boundaries
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     timing: str,
@@ -215,7 +323,17 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
     config.agents["code"].max_tool_calls_per_turn = 1  # Three model requests, including two extra steps.
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
     text = answer("Draft")
-    if timing == "finishing":
+    if timing == "hook":
+        await conversation.open(text, answer("Revised"))
+
+        @hook("turn:after_answer", agents=["code"])
+        async def stop(ctx: AfterAnswerContext) -> None:
+            if ctx.answer == "Draft":
+                await hold()
+            ctx.stop()
+
+        publish_hook_plugin(config, conversation.paths, "stop", [stop])
+    elif timing == "finishing":
         observe = observe_child_event
 
         async def observe_terminal(event: RunEvent) -> None:
@@ -247,8 +365,8 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
             resume.set()
         await wait_for_status(conversation.runtime, job_id, "completed")
         requests = _child_model(conversation).requests
-        assert len(requests) == {"streaming": 2, "finishing": 1, "cap": 3}[timing]
-        if timing == "streaming":
+        assert len(requests) == {"streaming": 2, "finishing": 1, "cap": 3, "hook": 2}[timing]
+        if timing in {"streaming", "hook"}:
             first, second = requests[:2]
             assert second.messages[: len(first.messages)] == first.messages
             assert second.messages[-2].content == "Draft"
@@ -256,6 +374,7 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
         notes = [event["data"] for event in _audit_events(tmp_path) if event["kind"] == "parent_steering"]
         assert [note["delivered"] for note in notes] == {
             "streaming": [True],
+            "hook": [True],
             "finishing": [],
             "cap": [False],
         }[timing]
@@ -347,7 +466,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         assert wait_mode(job_tool, depth=0, context=context) == "native"
         assert set(function.parameters["properties"]) == {"subagent_id", "message"}
         for depth, owner, jobs in [
-            (1, _IDENTITY, True),
+            (1, _IDENTITY, False),
             (0, replace(_IDENTITY, channel="headless"), True),
             (0, _IDENTITY, False),
         ]:
@@ -457,11 +576,14 @@ async def test_steering_bounds_and_history(tmp_path: Path, monkeypatch: pytest.M
             steering_channel(
                 storage_root=conversation.paths.storage_root,
                 subagent_id=subagent_id,
+                job_id=subagent_id,
                 child_agent_name="code",
                 caller_agent_name="leader",
                 owner=context.execution_identity,
                 caller_depth=0,
                 storage_bindings={},
+                title="Report",
+                peers=lambda _prefix: (),
             ) as channel,
         ):
             assert "must not be empty" in await toolkit.steer_subagent(subagent_id, "  ")

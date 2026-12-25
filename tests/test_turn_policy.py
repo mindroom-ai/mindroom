@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -493,7 +494,6 @@ async def test_steward_routes_a_digit_when_the_prompt_owner_does_not_admit_the_r
         views = ingestion_timeline_views(
             room_id=room.room_id,
             source=source,
-            self_sender=alpha_id,
             provenance=nio.TimelineEventProvenance.LIVE,
         )
         assert views is not None
@@ -712,9 +712,18 @@ async def test_unavailable_thread_history_skips_with_multiple_responders(config:
     )
     assert context.planning_thread_history_unavailable
 
-    plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
+    with capture_logs() as logs:
+        plan = await _plan(policy, room, _dispatch(context, agent_name="general"))
 
     assert plan.kind == "ignore"
+    assert [entry for entry in logs if "thread history unavailable" in entry["event"]] == [
+        {
+            "event": "Skipping individual response: thread history unavailable, needs a mention",
+            "room_id": room.room_id,
+            "thread_id": "$thread:localhost",
+            "log_level": "info",
+        },
+    ]
 
 
 @pytest.mark.asyncio

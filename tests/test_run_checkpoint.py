@@ -7,6 +7,7 @@ import html
 import json
 import shutil
 import sqlite3
+import threading
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -80,7 +81,7 @@ from mindroom.run_metadata_keys import (
 )
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.store import persist_to
+from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.tool_function import ToolValue
@@ -88,7 +89,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import add, collect, context, gated, run_loop, spec, toolkit
-from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
+from tests.delegation_helpers import ScriptedAgents, _runtime_paths, inline_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import compact_runs
 from tests.identity_helpers import entity_ids
@@ -105,7 +106,8 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.store import SaveOutcome
+    from mindroom.session_storage.types import ConversationSession
 
 _SCOPE = HistoryScope(kind="agent", scope_id="general")
 _SESSION = "session-1"
@@ -374,7 +376,6 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
                 build_resume_request(paused=paused.messages, summary=None, history=[]),
                 approved=(approved,),
                 denied={},
-                external_results={},
                 context=context,
                 hooks=NO_HOOKS,
                 persist=persist,
@@ -467,6 +468,125 @@ async def test_a_killed_turn_recovers_its_finished_calls_and_answers_the_one_in_
     # A second recovery finds nothing to do, and the turn stays in history.
     assert _recover(crashed) == [checkpoint.run_id]
     assert _only_run(crashed).messages == run.messages
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_keeps_the_result_of_a_finished_parallel_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery keeps the finished call and sends its image after the batch's results."""
+
+    async def read_file(_self: ProbeTools, path: str) -> ToolValue:
+        """Read a picture."""
+        return ToolValue(content=f"contents of {path}", images=(Image(content=b"picture", mime_type="image/png"),))
+
+    monkeypatch.setattr(ProbeTools, "read_file", read_file)
+    config = _config(tmp_path)
+    model = ScriptedModel(
+        [calls(tool_call("read_file", "read", path="a"), tool_call("save_file", "save", file_name="b"))],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    turn = asyncio.create_task(_respond(config))
+    try:
+        store = _store(config)
+        async with asyncio.timeout(10):
+            await ProbeTools.running.wait()
+            while not (session := store.load_session(_SESSION)) or session.runs[0].messages[-1].role != "tool":  # noqa: ASYNC110 - the database commit is the signal
+                await asyncio.sleep(0.01)
+        assert not turn.done()
+        [checkpoint] = session.runs
+        assert checkpoint.status is RunStatus.cancelled
+        assert recover_interrupted_run(store, session, checkpoint)
+        messages = _only_run(config).messages
+        assert [(msg.tool_call_id, msg.content) for msg in messages if msg.role == "tool"] == [
+            ("read", "contents of a"),
+            ("save", INTERRUPTED_CALL_RESULT),
+        ]
+        assert checkpoint.messages[-1].images
+        assert not any(message.images for message in messages if message.role == "tool")
+        assert is_media_follow_up(messages[-1])
+        wire = format_claude_messages(
+            messages,
+            provider="anthropic",
+            append_trailing_user_message=False,
+            earlier_thinking=True,
+        )
+        assert any(block["type"] == "image" for block in wire.messages[-1]["content"])
+    finally:
+        turn.cancel()
+        with suppress(asyncio.CancelledError):
+            await turn
+
+
+@pytest.mark.asyncio
+async def test_parallel_results_keep_separate_checkpoints_during_a_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first write cannot see a sibling result that arrives after its snapshot."""
+    store = _store(_config(tmp_path))
+    session = new_scope_session(session_id=_SESSION, scope=_SCOPE)
+    checkpoint = checkpoint_hooks(RunStorage(store, session, _SCOPE))
+    assert checkpoint is not None
+    loop = asyncio.get_running_loop()
+    writing, both_saved = asyncio.Event(), asyncio.Event()
+    second_finished = threading.Event()
+    results: list[list[str | None]] = []
+    media: list[Image] = []
+
+    async def read(name: str) -> str | ToolValue:
+        """Return the name when this call is ready."""
+        if name == "second":
+            await writing.wait()
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: second_finished.set())
+        if name == "last":
+            await both_saved.wait()
+        if name == "first":
+            return ToolValue(content=name, images=(Image(content=b"picture", mime_type="image/png"),))
+        return name
+
+    save_run = ConversationStore.save_run
+
+    def hold_write(
+        opened: ConversationStore,
+        session: ConversationSession,
+        run: AnyRunRecord,
+        *,
+        record_usage: bool,
+        state: dict[str, Any] | None = None,
+    ) -> SaveOutcome:
+        if len(results) == 1:
+            loop.call_soon_threadsafe(writing.set)
+            assert second_finished.wait(10)
+        outcome = save_run(opened, session, run, record_usage=record_usage, state=state)
+        stored = opened.get_run(run.run_id)
+        assert stored is not None
+        assert stored.tools is not None
+        results.append([execution.result for execution in stored.tools])
+        if len(results) == 2:
+            media.extend(image for message in stored.messages for image in message.images or ())
+        if len(results) == 3:
+            loop.call_soon_threadsafe(both_saved.set)
+        return outcome
+
+    monkeypatch.setattr(ConversationStore, "save_run", hold_write)
+    model = ScriptedModel(
+        [calls(*(tool_call("read", name, name=name) for name in ("first", "second", "last"))), answer("Done")],
+    )
+    async with asyncio.timeout(15):
+        await run_loop(
+            spec(model, toolkit(read)),
+            [Message(role="user", content="Start")],
+            hooks=LoopHooks(
+                before_dispatch=checkpoint.before_dispatch,
+                after_partial_dispatch=checkpoint.after_partial_dispatch,
+            ),
+        )
+    assert results == [[None, None, None], ["first", None, None], ["first", "second", None]]
+    assert [image.content for image in media] == [b"picture"]
 
 
 @pytest.mark.asyncio
@@ -672,7 +792,7 @@ async def test_a_run_that_continued_after_a_subagent_answered_keeps_checkpointin
     """Without tool jobs a parent pauses for its subagent and continues as a resumed leg, which checkpoints too."""
     paths = _runtime_paths(tmp_path)
     config = with_responder_access(
-        native_delegation_config(
+        inline_delegation_config(
             {
                 "leader": AgentConfig(display_name="Leader", delegate_to=["child"], tools=[PROBE_TOOL]),
                 "child": AgentConfig(display_name="Child"),

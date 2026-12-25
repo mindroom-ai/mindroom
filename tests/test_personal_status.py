@@ -187,7 +187,7 @@ def _turn_from(origin: TurnOrigin) -> ResponseRequest:
 
 @pytest.mark.asyncio
 async def test_an_agent_reads_the_status_of_the_person_it_answers(tmp_path: Path) -> None:
-    """The line names the text, the end in the agent's time zone, and that nothing is asked; history never keeps it."""
+    """The line names the text, the end in the agent's time zone, and that nothing is asked; later turns replay it."""
     bot = await _streaming_bot(tmp_path)
     bot.config.agents[bot.agent_name].timezone = "Asia/Tokyo"
     paths = runtime_paths_for(bot.config)

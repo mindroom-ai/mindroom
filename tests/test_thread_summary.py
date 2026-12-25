@@ -39,6 +39,7 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_handoff import DispatchPayloadMetadata, PreparedIngress
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
+from mindroom.event_journal.models import HydrationPolicy
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.errors import ProviderError
@@ -108,6 +109,7 @@ from mindroom.turns.dispatch import TurnDispatchDeps, TurnDispatcher, _PreparedT
 from mindroom.turns.facts import IngressFacts
 from tests.fakes.scripted_model import Await, ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import record_room_history_recovery
 from tests.providers.golden_support import SentRequest, httpx2_transport
 from tests.runtime_fixture_helpers import make_conversation_reader_mock, make_matrix_client_mock
 from tests.support.delivery import serve_conversation_reader, summarized_lines
@@ -4417,7 +4419,7 @@ class TestGenerateSummary:
                     "gemini-4-carbon",
                     "gemini-4-neon",
                     "gemini-4-argon",
-                    "gemini-4-hydrogen",
+                    "gemini-helium",
                     "gemini-3.8-flash",
                     "gemini-3.6-flash",
                     "gemini-3.5-flash-lite",
@@ -4945,8 +4947,13 @@ class TestTruncatedHistoryIsNotCounted:
         model = _summary_model(_title("a title"))
         install_model_providers(monkeypatch, {"default": model})
         reader = make_conversation_reader_mock()
-        serve_conversation_reader(reader, _make_thread_history(12), room_id=_ROOM, thread_id=_THREAD)
-        reader.hydration_was_truncated.return_value = truncated
+        serve_conversation_reader(
+            reader,
+            _make_thread_history(12),
+            room_id=_ROOM,
+            thread_id=_THREAD,
+            hydration_truncated=truncated,
+        )
         client = make_matrix_client_mock()
         await _summary_pass(client, _mock_config(), _runtime_paths(tmp_path), reader)
         return model
@@ -5050,6 +5057,50 @@ class TestSummaryReadsTheAnswerItWasQueuedFor:
                 delivered_response=DeliveredResponse(event_id="$answer:example.org", body=answer),
             )
         return model, _sent_summaries(client)
+
+    async def test_a_new_threads_first_prompt_can_be_titled_after_truncated_room_recovery(
+        self,
+        journal_store: EventJournalStore,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The provisional title from a live first prompt still uses a fresh, complete thread walk."""
+        store = journal_store.principal(_PROJECTION_PRINCIPAL)
+        recovery = await record_room_history_recovery(store, _PROJECTION_ROOM)
+        await store.settle_room_history_recovery(
+            recovery,
+            exhausted_server=False,
+            unreadable=False,
+            attempted_policy_rank=HydrationPolicy.EXPORT,
+            expected_membership_epoch=await store.membership_epoch(_PROJECTION_ROOM),
+        )
+        homeserver = ProjectionHomeserver()
+        serve_thread(homeserver, _projection_raw(_PROJECTION_ROOT, "Plan a trip", ts=1000), [])
+        reader = prompt_reader_for(store, homeserver, window_messages=50)
+        client = make_matrix_client_mock()
+        client.user_id = _PROJECTION_BOT
+        client.room_send.return_value = nio.RoomSendResponse(event_id="$summary:example.org", room_id=_PROJECTION_ROOM)
+        model = _summary_model(_title("Trip plan"))
+        install_model_providers(monkeypatch, {"default": model})
+
+        await automatic.maybe_generate_prompt_summary(
+            client,
+            _PROJECTION_ROOM,
+            _PROJECTION_ROOT,
+            _mock_config(),
+            _runtime_paths(tmp_path),
+            prompt_event_ids=(_PROJECTION_ROOT,),
+            prompt="Plan a trip",
+            conversation_reader=reader,
+            entity_name="router",
+            membership_index=AgentReplyMembershipIndex(),
+        )
+
+        assert len(model.requests) == 1
+        assert [notice["summary"] for notice in _sent_summaries(client)] == ["Trip plan"]
+        assert (
+            await store.read_conversation(room_id=_PROJECTION_ROOM, thread_id=_PROJECTION_ROOT, limit=10)
+        ).room_recovery_truncated
 
     async def test_a_reply_this_bot_cannot_decrypt_does_not_discard_the_title(
         self,

@@ -1489,7 +1489,6 @@ class TestAgentBot(AgentBotTestBase):
                     sender="@user:localhost",
                     origin_server_ts=ordinal,
                     content={"body": "run it"},
-                    replaces_event_id=None,
                     redacts_event_id=None,
                 ),
             )
@@ -1630,7 +1629,6 @@ class TestAgentBot(AgentBotTestBase):
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "exercise the tool"},
-            replaces_event_id=None,
             redacts_event_id=None,
         )
         assert await first.journal_principal().admit(source, projected)

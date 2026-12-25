@@ -253,7 +253,6 @@ from tests.support.turn_mocks import install_model_providers, make_visible_messa
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
-    _continuation,
     _ctx,
     _model_switch_execution,
     _streaming_adapter,
@@ -657,7 +656,6 @@ async def _admit_approval_source(store: PrincipalStore, *, event_id: str = "$sou
             sender="@user:localhost",
             origin_server_ts=1,
             content={"body": "run it"},
-            replaces_event_id=None,
             redacts_event_id=None,
         ),
     )
@@ -3337,7 +3335,7 @@ async def test_approval_collaborators_read_live_config_after_hot_reload(tmp_path
         raise RuntimeError(msg)
 
     with (
-        patch("mindroom.approval.execution.create_agent", side_effect=create_from_live_config),
+        patch("mindroom.ai.create_agent", side_effect=create_from_live_config),
         pytest.raises(RuntimeError, match="live config observed"),
     ):
         await runner.approvals._approval_execution.continue_run(
@@ -5583,8 +5581,8 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
         receipt = approval_receipt._context.get()
         assert receipt is not None
         # The paused run the continuation names reads the receipt.
-        assert set(receipt.readers) == {continuation.run_id}
-        receipts.append(_build_approval_receipt(receipt.readers[continuation.run_id]))
+        assert receipt.readers == {continuation.run_id}
+        receipts.append(_build_approval_receipt(receipt.calls))
         return CompletedApprovalRun(response_text="done", metadata_content={})
 
     with (
@@ -6329,7 +6327,6 @@ async def test_agent_turn_finds_its_rooms_redactions_in_the_journal(tmp_path: Pa
             sender="@user:localhost",
             origin_server_ts=2,
             content={},
-            replaces_event_id=None,
             redacts_event_id="$older",
         ),
     )
@@ -8949,7 +8946,6 @@ async def test_cli_pause_after_control_rebuild_persists_spent_continuation_budge
             _ctx(),
             _streaming_adapter(streamed_attempt),
             TurnSinks(),
-            continuation=_continuation(),
         ):
             pass
 

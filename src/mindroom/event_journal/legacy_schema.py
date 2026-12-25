@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .upgrades import SchemaInspector
 
 __all__ = [
+    "upgrade_hydration_recovery_revision",
     "upgrade_hydration_walk_version",
     "upgrade_legacy_journal",
     "upgrade_outbox_reply_rows",
@@ -94,6 +95,18 @@ def upgrade_hydration_walk_version(transaction: Transaction, inspector: SchemaIn
     if not hydration_columns or "walk_version" in hydration_columns:
         return
     transaction.execute("ALTER TABLE conversation_hydration ADD COLUMN walk_version BIGINT NOT NULL DEFAULT 0")
+
+
+# LEGACY_COMPAT: Thread walks without a room recovery revision.
+# Legacy format: conversation_hydration did not record which sync gap a thread walk followed.
+# Last legacy release: v2026.12.629; replacement: thread walks record the outstanding recovery revision.
+# Handling: NULL preserves healthy markers but cannot certify a thread across an outstanding gap.
+# Coverage: tests/test_journal_upgrade_boundary.py::test_hydration_upgrade_preserves_markers_only_outside_a_gap.
+def upgrade_hydration_recovery_revision(transaction: Transaction, inspector: SchemaInspector) -> None:
+    """Leave existing markers without proof of a post-gap walk."""
+    columns = inspector.columns("conversation_hydration")
+    if columns and "recovery_revision" not in columns:
+        transaction.execute("ALTER TABLE conversation_hydration ADD COLUMN recovery_revision BIGINT")
 
 
 _PRE_REPLY_OUTBOX_COLUMNS = (

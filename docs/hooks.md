@@ -95,7 +95,7 @@ async def enrich_weather(ctx):
 | `name` | `str` | function name | Hook name used by `hooks:` overrides; must be unique within a plugin, and duplicates are skipped with a warning |
 | `priority` | `int` | `100` | Execution order; lower values run first |
 | `timeout_ms` | `int \| None` | per-event default | Override the event's default timeout |
-| `required` | `bool` | `False` | For `agent:started` only: the bot does not start if this hook fails or times out |
+| `required` | `bool` | `False` | For `agent:started`, a failure prevents startup; for `tool:before_call`, a failure declines the call |
 | `agents` | `Iterable[str] \| None` | `None` (all) | Only fire for these agent or team names |
 | `rooms` | `Iterable[str] \| None` | `None` (all) | Only fire for these room IDs |
 | `scope` | `"agent" \| "room" \| "service" \| None` | per-event default | How often the hook runs for one event; see below |
@@ -195,7 +195,7 @@ async def add_links(ctx):
 Used by `tool:before_call`.
 Hooks run one after another, and the first hook that calls `ctx.decline(reason)` stops the chain.
 The tool does not run, and the model receives the reason in the tool result.
-A gate hook that fails or times out does not block the tool call.
+A gate hook that fails, times out, or reaches the nesting limit does not block the call unless it has `required=True`, which declines it.
 
 The built-in `shell.run_worker_command` keeps the historical hook name `run_shell_command` in `tool:before_batch`, `tool:before_call`, `tool:after_call`, and `tool:result_transform` as `tool_name`, and in `tool:environment` as `function_name`.
 Use the `worker` key in `arguments` to distinguish named-worker calls from ordinary ones.
@@ -249,6 +249,151 @@ async def keep_prices_private(ctx):
         ctx.revise(f"Do not share prices with {ctx.counterparty_name}.")
 ```
 
+### Model request and answer hooks
+
+These hooks run in configured agent loops, including room replies, team leaders and members, subagents, workflow agents, minimal mode, headless, and `/v1`.
+`agents=` matches the agent doing the work or the configured team for its leader.
+
+`turn:before_request` runs for every loop request, not just the first.
+Return a non-empty sequence of `RequestMessage` objects to send instead, or `None` to leave the request alone.
+Hooks see the previous successful rewrite in priority order.
+Keep both sides of a tool call and its result, or remove both; a request cannot contain only system messages.
+Use `dataclasses.replace(message, text=...)` to change just the text while keeping the message's tool calls and media, or construct a new `RequestMessage` with a fresh ID for other changes.
+An untouched message keeps its provider data; the rewrite itself never enters stored history or a resumed approval.
+The hook can see the configured history even if the context window guard narrowed the actual request, but it cannot widen a scheduled history limit.
+Returning `None` still sends the narrowed request.
+If MindRoom restored older history for the hook and the rewrite is still too large, it sends the original narrowed request.
+
+Set `compaction: {enabled: false}` for an agent whose plugin rewrites earlier messages, because built-in compaction still sizes the full history.
+Rewriting a message covered by a provider checkpoint sends the full rewritten history instead of that checkpoint.
+A checkpoint the provider makes covers what it was sent, including messages the plugin added.
+With built-in compaction off, MindRoom skips its context meter after a rewritten request rather than sizing the unrewritten history.
+Rewriting earlier messages makes the provider's prompt cache miss from that point, so return the same rewrite each time and change it rarely.
+Built-in summaries, judgments, and other helper calls do not go through these hooks.
+A model call the hook itself makes is not counted in the reply's cost or model-call limit.
+
+`turn:after_answer` runs after normal, non-blank text answers without tool calls, while the run can still make another request.
+Call `ctx.continue_with(text)` to request more work with a runtime notice, or `ctx.stop()` to end this reply even in goal mode.
+The first hook that decides wins; if none decides, the loop behaves as usual.
+New input still takes precedence over a stop; a room goal stays open for the next message.
+Check `ctx.continuations` to bound your own retries even when the reply's limits have not been reached.
+
+### Example: compact your own history
+
+This plugin stores summaries per conversation, keyed by the last covered message, and reuses them even when MindRoom prunes tool results.
+Set `agents=` to the agents with built-in compaction disabled.
+
+```python
+import asyncio
+import json
+import math
+from hashlib import sha256
+
+from mindroom.plugin_api import (
+    BeforeRequestContext,
+    RequestMessage,
+    build_model_provider,
+    complete_prompt,
+    current_execution_identity,
+    hook,
+)
+
+
+@hook("turn:before_request", agents=["general"], timeout_ms=600_000)
+async def compact(ctx: BeforeRequestContext) -> list[RequestMessage] | None:
+    system = [m for m in ctx.messages if m.role == "system"]
+    body = [m for m in ctx.messages if m.role != "system"]
+    request = max((i for i, m in enumerate(body) if m.role == "user" and not m.is_context), default=None)
+    if request is None or ctx.token_limit is None:
+        return None
+
+    # One file per conversation: each summary under the ID of the last message it covers.
+    path = ctx.state_root / f"{sha256(str(ctx.session_id).encode()).hexdigest()}.json"
+
+    def load() -> dict[str, str]:
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def compacted(end: int, summary: str) -> list[RequestMessage]:
+        last = body[end - 1]
+        note = RequestMessage(
+            role="user",
+            id=f"summary-{last.id}",
+            text=f"Summary of the conversation so far:\n{summary}",
+        )
+        current = [body[request]] if request < end else []  # Keep the current request word for word.
+        return [note, *current, *body[end:]]
+
+    summaries = load()
+    end = max((i for i, m in enumerate(body, 1) if m.id in summaries), default=0)
+    kept = compacted(end, summaries[body[end - 1].id]) if end else body
+    if await ctx.count_tokens([*system, *kept]) < 0.8 * ctx.token_limit:
+        return [*system, *kept]
+
+    # Summarize all but the last step, so its tool calls stay with their results.
+    cut = max([request, *(i for i, m in enumerate(body) if m.role == "assistant")])
+    while cut and body[cut - 1].is_context:  # MindRoom's own notes may be gone in the next turn.
+        cut -= 1
+    if cut <= end:
+        return [*system, *kept]
+    transcript = "\n\n".join(
+        "\n".join([f"{m.role}: {m.text}", *(f"call: {c.name}({c.arguments})" for c in m.tool_calls)])
+        for m in body[end:cut]
+    )
+    summary = summaries[body[end - 1].id] if end else ""
+    # Summarize in parts when the summary model cannot read everything at once.
+    tokens = await ctx.count_tokens([RequestMessage(role="user", text=transcript)])
+    size = math.ceil(len(transcript) / math.ceil(tokens / (0.8 * ctx.token_limit)))
+    try:
+        model = await asyncio.to_thread(
+            build_model_provider,
+            ctx.config,
+            ctx.runtime_paths,
+            ctx.model_name,
+            execution_identity=current_execution_identity(),
+        )
+        for start in range(0, len(transcript), size):
+            result = await complete_prompt(
+                model,
+                f"<earlier_summary>\n{summary}\n</earlier_summary>\n"
+                f"<transcript>\n{transcript[start : start + size]}\n</transcript>",
+                instructions=[
+                    "Summarize the transcript for the agent that continues the work. The new summary replaces the "
+                    "earlier one, so carry over everything in it. Keep every fact, name, number, decision and open "
+                    "step. Do not answer the transcript or carry it on.",
+                ],
+            )
+            summary = str(result.content).strip()
+            if not summary:
+                ctx.logger.warning("Could not summarize the conversation: the model returned an empty summary")
+                return [*system, *kept]
+    except Exception:
+        ctx.logger.exception("Could not summarize the conversation")
+        return [*system, *kept]
+    path.write_text(json.dumps({**load(), body[cut - 1].id: summary}))
+    return [*system, *compacted(cut, summary)]
+```
+
+The first summary of a long existing conversation can take several model calls, all within `timeout_ms`.
+This example summarizes text only, so images in summarized messages are no longer sent.
+A summary stays in the plugin's own file after its messages are redacted or deleted, so a plugin that must forget has to delete the file itself.
+
+### Example: end a goal reply early
+
+This plugin ends a reply once its answer includes the expected review marker, or after two more requests.
+It runs on every reply from the named agent, not just goal replies, so it can add up to two requests to an ordinary reply.
+
+```python
+from mindroom.plugin_api import AfterAnswerContext, hook
+
+
+@hook("turn:after_answer", agents=["general"])
+async def stop_when_checked(ctx: AfterAnswerContext) -> None:
+    if "Review passed." in ctx.answer or ctx.continuations >= 2:
+        ctx.stop()
+    else:
+        ctx.continue_with("Check the result and report Review passed. when ready.")
+```
+
 ## Built-in events
 
 | Event | Mode | Context type | When it fires | Mutable fields | Default timeout (ms) |
@@ -281,6 +426,8 @@ async def keep_prices_private(ctx):
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
+| `turn:before_request` | Request rewrite | `BeforeRequestContext` | Before each loop request | Return replacement messages or `None` | 30000 |
+| `turn:after_answer` | Continuation | `AfterAnswerContext` | After a normal text answer, with another request allowed | `continue_with(text)`, `stop()` | 30000 |
 | `turn:resolve_plan` | Proposal | `TurnPlanContext` | Before one agent turn runs | First valid `TurnPlan` | 250 |
 | `turn:ended` | Observer | `TurnLifecycleContext` | Once per turn, after its reply's other hooks, with how it ended | None | 3000 |
 | `approval:requested` | Observer | `ApprovalRequestedContext` | Once per tool-approval card, when it first shows in Matrix; dispatched in the background | None | 3000 |
@@ -421,11 +568,12 @@ In a conversation several people use, those later turns include replies to someo
 Use `persist=False` for live data such as location or weather.
 Use stable keys and deterministic text for persisted items.
 
-## System prompt enrichment (`system:enrich`)
+## Instruction enrichment (`system:enrich`)
 
-`system:enrich` runs after `message:enrich` and adds instructions to the agent's system prompt for the current turn.
+`system:enrich` runs after `message:enrich` and adds instructions for the current turn.
 For teams, the same instructions go to the team and to each member agent.
-A reply resumed after a tool approval runs the hook again, and its instructions reach the agent's or team's new runs, while a run that paused keeps the system prompt it paused with.
+A reply resumed after a tool approval runs the hook again: new runs get the current stable instructions, but the paused run keeps its original system prompt and turn context.
+An agent's new run for the same message keeps the volatile instructions as they were sent, while new team member tasks get current volatile instructions after the task.
 Add items with `ctx.add_instruction()`, or return `EnrichmentItem` objects as with `message:enrich`:
 
 ```python
@@ -443,9 +591,10 @@ async def inject_room_tags(ctx: SystemEnrichContext) -> None:
         )
 ```
 
-Items are rendered in a `<mindroom_system_context>` block, with `"stable"` items first and `"volatile"` items last, each group sorted by key.
-`persist` has no effect here because system enrichment always applies to the current turn only.
-Changing the system prompt invalidates more of the provider's prompt cache, so use `system:enrich` only for room- or turn-scoped instructions that need system-level priority, and `message:enrich` with `persist=False` for live data.
+Use `cache_policy="volatile"` (the default) for instructions that may change between turns: they go in transient context after the message, cost their tokens on each turn that includes them, and leave the earlier prompt cache intact.
+Later turns, including replies to other people, still see volatile instructions where they were sent, so name the person or message each instruction applies to.
+Use `cache_policy="stable"` for instructions that rarely change: they go in the system prompt, and changing them makes the provider read the conversation again.
+`persist` does not control placement for `system:enrich`.
 The keys `matrix_message_target` and `room_instructions` are reserved; MindRoom replaces or drops hook items that use them.
 
 ## Enrichment in minimal mode
@@ -583,6 +732,9 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 Each hook runs under its timeout.
 A timeout cannot interrupt blocking code such as a CPU-bound loop, so a hook stuck in one stalls MindRoom until it returns.
 An exception or timeout is logged with the plugin and hook name and affects only that hook for that event, as described per mode under [Execution modes](#execution-modes), except for a required `agent:started` hook, a `contact:before_send` hook, whose failure denies the message, and a `tool:result_transform` hook, whose failure withholds the tool result from the model.
+A failed or invalid request rewrite leaves the previous messages in place; a failed or invalid after-answer hook loses its decision; the next hook still runs.
+At the nesting limit, neither model-loop hook runs, and a required before-call gate declines the call.
+A user Stop ends the reply even if a model-loop hook catches the cancellation.
 A hook that returns after its timeout expired, for example by catching the cancellation the timeout sends, counts as timed out.
 MindRoom does not retry a failed hook, so implement retries inside the hook if it needs them.
 A failing hook is invoked again on the next matching event, with no quarantine or cooldown, so fixing the code under [hot reload](plugins.md#live-development-hot-reload) takes effect on the next event.
@@ -650,6 +802,8 @@ All contexts include these fields:
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |
 | `CustomEventContext` | `payload`, `source_plugin`, `room_id`, `thread_id`, `sender_id` |
+| `BeforeRequestContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `model_name` (config name), `messages` (tuple including system messages), `token_limit` (window minus reserve, or `None`), `await count_tokens(messages=None)` (estimate, including tools) |
+| `AfterAnswerContext` | `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `message_received_depth`, `messages` (tuple ending with the answer), `answer`, `continuations` (plugin continuations in this reply, including before approval), `continue_with(text)`, `stop()` |
 | `ToolBeforeBatchContext` | `calls`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown` |
 | `ToolBeforeCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `declined`, `decline_reason`, `decline(reason)` |
 | `ToolAfterCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `result`, `error`, `blocked`, `duration_ms` |
@@ -665,6 +819,11 @@ Calls report false in [voice calls](voice-calls.md), [listening](configuration/a
 The call a [pre-approved scheduled call](scheduling.md#pre-approved-tool-calls) stores also reports false, since its reply shows only `run_scheduled_call`.
 Direct workflow replies also report `shown=False` for their workflow start, since they show no tool trace.
 `chat_preview()` returns the call's arguments as that reply's tool trace previews them, with secrets redacted, each value and the whole preview capped by [`defaults.tool_trace_preview`](configuration/agents.md#defaults) (2,000 and 2,500 characters by default), or `None` when `shown` is false, so a plugin that mirrors tool activity elsewhere shows no more than the chat does.
+
+| Request view | Fields |
+| --- | --- |
+| `RequestMessage` | `role` (`system`, `user`, `assistant`, `tool`), `text`, `id` (fresh by default), `tool_calls` (tuple), `tool_call_id`, `tool_name`, `has_media`, `is_context` (MindRoom-added context or notice) |
+| `RequestToolCall` | `id`, `name`, `arguments` (JSON text) |
 
 ### Reply memory exposures
 

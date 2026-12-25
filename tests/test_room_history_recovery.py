@@ -16,7 +16,7 @@ from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome, Hist
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import ConversationCursor, DepartureSource, HydrationPolicy
 from mindroom.event_journal.projection import ProjectedEvent
-from mindroom.matrix import conversation_hydration
+from mindroom.matrix import projected_events
 from mindroom.matrix.conversation_hydration import (
     _MESSAGES_PAGE_LIMIT,
     ConversationHydrator,
@@ -57,7 +57,6 @@ def projected(event_id: str, body: str, *, ts: int, thread_id: str | None = None
         sender=ALICE,
         origin_server_ts=ts,
         content={"msgtype": "m.text", "body": body},
-        replaces_event_id=None,
         redacts_event_id=None,
     )
 
@@ -364,7 +363,7 @@ async def test_repair_streams_twenty_thousand_edit_heavy_events_in_page_batches(
     """A maximum proof walk must never become one maximum-sized Python tuple."""
     CountingProjectedEvent.live = 0
     CountingProjectedEvent.peak = 0
-    monkeypatch.setattr(conversation_hydration, "ProjectedEvent", CountingProjectedEvent)
+    monkeypatch.setattr(projected_events, "ProjectedEvent", CountingProjectedEvent)
     recovery = await record_room_history_recovery(principal, ROOM)
     assert recovery is not None
     client = LazyEditedHistoryClient(total_events=20_000)
@@ -381,7 +380,7 @@ async def test_repair_streams_twenty_thousand_edit_heavy_events_in_page_batches(
     assert client.generated_events == 20_000
     assert len(recording.installed_batch_sizes) == 200
     assert max(recording.installed_batch_sizes) <= _MESSAGES_PAGE_LIMIT
-    assert CountingProjectedEvent.peak <= _MESSAGES_PAGE_LIMIT * 2
+    assert 0 < CountingProjectedEvent.peak <= _MESSAGES_PAGE_LIMIT * 2
     assert recording.settlements == 1
     assert await visible_message_count(principal) == 4_000
     page = await principal.read_conversation(room_id=ROOM, thread_id=None, limit=10)
@@ -597,7 +596,7 @@ async def test_unreadable_server_exhaustion_settles_the_repair(
     assert await bodies(principal) == ["readable"]
     assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=None)
     assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=None)
-    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+    assert (await principal.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
 
 @pytest.mark.parametrize("require_complete", [False, True])
@@ -858,12 +857,13 @@ async def test_recording_retracts_completeness_for_the_room_and_all_threads(
 
     assert outcome is HistoryRecoveryOutcome.TRUNCATED
     for thread_id in conversations:
-        assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
+        # The room spent its budget. Each thread still owes its own post-gap walk.
+        assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id) is (thread_id is None)
         assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
         coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=thread_id)
         assert coverage is not None
         assert not coverage.reached_its_end
-        assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=thread_id)
+        assert (await principal.read_conversation(room_id=ROOM, thread_id=thread_id, limit=1)).hydration_truncated
 
 
 async def test_truncated_obligation_leaves_bounded_context_readable_but_incomplete(
@@ -897,7 +897,7 @@ async def test_truncated_obligation_leaves_bounded_context_readable_but_incomple
     coverage = await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=None)
     assert coverage is not None
     assert not coverage.reached_its_end
-    assert await principal.conversation_hydration_was_truncated(room_id=ROOM, thread_id=None)
+    assert (await principal.read_conversation(room_id=ROOM, thread_id=None, limit=1)).hydration_truncated
 
 
 async def test_a_new_abandonment_resets_truncated_to_repairable(principal: PrincipalStore) -> None:
@@ -1030,7 +1030,8 @@ async def test_truncated_settlement_keeps_markers_despite_unreadable_events(prin
     )
 
     assert outcome is HistoryRecoveryOutcome.TRUNCATED
-    assert await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
+    assert await principal.conversation_hydration_coverage(room_id=ROOM, thread_id=thread_id) is not None
+    assert not await principal.conversation_is_hydrated(room_id=ROOM, thread_id=thread_id)
     assert not await principal.conversation_is_complete(room_id=ROOM, thread_id=thread_id)
 
 

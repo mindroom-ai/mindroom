@@ -41,7 +41,13 @@ concurrency:
 
 jobs:
   swift-tests:
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -52,7 +58,13 @@ jobs:
         run: swift test --package-path macos/MindRoom
 
   desktop-macos-tests:
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -68,7 +80,13 @@ jobs:
           tests/test_desktop_macos_secure_input.py
 
   packaging:
-    runs-on: macos-latest
+    runs-on: >-
+      ${{
+        github.repository == 'mindroom-ai/mindroom'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && 'blacksmith-6vcpu-macos-latest'
+        || 'macos-latest'
+      }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

@@ -24,6 +24,7 @@ Turn handling applies the general [architecture principles](../dev/2026-04-15-mi
 
 The gate-to-dispatch seam is one-way: the gate hands dispatch each turn together with what dispatch may know about the queue it left, so dispatch never holds the gate and the gate is built after the dispatcher it calls.
 The queued notices of follow-ups still waiting behind a flushed batch are a snapshot taken at the flush, but whether the queue holds another run stays a live read, because dispatch asks after awaiting the turn's context and a message admitted meanwhile must still keep a newer message from absorbing the turn out of receipt order.
+Within the same gate queue, people's input goes before waiting automation, with receipt order preserved within each group and interrupted replies keeping their replay place.
 An interactive selection crosses the gate as a value its owner runs after the gate, not as a closure.
 
 The dispatch-to-execution seam is one-way too: dispatch hands the runner immutable values, and the runner assembles the final payload itself after it takes the lifecycle lock.
@@ -71,11 +72,11 @@ A reply its user stops settles its run the same way at once, since no replay con
 A run stopped before it called a tool settles the same way once a response of it had begun, and so does an attempt that continues an approved run's turn.
 The note is MindRoom's, not the agent's words, so memory extraction, compaction hooks and the knowledge graph keep the text the stopped response showed and leave the note out.
 A run stopped before its first response began, a team's reply, and a turn that another cancellation ended, such as a failed delivery, keep the prose record of what the reply showed.
-An approved run stopped while it still works after its approval keeps the cancelled row it stored, which history skips.
+A reply stopped after its approved run has started keeps what the run did in history, just like any other stopped reply.
 A recovered run is history like any finished run, so the agent's limits, the request's budget and compaction apply to it unchanged; the replay's prompt therefore still lists the bounded previews of the recorded tool calls, after the cached prefix, so a request that history trimmed or folded still names the calls whose effects stand.
 The retry of an edit's regeneration recovers that edit's own attempts the same way, so the edit's commit, which every retry repeats, removes what answered the text before the edit and keeps the runs that read the edit itself; a newer edit's regeneration takes over no attempt and starts fresh.
 A turn restarts cut short more than twice stops continuing from its recovered runs and takes them out of history, in case continuing from them is what stops it, which leaves it the bounded previews of its recorded tool calls.
-An approved run's resume saves no checkpoint, since the paused row is what an approval cut short settles from; a run that paused for a subagent without tool jobs is continued by its own turn with the subagent's answer and checkpoints as before.
+An approved run's resume saves no checkpoint, since the paused row is what an approval cut short settles from.
 A subagent job's child is the exception: its job asks for its approvals and resumes each paused row once, so nothing settles from that row, and its approved resume checkpoints as its fresh run does, and before each approved call, because a crash that left the paused row would end its job where a restart continues it.
 An interrupted edit regeneration also stays pending: a retry of the same edit recovers its attempts as above, and a newer edit's regeneration starts fresh, because it replaced the prompt the stopped attempts answered; a regeneration's approved resume that was cut short continues below what it showed, as an interrupted turn does.
 
@@ -187,8 +188,9 @@ The user-visible history behavior is on [Conversation history](../configuration/
 - Deleting a human message that a route answers for deletes that route, hidden or an old visible relay (the router relayed visibly in every release before the router-free change, v2026.11.459 the newest when written): the routed reply ends, and its approval wait with it, exactly as for a directly sent message, because reply discovery matches exact logical ids and the redacted alias is resolved to its sources first.
 - Nothing durable records that history cleanup is owed: every response derives it from the recorded redactions, so a crash between redaction and cleanup, or a redacted event no turn owns, needs no recovery path.
 - Approval creation and source-redaction admission serialize, so an approval cannot acquire a source that a deletion already settled.
-- Redacted replay can stay in local session storage until its history scope next serves a response, because cleanup runs only then.
-  Approval continuations, manual compaction, and voice-call turns do not run the check either.
+- Redacted replay can stay in local session storage until the next ordinary reply, manual compaction, or idle compaction in its history scope cuts it.
+  An approval continuation blanks deleted message text in the stored runs without cutting the history, because a cut would also remove the waiting run.
+  An approval waited for in place resumes no stored run, so its reply keeps what it read, and voice-call turns do not run the redaction check.
 - Semantic memory backends such as Mem0 keep their own lifecycle and are not changed by this cleanup.
 
 ## Approval Event Client Contract
