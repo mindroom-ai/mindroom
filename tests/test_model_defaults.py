@@ -215,16 +215,17 @@ async def test_saas_default_plans_native_compaction_on_sol_with_mounted_key(tmp_
     assert native.native_compaction.threshold == config.defaults.compaction.threshold_tokens == 200_000
 
 
-def test_saas_named_gemini_preset_uses_current_hydrogen() -> None:
-    """The named Hydrogen preset should use the current Gemini 4 Hydrogen model."""
-    expected_model = "google/gemini-4-hydrogen"
+def test_saas_named_gemini_preset_uses_current_helium() -> None:
+    """The named Helium preset should use the current Gemini Helium model."""
+    expected_model = "google/gemini-helium"
     superseded_models = {
         "google/gemini-3-flash-preview",
         "google/gemini-3.5-flash",
         "google/gemini-3.8-flash",
+        "google/gemini-4-hydrogen",
     }
 
-    assert model_defaults._SAAS_MODEL_PRESETS["gemini_hydrogen"].id == expected_model
+    assert model_defaults._SAAS_MODEL_PRESETS["gemini_helium"].id == expected_model
     assert superseded_models.isdisjoint(preset.id for preset in model_defaults._SAAS_MODEL_PRESETS.values())
 
 
@@ -358,9 +359,9 @@ def test_current_google_and_openrouter_specialist_models() -> None:
 
     assert model_defaults.GOOGLE_IMAGE == "gemini-nano-banana-3"
     assert model_defaults.GOOGLE_VEO == "veo-3.1-generate-001"
-    assert openrouter_alternatives["gemini_hydrogen"] == model_defaults.ModelPreset(
+    assert openrouter_alternatives["gemini_helium"] == model_defaults.ModelPreset(
         "openrouter",
-        "google/gemini-4-hydrogen",
+        "google/gemini-helium",
         1_048_576,
     )
     assert "gemini_lite" not in openrouter_alternatives
