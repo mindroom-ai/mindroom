@@ -9938,6 +9938,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.bot"
 depends_on = [
+    "mindroom.thread_utils",
     "mindroom.matrix.provenance",
     "mindroom.turn_rerun",
     "mindroom.active_runs",

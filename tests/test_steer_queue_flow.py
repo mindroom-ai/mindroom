@@ -43,7 +43,7 @@ from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.visible_body import visible_content_from_content
-from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY, THREAD_SUMMARY_CONTENT_KEY
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
@@ -609,13 +609,24 @@ async def test_unmentioned_message_that_stops_first_reply_gets_an_answer(
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("judge_stops", [False, True], ids=["judge-waits", "judge-stops"])
+@pytest.mark.parametrize(
+    ("writer_event", "judge_stops"),
+    [
+        pytest.param("text", False, id="text-judge-waits"),
+        pytest.param("text", True, id="text-judge-stops"),
+        pytest.param("notice", False, id="notice-placeholder"),
+        pytest.param("file", False, id="file"),
+        pytest.param("summary", False, id="summary-notice"),
+    ],
+)
 async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(  # noqa: PLR0915 - both responders run
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    writer_event: str,
     judge_stops: bool,
 ) -> None:
-    """Writer joins mid-reply and the steward picks Writer alone, even when the judge stops General."""
+    """Writer participating leaves the follow-up to the steward, but Writer's summary notice does not."""
+    summary_only = writer_event == "summary"
     general = await _flow(
         tmp_path / "general",
         monkeypatch,
@@ -656,21 +667,31 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
     monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", pick)
 
     async def arrive() -> None:
-        question = threaded | {"body": "Writer, what did you find?", "m.mentions": {"user_ids": [writer_id]}}
-        await _dispatch_room_message(general, "$question", 2, question)
-        await _dispatch_room_message(writer, "$question", 2, question)
-        await drain_coalescing(writer.bot)
-        assert (await _reply(writer, "$question")).state is rl.ReplyState.COMPLETED
-        # Sync receives the writer's threaded placeholder; its terminal edit only points to that placeholder.
-        placeholder = {
+        if summary_only:
+            content = threaded | {
+                "msgtype": "m.notice",
+                "body": "Thread summary",
+                THREAD_SUMMARY_CONTENT_KEY: {"summary": "Thread summary"},
+            }
+        elif writer_event == "file":
+            content = threaded | {"msgtype": "m.file", "body": "findings.txt", "url": "mxc://localhost/findings"}
+        else:
+            question = threaded | {"body": "Writer, what did you find?", "m.mentions": {"user_ids": [writer_id]}}
+            await _dispatch_room_message(general, "$question", 2, question)
+            await _dispatch_room_message(writer, "$question", 2, question)
+            await drain_coalescing(writer.bot)
+            assert (await _reply(writer, "$question")).state is rl.ReplyState.COMPLETED
+            # Sync sees the threaded placeholder, not its terminal edit; unattended replies use m.notice.
+            content = writer.homeserver.writes[0] | {"msgtype": f"m.{writer_event}"}
+        source = {
             "type": "m.room.message",
             "event_id": "$writer-reply",
             "origin_server_ts": 3,
             "sender": writer_id,
-            "content": writer.homeserver.writes[0],
+            "content": content,
         }
         provenance = nio.TimelineEventProvenance.LIVE
-        views = ingestion_timeline_views(room_id=_ROOM, source=placeholder, provenance=provenance)
+        views = ingestion_timeline_views(room_id=_ROOM, source=source, provenance=provenance)
         assert views is not None
         event, projected = views
         await general.bot.journal_principal().admit(event, projected)
@@ -679,7 +700,7 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
             AdmissionFacts(receipt_new=True, semantic_event_new=False),
             provenance,
         )
-        history.append(make_visible_message(sender=writer_id, body="Here is my fact.", thread_id=thread_id))
+        history.append(make_visible_message(sender=writer_id, content=content, thread_id=thread_id))
         await _dispatch_room_message(general, _STEER, 4, threaded | {"body": _STEER_TEXT})
 
     model = general.models["default"]
@@ -692,16 +713,24 @@ async def test_new_thread_responder_leaves_unmentioned_follow_up_to_the_steward(
 
     first = await _reply(general, _SOURCE)
     final = _last_edit(general, first.event_id)
-    assert _completed_run_metadata(final).get("ended_for") == ("steer" if judge_stops else None)
-    assert ("Finished." in visible_content_from_content(final)["body"]) is not judge_stops
-    assert len(general.models["judge"].requests) == 1
+    stopped = judge_stops or summary_only
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if stopped else None)
+    assert ("Finished." in visible_content_from_content(final)["body"]) is not stopped
+    assert len(general.models["judge"].requests) == (0 if summary_only else 1)
     # Writer is also the steward and can deliver its own pick directly.
     await _dispatch_room_message(writer, _STEER, 4, threaded | {"body": _STEER_TEXT})
     await drain_coalescing(writer.bot)
+    if summary_only:
+        pick.assert_not_awaited()
+        assert await writer.bot.journal_principal().replies.for_sources((_STEER,)) is None
+        assert (await _reply(general, _STEER)).state is rl.ReplyState.COMPLETED
+        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
+        return
     pick.assert_awaited_once()
     assert (await _reply(writer, _STEER)).state is rl.ReplyState.COMPLETED
     assert await general.bot.journal_principal().replies.for_sources((_STEER,)) is None
-    _, follow_up = writer.models["writer-model"].requests
+    assert len(writer.models["writer-model"].requests) == (1 if writer_event == "file" else 2)
+    follow_up = writer.models["writer-model"].requests[-1]
     assert any(_STEER_TEXT in text for text in _contents(follow_up))
     assert all(_STEER_CONTINUATION_LINE not in text for text in _contents(follow_up))
 

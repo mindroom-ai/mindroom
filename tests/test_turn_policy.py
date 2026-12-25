@@ -1414,7 +1414,12 @@ async def test_an_absent_mention_follows_the_rooms_ordinary_reply_rules(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("case", ["timeline", "managed", "degraded-thread", "adaptive-thread", "hidden", "unknown"])
-async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agents(config: Config, case: str) -> None:
+@pytest.mark.parametrize("stopped_reply", [False, True], ids=["normal", "stopped-reply"])
+async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agents(
+    config: Config,
+    case: str,
+    stopped_reply: bool,
+) -> None:
     """Two distinct visible tags remain strict; tagging a hidden agent behaves like an unrecognized ID."""
     config.rooms["grant"] = RoomConfig()
     for name in ("backup", "dev", "hidden"):
@@ -1465,7 +1470,10 @@ async def test_off_room_team_requests_reject_once_without_disclosing_hidden_agen
         )
         if case == "adaptive-thread" and name == "backup":
             assert policy.adaptive_participation(context=context, room=room, requester_user_id=_SENDER) is None
-        dispatch = _dispatch(context, agent_name=name, room_id=room.room_id)
+        dispatch = replace(
+            _dispatch(context, agent_name=name, room_id=room.room_id),
+            stopped_reply=stopped_reply and name == "backup",
+        )
         if name != ROUTER_AGENT_NAME:
             assert policy.not_for_this_agent(room, event.source, dispatch.target, dispatch.envelope) == (
                 rejects and name != "backup"

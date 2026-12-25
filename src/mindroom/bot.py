@@ -119,6 +119,7 @@ from .steward_duties import (
     room_state_response_as_steward,
 )
 from .thread_tags import THREAD_TAGS_EVENT_TYPE
+from .thread_utils import counts_as_thread_participation
 from .tool_jobs.client_cancel import cancel_room_jobs, cancel_stopped_reply_jobs, handle_job_cancel_event
 from .tool_jobs.follow_ups import follow_up_event, has_working_jobs_for_reply
 from .turn_policy import TurnPolicy, TurnPolicyDeps
@@ -1786,15 +1787,19 @@ class AgentBot:
             nio.TimelineEventProvenance.LIVE,
             nio.TimelineEventProvenance.RECOVERED,
         }
-        if facts.receipt_new and (admission.projected is not None or member_activity):
+        if facts.receipt_new and ((projected := admission.projected) is not None or member_activity):
             self.orchestrator.observe_room_activity(event.room_id)
             # The initial message carries the thread root, even when the terminal replacement does not.
-            if event.thread_id and timeline_provenance is not nio.TimelineEventProvenance.HISTORY:
-                content = event.source.get("content")
+            if projected and projected.thread_id and timeline_provenance is not nio.TimelineEventProvenance.HISTORY:
                 author = self._ingress_validator.managed_entity_name_for_sender(event.sender)
-                is_text = isinstance(content, dict) and content.get("msgtype") in ("m.text", "m.emote")
-                if is_text and author not in (None, self.agent_name, ROUTER_AGENT_NAME):
-                    self._response_runner.lifecycle_coordinator.clear_unmentioned_steer(event.room_id, event.thread_id)
+                if author not in (None, self.agent_name, ROUTER_AGENT_NAME) and counts_as_thread_participation(
+                    projected.content,
+                    managed_sender=True,
+                ):
+                    self._response_runner.lifecycle_coordinator.clear_unmentioned_steer(
+                        event.room_id,
+                        projected.thread_id,
+                    )
         if live_member:
             parsed = nio.RoomMemberEvent.from_dict(dict(event.source))
             assert isinstance(parsed, nio.RoomMemberEvent)

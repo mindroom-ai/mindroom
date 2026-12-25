@@ -784,11 +784,17 @@ class TurnPolicy:
             return await self._plan_goal_resume(room, dispatch)
         is_router = self.deps.agent_name == ROUTER_AGENT_NAME
         context = dispatch.context
+        explicit_members = self._context_team_mentions(
+            context,
+            dispatch.requester_user_id,
+            room_id=room.room_id,
+        )
         # A judge can stop a reply without changing who owns the follow-up.
         # Only bypass normal planning when this responder has no competition.
         if (
             dispatch.stopped_reply
             and self._is_unmentioned(context)
+            and explicit_members is None
             and (disposition is None or disposition.fixed_reply is None)
             and not is_router
             and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id)
@@ -820,11 +826,6 @@ class TurnPolicy:
             else:
                 self.deps.logger.debug("Skipping response: room reply mode requires a mention to start a conversation")
             return DispatchPlan(kind="ignore")
-        explicit_members = self._context_team_mentions(
-            context,
-            dispatch.requester_user_id,
-            room_id=room.room_id,
-        )
         # A steward that may not answer this requester only routes their message.
         if not is_router and self.can_reply_to_sender_in_room(dispatch.requester_user_id, room.room_id):
             action = await self._resolve_response_action(

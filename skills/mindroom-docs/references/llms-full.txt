@@ -3757,6 +3757,7 @@ If another agent answers, it receives a note when the message mentions an absent
 
 A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
 In a `mentions` room such a thread needs a mention even when the room has one possible responder.
+If a message already stopped an agent's reply and no other agent there could answer it, that agent answers even if a mention would normally be required.
 
 ### Bot accounts
 
