@@ -162,20 +162,19 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
     post_commit: list[PostCommitEffect] = []
     for effect in transition.effects:
         _run(transaction, principal_id, transition, effect, post_commit)
-    if transition.reply is not None:
-        # Dispatch failures (including preparation after admission) bypass normal turn settlement.
-        if (
-            transition.applied
-            and transition.reply.state is rl.ReplyState.FAILED
-            and transition.reply.owed_write is not None
-            and transition.reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
-        ):
-            goals.pause_bound(transaction, transition.reply, "turn_error")
-        elif transition.applied and transition.abandons_answer:
-            goals.pause_bound(transaction, transition.reply, "turn_error", requester_only=True)
-        held = reply_messages.held_by(transaction, principal_id, transition.reply.reply_id)
-        if held != transition.reply.approval_id:
-            transition = replace(transition, reply=replace(transition.reply, approval_id=held))
+    if (reply := transition.reply) is not None:
+        if transition.applied and reply.state in {rl.ReplyState.FAILED, rl.ReplyState.GONE}:
+            # Neither state can deliver the question. The guarded update preserves prior settlement and is idempotent.
+            # Dispatch errors and permanent delivery failures also pause active goals.
+            pauses_active = (
+                reply.state is rl.ReplyState.FAILED
+                and reply.owed_write is not None
+                and reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
+            )
+            goals.pause_bound(transaction, reply, "turn_error", requester_only=not pauses_active)
+        held = reply_messages.held_by(transaction, principal_id, reply.reply_id)
+        if held != reply.approval_id:
+            transition = replace(transition, reply=replace(reply, approval_id=held))
     return AppliedTransition(transition=transition, post_commit=tuple(post_commit))
 
 
@@ -597,11 +596,13 @@ def _apply_stop(
     """Apply a Stop to a reply, cancelling its span when this bot instance runs it and its jobs that await approval."""
     span_live = _runs_here(transaction, principal_id, reply, span)
     facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
-    applied = apply(transaction, principal_id, rl.stop(reply, span, facts, now_ns=now_ns))
-    if not applied.transition.applied:
-        return applied
-    if not superseded_by_edit and not reply.terminal:
+    transition = rl.stop(reply, span, facts, now_ns=now_ns)
+    if transition.applied and not superseded_by_edit and not reply.terminal:
+        # A Stop can restore a failed reply; record the user's reason before terminal settlement.
         goals.pause_bound(transaction, reply, "stopped_by_user")
+    applied = apply(transaction, principal_id, transition)
+    if not transition.applied:
+        return applied
     return replace(applied, post_commit=(ReplyStopped(reply.reply_id), *applied.post_commit))
 
 

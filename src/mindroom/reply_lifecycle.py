@@ -377,8 +377,6 @@ class Transition:
     claimed: Span | None = None
     # Why the rules ended this reply as an event they do not model; the store logs it.
     unmodeled: str | None = None
-    # This exit leaves no answer, replay, or approval that can still answer this span.
-    abandons_answer: bool = False
 
     @property
     def applied(self) -> bool:
@@ -1413,7 +1411,7 @@ def _approval_failed(
     updated = _set_state(updated, state, now_ns)
     if state is ReplyState.CANCELLED:
         updated = _stop_applied(updated)
-    return Transition(outcome=Outcome.APPLIED, reply=updated, spans=spans, abandons_answer=not stopped_by_user)
+    return Transition(outcome=Outcome.APPLIED, reply=updated, spans=spans)
 
 
 def approval_failure_note(
@@ -1604,13 +1602,7 @@ def sources_settled_without_reply(reply: Reply, span: Span, *, now_ns: int) -> T
     if not span.ended:
         spans = (_end(span, SpanOutcome.SUPPRESSED),)
     if reply.event_id is None or (reply.placeholder_only and reply.confirmed):
-        return Transition(
-            outcome=Outcome.APPLIED,
-            reply=_gone(updated, now_ns),
-            spans=spans,
-            effects=effects,
-            abandons_answer=True,
-        )
+        return Transition(outcome=Outcome.APPLIED, reply=_gone(updated, now_ns), spans=spans, effects=effects)
     if reply.unapplied_stop:
         # A Stop recorded before the sources settled decides how the reply ends.
         return Transition(
@@ -1628,7 +1620,6 @@ def sources_settled_without_reply(reply: Reply, span: Span, *, now_ns: int) -> T
         reply=_set_state(updated, ReplyState.FAILED, now_ns, owed_write=owed),
         spans=spans,
         effects=effects,
-        abandons_answer=True,
     )
 
 
@@ -1701,13 +1692,7 @@ def sources_deleted(reply: Reply, span: Span | None, *, now_ns: int) -> Transiti
         if reply.approval_id is None
         else FenceApproval(reply.approval_id, ApprovalFailureKind.USER_STOP)
     )
-    return Transition(
-        outcome=Outcome.APPLIED,
-        reply=_gone(updated, now_ns),
-        spans=spans,
-        effects=(*cancel, ending),
-        abandons_answer=reply.approval_id is None,
-    )
+    return Transition(outcome=Outcome.APPLIED, reply=_gone(updated, now_ns), spans=spans, effects=(*cancel, ending))
 
 
 def departed(reply: Reply, current: Span | None, *, now_ns: int) -> Transition:
@@ -1726,7 +1711,7 @@ def departed(reply: Reply, current: Span | None, *, now_ns: int) -> Transition:
         stop_button_event_id=None,
         owed_write=None,
     )
-    return Transition(outcome=Outcome.APPLIED, reply=updated, spans=spans, effects=effects, abandons_answer=True)
+    return Transition(outcome=Outcome.APPLIED, reply=updated, spans=spans, effects=effects)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1800,18 +1785,12 @@ def _ended_by_restart(reply: Reply, updated: Reply, last: Span, ended: tuple[Spa
         return Transition(outcome=Outcome.APPLIED, reply=_restore(updated, last, kept, now_ns), spans=ended)
     if reply.event_id is None and reply.reply_sequence == 0:
         # It never wrote anything: a restart note would be a message of its own.
-        return Transition(
-            outcome=Outcome.APPLIED,
-            reply=_set_state(updated, ReplyState.GONE, now_ns),
-            spans=ended,
-            abandons_answer=True,
-        )
+        return Transition(outcome=Outcome.APPLIED, reply=_set_state(updated, ReplyState.GONE, now_ns), spans=ended)
     owed = OwedWrite(last.span_id, NoteKind.RESTART)
     return Transition(
         outcome=Outcome.APPLIED,
         reply=_set_state(updated, ReplyState.FAILED, now_ns, owed_write=owed),
         spans=ended,
-        abandons_answer=True,
     )
 
 
@@ -1839,7 +1818,6 @@ def removed_entity(reply: Reply, span: Span, *, now_ns: int) -> Transition:
         reply=_set_state(_stop_applied(updated), ReplyState.FAILED, now_ns),
         spans=spans,
         effects=_settle_sources(reply, span, answered=False),
-        abandons_answer=True,
     )
 
 

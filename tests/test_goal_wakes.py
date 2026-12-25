@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
@@ -11,6 +12,7 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom.dispatch_source import ScheduledHistoryBudget
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.models import DepartureSource, EventKind
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import Cancelled, Completed, Failed, FailureCause, Owed, Suppressed, Suppression
@@ -20,25 +22,29 @@ from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.owner_run_options import OwnerRun, owner_run_metadata, restore_owner_run, resume_owner_run
 from mindroom.reply_presentation import Presentation, Segment
-from mindroom.reply_scope import suppress_decision, terminal_write
+from mindroom.reply_scope import interrupted_end, suppress_decision, terminal_write
 from mindroom.run_metadata_keys import MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY, OWNER_RUN_METADATA_KEY
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnTrust
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import DENY_ALL
 from tests import test_event_journal_store as journal_tests
+from tests.approval_continuation_helpers import approval_continuation
 from tests.fakes.scripted_model import answer, calls, tool_call
 from tests.goal_helpers import goal_context
 from tests.journal_membership_helpers import admit_room_membership
-from tests.reply_span_helpers import reply_span, seed_finished_reply
+from tests.reply_span_helpers import pause_shown_reply, reply_span, seed_finished_reply
 from tests.response_runner_helpers import _plain_request, _target
 from tests.test_reply_endings_characterization import _team_reply, _turn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.goals import Goal
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.final_delivery import TurnEnding
+    from mindroom.message_target import MessageTarget
+    from mindroom.reply_scope import SpanHandle
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.turn_record import FixedReply
 
@@ -260,27 +266,24 @@ async def test_requester_wait_only_binds_a_new_direct_reply(journal_store: Event
     assert (saved.auto_wake_count, saved.last_wake_at) == (1, waiting.last_wake_at)
 
 
-@pytest.mark.parametrize("ending", ["redacted", "owner-removed", "replay-dropped", "room-departed"])
-@pytest.mark.parametrize("journal_database", ["sqlite", "postgres"], indirect=True)
-async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
-    journal_database: Callable[[], EventJournalStore],
-    ending: Literal["redacted", "owner-removed", "replay-dropped", "room-departed"],
-) -> None:
-    """The original goal stays, but it cannot wait for an answer after its new question is abandoned."""
-    store = journal_database()
-    principal = store.principal("general@alice")
-    target = _target(thread_id="$thread")
-    room_id, thread_id = target.room_id, target.resolved_thread_id
-    await admit_room_membership(principal, room_id, "join")
+@asynccontextmanager
+async def _requester_follow_up(
+    store: EventJournalStore,
+    principal: PrincipalStore,
+    target: MessageTarget,
+    *,
+    progress_event_id: str | None,
+) -> AsyncIterator[tuple[SpanHandle, Goal]]:
+    """Start a goal, answer its first question, then commit a new wait before delivery."""
     start = replace(
         _plain_request(target, source_event_id="$task"),
         disposition=SourceDisposition.GOAL,
         prompt="/goal check deployment",
     )
     assert (await _admit(store, start, "first-reply"))[0].owner_run is not None
-    original = await store.goals.get(room_id, thread_id)
+    original = await store.goals.get(start.room_id, start.thread_id)
     assert original is not None
-    assert await store.goals.change(original, "wait_requester", "Need the region")
+    assert await store.goals.change(original, "wait_requester", "Need the region") is not None
     follow_up = _plain_request(target, source_event_id="$follow-up")
     envelope = follow_up.response_envelope
     follow_up = replace(
@@ -290,21 +293,86 @@ async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
     async with reply_span(
         principal,
         source_event_id="$follow-up",
-        room_id=room_id,
-        thread_id=thread_id,
+        room_id=follow_up.room_id,
+        thread_id=follow_up.thread_id,
         entity_name="general",
-    ) as second:
-        admitted, notice = await _admit(store, follow_up, second.reply_id)
+        placeholder_event_id=progress_event_id,
+    ) as handle:
+        admitted, notice = await _admit(store, follow_up, handle.reply_id)
         assert admitted.owner_run is not None
         assert notice is None
-        active = await store.goals.get(room_id, thread_id)
+        active = await store.goals.get(follow_up.room_id, follow_up.thread_id)
         assert active is not None
-        assert (active.goal_id, active.status, active.bound_reply_id) == (original.goal_id, "active", second.reply_id)
+        assert (active.goal_id, active.status, active.bound_reply_id) == (original.goal_id, "active", handle.reply_id)
         waiting = await store.goals.change(active, "wait_requester", "Need the environment")
         assert waiting is not None
         assert waiting.waiting_for_requester
+        yield handle, waiting
 
-    if ending == "redacted":
+
+async def _freeze_interruption(principal: PrincipalStore, handle: SpanHandle) -> None:
+    cancelled = Cancelled("interrupted")
+    interrupted = interrupted_end(handle.reply, cancelled, delivery_started=True)
+    assert interrupted is not None
+    shown = Presentation(segments=(interrupted.note,))
+    write = terminal_write(handle, shown, state=interrupted.state, ending=cancelled)
+    frozen = await principal.enqueue_reply_row(
+        ReplyRowRequest(handle.reply_id, handle.span_id, write.decide, stage=write.stage),
+        PreparedReplyRow(payload={"msgtype": "m.text", "body": interrupted.note.text}),
+    )
+    assert frozen is not None
+    assert frozen.stage is rl.WriteStage.FINAL
+
+
+async def _fence_held_question(principal: PrincipalStore, handle: SpanHandle, event_id: str) -> None:
+    continuation = approval_continuation(
+        room_id=handle.reply.room_id,
+        thread_id=handle.reply.thread_id,
+        response_event_id=event_id,
+        sources=handle.span.sources,
+    )
+    held = await pause_shown_reply(principal, continuation, handle.span)
+    assert held is not None
+    assert await principal.approvals.request_approval_failure(
+        held.approval_id,
+        ApprovalFailure(rl.ApprovalFailureKind.RESTART),
+        expected_state=held.state,
+        expected_generation=held.generation,
+        expected_runtime_generation=held.runtime_generation,
+    )
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["redacted", "owner-removed", "replay-dropped", "room-departed", "interrupted-delivery", "held-redacted"],
+)
+@pytest.mark.parametrize("journal_database", ["sqlite", "postgres"], indirect=True)
+async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
+    journal_database: Callable[[], EventJournalStore],
+    ending: Literal[
+        "redacted",
+        "owner-removed",
+        "replay-dropped",
+        "room-departed",
+        "interrupted-delivery",
+        "held-redacted",
+    ],
+) -> None:
+    """The original goal stays, but it cannot wait for an answer after its new question is abandoned."""
+    store = journal_database()
+    principal = store.principal("general@alice")
+    target = _target(thread_id="$thread")
+    room_id, thread_id = target.room_id, target.resolved_thread_id
+    progress_event_id = "$progress" if ending in {"interrupted-delivery", "held-redacted"} else None
+    await admit_room_membership(principal, room_id, "join")
+    async with _requester_follow_up(store, principal, target, progress_event_id=progress_event_id) as (second, waiting):
+        if ending == "interrupted-delivery":
+            await _freeze_interruption(principal, second)
+        elif ending == "held-redacted":
+            await _fence_held_question(principal, second, "$progress")
+            assert await store.goals.get(room_id, thread_id) == waiting
+
+    if ending in {"redacted", "held-redacted"}:
         await journal_tests.admit(
             principal,
             "$redaction",
@@ -318,8 +386,9 @@ async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
     else:
         store = journal_database()
         principal = store.principal("general@alice")
-        if ending == "owner-removed":
-            assert await store.end_entity_replies(lambda name: name == "general", now_ns=time.time_ns()) == 1
+        if ending in {"owner-removed", "interrupted-delivery"}:
+            ended_count = await store.end_entity_replies(lambda name: name == "general", now_ns=time.time_ns())
+            assert ended_count == (1 if ending == "owner-removed" else 0)
         else:
             await principal.replies.write_generation("replacement")
             await principal.replies.owner_lost("replacement", now_ns=time.time_ns())
@@ -329,10 +398,18 @@ async def test_terminal_follow_up_pauses_its_undelivered_requester_wait(
 
     ended = await principal.replies.load(second.reply_id)
     assert ended is not None
-    assert ended.state is (rl.ReplyState.FAILED if ending == "owner-removed" else rl.ReplyState.GONE)
-    assert ended.event_id is None
+    assert ended.state is (
+        rl.ReplyState.FAILED if ending in {"owner-removed", "interrupted-delivery"} else rl.ReplyState.GONE
+    )
+    assert ended.event_id == progress_event_id
     assert ended.owed_write is None
-    assert not await principal.is_pending("$follow-up")
+    if ending == "held-redacted":
+        assert ended.approval_id is not None
+        retained = await principal.approvals.approval_continuation(ended.approval_id)
+        assert retained is not None
+        assert retained.failure == ApprovalFailure(rl.ApprovalFailureKind.RESTART)
+    else:
+        assert not await principal.is_pending("$follow-up")
     assert "$follow-up" not in await principal.replies.continued_replies()
     paused = await store.goals.get(room_id, thread_id)
     assert paused is not None
