@@ -124,10 +124,11 @@ async def test_rooms_shows_spaces_and_only_direct_current_parents(
 ) -> None:
     """List spaces and rooms as in the client's sidebar, including changes in the latest timeline event."""
     garden, shed, archive = (f"!{name}:example.com" for name in ("garden", "shed", "archive"))
-    seeds, tools, former = (f"!{name}:example.com" for name in ("seeds", "tools", "former"))
+    seeds, tools, former, orchard = (f"!{name}:example.com" for name in ("seeds", "tools", "former", "orchard"))
+    invitation = invited_room(OWNER, "@bob:example.com", "Orchard")["invite_state"]["events"]
 
-    def child(room_id: str, *, removed: bool = False) -> dict[str, object]:
-        return state_event("m.space.child", {} if removed else {"via": ["example.com"]}, state_key=room_id)
+    def child(room_id: str, **content: object) -> dict[str, object]:
+        return state_event("m.space.child", content, state_key=room_id)
 
     def space(name: str, *children: str, latest: tuple[dict[str, object], ...] = ()) -> dict[str, object]:
         return joined_room(timeline=latest) | {
@@ -135,25 +136,29 @@ async def test_rooms_shows_spaces_and_only_direct_current_parents(
                 "events": [
                     state_event("m.room.create", {"type": "m.space"}),
                     state_event("m.room.name", {"name": name}),
-                    *(child(room_id) for room_id in children),
+                    *(child(room_id, via=["example.com"]) for room_id in children),
                 ],
             },
         }
 
     homeserver.answers[SYNC_PATH] = sync_answer(
         join={
-            archive: space("Rainy days", latest=(child(seeds),)),
-            garden: space("Garden\n| plans", shed, seeds, former, latest=(child(former, removed=True),)),
-            shed: space("Shed", tools),
-            seeds: joined_room("Seeds"),
+            archive: space("Rainy days", latest=(child(seeds, via=["example.com"]),)),
+            garden: space("Garden\n| plans", shed, seeds, former, latest=(child(former),)),
+            shed: space("Shed", tools, latest=(child(former, via=[]),)),
+            seeds: joined_room("Seeds", timeline=(child(former, via=["example.com"]),)),
             tools: joined_room("Tools"),
             former: joined_room("Former"),
+        },
+        invite={
+            orchard: {"invite_state": {"events": [state_event("m.room.create", {"type": "m.space"}), *invitation]}}
         },
     )
 
     every = await read_rooms(client, query=None, limit=None)
     found = await read_rooms(client, query=" GaRdEn ", limit=None)
 
+    invited = f"{orchard} | Orchard | space | invited by @bob:example.com"
     lines = [
         f"{former} | Former",
         f"{garden} | Garden ¦ plans | space",
@@ -162,7 +167,7 @@ async def test_rooms_shows_spaces_and_only_direct_current_parents(
         f"{shed} | Shed | space | in Garden ¦ plans",
         f"{tools} | Tools | in Shed",
     ]
-    assert every == {"rooms": lines, "left_out": 0}
+    assert every == {"rooms": [invited, *lines], "left_out": 0}
     assert found == {"rooms": [lines[1], *lines[3:5]], "left_out": 0}
     assert homeserver.paths() == [SYNC_PATH, SYNC_PATH]
 

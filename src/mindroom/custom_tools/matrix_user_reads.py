@@ -458,7 +458,7 @@ async def read_rooms(
     parents: dict[str, list[str]] = {}
     for room in listed:
         for child in room.children:
-            parents.setdefault(child, []).append(_name(room.name) or room.room_id)
+            parents.setdefault(child, []).append(room.name or room.room_id)
     if needle:
         listed = [
             room
@@ -478,17 +478,16 @@ async def _space_page(
     page_token: str | None,
     count: int,
 ) -> dict[str, object]:
-    parameters = _page_query({"limit": count, "max_depth": 1}, page_token)
+    # The first page starts with the space itself, which is not one of its rooms.
+    parameters = _page_query({"limit": count if page_token else count + 1, "max_depth": 1}, page_token)
     path = f"/rooms/{quote(room_id, safe='')}/hierarchy?{parameters}"
     page = await matrix_json(client, "GET", path, version="v1")
     rooms = json_objects(page, "rooms")
-    # Only the first page starts with the requested room's own summary.
     if not page_token and (not rooms or rooms[0].get("room_id") != room_id or rooms[0].get("room_type") != "m.space"):
         msg = "That room is not a space."
         raise MatrixRequestError(msg)
     children = [child for child in rooms if child.get("room_id") != room_id]
-    joined_ids = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms") if children else []
-    joined = {item for item in joined_ids if isinstance(item, str)} if isinstance(joined_ids, list) else None
+    joined = (await matrix_json(client, "GET", "/joined_rooms")).get("joined_rooms", [])
     lines = []
     for child in children:
         name = _name(child.get("name")) or _name(child.get("canonical_alias"))
@@ -497,8 +496,9 @@ async def _space_page(
         space = "space" if child.get("room_type") == "m.space" else None
         count_members = _count(child.get("num_joined_members"))
         members = f"{count_members} member{'s' if count_members != 1 else ''}"
-        membership = ("joined" if child_id in joined else "not joined") if joined is not None else None
-        lines.append(_line(child_id, name or "(no name)", space, members, membership))
+        lines.append(
+            _line(child_id, name or "(no name)", space, members, "joined" if child_id in joined else "not joined"),
+        )
     result: dict[str, object] = {"rooms": lines}
     if isinstance(token := page.get("next_batch"), str) and token:
         result["next_page_token"] = token

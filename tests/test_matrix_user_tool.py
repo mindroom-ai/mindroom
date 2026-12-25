@@ -431,8 +431,9 @@ async def test_a_space_named_by_alias_lists_its_rooms_and_continues(config: Conf
     )
     assert homeserver.paths() == [DIRECTORY_PATH, hierarchy, joined, hierarchy, joined]
     first_request, second_request = homeserver.requests_to(hierarchy)
-    assert first_request.query == {"limit": ["4"], "max_depth": ["1"], "user_id": [OWNER]}
-    assert second_request.query == {**first_request.query, "from": [cursor]}
+    # The first page also holds the space itself.
+    assert first_request.query == {"limit": ["5"], "max_depth": ["1"], "user_id": [OWNER]}
+    assert second_request.query == {**first_request.query, "limit": ["4"], "from": [cursor]}
 
 
 @pytest.mark.asyncio

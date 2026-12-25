@@ -246,7 +246,8 @@ class MatrixUserTools(Toolkit):
 
         Actions (room_id: ID, #alias, or configured room name):
         - rooms: Their rooms, invitations and spaces with direct parents, unread first (limit: default 20).
-          With room_id: the space's rooms, even unjoined; page_token continues. query matches names (or parents without room_id).
+          query matches room or space names. With room_id: that space's rooms, even unjoined; page_token continues, and
+          query matches names on that page.
         - messages: room_id's newest messages (limit: default 30); page_token continues into older ones.
           With thread_id: that thread's root and newest replies. With event_id: that message and those around it.
         - search: Messages containing query, in all their rooms or in room_id; page_token continues.
