@@ -22,7 +22,8 @@ Modular FastAPI application with a thin entrypoint (`main.py`) that includes rou
 
 ### API Structure
 
-- `/admin/*` - Admin CRUD operations (React Admin compatible)
+- `/admin/{resource}` - Lists of accounts, subscriptions, instances, and audit logs
+- `/admin/accounts/*` - Account details, status control, and complete deletion
 - `/admin/metrics/*` - Dashboard and monitoring endpoints
 - `/admin/instances/*` - Instance control (start/stop/restart)
 - `/webhooks/stripe` - Payment event processing
