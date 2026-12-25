@@ -1081,7 +1081,8 @@ async def _cdp_click(
     )
 
 
-async def _cdp_fill(page: Page, target: ResolvedRef, value: str, *, warm_cdp: WarmCDPSession | None = None) -> None:
+async def cdp_fill(page: Page, target: ResolvedRef, value: str, *, warm_cdp: WarmCDPSession | None = None) -> None:
+    """Fill a CDP-addressed form field without auto-retrying side effects."""
     await _call_target_js(
         page,
         target,
@@ -1200,7 +1201,7 @@ async def dispatch_click(
     await resilient_click(page, _require_selector(target), click_kwargs=click_kwargs)
 
 
-async def dispatch_type(
+async def cdp_type(
     page: Page,
     target: ResolvedRef,
     *,
@@ -1209,17 +1210,7 @@ async def dispatch_type(
     submit: bool,
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
-    """Type or fill into a resolved target using Playwright locators or CDP targeting."""
-    if not target.needs_cdp_targeting:
-        locator = page.locator(_require_selector(target)).first
-        await (
-            dispatch_browser_input(locator.type, text, delay=75)
-            if slowly
-            else dispatch_browser_input(locator.fill, text)
-        )
-        if submit:
-            await dispatch_browser_input(locator.press, "Enter")
-        return
+    """Type or fill text into a CDP-addressed element, then press Enter when ``submit`` is set."""
     assert target.backend_dom_node_id is not None
     backend_node_id = target.backend_dom_node_id
     if slowly:
@@ -1238,7 +1229,7 @@ async def dispatch_type(
         await _run_with_target_cdp(page, target, warm_cdp, _focus_node, retry_on_detach=True)
         await dispatch_browser_input(page.keyboard.type, text, delay=75)
     else:
-        await _cdp_fill(page, target, text, warm_cdp=warm_cdp)
+        await cdp_fill(page, target, text, warm_cdp=warm_cdp)
     if submit:
         await dispatch_browser_input(page.keyboard.press, "Enter")
 
@@ -1300,17 +1291,14 @@ async def dispatch_drag(
     await dispatch_atomic_browser_gesture(drag, timeout=CDP_ACTION_TIMEOUT_SECONDS)
 
 
-async def dispatch_select(
+async def cdp_select(
     page: Page,
     target: ResolvedRef,
     values: list[str],
     *,
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
-    """Select options on a resolved target using Playwright select_option or CDP targeting."""
-    if not target.needs_cdp_targeting:
-        await dispatch_browser_input(page.select_option, _require_selector(target), values)
-        return
+    """Select options on a CDP-addressed ``<select>`` element without auto-retrying side effects."""
     matched = await _call_target_js(
         page,
         target,
@@ -1322,20 +1310,6 @@ async def dispatch_select(
     if not matched:
         msg = f"No matching <option> found for values {values!r}"
         raise ValueError(msg)
-
-
-async def dispatch_fill(
-    page: Page,
-    target: ResolvedRef,
-    value: str,
-    *,
-    warm_cdp: WarmCDPSession | None = None,
-) -> None:
-    """Fill a single form field using Playwright locators or CDP targeting."""
-    if target.needs_cdp_targeting:
-        await _cdp_fill(page, target, value, warm_cdp=warm_cdp)
-        return
-    await dispatch_browser_input(page.locator(_require_selector(target)).first.fill, value)
 
 
 async def dispatch_scroll(
@@ -1375,13 +1349,13 @@ async def dispatch_scroll(
 __all__ = [
     "ResolvedRef",
     "cdp_evaluate",
+    "cdp_fill",
     "cdp_screenshot",
+    "cdp_select",
     "cdp_set_input_files",
+    "cdp_type",
     "dispatch_click",
     "dispatch_drag",
-    "dispatch_fill",
     "dispatch_hover",
     "dispatch_scroll",
-    "dispatch_select",
-    "dispatch_type",
 ]
