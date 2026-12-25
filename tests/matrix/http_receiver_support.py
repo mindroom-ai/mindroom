@@ -38,7 +38,7 @@ class ReceiverBot:
     client: AsyncMock
     callback: Callable[[nio.AuthenticatedToDeviceEvent], asyncio.Task[None] | None]
     sender: str
-    steward: bool = True
+    eligible: bool = True
 
     def schedule(
         self,
@@ -101,7 +101,8 @@ def make_bot(
     callback = MatrixHttpReceiver(
         client=client,
         runtime_paths=paths,
-        answers_in_room=lambda room_id: room_id == ROOM_ID and bot.steward,
+        is_steward=lambda _room_id: False,
+        answers_in_room=lambda room_id: room_id == ROOM_ID and bot.eligible,
         target_getter=lambda: target,
         start_task=start_task,
     ).receive

@@ -134,7 +134,7 @@ Before any MXC download or ASGI execution, the receiver enforces the exact local
 Ineligible senders (foreign-domain or non-concrete MXIDs) are **silently dropped** on both `hello` and `http.request` (no error reply oracle). Sender device identity is pinned via `pinned_authenticated_sender(client, event)` and rechecked via `authenticated_sender_matches(client, event, pinned)` before and after every async boundary.
 
 **Discovery vs. Authorization separation:**
-- `hello.request` (`scope: "room" | "agent"`, required `room_id`) is **discovery election only** (confirming both sender and bot are joined to `room_id`, with `"room"` answered solely by the room steward `answers_in_room(room_id)`).
+- `hello.request` (`scope: "room" | "agent"`, required `room_id`) is **discovery only** and confirms both sender and bot are joined to `room_id`.
 - Every `http.request` independently passes `is_eligible_local_matrix_user` + `authenticated_sender_matches`, then passes `client_api_app`'s own route-level room membership, agent access, owner, budget, and rate-limiter checks.
 
 ### 4.2 Frontend Peer Trust (Fail Closed)
@@ -219,7 +219,7 @@ Backward compatibility:
 | `EXPIRY_GRACE_MS` | `5000` (5 s) | Server RTT grace past `expires_at_ms` before returning `request_expired`. |
 | `MAX_EXPIRES_AHEAD_MS` | `85000` (85 s) | Upper sanity bound (`MAX_TIMEOUT_MS + 10000`) rejecting impossibly far-future `expires_at_ms` with `invalid_request`. |
 | `MXC_IO_MAX_TIMEOUT_MS` | `30000` (30 s) | Per-operation MXC upload/download cap, further bounded by remaining overall request deadline. |
-| Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Shared across all agent bots in one process. |
+| Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Two independent budgets with these limits: one for steward and agent-scoped hellos, the other shared by all fallback bots. |
 | Backend `http.request` admission (deployment-wide) | `window_seconds=80.0`, `max_in_flight=32`, `max_user_in_flight=6`, `max_user_requests=120`, `max_rate_users=1024` | Shared across all bots; `80.0 s` outer window leaves `5.0 s` headroom past `MAX_TIMEOUT_MS = 75000` to send a `timeout` reply cleanly. |
 | Backend concurrent body byte budget (deployment-wide) | `33554432` (32 MiB) | Sum of in-flight request + response body buffers across all bots; overflow returns `overloaded`. |
 | Backend refusal notice cap (deployment-wide) | Max `1` notice / `2.0 s` per `(user_id, device_id)`, max `8` concurrent notice tasks globally | Applied only to `rate_limited` / `overloaded`; `duplicate_in_flight` and ineligible senders are silently dropped. |
@@ -241,7 +241,7 @@ Backward compatibility:
 |---|---|---|
 | `v` | `int` | Exact integer `1`. |
 | `request_id` | `str` | Matches `^[A-Za-z0-9._-]{1,128}$`. |
-| `scope` | `"room" \| "agent"` | Required. Discovery election only: `"room"` answered solely by the room's steward (`answers_in_room(room_id)`); `"agent"` answered by the addressed bot. (`"instance"` scope does not exist.) |
+| `scope` | `"room" \| "agent"` | Required. For `"room"`, the HTTP steward and one eligible fallback can reply independently; Chat uses the first matching reply. For `"agent"`, the addressed bot answers. (`"instance"` scope does not exist.) |
 | `room_id` | `str` | Required. Starts with `!`, length `1..1024`. Both `event.sender` and `client.user_id` MUST be joined (`read_joined_room`). |
 
 #### Response JSON (`extra="forbid"`)

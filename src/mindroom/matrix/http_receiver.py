@@ -99,22 +99,24 @@ def _elapsed_bucket(received_at: float | None) -> str:
     return ">=15s"
 
 
+def _hello_admission() -> ToDeviceAdmission[str]:
+    return ToDeviceAdmission(
+        window_seconds=10.0,
+        max_in_flight=16,
+        max_user_in_flight=4,
+        max_user_requests=16,
+        max_rate_users=_RATE_USERS,
+    )
+
+
 @dataclass
 class MatrixHttpTarget:
     """One API target and its shared limits, owned by the orchestrator's serving event loop."""
 
     asgi_app: ASGIApp
     boot_epoch: str
-    hello_admission: ToDeviceAdmission[str] = field(
-        default_factory=lambda: ToDeviceAdmission(
-            window_seconds=10.0,
-            max_in_flight=16,
-            max_user_in_flight=4,
-            max_user_requests=16,
-            max_rate_users=_RATE_USERS,
-        ),
-        init=False,
-    )
+    hello_admission: ToDeviceAdmission[str] = field(default_factory=_hello_admission, init=False)
+    fallback_hello_admission: ToDeviceAdmission[str] = field(default_factory=_hello_admission, init=False)
     request_admission: ToDeviceAdmission[str] = field(
         default_factory=lambda: ToDeviceAdmission(
             window_seconds=80.0,
@@ -248,6 +250,7 @@ class MatrixHttpReceiver:
 
     client: nio.AsyncClient
     runtime_paths: RuntimePaths
+    is_steward: Callable[[str], bool]
     answers_in_room: Callable[[str], bool]
     target_getter: Callable[[], MatrixHttpTarget | None]
     start_task: _StartTask
@@ -272,9 +275,14 @@ class MatrixHttpReceiver:
             return None
         kind: _Kind = "hello" if hello is not None else "request"
         admission = target.hello_admission if hello is not None else target.request_admission
+        # Bind once: a slow fallback must never hold the steward's slot, even if the election changes.
+        if hello is not None and hello.scope == "room" and not self.is_steward(hello.room_id):
+            admission = target.fallback_hello_admission
         key = (pin.user_id, pin.device_id, request_id)
         if (reason := admission.reserve(key, pin)) is not None:
-            target._record_failure(kind, "reserve", reason)
+            duplicate = reason in {"duplicate_in_flight", "duplicate_expired"}
+            if admission is not target.fallback_hello_admission or not duplicate:
+                target._record_failure(kind, "reserve", reason)
             if hello is None and reason != "duplicate_in_flight":
                 code = (
                     "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
@@ -290,7 +298,7 @@ class MatrixHttpReceiver:
                 return
             self._check_sender(event, pin)
             if hello is not None:
-                await self._hello(event, pin, target, hello)
+                await self._hello(event, pin, target, hello, admission)
             else:
                 await self._request(event, pin, target, key, received)
 
@@ -329,7 +337,6 @@ class MatrixHttpReceiver:
             request = HttpHelloRequest.from_content(raw)
         except HttpProtocolError:
             return None
-        # All bots receive the same discovery ID. Only the elected bot may reserve it.
         return request if self._answers_hello(request) else None
 
     async def _hello(
@@ -338,6 +345,7 @@ class MatrixHttpReceiver:
         pin: PinnedMatrixDevice,
         target: MatrixHttpTarget,
         request: HttpHelloRequest,
+        admission: ToDeviceAdmission[str],
     ) -> None:
         if not self._answers_hello(request):
             return
@@ -374,6 +382,13 @@ class MatrixHttpReceiver:
             event_type=HTTP_HELLO_RESPONSE_TYPE,
             content=response.to_content(),
         )
+        if admission is target.fallback_hello_admission:
+            # Other bots' syncs can deliver the same probe after this reservation is released.
+            admission.suppress_duplicates(
+                request.request_id,
+                pin,
+                limit=admission.max_rate_users * admission.max_user_requests,
+            )
 
     async def _request(
         self,
