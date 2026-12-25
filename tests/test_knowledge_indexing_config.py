@@ -11,7 +11,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.knowledge.indexing_config import _VECTOR_STORE_FORMAT, IndexingSettings, storage_key_for_base
+from mindroom.knowledge.indexing_config import (
+    _VECTOR_STORE_FORMAT,
+    IndexingSettings,
+    published_index_settings_compatible,
+    storage_key_for_base,
+)
 from tests.fakes.knowledge import fake_indexing_settings
 
 if TYPE_CHECKING:
@@ -134,7 +139,7 @@ def test_files_mode_legacy_empty_patterns_normalize_without_semantic_extensions(
     assert parsed.extra_extensions == ""
 
 
-def test_skip_hidden_changes_corpus_key_but_not_query_key() -> None:
+def test_skip_hidden_change_makes_index_incompatible() -> None:
     """Indexes published before hidden-path filtering ('' from old metadata) must rebuild, not stay queryable."""
     legacy = IndexingSettings.from_metadata(
         {
@@ -151,12 +156,11 @@ def test_skip_hidden_changes_corpus_key_but_not_query_key() -> None:
         "('.mdx',)",
     )
     current = replace(legacy, skip_hidden="True")
-    assert legacy._corpus_compatibility_key() != current._corpus_compatibility_key()
-    assert legacy._query_compatibility_key() == current._query_compatibility_key()
+    assert not published_index_settings_compatible(legacy, current)
 
 
 def test_chroma_era_metadata_rebuilds_in_the_owned_store() -> None:
-    """Metadata written while Chroma held the vectors parses, but no longer matches the owned store's query key."""
+    """Metadata written while Chroma held the vectors parses, but is not compatible with the owned store."""
     chroma_era = IndexingSettings.from_metadata(_legacy_metadata())
     assert chroma_era is not None
     assert (chroma_era.vector_store, chroma_era.chunk_context_model) == ("", "")
@@ -164,12 +168,12 @@ def test_chroma_era_metadata_rebuilds_in_the_owned_store() -> None:
     contextual = replace(owned, chunk_context_model="fast")
 
     assert IndexingSettings.from_metadata(contextual.to_metadata()) == contextual
-    assert chroma_era._query_compatibility_key() != owned._query_compatibility_key()
-    assert owned._query_compatibility_key() == contextual._query_compatibility_key()
+    assert not published_index_settings_compatible(chroma_era, owned)
+    assert published_index_settings_compatible(owned, contextual)
     assert owned != contextual
 
 
-def test_content_publication_gate_round_trips_and_changes_corpus_key() -> None:
+def test_content_publication_gate_round_trips_and_makes_index_incompatible() -> None:
     """The runtime-overlay publication gate must persist and invalidate ungated empty indexes."""
     ungated = IndexingSettings.from_metadata(
         {
@@ -191,5 +195,4 @@ def test_content_publication_gate_round_trips_and_changes_corpus_key() -> None:
     gated = replace(ungated, require_content_before_publish="True")
 
     assert IndexingSettings.from_metadata(gated.to_metadata()) == gated
-    assert ungated._corpus_compatibility_key() != gated._corpus_compatibility_key()
-    assert ungated._query_compatibility_key() == gated._query_compatibility_key()
+    assert not published_index_settings_compatible(ungated, gated)
