@@ -21,7 +21,12 @@ from mindroom.delegation.state import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_text
-from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    escape_tool_marker_name,
+    format_tool_completed_event,
+    format_tool_started_event,
+)
 from mindroom.tool_system.progress import append_bounded_text, shown_progress
 
 if TYPE_CHECKING:
@@ -185,7 +190,7 @@ def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
         tool_name=_clip_json(
             entry.tool_name[:_MAX_TOOL_NAME_JSON_BYTES],
             _MAX_TOOL_NAME_JSON_BYTES + 2,  # JSON quotes
-            encode=lambda name: json.dumps(name.replace("@", "@\u200b").replace("`", r"\`")),
+            encode=lambda name: json.dumps(escape_tool_marker_name(name)),
         ),
         args_preview=args_preview,
         result_preview=result_preview,

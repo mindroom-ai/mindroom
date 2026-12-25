@@ -53,6 +53,7 @@ __all__ = [
     "complete_pending_tool_block",
     "deserialize_tool_trace",
     "ensure_visible_tool_marker_spacing",
+    "escape_tool_marker_name",
     "format_tool_combined",
     "format_tool_completed_event",
     "format_tool_started_event",
@@ -934,13 +935,13 @@ def _format_tool_result_preview(
     return _truncate_preview(text, limit, cut=cut)
 
 
-def _neutralize_mentions(text: str) -> str:
-    # Avoid accidental mentions being parsed out of tool arguments/results.
-    return text.replace("@", "@\u200b")
+def escape_tool_marker_name(tool_name: str) -> str:
+    """Neutralize mentions and escape backticks in a Markdown tool marker's name."""
+    return tool_name.replace("@", "@\u200b").replace("`", r"\`")
 
 
 def _tool_marker_line(tool_name: str, tool_index: int | None, *, pending: bool) -> str:
-    safe_tool_name = _neutralize_mentions(tool_name).replace("`", r"\`")
+    safe_tool_name = escape_tool_marker_name(tool_name)
     suffix = f" [{tool_index}]" if tool_index is not None else ""
     pending_suffix = _TOOL_PENDING_MARKER if pending else ""
     return f"{_TOOL_REF_ICON} `{safe_tool_name}`{suffix}{pending_suffix}"
