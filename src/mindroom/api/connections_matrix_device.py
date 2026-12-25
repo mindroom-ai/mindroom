@@ -106,5 +106,5 @@ async def import_keys(body: _KeyImport, request: Request, target: _Owner) -> dic
             body.passphrase.get_secret_value(),
         )
     except OwnerDeviceError as exc:
-        raise HTTPException(400, str(exc), headers=CONNECTIONS_HEADERS) from None
+        raise HTTPException(409, str(exc), headers=CONNECTIONS_HEADERS) from None
     return {"imported": imported}

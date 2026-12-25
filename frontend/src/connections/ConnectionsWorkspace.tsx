@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { AgentsPanel, useAgentCatalog } from "./AgentsPanel";
 import {
   ConnectionsHostContext,
+  type AgentDeviceHost,
   type ConnectionsView,
   type NavigateConnections,
   type OpenExternalLink,
@@ -46,6 +47,7 @@ export interface ConnectionsWorkspaceProps {
   view: ConnectionsView;
   navigate: NavigateConnections;
   agentName?: string;
+  agentDevice?: AgentDeviceHost;
   onBack: () => void;
   serverPicker?: ReactNode;
   browserAction?: ReactNode;
@@ -116,6 +118,7 @@ export function ConnectionsWorkspace(props: ConnectionsWorkspaceProps) {
 
 function WorkspaceScope({
   request,
+  agentDevice,
   onExternalLink,
   ...layoutProps
 }: WorkspaceScopeProps) {
@@ -147,6 +150,7 @@ function WorkspaceScope({
     <ConnectionsHostContext
       value={{
         request: send,
+        agentDevice,
         connect,
         authFlow: "return-code",
         subscribeConnected,
