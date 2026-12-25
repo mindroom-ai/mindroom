@@ -6,9 +6,9 @@ Always back up configuration and persistent storage before replacing the running
 
 ## Requester-only goal waits
 
-On first startup, the new backend adds a goal-wait column and builds a receipt index in the SQLite or PostgreSQL event journal.
+On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
 Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
-Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no requester-only waits have been used: older backends cannot read goal rows with the added column.
+Do not mix backend versions, downgrade in place, or allow automatic rollback, even if no requester-only waits have been used: older backends cannot read goal rows with the added columns.
 To roll back, stop all writers, preserve a separate offline copy of the upgraded state, and restore the coordinated pre-upgrade backup before running the older backend.
 The pre-upgrade backup does not include work done after it was taken.
 

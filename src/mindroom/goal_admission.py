@@ -230,15 +230,21 @@ def finish_goal_turn(
     ending: TurnEnding,
     *,
     steered: bool,
+    steer_sources: tuple[str, ...] = (),
 ) -> SettleGoal | None:
     """Snapshot the model outcome for the reply transaction. A clean steer or shutdown is not failure."""
-    if steered or not isinstance(ending, Completed | Failed | Owed | Suppressed):
+    if not isinstance(ending, Completed | Failed | Owed | Suppressed):
         return None
     reason = (recorder.run_metadata or {}).get(RUN_LOOP_STOP_REASON)
-    if recorder.model_call_limit_reached or reason in {"max_model_calls", "output_limit"}:
-        return SettleGoal("pause", "budget_limit")
-    if reason in {"max_tool_calls", "failing_tool"}:
-        return SettleGoal("pause", "step_limit")
+    budget_reached = recorder.model_call_limit_reached or reason in {"max_model_calls", "output_limit"}
+    if budget_reached or reason in {"max_tool_calls", "failing_tool"}:
+        return SettleGoal("pause", "budget_limit" if budget_reached else "step_limit")
+    if steered:
+        return (
+            SettleGoal("progress", steer_sources=steer_sources)
+            if steer_sources and isinstance(ending, Completed)
+            else None
+        )
     # A visible wake's audit replaces delivery of an explicit answer, not an empty model reply.
     silent_no_report = ending == Suppressed(Suppression.SILENT_NO_REPORT) and request.response_envelope.origin.silent
     empty_answer = (

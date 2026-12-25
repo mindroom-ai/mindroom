@@ -876,6 +876,123 @@ async def test_edited_goal_only_fenced_by_new_stop(journal_store: EventJournalSt
             assert goal.objective == "review the draft"
 
 
+async def _finish_goal_follow_up(
+    store: EventJournalStore,
+    principal: PrincipalStore,
+    request: ResponseRequest,
+    *,
+    ask: bool,
+) -> str:
+    """A normal follow-up answers without completing or pausing its active goal."""
+    async with reply_span(
+        principal,
+        source_event_id="$follow-up",
+        room_id=request.room_id,
+        thread_id=request.thread_id,
+        entity_name="general",
+    ) as handle:
+        admitted, notice = await _admit(store, request, handle.reply_id)
+        assert notice is None
+        assert admitted.owner_run is not None
+        if ask:
+            active = await store.goals.get(request.room_id, request.thread_id)
+            assert active is not None
+            assert await store.goals.change(active, "wait_requester", "Need the region")
+        answer_text = "Which region?" if ask else "Still checking."
+        shown = Presentation(segments=(Segment(kind="answer", text=answer_text, span_id=handle.span_id),))
+        write = terminal_write(handle, shown, state=rl.ReplyState.COMPLETED)
+        assert await principal.enqueue_reply_row(
+            ReplyRowRequest(handle.reply_id, handle.span_id, write.decide, stage=write.stage),
+            PreparedReplyRow(payload={"msgtype": "m.text", "body": answer_text}),
+        )
+    assert await principal.claim_matrix_delivery(delivery_id="$follow-up", stage=rl.WriteStage.FINAL)
+    await principal.acknowledge_matrix_delivery(
+        delivery_id="$follow-up",
+        stage=rl.WriteStage.FINAL,
+        event_id="$answer",
+        delivered_projections=(),
+    )
+    return handle.reply_id
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["new-question-lost", "delivered-question-kept"])
+@pytest.mark.parametrize("journal_database", ["sqlite", "postgres"], indirect=True)
+async def test_redacted_goal_regeneration_cannot_wait_on_the_restored_answer(
+    journal_database: Callable[[], EventJournalStore],
+    *,
+    delivered: bool,
+) -> None:
+    """Restoring an ordinary follow-up's old answer cannot deliver its regeneration's question."""
+    target = _target(thread_id="$thread")
+    journal_store = journal_database()
+    request = _plain_request(target, source_event_id="$follow-up")
+    room_id, thread_id = request.room_id, request.thread_id
+    principal = journal_store.principal("general@alice")
+    await admit_room_membership(principal, room_id, "join")
+    start = replace(
+        _plain_request(target, source_event_id="$task"),
+        prompt="/goal check deployment",
+        disposition=SourceDisposition.GOAL,
+    )
+    assert (await _admit(journal_store, start, "first-reply"))[0].owner_run is not None
+    old_id = await _finish_goal_follow_up(journal_store, principal, request, ask=delivered)
+    old = await principal.replies.load(old_id)
+    assert old is not None
+    goal = await journal_store.goals.get(room_id, thread_id)
+    assert goal is not None
+    assert goal.bound_reply_id == old_id
+    assert goal.status == ("waiting" if delivered else "active")
+    edit = replace(
+        request,
+        prompt="Check the staging deployment instead",
+        sources=replace(request.sources, pending_event_ids=("$edit",)),
+        response_envelope=replace(request.response_envelope, source_event_id="$edit"),
+        matrix_run_metadata={MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {"$follow-up": [2, "$edit"]}},
+        edit_regeneration=True,
+    )
+    async with reply_span(
+        principal,
+        source_event_id="$edit",
+        logical_source_event_ids=("$follow-up",),
+        room_id=room_id,
+        thread_id=thread_id,
+        entity_name="general",
+        regenerated_event_id="$answer",
+    ) as handle:
+        assert handle.reply_id == old_id
+        assert handle.span.rollback is not None
+        assert handle.span.rollback.state is rl.ReplyState.COMPLETED
+        if delivered:
+            # The edit is redacted after claim but before admission can discard the old question.
+            waiting = goal
+        else:
+            admitted, notice = await _admit(journal_store, edit, old_id)
+            assert notice is None
+            assert admitted.owner_run is not None
+            assert admitted.owner_run.goal_id == goal.goal_id
+            waiting = await journal_store.goals.change(goal, "wait_requester", "Need the environment")
+        assert waiting is not None
+        assert waiting.waiting_for_requester
+        await journal_tests.admit(
+            principal,
+            "$redaction",
+            kind=EventKind.REDACTION,
+            room_id=room_id,
+            redacts="$follow-up",
+            content={},
+        )
+
+    restored = await principal.replies.load(old_id)
+    assert restored is not None
+    assert (restored.state, restored.event_id, restored.presentation) == (old.state, old.event_id, old.presentation)
+    settled = await journal_store.goals.get(room_id, thread_id)
+    assert settled is not None
+    if delivered:
+        assert settled == waiting
+    else:
+        assert (settled.goal_id, settled.status, settled.reason) == (goal.goal_id, "paused", "turn_error")
+
+
 async def test_owed_turn_settles_limits_and_empty_replies(journal_store: EventJournalStore) -> None:
     """Deferring Matrix delivery does not undo model work or refill a budget."""
     request = _request(TurnIntent.USER_MESSAGE)

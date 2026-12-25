@@ -501,6 +501,7 @@ async def test_upgrade_preserves_legacy_goal_states(legacy_database: _LegacyData
     await legacy_database.open().close()
     legacy_database.execute("""
         ALTER TABLE conversation_goals DROP COLUMN requester_wait_after_receipt;
+        ALTER TABLE conversation_goals DROP COLUMN requester_wait_reply_sequence;
         INSERT INTO conversation_goals (
             room_id, thread_id, goal_id, owner_entity, owner_entity_kind, requester_id,
             objective, origin_invocation, bound_reply_id, created_at, updated_at, status, reason, auto_wake_count
@@ -520,6 +521,7 @@ async def test_upgrade_preserves_legacy_goal_states(legacy_database: _LegacyData
             assert (waiting.status, waiting.reason, waiting.auto_wake_count) == ("waiting", "Watch deployment", 2)
             assert (paused.status, paused.reason, paused.auto_wake_count) == ("paused", "user_paused", 1)
             assert waiting.requester_wait_after_receipt is paused.requester_wait_after_receipt is None
+            assert waiting.requester_wait_reply_sequence is paused.requester_wait_reply_sequence is None
             assert not waiting.waiting_for_requester
         finally:
             await store.close()

@@ -158,20 +158,49 @@ def apply(transaction: Transaction, principal_id: str, transition: Transition) -
             reply_id=None if transition.reply is None else transition.reply.reply_id,
             reason=transition.unmodeled,
         )
+    reply = transition.reply
+    terminal_failure = False
+    restored = False
+    if transition.applied and reply is not None:
+        terminal_failure = reply.state is rl.ReplyState.FAILED
+        # An existing terminal reply can still acknowledge or redact writes without ending again.
+        maybe_restored = reply.state is rl.ReplyState.COMPLETED and transition.row is None
+        if maybe_restored or reply.state is rl.ReplyState.GONE:
+            previous = transaction.fetchone(
+                "SELECT state FROM reply_messages WHERE principal_id=? AND reply_id=?",
+                (principal_id, reply.reply_id),
+            )
+            before = None if previous is None else previous["state"]
+            restored = maybe_restored and before == rl.ReplyState.ACTIVE
+            terminal_failure |= reply.state is rl.ReplyState.GONE and before != rl.ReplyState.GONE
     reply_messages.persist(transaction, principal_id, transition)
     post_commit: list[PostCommitEffect] = []
     for effect in transition.effects:
         _run(transaction, principal_id, transition, effect, post_commit)
-    if (reply := transition.reply) is not None:
-        if transition.applied and reply.state in {rl.ReplyState.FAILED, rl.ReplyState.GONE}:
-            # Neither state can deliver the question. The guarded update preserves prior settlement and is idempotent.
+    if reply is not None:
+        if terminal_failure or restored:
             # Dispatch errors and permanent delivery failures also pause active goals.
             pauses_active = (
                 reply.state is rl.ReplyState.FAILED
                 and reply.owed_write is not None
                 and reply.owed_write.note in {rl.NoteKind.ERROR, rl.NoteKind.DELIVERY_FAILED}
             )
-            goals.pause_bound(transaction, reply, "turn_error", requester_only=not pauses_active)
+            steer_sources = (
+                next(
+                    (effect.steer_sources for effect in transition.effects if isinstance(effect, rl.SettleGoal)),
+                    (),
+                )
+                if reply.state is rl.ReplyState.GONE
+                else ()
+            )
+            goals.pause_bound(
+                transaction,
+                reply,
+                "turn_error",
+                requester_only=not pauses_active,
+                steer_sources=steer_sources,
+                restored=restored,
+            )
         held = reply_messages.held_by(transaction, principal_id, reply.reply_id)
         if held != reply.approval_id:
             transition = replace(transition, reply=replace(reply, approval_id=held))

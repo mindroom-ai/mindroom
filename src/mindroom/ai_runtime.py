@@ -32,6 +32,7 @@ __all__ = [
     "queued_notice_on_resume_entry",
     "queued_notice_on_text_continuation",
     "reply_ended_for_follow_up",
+    "requester_steer_sources",
     "requester_steer_waiter",
     "told_to_pause",
 ]
@@ -64,6 +65,7 @@ class _QueuedMessageNoticeContext:
     notice_fired: bool = False
     # Set when the owning run yields to a waiting message so it carries on its work as its own reply.
     ended_for_follow_up: bool = False
+    requester_steer_sources: tuple[str, ...] = ()
 
 
 _queued_message_notice_context: ContextVar[_QueuedMessageNoticeContext | None] = ContextVar(
@@ -218,6 +220,12 @@ type _WaitingDecision = Literal["continue", "pause", "end"]
 def _end_for_follow_up(context: _QueuedMessageNoticeContext) -> Literal["end"]:
     """Record that the owning reply yielded to a waiting message."""
     context.ended_for_follow_up = True
+    if context.state is not None:
+        context.requester_steer_sources = tuple(
+            event_id
+            for message in context.state.requester_steer_snapshot()
+            for event_id in message.visible_event_ids or (message.event_id,)
+        )
     return "end"
 
 
@@ -225,6 +233,12 @@ def reply_ended_for_follow_up() -> bool:
     """Return whether the current reply yielded so a waiting message carries on its work."""
     context = _queued_message_notice_context.get()
     return context is not None and context.ended_for_follow_up
+
+
+def requester_steer_sources() -> tuple[str, ...]:
+    """Return original sources of the requester's directed Steer at the point the reply yielded."""
+    context = _queued_message_notice_context.get()
+    return () if context is None else context.requester_steer_sources
 
 
 async def _waiting_decision(context: _QueuedMessageNoticeContext, *, steering: bool) -> _WaitingDecision:

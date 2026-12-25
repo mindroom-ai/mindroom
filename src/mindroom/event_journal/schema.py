@@ -355,6 +355,7 @@ _TABLES = (
         last_wake_at TEXT,
         completed_at TEXT,
         requester_wait_after_receipt BIGINT,
+        requester_wait_reply_sequence BIGINT,
         CHECK ((status='completed') = (outcome IS NOT NULL)),
         PRIMARY KEY (room_id, thread_id)
     )

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from mindroom.reply_lifecycle import Reply, SettleGoal
     from mindroom.response_sources import ResponseSources
 
-    from .backend import Transaction, TransactionBackend
+    from .backend import Row, Transaction, TransactionBackend
 
 __all__ = [
     "Goal",
@@ -56,6 +56,8 @@ class Goal:
     last_wake_at: str | None = None
     completed_at: str | None = None
     requester_wait_after_receipt: int | None = None
+    # Snapshot under the reply lock: a delivered answer necessarily advanced past this write sequence.
+    requester_wait_reply_sequence: int | None = None
 
     @property
     def waiting_for_requester(self) -> bool:
@@ -81,6 +83,7 @@ class Goal:
             updated_at=now,
             bound_reply_id=reply_id or self.bound_reply_id,
             requester_wait_after_receipt=None,
+            requester_wait_reply_sequence=None,
         )
         text = text.strip()
         match action:
@@ -109,13 +112,16 @@ _COLUMNS = tuple(f.name for f in fields(Goal))
 _KEY = "room_id=? AND thread_id=? AND goal_id=? AND revision=?"
 
 
-def _reply_stopped(tx: Transaction, reply_id: str) -> bool:
+def _lock_reply(tx: Transaction, reply_id: str) -> Row | None:
     # Lock in the same order as Stop (reply, then goal), including on PostgreSQL.
-    row = tx.fetchone(
+    return tx.fetchone(
         """UPDATE reply_messages SET revision=revision WHERE reply_id=?
-           RETURNING state, stop_receipt_order, stop_applied_receipt_order""",
+           RETURNING state, stop_receipt_order, stop_applied_receipt_order, reply_sequence""",
         (reply_id,),
     )
+
+
+def _reply_stopped(row: Row | None) -> bool:
     if row is None:
         return False
     stop, applied = row["stop_receipt_order"], row["stop_applied_receipt_order"]
@@ -155,6 +161,8 @@ def halt(tx: Transaction, goal: Goal, *, clear: bool) -> bool:
 
 def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
     """Commit the model outcome with its reply, never against a replaced, paused or fulfilled goal."""
+    if effect.steer_sources:
+        return  # A clean Steer settles its own goal when its source dispatches.
     goal = _read(tx, reply.room_id, encode_thread_id(reply.thread_id))
     if not goal or goal.bound_reply_id != reply.reply_id:
         return
@@ -171,19 +179,55 @@ def finish_bound(tx: Transaction, reply: Reply, effect: SettleGoal) -> None:
         _save(tx, goal, new)
 
 
+def _has_requester_reply_after_wait(
+    tx: Transaction,
+    goal: Goal,
+    sources: tuple[str, ...],
+    *,
+    check_sender: bool = False,
+) -> bool:
+    if goal.requester_wait_after_receipt is None or not sources:
+        return False
+    # Any room principal may have seen the source first, including the steward that routed it.
+    placeholders = ", ".join("?" for _ in sources)
+    return (
+        tx.fetchone(
+            f"""SELECT 1 FROM journal_events WHERE room_id=? AND event_id IN ({placeholders})
+        GROUP BY event_id HAVING MIN(receipt_order)>? AND (?=0 OR MAX(CASE WHEN sender=? THEN 1 ELSE 0 END)=1)
+        LIMIT 1""",  # noqa: S608
+            (goal.room_id, *sources, goal.requester_wait_after_receipt, int(check_sender), goal.requester_id),
+        )
+        is not None
+    )
+
+
 def pause_bound(
     tx: Transaction,
     reply: Reply,
     reason: Literal["stopped_by_user", "turn_error"],
     *,
     requester_only: bool = False,
+    steer_sources: tuple[str, ...] = (),
+    restored: bool = False,
 ) -> None:
     """Pause failed work or undeliverable questions; only a Stop interrupts an event wait."""
+    if steer_sources:
+        goal = _read(tx, reply.room_id, encode_thread_id(reply.thread_id))
+        if (
+            goal is not None
+            and goal.bound_reply_id == reply.reply_id
+            and goal.waiting_for_requester
+            and _has_requester_reply_after_wait(tx, goal, steer_sources, check_sender=True)
+        ):
+            return
+    # A restored answer is what was shown before the failed regeneration, not a new write.
+    # Without a write after the wait was committed, that answer cannot contain its question.
     tx.execute(
         """UPDATE conversation_goals SET status='paused', reason=?, revision=revision+1, updated_at=?,
-            requester_wait_after_receipt=NULL
+            requester_wait_after_receipt=NULL, requester_wait_reply_sequence=NULL
         WHERE room_id=? AND thread_id=? AND bound_reply_id=?
           AND (? = 0 OR requester_wait_after_receipt IS NOT NULL)
+          AND (? = 0 OR requester_wait_reply_sequence = ?)
           AND (status='active' OR (status='waiting' AND (?='stopped_by_user' OR requester_wait_after_receipt IS NOT NULL)))""",
         (
             reason,
@@ -192,6 +236,8 @@ def pause_bound(
             encode_thread_id(reply.thread_id),
             reply.reply_id,
             int(requester_only),
+            int(restored),
+            reply.reply_sequence,
             reason,
         ),
     )
@@ -209,20 +255,7 @@ class GoalStore:
 
     async def has_requester_reply_after_wait(self, goal: Goal, sources: tuple[str, ...]) -> bool:
         """Use the original events' first journal receipts, not the route, edit or replay receipt."""
-        if goal.requester_wait_after_receipt is None or not sources:
-            return False
-        # Any room principal may have seen the source first, including the steward that routed it.
-        placeholders = ", ".join("?" for _ in sources)
-        return await self.backend.read(
-            lambda tx: (
-                tx.fetchone(
-                    f"""SELECT 1 FROM journal_events WHERE room_id=? AND event_id IN ({placeholders})
-                GROUP BY event_id HAVING MIN(receipt_order)>? LIMIT 1""",  # noqa: S608
-                    (goal.room_id, *sources, goal.requester_wait_after_receipt),
-                )
-                is not None
-            ),
-        )
+        return await self.backend.read(lambda tx: _has_requester_reply_after_wait(tx, goal, sources))
 
     async def can_show(self, goal: Goal, principal_id: str) -> bool:
         """Only the owner or a principal that read every source may publish the goal text."""
@@ -273,7 +306,7 @@ class GoalStore:
         )
 
         def claim(tx: Transaction) -> Goal | None:
-            if _reply_stopped(tx, reply_id):
+            if _reply_stopped(_lock_reply(tx, reply_id)):
                 return None
             tx.execute(
                 f"""INSERT INTO conversation_goals ({", ".join(_COLUMNS)}) VALUES ({", ".join("?" for _ in _COLUMNS)})
@@ -339,12 +372,21 @@ class GoalStore:
         def write(tx: Transaction) -> Goal | None:
             # Serialize the wait with a terminal reply exit, even when only the existing binding is used.
             guarded_reply = new.bound_reply_id if action == "wait_requester" else reply_id
-            if guarded_reply is not None and _reply_stopped(tx, guarded_reply):
+            reply = None if guarded_reply is None else _lock_reply(tx, guarded_reply)
+            if _reply_stopped(reply):
                 return None
             if action == "wait_requester":
                 row = tx.fetchone("SELECT COALESCE(MAX(receipt_order), 0) AS receipt FROM journal_events")
                 assert row is not None  # The aggregate returns one row even in an empty journal.
-                return _save(tx, goal, replace(new, requester_wait_after_receipt=row["receipt"]))
+                return _save(
+                    tx,
+                    goal,
+                    replace(
+                        new,
+                        requester_wait_after_receipt=row["receipt"],
+                        requester_wait_reply_sequence=None if reply is None else reply["reply_sequence"],
+                    ),
+                )
             return _save(tx, goal, new)
 
         return await self.backend.write(write)

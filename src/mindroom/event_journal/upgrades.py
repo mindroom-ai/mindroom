@@ -118,12 +118,14 @@ def _upgrade_history_generation(transaction: Transaction, inspector: SchemaInspe
 # Legacy format: conversation_goals stored event waits and pauses without a receipt boundary.
 # Last legacy release: v2026.12.671 (branch point 64f105fb667765a09734280b920ef33742db17bd).
 # The replacement is unreleased; recovery checks for the column, not a release tag.
-# Handling: add a nullable boundary; do not reclassify existing waits or alter paused goals.
+# Handling: add nullable receipt and reply-sequence boundaries; do not reclassify existing waits or alter paused goals.
 # Coverage: tests/test_journal_upgrade_boundary.py::test_upgrade_preserves_legacy_goal_states.
 def _upgrade_goal_wait_receipt(transaction: Transaction, inspector: SchemaInspector) -> None:
     columns = inspector.columns("conversation_goals")
     if columns and "requester_wait_after_receipt" not in columns:
         transaction.execute("ALTER TABLE conversation_goals ADD COLUMN requester_wait_after_receipt BIGINT")
+    if columns and "requester_wait_reply_sequence" not in columns:
+        transaction.execute("ALTER TABLE conversation_goals ADD COLUMN requester_wait_reply_sequence BIGINT")
 
 
 type _JournalUpgrade = Callable[[Transaction, SchemaInspector], None]

@@ -50,7 +50,7 @@ from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.turn_deps import unwrap_extracted_collaborator
-from tests.support.turn_inputs import message_origin
+from tests.support.turn_inputs import make_ingress_facts, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.event_journal.goals import Goal
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.reply_turn.request import ResponseRequest
@@ -267,7 +268,8 @@ async def _dispatch(
         source={"type": "m.room.message", "event_id": event_id, "sender": _REQUESTER, "content": content},
         server_timestamp=2,
     )
-    await dispatch_test_turn(turn.bot._turn_dispatcher, _room(), event, _REQUESTER, queued_notice_reservation=notice)
+    facts = replace(make_ingress_facts(_REQUESTER), physical_sender_is_human=True)
+    await dispatch_test_turn(turn.bot._turn_dispatcher, _room(), event, facts=facts, queued_notice_reservation=notice)
     await turn.runner.inbox.drain_inbox_responses()
 
 
@@ -1108,3 +1110,64 @@ async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
     names = {spec.name for spec in turn.models["default"].requests[1].tools}
     assert {"wait_goal", "complete_goal", "pause_goal"} <= names
     assert "start_goal" not in names
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-steer", "pre-wait-steer"])
+@pytest.mark.usefixtures("tools")
+async def test_only_fresh_requester_steer_continues_goal_before_question_is_shown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fresh: bool,
+) -> None:
+    """A clean Steer hands off the goal even when the old reply's placeholder goes away."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []}, show_tool_calls=False)
+    first = replace(_first_request(), prompt="/goal check deployment", disposition=SourceDisposition.GOAL)
+    goals = turn.bot.journal_principal().goals
+    notices, arrive = _arrival(turn, mode=MidTurnMode.STEER)
+    waiting: Goal | None = None
+    if not fresh:
+        await _admit(turn)
+
+    async def stall() -> None:
+        nonlocal waiting
+        waiting = await goals.get(first.room_id, first.thread_id)
+        assert waiting is not None
+        assert waiting.waiting_for_requester
+        if fresh:
+            await _admit(turn)
+        arrive()
+        await asyncio.Future[None]()
+
+    model = turn.models["default"]
+    model.turns.extend(
+        [
+            calls(tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True)),
+            [StreamProgress(), ModelSelected(SYNTHETIC, "default", Capabilities()), Await(stall)],
+            *([calls(tool_call("complete_goal", "done", status="achieved"))] if fresh else []),
+            answer("Checked deployment and printed the date."),
+        ],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(first)
+
+    assert len(model.requests) == 2
+    [notice] = notices
+    assert notice.stopped_reply
+    assert waiting is not None
+    old_reply = await _reply(turn, _SOURCE)
+    assert waiting.bound_reply_id == old_reply.reply_id
+    assert old_reply.state is rl.ReplyState.GONE
+    assert old_reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
+    assert not await goals.has_requester_reply_after_wait(waiting, (_SOURCE,))
+    assert await goals.has_requester_reply_after_wait(waiting, (_STEER,)) is fresh
+    await _dispatch(turn, notice)
+
+    goal = await goals.get(first.room_id, first.thread_id)
+    assert goal is not None
+    assert goal.goal_id == waiting.goal_id
+    if not fresh:
+        assert (goal.status, goal.reason, goal.bound_reply_id) == ("paused", "turn_error", old_reply.reply_id)
+    else:
+        assert (goal.status, goal.outcome, goal.auto_wake_count) == ("completed", "achieved", 0)
+        assert goal.bound_reply_id == (await _reply(turn, _STEER)).reply_id
