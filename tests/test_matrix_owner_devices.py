@@ -23,7 +23,6 @@ from mindroom.api import main
 from mindroom.api.client_api import create_client_api_app
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal.models import EventClass
-from mindroom.matrix import owner_devices as owner_devices_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_file_message_outcome, send_message_outcome
 from mindroom.matrix.client_session import matrix_client_config, single_attempt_transport
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
@@ -307,12 +306,6 @@ def _setup(tmp_path: Path, server: _Server) -> tuple[Config, RuntimePaths]:
     return config, paths
 
 
-async def _wait_for_device_removal(directory: Path) -> None:
-    async with asyncio.timeout(3):
-        while directory.exists():  # noqa: ASYNC110 - wait for local cleanup after the server answers logout
-            await asyncio.sleep(0.01)
-
-
 @pytest.mark.asyncio
 async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server) -> None:
     """Restore the same device on restart and erase the store when the owner removes it."""
@@ -350,7 +343,8 @@ async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server)
         assert server.ids == [on.device_id]
         server.removed = True
         server.wake_sync.set()
-        await _wait_for_device_removal(record.parent)
+        await asyncio.wait_for(server.logged_out.wait(), timeout=3)
+        assert not record.parent.exists()
         assert second.status(AGENT).state == "off"
         assert server.logout_attempts == 1
     finally:
@@ -887,11 +881,11 @@ async def test_record_stays_deleted_if_folder_cleanup_fails(
         await devices.turn_on(AGENT, OWNER)
         with monkeypatch.context() as fault:
 
-            def cannot_erase(_device: object) -> None:
+            def cannot_erase(_service: OwnerDevices, _directory: Path) -> None:
                 msg = "Device store busy"
                 raise OSError(msg)
 
-            fault.setattr(owner_devices_module.shutil, "rmtree", cannot_erase)
+            fault.setattr(OwnerDevices, "_delete_directory", cannot_erase)
             with pytest.raises(OSError, match="busy"):
                 await devices.turn_off(AGENT, OWNER)
         assert list(paths.storage_root.rglob("olm.db"))
