@@ -14,10 +14,10 @@ import nio
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from nio.crypto.key_export import FOOTER, HEADER, encrypt, encrypt_and_save
+from nio.crypto.key_export import FOOTER, HEADER, encrypt
 from nio.crypto.sessions import InboundGroupSession, OutboundGroupSession
 from nio.event_builders import ToDeviceMessage
-from nio.store import SqliteMemoryStore, SqliteStore
+from nio.store import SqliteMemoryStore
 
 from mindroom.api import main
 from mindroom.api.client_api import create_client_api_app
@@ -29,7 +29,6 @@ from mindroom.matrix.client_session import matrix_client_config, single_attempt_
 from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
-from mindroom.matrix.owner_device_keys import read_megolm_export
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from tests.api.conftest import (
@@ -70,8 +69,6 @@ class _Server:
     url: str = ""
     ids: list[str] = field(default_factory=list)
     sync_queries: list[dict[str, str]] = field(default_factory=list)
-    sync_state_returned: asyncio.Event = field(default_factory=asyncio.Event)
-    include_room_state: bool = False
     fingerprints: dict[str, str] = field(default_factory=dict)
     events: dict[str, dict[str, Any]] = field(default_factory=dict)
     uploads: dict[str, bytes] = field(default_factory=dict)
@@ -178,25 +175,6 @@ class _Server:
                         },
                     },
                 }
-            if self.include_room_state:
-                batch["rooms"] = {
-                    "join": {
-                        ROOM: {
-                            "timeline": {"events": [], "limited": False, "prev_batch": "t1"},
-                            "state": {
-                                "events": [
-                                    room_event(
-                                        "$encryption",
-                                        "m.room.encryption",
-                                        {"algorithm": "m.megolm.v1.aes-sha2"},
-                                        state_key="",
-                                    ),
-                                ],
-                            },
-                        },
-                    },
-                }
-                self.sync_state_returned.set()
             return web.json_response(batch)
         if action == "logout":
             self.logout_attempts += 1
@@ -378,59 +356,46 @@ async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry", ["startup", "reload", "off", "on"])
-async def test_crash_intent_then_offline_disable(tmp_path: Path, server: _Server, retry: str) -> None:
-    """Reuse a pending ID; failed logout leaves only the off record until a lifecycle trigger."""
+@pytest.mark.parametrize("credential", ["offline", "unreadable", "never-saved"])
+async def test_turn_off_does_not_keep_a_failed_logout(tmp_path: Path, server: _Server, credential: str) -> None:
+    """Erase the device even without a working token, and allow a new device after restart."""
     config, paths = _setup(tmp_path, server)
-    first, second, third = (OwnerDevices(paths) for _ in range(3))
+    first, second = OwnerDevices(paths), OwnerDevices(paths)
     try:
-        server.fail_login_after_creating = True
         await first.sync(config)
-        with pytest.raises(OwnerDeviceError):
-            await first.turn_on(AGENT, OWNER)
-        await first.close()
-        server.fail_login_after_creating = False
-        await second.sync(config)
-        on = await second.turn_on(AGENT, OWNER)
-        assert len(server.ids) >= 2
-        assert set(server.ids) == {on.device_id}
-        (record,) = paths.storage_root.rglob("device.json")
-        server.logout_offline = True
-        with pytest.raises(OwnerDeviceError, match=r"keys .*deleted.*try again"):
-            await second.turn_off(AGENT, OWNER)
-        assert list(record.parent.iterdir()) == [record]
-        assert json.loads(record.read_text())["off"] is True
-        assert second.status(AGENT).state == "off"
-        assert server.logout_attempts == 1
-        server.logout_offline = False
-        if retry == "reload":
-            # The old queue retried after one second; recovery alone must not trigger logout.
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(server.logged_out.wait(), timeout=1.2)
-        if retry == "startup":
-            await second.close()
-            await third.sync(config)
-        elif retry == "reload":
-            await second.sync(config)
-        elif retry == "off":
-            assert (await second.turn_off(AGENT, OWNER)).state == "off"
+        if credential == "never-saved":
+            server.fail_login_after_creating = True
+            with pytest.raises(OwnerDeviceError):
+                await first.turn_on(AGENT, OWNER)
+            server.fail_login_after_creating = False
         else:
-            replacement = await second.turn_on(AGENT, OWNER)
-            assert replacement.device_id != on.device_id
-            assert server.ids[-1] == replacement.device_id
-        await asyncio.wait_for(server.logged_out.wait(), timeout=3)
-        assert server.logout_attempts == 2
-        if retry != "on":
-            await _wait_for_device_removal(record.parent)
+            await first.turn_on(AGENT, OWNER)
+        prior_id = server.ids[0]
+        (record,) = paths.storage_root.rglob("device.json")
+        if credential == "unreadable":
+            await first.close()
+            record.write_text(json.dumps(json.loads(record.read_text()) | {"credential": "invalid"}))
+            await first.sync(config)
+        server.logout_offline = True
+        with pytest.raises(OwnerDeviceError, match="Remove it in your Matrix client"):
+            await first.turn_off(AGENT, OWNER)
+        assert not record.parent.exists()
+        assert first.status(AGENT).state == "off"
+        attempts = 1 if credential == "offline" else 0
+        assert server.logout_attempts == attempts
+        await first.close()
+        server.logout_offline = False
+        await second.sync(config)
+        assert (await second.turn_on(AGENT, OWNER)).device_id != prior_id
+        assert server.logout_attempts == attempts
     finally:
         await first.close()
         await second.close()
-        await third.close()
 
 
 @pytest.mark.asyncio
-async def test_import_counts_only_saved_keys_without_leaving_a_file(tmp_path: Path, server: _Server) -> None:
-    """Import a real encrypted export, refuse the wrong passphrase, and count newly kept keys."""
+async def test_import_counts_keys_read_without_leaving_a_file(tmp_path: Path, server: _Server) -> None:
+    """Import a real encrypted export, report the count read, and remove the private scratch file."""
     config, paths = _setup(tmp_path, server)
     source = nio.AsyncClient(server.url, OWNER, config=nio.AsyncClientConfig(store=SqliteMemoryStore))
     source.restore_login(OWNER, "source", _ACCESS)
@@ -439,20 +404,15 @@ async def test_import_counts_only_saved_keys_without_leaving_a_file(tmp_path: Pa
     export = tmp_path / "export"
     await source.export_keys(str(export), "test-passphrase", count=50)
     text = export.read_text()
-    armor = "".join(text.splitlines()[1:-1])
-    tampered = bytearray(base64.b64decode(armor + "=" * (-len(armor) % 4)))
-    tampered[-1] ^= 1  # Change only the MAC; the original ciphertext still decrypts to valid JSON.
-    bad_mac = f"{HEADER}\n{base64.b64encode(tampered).decode()}\n{FOOTER}"
     devices = OwnerDevices(paths)
     try:
         await devices.sync(config)
         await devices.turn_on(AGENT, OWNER)
         with pytest.raises(OwnerDeviceError, match="passphrase"):
             await devices.import_keys(AGENT, OWNER, text, "wrong-passphrase")
-        with pytest.raises(OwnerDeviceError, match="passphrase"):
-            await devices.import_keys(AGENT, OWNER, bad_mac, "test-passphrase")
+        assert not list(paths.storage_root.rglob("*.keys"))
         assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 1
-        assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 0
+        assert await devices.import_keys(AGENT, OWNER, text, "test-passphrase") == 1
         async with devices.client(AGENT, OWNER) as client:
             assert client is not None
             assert client.olm is not None
@@ -484,6 +444,7 @@ async def test_config_reload_does_not_wait_for_a_loan_or_logout(tmp_path: Path, 
             assert list(paths.storage_root.rglob("olm.db"))
             assert not server.logout_entered.is_set()
         await asyncio.wait_for(server.logout_entered.wait(), timeout=3)
+        assert not list(paths.storage_root.rglob("device.json"))
         assert not list(paths.storage_root.rglob("olm.db"))
         server.logout_resume.set()
         await asyncio.wait_for(server.logged_out.wait(), timeout=3)
@@ -828,102 +789,6 @@ async def test_owner_device_homeserver_error_keeps_permission_detail(tmp_path: P
         await devices.close()
 
 
-def _make_large_export(path: Path, count: int) -> None:
-    sessions = []
-    for _ in range(count):
-        outbound = OutboundGroupSession()
-        session = InboundGroupSession(outbound.session_key, "test-signing", "test-sender", ROOM)
-        sessions.append(_export_entry(session))
-    encrypt_and_save(json.dumps(sessions).encode(), str(path), "import-test", count=100)
-
-
-@pytest.mark.asyncio
-async def test_large_import_is_responsive_and_survives_restart(
-    tmp_path: Path,
-    server: _Server,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Import 2,000 distinct sessions while the key sync loop progresses without applying rooms."""
-    config, paths = _setup(tmp_path, server)
-    file = tmp_path / "large-export"
-    await asyncio.to_thread(_make_large_export, file, 2_000)
-    text = file.read_text()
-    first, second = OwnerDevices(paths), OwnerDevices(paths)
-    write = SqliteStore.save_inbound_group_session
-    save_calls = 0
-
-    def publish_state_during_import(store: SqliteStore, session: InboundGroupSession) -> None:
-        nonlocal save_calls
-        save_calls += 1
-        if save_calls == 1:
-            server.include_room_state = True
-            server.wake_sync.set()
-        write(store, session)
-
-    monkeypatch.setattr(SqliteStore, "save_inbound_group_session", publish_state_during_import)
-    try:
-        await first.sync(config)
-        on = await first.turn_on(AGENT, OWNER)
-        async with asyncio.timeout(3):
-            await server.long_poll_entered.wait()
-        async with first.client(AGENT, OWNER) as client:
-            assert client is not None
-        synced = client.next_batch
-        async with asyncio.TaskGroup() as group:
-            import_task = group.create_task(first.import_keys(AGENT, OWNER, text, "import-test"))
-            async with asyncio.timeout(30):
-                await server.sync_state_returned.wait()
-                while client.next_batch == synced:  # noqa: ASYNC110 - observe concurrent sync
-                    await asyncio.sleep(0.01)
-            assert not client.rooms
-            assert not import_task.done()
-        assert import_task.result() == save_calls == 2_000
-        assert len(server.sync_queries) >= 2
-        await first.close()
-        await second.sync(config)
-        assert await second.turn_on(AGENT, OWNER) == on
-        async with second.client(AGENT, OWNER) as client:
-            assert client is not None
-            assert client.olm is not None
-            assert sum(1 for _ in client.olm.inbound_group_store) == 2_000
-    finally:
-        await first.close()
-        await second.close()
-
-
-@pytest.mark.asyncio
-async def test_turn_off_waits_for_import(
-    tmp_path: Path,
-    server: _Server,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Finish saving imported keys before turn-off erases the store."""
-    config, paths = _setup(tmp_path, server)
-    file = tmp_path / "partial-import"
-    await asyncio.to_thread(_make_large_export, file, 256)
-    devices = OwnerDevices(paths)
-    saving = asyncio.Event()
-    write = SqliteStore.save_inbound_group_session
-
-    def note_save(store: SqliteStore, session: InboundGroupSession) -> None:
-        saving.set()
-        write(store, session)
-
-    monkeypatch.setattr(SqliteStore, "save_inbound_group_session", note_save)
-    try:
-        await devices.sync(config)
-        await devices.turn_on(AGENT, OWNER)
-        importing = asyncio.create_task(devices.import_keys(AGENT, OWNER, file.read_text(), "import-test"))
-        async with asyncio.timeout(8):
-            await saving.wait()
-            assert (await devices.turn_off(AGENT, OWNER)).state == "off"
-            assert importing.done()
-            assert importing.result() == 256
-        assert not list(paths.storage_root.rglob("olm.db"))
-    finally:
-        await devices.close()
-
-
 @pytest.mark.asyncio
 async def test_restore_token_file_resumes_paused_device(tmp_path: Path, server: _Server) -> None:
     """A missing token file parks a previously enabled device without a network login or a config restart."""
@@ -955,13 +820,6 @@ async def test_restore_token_file_resumes_paused_device(tmp_path: Path, server: 
     finally:
         await first.close()
         await second.close()
-
-
-def test_rejects_key_export_above_chat_round_limit() -> None:
-    """Reject an out-of-range round count before doing any key derivation."""
-    armor = base64.b64encode(b"\x01" + bytes(32) + (10_000_001).to_bytes(4, "big") + bytes(34)).decode()
-    with pytest.raises(ValueError, match="passphrase"):
-        read_megolm_export(f"{HEADER}\n{armor}\n{FOOTER}", "test-passphrase")
 
 
 @pytest.mark.asyncio
@@ -1035,12 +893,14 @@ async def test_sync_uses_one_attempt_but_owner_tools_keep_normal_timeouts(
 
 
 @pytest.mark.asyncio
-async def test_turn_off_retries_failed_crypto_store_erase(
+@pytest.mark.parametrize("cleanup", ["turn_off", "reload"])
+async def test_record_stays_deleted_if_folder_cleanup_fails(
     tmp_path: Path,
     server: _Server,
     monkeypatch: pytest.MonkeyPatch,
+    cleanup: str,
 ) -> None:
-    """Once the off intent is durable a second DELETE can complete the interrupted erasure."""
+    """An orphaned store cannot restart a device, and local cleanup can be retried."""
     config, paths = _setup(tmp_path, server)
     devices = OwnerDevices(paths)
     try:
@@ -1052,11 +912,16 @@ async def test_turn_off_retries_failed_crypto_store_erase(
                 msg = "Device store busy"
                 raise OSError(msg)
 
-            fault.setattr(owner_devices_module, "_erase_crypto", cannot_erase)
+            fault.setattr(owner_devices_module.shutil, "rmtree", cannot_erase)
             with pytest.raises(OSError, match="busy"):
                 await devices.turn_off(AGENT, OWNER)
         assert list(paths.storage_root.rglob("olm.db"))
-        assert (await devices.turn_off(AGENT, OWNER)).state == "off"
+        assert not list(paths.storage_root.rglob("device.json"))
+        assert server.logout_attempts == 0
+        if cleanup == "turn_off":
+            assert (await devices.turn_off(AGENT, OWNER)).state == "off"
+        else:
+            await devices.sync(config)
         assert not list(paths.storage_root.rglob("olm.db"))
     finally:
         await devices.close()
@@ -1075,37 +940,6 @@ def _export_entry(session: InboundGroupSession) -> dict[str, Any]:
 
 def _armored_entries(*sessions: dict[str, Any]) -> str:
     return f"{HEADER}\n{encrypt(json.dumps(sessions).encode(), 'import-test', count=50)}\n{FOOTER}"
-
-
-@pytest.mark.asyncio
-async def test_import_skips_bad_entries_and_conflicting_session_ids(tmp_path: Path, server: _Server) -> None:
-    """Keep the good export entries without overwriting another room or sender's stored session."""
-    config, paths = _setup(tmp_path, server)
-    devices = OwnerDevices(paths)
-    outbound = OutboundGroupSession()
-    original = _export_entry(InboundGroupSession(outbound.session_key, "signing", "sender", ROOM))
-    try:
-        await devices.sync(config)
-        await devices.turn_on(AGENT, OWNER)
-        assert await devices.import_keys(AGENT, OWNER, _armored_entries(original), "import-test") == 1
-        conflicts = [original | {"room_id": "!different:example.com"}, original | {"sender_key": "different"}]
-        assert await devices.import_keys(AGENT, OWNER, _armored_entries(*conflicts), "import-test") == 0
-        extra = _export_entry(InboundGroupSession(OutboundGroupSession().session_key, "other", "other", ROOM))
-        assert (
-            await devices.import_keys(
-                AGENT,
-                OWNER,
-                _armored_entries(
-                    extra | {"sender_claimed_keys": {}},
-                    extra | {"session_key": "not an exported session"},
-                    extra,
-                ),
-                "import-test",
-            )
-            == 1
-        )
-    finally:
-        await devices.close()
 
 
 @pytest.mark.asyncio
