@@ -122,7 +122,7 @@ class OwnerDevices:
         self._devices: dict[str, _Device] = {}
 
     def _credentials_key(self) -> bytes:
-        return decode_credentials_encryption_key(self._paths.process_env.get(CREDENTIALS_ENCRYPTION_KEY_ENV, ""))
+        return decode_credentials_encryption_key(self._paths.env_value(CREDENTIALS_ENCRYPTION_KEY_ENV, default=""))
 
     def _allowed_reason(self, agent: str, owner: str | None, *, check_secrets: bool = True) -> str | None:
         config = self._config

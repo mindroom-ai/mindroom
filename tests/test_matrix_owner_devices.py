@@ -308,6 +308,24 @@ def _setup(tmp_path: Path, server: _Server) -> tuple[Config, RuntimePaths]:
 
 
 @pytest.mark.asyncio
+async def test_secrets_from_the_env_file_are_enough(tmp_path: Path, server: _Server) -> None:
+    """A deployment that keeps its secrets in the `.env` beside its config can turn a device on."""
+    key = base64.urlsafe_b64encode(b"test-key" * 4).decode()
+    (tmp_path / ".env").write_text(
+        f"MATRIX_USER_APPSERVICE_TOKEN={TOKEN}\nMINDROOM_CREDENTIALS_ENCRYPTION_KEY={key}\n",
+    )
+    paths = owner_runtime_paths(tmp_path, MATRIX_HOMESERVER=server.url)
+    config = owner_config(paths)
+    config.matrix_user.encrypted_rooms = True
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        assert (await devices.turn_on(AGENT, OWNER)).state == "on"
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
 async def test_upload_restart_and_owner_removal(tmp_path: Path, server: _Server) -> None:
     """Restore the same device on restart and erase the store when the owner removes it."""
     config, paths = _setup(tmp_path, server)
