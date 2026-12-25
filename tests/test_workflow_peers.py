@@ -43,9 +43,14 @@ from mindroom.history.request_size import request_sizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
-from mindroom.llm.errors import ContextWindowExceeded, ProviderUnavailable
+from mindroom.llm.errors import (
+    CodexIncludedUsageExhausted,
+    ContextWindowExceeded,
+    ModelSafeguardRefusal,
+    ProviderUnavailable,
+)
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import TurnCompleted, UsageReported
+from mindroom.llm.provider import ReasoningDelta, TurnCompleted, UsageReported
 from mindroom.orchestration import tool_job_runtime as coordinator_module
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -555,6 +560,55 @@ async def test_mail_only_continuation_keeps_fallback_answer_if_mail_does_not_fit
         assert fallback.request_tokens(attempted.without_optional_tail()) <= window
         assert fallback.request_tokens(attempted) > window
     assert _unread_texts(stack, "@0", "designer") == ([] if fits_fallback else [note])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codex_exhausted", [False, True], ids=["no-codex", "exhausted-codex"])
+async def test_mail_only_continuation_discards_a_refused_revision(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    codex_exhausted: bool,
+) -> None:
+    """Reasoning on a declined continuation leaves the original answer and unread mail intact."""
+    stack.context.config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=24_000)
+    stack.context.config.defaults.compaction = CompactionConfig(reserve_tokens=0)
+    note = "Use green. " + "Supporting detail. " * 2_000
+
+    async def send_mail() -> None:
+        await stack.result("@1", "send", {"to": "designer", "text": note})
+
+    async def refuse() -> None:
+        raise ModelSafeguardRefusal(provider="scripted", usage=usage(90, 2))
+
+    async def exhaust() -> None:
+        msg = "Included usage exhausted; request not sent"
+        raise CodexIncludedUsageExhausted(msg, provider="Codex")
+
+    primary = stack.child_script(
+        [Await(send_mail), *answer('{"color": "blue"}')],
+        [ReasoningDelta("Abandoned revision."), Await(refuse)],
+    )
+    small = ScriptedModel([])
+    codex = ScriptedModel([[Await(exhaust)]])
+    routes = [(small, 4_000), (codex, None)] if codex_exhausted else [(small, 4_000)]
+    _script_peer_fallbacks(stack, monkeypatch, *routes)
+    args = {"prompt": "Pick a color", "name": "designer", "schema": {"type": "object", "required": ["color"]}}
+
+    assert await stack.result("@0", "agent", args, {"name": "designer"}) == {"color": "blue"}
+
+    _, attempted = primary.requests
+    assert attempted.requires_optional_tail
+    assert _delivered_mail(attempted) == [note]
+    assert len(codex.requests) == int(codex_exhausted)
+    assert _unread_texts(stack, "@0", "designer") == [note]
+    child = delegation_child(stack.node_job("@0"))
+    record = await read_child_run(child, stack.context.config, stack.context.runtime_paths)
+    assert record is not None
+    assert not _delivered_mail(record)
+    [accepted] = [message for message in record.messages if message.role == "assistant"]
+    assert accepted.content == '{"color": "blue"}'
+    assert accepted.reasoning_content is None
 
 
 @pytest.mark.asyncio

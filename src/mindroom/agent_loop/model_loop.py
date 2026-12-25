@@ -1389,7 +1389,12 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
             tracker.reported.observe(UsageReported(error.usage))
         raise
     except (ContextWindowExceeded, RequiredInputUnavailableError) as error:
-        if request.optional_tail_id is None or committed or (turn is not None and turn.message.tool_calls):
+        # The fallback chain already rules out committed work for RequiredInputUnavailableError.
+        if (
+            request.optional_tail_id is None
+            or (isinstance(error, ContextWindowExceeded) and committed)
+            or (turn is not None and turn.message.tool_calls)
+        ):
             if isinstance(error, ProviderError):
                 _stamp_answering_model(record, tracker.identity, tracker.model_name)
                 stamped_model = True
