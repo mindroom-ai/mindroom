@@ -1540,6 +1540,8 @@ agents:
         defer: true
       - name: thread_snooze
         defer: true
+      - name: personal_status
+        defer: true
       - name: compact_context
         defer: true
       - name: triggers
