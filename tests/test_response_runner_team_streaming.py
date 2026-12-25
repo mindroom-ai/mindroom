@@ -405,7 +405,6 @@ async def test_team_delivery_exposes_fixed_shutdown_phase(
         response_task = coordinator.inbox.track_inbox_response(
             team_response_owner(),
             name=f"test_team_{boundary}_shutdown_phase",
-            recovery_proof_ready=lambda: True,
             room_id="!room:example.org",
         )
         await boundary_started.wait()

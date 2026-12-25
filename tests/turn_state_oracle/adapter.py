@@ -11,7 +11,7 @@ import json
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from mindroom import turn_store
 from mindroom.event_journal import journal, turn_rows
@@ -175,7 +175,6 @@ class TurnStateAdapter:
                 legacy_responses_file=self.legacy_ledger,
                 state_writer=MagicMock(),
                 tool_runtime=MagicMock(),
-                response_recovery_state=AsyncMock(),
                 retry_dispatch_sources=MagicMock(),
             ),
         )

@@ -15,7 +15,7 @@ from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.opening import OpenEventJournal
 from mindroom.history.types import HistoryScope
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
@@ -286,29 +286,6 @@ async def test_shutdown_closes_callbacks_before_membership_invalidation(  # noqa
     assert await principal.is_pending(source_id) is not revoked, decisions
     if revoked:
         assert decisions == [False]
-
-
-@pytest.mark.asyncio
-async def test_recovery_proof_rejects_settlement_without_final_output(journal_store: EventJournalStore) -> None:
-    """A completed source row alone cannot certify durable response recovery."""
-    principal = journal_store.principal("agent@alice")
-    store = await _store(journal_store)
-    record = _turn_record(source_event_ids=("$missing-output",), response_event_id=None)
-    await store.record_pending_turn(record)
-    await principal.admit(
-        InboundEvent(
-            event_id="$missing-output",
-            room_id="!room:example.org",
-            thread_id=None,
-            kind=EventKind.MESSAGE,
-            event_class=EventClass.ACTIONABLE,
-            sender=USER_ID,
-            origin_server_ts=1000,
-            source={"event_id": "$missing-output", "content": {"msgtype": "m.text", "body": "request"}},
-        ),
-    )
-    await principal.settle("$missing-output")
-    assert not await store.response_recovery_ready(record)
 
 
 @pytest.mark.asyncio

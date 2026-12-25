@@ -5231,7 +5231,7 @@ async def test_an_authored_goal_restarts_with_only_its_unfinished_work(  # noqa:
         await _dispatch_room_message(turn, _SOURCE, 2, {"msgtype": "m.text", "body": task})
         await asyncio.wait_for(reached.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
         turn.runner.inbox.begin_process_shutdown()
-        assert await turn.runner.inbox.finish_process_shutdown_recovery(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
+        await turn.runner.inbox.finish_process_shutdown(timeout_seconds=SETTLE_TIMEOUT_SECONDS)
 
     assert await turn.pending()
     before = await turn.reply()

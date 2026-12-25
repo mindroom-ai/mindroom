@@ -52,14 +52,3 @@ class PrincipalRows:
         return await self._backend.write(
             lambda transaction: operation(transaction, self._principal_id, *args, **kwargs),
         )
-
-    async def _recovery_read[**P, T](
-        self,
-        operation: Callable[Concatenate[Transaction, str, P], T],
-        *args: P.args,
-        **kwargs: P.kwargs,
-    ) -> T:
-        """Run one statement function for this principal in the read lane reserved for shutdown handoff."""
-        return await self._backend.recovery_read(
-            lambda transaction: operation(transaction, self._principal_id, *args, **kwargs),
-        )
