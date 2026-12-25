@@ -14,7 +14,7 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.goals import GoalStore
-from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind, SemanticConsumer
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.llm.messages import system_text
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse
@@ -547,16 +547,25 @@ async def test_edit_of_live_requester_wait_pauses_lost_question(
     assert len(turn.models["default"].requests) == 4
 
 
+async def _leave_claimed_stop(turn: _Turn, room: nio.MatrixRoom, stop: nio.ReactionEvent) -> None:
+    """Leave the reaction where shutdown would: claimed, but not yet applied to the reply."""
+    dispatcher = turn.bot._journal_dispatcher
+    await dispatcher.drain_once()  # Finish the starting message's dispatch before admitting the Stop.
+    await admit_dispatch_event(dispatcher, room, stop, EventKind.REACTION, EventClass.ACTIONABLE)
+    claimed = await dispatcher.store.claim_semantic_consumer(stop.event_id, SemanticConsumer.STOP_REACTION)
+    assert claimed is SemanticConsumer.STOP_REACTION
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("control", ["/goal pause", "Stop"])
+@pytest.mark.parametrize("control", ["/goal pause", "Stop", "replayed-stop"])
 async def test_halt_overrides_wait_for_requester(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     control: str,
 ) -> None:
     """Manual pause and the reply's Stop both leave a hard pause, even after the answer arrives."""
-    if control == "Stop":
-        asking = asyncio.Event()
+    if control != "/goal pause":
+        asking, release_question = asyncio.Event(), asyncio.Event()
         turn = await _turn(
             tmp_path,
             monkeypatch,
@@ -565,14 +574,15 @@ async def test_halt_overrides_wait_for_requester(
             scripts={
                 "default": [
                     calls(tool_call("wait_goal", "ask", reason="Need the region", requester_only=True)),
-                    [_blocks(asking)],
+                    [_blocks(asking, release_question), *answer("Which region should I check?")],
                     answer("Noted."),
                     calls(tool_call("complete_goal", "done", status="achieved")),
                     answer("Checked Europe."),
                 ],
             },
         )
-        goals = turn.bot.journal_principal().goals
+        principal = turn.bot.journal_principal()
+        goals = principal.goals
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
             tasks.create_task(_send_goal(turn, 0, "/goal check deployment"))
             await asking.wait()
@@ -595,8 +605,23 @@ async def test_halt_overrides_wait_for_requester(
                     "content": {"m.relates_to": {"event_id": reply.event_id, "rel_type": "m.annotation", "key": "🛑"}},
                 },
             )
-            await dispatch_reaction_durably(turn.bot, turn.bot.client.rooms[_ROOM], stop)
-        assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+            room = turn.bot.client.rooms[_ROOM]
+            if control == "replayed-stop":
+                await _leave_claimed_stop(turn, room, stop)
+                release_question.set()
+            else:
+                await dispatch_reaction_durably(turn.bot, room, stop)
+        if control == "replayed-stop":
+            answered = await turn.reply()
+            assert answered.state is rl.ReplyState.COMPLETED
+            assert await goals.get(_ROOM, _SOURCE) == waiting
+            assert not await principal.replies.accepts_stop(stop.reacts_to, _ROOM)
+            await turn.bot._journal_dispatcher.drain_once()
+            stopped = await turn.reply()
+            assert stopped.stop_applied_receipt_order is not None
+            assert (stopped.state, stopped.presentation) == (answered.state, answered.presentation)
+        else:
+            assert (await turn.reply()).state is rl.ReplyState.CANCELLED
     else:
         turn, waiting = await _start_requester_wait(tmp_path, monkeypatch, answer("Noted."))
         goals = turn.bot.journal_principal().goals
@@ -605,7 +630,7 @@ async def test_halt_overrides_wait_for_requester(
     assert paused
     assert (paused.status, paused.reason) == (
         "paused",
-        "stopped_by_user" if control == "Stop" else "user_paused",
+        "user_paused" if control == "/goal pause" else "stopped_by_user",
     )
     await _send_goal(turn, 2, "Europe")
     assert await goals.get(_ROOM, _SOURCE) == paused

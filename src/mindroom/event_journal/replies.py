@@ -622,8 +622,8 @@ def _apply_stop(
     span_live = _runs_here(transaction, principal_id, reply, span)
     facts = rl.StopFacts(receipt_order=receipt_order, span_live=span_live, superseded_by_edit=superseded_by_edit)
     transition = rl.stop(reply, span, facts, now_ns=now_ns)
-    if transition.applied and not superseded_by_edit and not reply.terminal:
-        # A Stop can restore a failed reply; record the user's reason before terminal settlement.
+    if transition.applied and not superseded_by_edit:
+        # Record the user's reason before terminal settlement, even if a claimed Stop reaches a finished reply.
         goals.pause_bound(transaction, reply, "stopped_by_user")
     applied = apply(transaction, principal_id, transition)
     if not transition.applied:
