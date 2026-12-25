@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Literal
 import nio
 
 from mindroom.logging_config import get_logger
-from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
+from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser, MatrixDeviceAddress
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from mindroom.matrix.http_asgi import invoke_client_api_asgi
+from mindroom.matrix.http_asgi import invoke_client_api_asgi, is_secret_answer_path
 from mindroom.matrix.http_media import download_encrypted_http_body, upload_encrypted_http_body
 from mindroom.matrix.http_protocol import (
     ERROR_CODES,
@@ -40,6 +40,7 @@ from mindroom.matrix.http_protocol import (
     encoded_json_size,
     now_ms,
     request_id_from_content,
+    validate_http_path,
 )
 from mindroom.matrix.joined_members import read_joined_room
 from mindroom.matrix.media import cached_homeserver_max_upload_size, homeserver_max_upload_size
@@ -431,6 +432,8 @@ class MatrixHttpReceiver:
     ) -> HttpMatrixResponse:
         self._check_sender(event, pin)
         request.check_freshness(target.boot_epoch, now_ms())
+        if request.body_mxc is not None and is_secret_answer_path(validate_http_path(request.path)[0]):
+            raise HttpProtocolError("invalid_request")
         limit = _media_limit(cached_homeserver_max_upload_size(self.client))
         body = request.inline_body()
         reserved = 0
@@ -462,6 +465,7 @@ class MatrixHttpReceiver:
             if target.closing:
                 raise HttpProtocolError("unavailable")
             request.check_freshness(target.boot_epoch, now_ms())
+            recipient_user, recipient_device = self.client.user_id, self.client.device_id
             status, headers, payload = await invoke_client_api_asgi(
                 target.asgi_app,
                 request=request,
@@ -470,6 +474,9 @@ class MatrixHttpReceiver:
                     pin.user_id,
                     pin.device_id,
                     event.authenticated_sender.curve25519,
+                    recipient=MatrixDeviceAddress(recipient_user, recipient_device)
+                    if recipient_user and recipient_device
+                    else None,
                 ),
                 timeout_seconds=when - loop.time(),
                 max_response_bytes=max(MAX_INLINE_BODY_BYTES, limit),

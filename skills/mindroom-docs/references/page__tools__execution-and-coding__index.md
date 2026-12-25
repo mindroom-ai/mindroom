@@ -454,7 +454,7 @@ The agent can also give a `label` that says what the secret is, the `url` of a p
 - The requester chooses how long MindRoom keeps the value: 15 minutes in the memory of the MindRoom process, which is the default, or 24 hours, for which MindRoom also writes it to a file that only its own account can read, under `temporary_secrets/` in the storage directory.
   A restart forgets a value kept in memory and reads back one kept in a file.
   The file is deleted at the first tool call or answer after the value expired.
-- Chat sends the value to this MindRoom's API with the user's client session, so it never goes through Matrix or the model.
+- Chat sends the value to this MindRoom's API over direct HTTPS or encrypted inline Matrix HTTP to the verified asking device; it never appears in a Matrix room message or the model.
 - While it is kept, the value is the environment variable `name` of that agent's `shell` commands (`run_shell_command`) in the same room and thread, in turns of the same requester, whether they run in the MindRoom process or in a worker.
   MindRoom gives it to no other agent, conversation, or person's turn, and not to a [`terminal`], whose shell would keep it past its lifetime.
   In a worker that several people's turns share, another person's command can still read the environment of a command while it runs, and a process that a command leaves running keeps the variable for as long as it runs.

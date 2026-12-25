@@ -7,12 +7,14 @@ request is Alice's, as the tool registers it, and only she may answer it while i
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import stat
 import threading
 import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
+from urllib.parse import quote
 
 import httpx
 import nio
@@ -25,6 +27,7 @@ from mindroom import secret_request_cards
 from mindroom import secret_requests as secret_request_store
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import main, secret_requests
+from mindroom.api.client_api import create_client_api_app
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -36,6 +39,9 @@ from mindroom.egress_broker.secrets import load_secret, save_secret
 from mindroom.egress_broker.secrets import save_secret as secrets_save_secret
 from mindroom.egress_broker.user_services import load_user_services, save_user_service
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
+from mindroom.matrix.http_protocol import now_ms
+from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.message_target import MessageTarget
 from mindroom.secret_requests import (
     SECRET_REQUEST_CONTENT_KEY,
@@ -50,6 +56,8 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.api.test_plugin_room_agents import ALICE, BOB, ROOM, _Room, _room
 from tests.egress_broker.conftest import worker_target
+from tests.matrix.http_receiver_support import EPOCH, make_bot
+from tests.matrix.http_wire_fixtures import POST_REQUEST
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
     make_conversation_reader_mock,
@@ -142,6 +150,7 @@ def ask() -> Iterator[Callable[..., PendingSecretRequest]]:
         room_id: str = ROOM,
         now: float | None = None,
         new_service: dict[str, object] | None = None,
+        asking_device: MatrixDeviceAddress | None = None,
     ) -> PendingSecretRequest:
         """Ask for the GitHub key, or for the key of the new service `acme` the agent proposes as `new_service`."""
         proposed = (
@@ -151,6 +160,7 @@ def ask() -> Iterator[Callable[..., PendingSecretRequest]]:
             room_id=room_id,
             requester_id=ALICE,
             agent_name=agent,
+            asking_device=asking_device,
             target=KeyTarget(
                 service="github" if proposed is None else "acme",
                 worker_target=worker_target(ALICE, agent, scope=SCOPES[agent]),
@@ -270,12 +280,14 @@ async def test_second_answer_gets_404(room: _Room, ask: Callable[..., PendingSec
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["live", "cancelled", "deadline"])
 async def test_an_answer_while_the_first_saves_gets_404(
     room: _Room,
     ask: Callable[..., PendingSecretRequest],
     monkeypatch: pytest.MonkeyPatch,
+    interruption: str,
 ) -> None:
-    """A second answer sent while the first is still being stored is not active; the key is stored once."""
+    """Even a cancelled or timed-out caller holds its claim until the write finishes."""
     request = ask()
     saving, release = threading.Event(), threading.Event()
     saved: list[str] = []
@@ -288,15 +300,30 @@ async def test_an_answer_while_the_first_saves_gets_404(
         save_secret(*args, **kwargs)
 
     monkeypatch.setattr(secret_requests, "save_secret", slow_save)
-    first = asyncio.create_task(_answer(room, ALICE, request.request_id, {"secret": SECRET}))
+    deadline = asyncio.timeout(None)
+
+    async def submit_first() -> httpx.Response:
+        async with deadline:
+            return await _answer(room, ALICE, request.request_id, {"secret": SECRET})
+
+    first = asyncio.create_task(submit_first())
     try:
         assert await asyncio.to_thread(saving.wait, 30)
-        second = await _answer(room, ALICE, request.request_id, {"secret": "another-key"})
+        if interruption == "cancelled":
+            first.cancel()
+        if interruption == "deadline":
+            deadline.reschedule(asyncio.get_running_loop().time())
+        await asyncio.sleep(0)
+        assert not request.outcome.done()
+        second = await _answer(room, ALICE, request.request_id, {"decline": True})
     finally:
         release.set()
-    first_response = await first
-
-    assert first_response.status_code == 204
+    if interruption == "live":
+        assert (await first).status_code == 204
+    else:
+        expected = asyncio.CancelledError if interruption == "cancelled" else TimeoutError
+        with pytest.raises(expected):
+            await first
     assert (second.status_code, second.json()) == (404, {"detail": NOT_ACTIVE})
     assert saved == [SECRET]
     assert _stored(room, request) == SECRET
@@ -652,16 +679,17 @@ def given(monkeypatch: pytest.MonkeyPatch) -> _TemporarySecrets:
 
 
 @pytest.fixture
-def ask_temporary() -> Iterator[Callable[[], PendingSecretRequest]]:
+def ask_temporary() -> Iterator[Callable[..., PendingSecretRequest]]:
     """Register Alice's requests for the variable ``SUDO_PASSWORD`` of her conversation with ``code``."""
     registry = secret_request_registry()
     registered: list[str] = []
 
-    def ask() -> PendingSecretRequest:
+    def ask(asking_device: MatrixDeviceAddress | None = None) -> PendingSecretRequest:
         request = registry.register(
             room_id=ROOM,
             requester_id=ALICE,
             agent_name="code",
+            asking_device=asking_device,
             target=TemporaryTarget(name="SUDO_PASSWORD", holder=HOLDER),
             now=time.time(),
         )
@@ -837,3 +865,78 @@ async def test_the_log_names_the_variable_not_the_value(
             "user_id": ALICE,
         },
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["key", "temporary"])
+@pytest.mark.parametrize("action", ["save", "decline"])
+async def test_olm_answer_is_bound_to_the_asking_user_and_device(
+    room: _Room,
+    ask: Callable[..., PendingSecretRequest],
+    ask_temporary: Callable[..., PendingSecretRequest],
+    given: _TemporarySecrets,
+    kind: str,
+    action: str,
+) -> None:
+    """Both card kinds can settle over inline Olm, but only on the client that posted the card."""
+    ask_card = ask if kind == "key" else ask_temporary
+    device = MatrixDeviceAddress(room.ids["code"], "ASKING")
+    pending = ask_card(asking_device=device)
+    no_device = ask_card()
+    isolated = create_client_api_app(room.app)
+    target = MatrixHttpTarget(isolated, EPOCH)
+    bot = make_bot(target, room.paths, user=ALICE, bot_id=device.user_id)
+    wrong_requester = make_bot(target, room.paths, user=BOB, bot_id=device.user_id)
+    wrong_requester.client.device_id = device.device_id
+    answer = {"secret": SECRET} if action == "save" else {"decline": True}
+    url = f"/api/rooms/{quote(ROOM, safe='')}/secret-requests/"
+
+    async def send(request_id: str, number: int, *, body: dict = answer, as_bob: bool = False) -> dict:
+        receiver = wrong_requester if as_bob else bot
+        await receiver.receive(
+            {
+                **POST_REQUEST,
+                "path": url + request_id,
+                "request_id": f"answer-{number}",
+                "expires_at_ms": now_ms() + 30_000,
+                "body_b64": base64.b64encode(json.dumps(body).encode()).decode(),
+                "headers": {**POST_REQUEST["headers"], "x-mindroom-recipient-device": device.device_id},
+            },
+        )
+        reply = receiver.reply()
+        assert "body_mxc" not in reply
+        assert SECRET.encode() not in base64.b64decode(reply.get("body_b64", ""))
+        return reply
+
+    # A bearer and headers could reach the direct app, but cannot pass the isolated route's transport guard.
+    token = client_session_store(room.app).create(ALICE).token
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=isolated), base_url="https://test") as client:
+        assert (
+            await client.post(url + pending.request_id, json=answer, headers={"Authorization": f"Bearer {token}"})
+        ).status_code == 404
+    assert (await send(pending.request_id, 1))["status"] == 404  # same user, different device
+    bot.client.device_id = ""
+    assert (await send(pending.request_id, 2))["status"] == 404  # missing trusted recipient
+    bot.client.device_id, bot.client.user_id = device.device_id, room.ids["team"]
+    assert (await send(pending.request_id, 3))["status"] == 404  # same device ID, different Matrix user
+    bot.client.user_id = device.user_id
+    assert (await send(no_device.request_id, 4))["status"] == 404  # no pin on the card
+    assert (await send(pending.request_id, 5, as_bob=True))["status"] == 403
+    assert (await send(pending.request_id, 6, body={"secret": SECRET, SECRET: True}))["status"] == 422
+    assert (await send(pending.request_id, 7, body={"secret": f"{SECRET}\x7f"}))["status"] == 422
+    assert not pending.claimed
+    assert not pending.outcome.done()
+    assert not no_device.outcome.done()
+
+    with capture_logs() as logs:
+        reply = await send(pending.request_id, 8)
+    assert reply["status"] == 204
+    assert "body_b64" not in reply
+    assert SECRET not in repr(logs)
+    assert (await send(pending.request_id, 9))["status"] == 404
+    assert pending.outcome.result() == ("saved" if action == "save" else "declined")
+    if kind == "key":
+        assert _stored(room, pending) == (SECRET if action == "save" else None)
+    else:
+        assert _given(room, given) == ({"SUDO_PASSWORD": SECRET} if action == "save" else {})
+        assert _secret_files(room) == []

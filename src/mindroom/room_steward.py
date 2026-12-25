@@ -26,6 +26,7 @@ __all__ = [
     "can_answer_room_hello",
     "http_room_steward",
     "joined_bot",
+    "matrix_http_bot_client",
     "membership_observers",
     "pending_higher_priority_posters",
     "room_poster",
@@ -89,18 +90,24 @@ def can_answer_room_hello(bot: AgentBot, room_id: str, runtime_paths: RuntimePat
     Keep the username prefix requirement in sync with mindroom-chat's trust checks for ``io.mindroom.server`` and
     Matrix HTTP peers. Being listed in the room's accounts roster does not confer that trust.
     """
+    client = matrix_http_bot_client(bot, runtime_paths)
+    return client is not None and room_id in client.rooms and has_agent_username(client.user_id)
+
+
+def matrix_http_bot_client(bot: AgentBot, runtime_paths: RuntimePaths) -> MindRoomAsyncClient | None:
+    """Return the live cross-signed device eligible to act as an Olm HTTP peer."""
     client = bot.client
-    return (
+    if (
         bot.running
         and isinstance(client, MindRoomAsyncClient)
-        and room_id in client.rooms
         and bot.can_receive_matrix_http
-        and has_agent_username(client.user_id)
         and is_eligible_local_matrix_user(client.user_id, runtime_paths)
         and client.olm is not None
-        and bool(client.device_id)
+        and client.device_id
         and client.device_id == client.cross_signed_device_id
-    )
+    ):
+        return client
+    return None
 
 
 def _steward(candidates: Iterable[tuple[str, AgentBot, nio.MatrixRoom]]) -> AgentBot | None:

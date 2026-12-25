@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mindroom.active_runs import pause_current_active_run
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
@@ -63,7 +65,6 @@ LINK_REFUSAL = (
     f"{_MAX_LINK_LENGTH} characters, or leave it out. No card was posted."
 )
 # How long a request whose answer the route claimed before the wait ended may still take to save (a local file write).
-_SAVE_GRACE_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -220,11 +221,13 @@ async def ask_with_card(
     # A Stop of the reply that started this call's job, before the card is posted, posts none.
     job_checkpoint(approval=True)
     registry = secret_request_registry()
+    user_id, device_id = context.client.user_id, context.client.device_id
     request = registry.register(
         room_id=context.room_id,
         requester_id=card.requester_id,
         agent_name=agent_name,
         target=card.target,
+        asking_device=MatrixDeviceAddress(user_id, device_id) if user_id and device_id else None,
         now=time.time(),
     )
     try:
@@ -253,7 +256,13 @@ async def ask_with_card(
         )
         await _await_outcome(context, delivered.event_id, card, request)
     finally:
-        registry.discard(request.request_id)
+        request.accepting_answers = False
+        try:
+            # A cancellation can also interrupt delivery after the card reached the requester.
+            if request.claimed and not request.outcome.done():
+                await run_coroutine_until_complete(_finish_request(request))
+        finally:
+            registry.discard(request.request_id)
     return request
 
 
@@ -295,10 +304,8 @@ async def _await_outcome(
 ) -> SecretRequestOutcome:
     """Wait for the requester's answer until the request expires, then edit the card; a stopped reply ends it too.
 
-    An answer the route claimed before the wait ended gets up to `_SAVE_GRACE_SECONDS` more to be saved, so a key
-    stored just after expiry is reported and shown as saved. The shield keeps the registry's future intact when a wait
-    ends. A timeout or cancellation settles the request before the edit, so no answer is stored while the card turns
-    expired, and a cancellation propagates after it.
+    Close admission when the wait ends, but let an accepted write finish before showing any final status.
+    The shield keeps the registry's future intact when the normal wait ends.
     """
     try:
         async with _job_awaits_requester(context.runtime_paths):
@@ -306,14 +313,17 @@ async def _await_outcome(
                 asyncio.shield(request.outcome),
                 max(0.0, request.expires_at - time.time()),
             )
-    except TimeoutError:
-        outcome = await _answer_in_flight(request)
-        secret_request_registry().resolve(request.request_id, outcome)
-    except asyncio.CancelledError:
-        outcome = await _answer_in_flight(request)
-        secret_request_registry().resolve(request.request_id, outcome)
-        await _edit_card(context, event_id, card, request, outcome)
-        raise
+    except (TimeoutError, asyncio.CancelledError) as interrupted:
+        request.accepting_answers = False
+        try:
+            await run_coroutine_until_complete(_finish_request(request))
+        finally:
+            # Shield the write, not the Matrix edit, which can retry on an unavailable homeserver.
+            if request.outcome.done():
+                await _edit_card(context, event_id, card, request, request.outcome.result())
+        if isinstance(interrupted, asyncio.CancelledError):
+            raise
+        return request.outcome.result()
     await _edit_card(context, event_id, card, request, outcome)
     return outcome
 
@@ -339,19 +349,15 @@ async def _job_awaits_requester(runtime_paths: RuntimePaths) -> AsyncIterator[No
         yield
 
 
-async def _answer_in_flight(request: PendingSecretRequest) -> SecretRequestOutcome:
-    """Return the answer that arrived or is being saved as the wait ended, else `expired`.
-
-    A save that fails gives its claim back, and after expiry nobody can claim again, so the wait ends there too.
-    """
+async def _finish_request(request: PendingSecretRequest) -> None:
+    """Drain the last claim after closing admission, then expire the card if nothing was accepted."""
     if request.claimed and not request.outcome.done():
         released = asyncio.ensure_future(request.claim_released.wait())
         try:
             await asyncio.wait(
                 {request.outcome, released},
-                timeout=_SAVE_GRACE_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
             released.cancel()
-    return request.outcome.result() if request.outcome.done() else "expired"
+    secret_request_registry().resolve(request.request_id, "expired")

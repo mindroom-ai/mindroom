@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from starlette.routing import compile_path
+
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.matrix.http_protocol import (
     NULL_BODY_STATUSES,
@@ -24,7 +26,15 @@ if TYPE_CHECKING:
     from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
     from mindroom.matrix.http_protocol import HttpMatrixRequest
 
-__all__ = ["invoke_client_api_asgi"]
+__all__ = ["SECRET_ANSWER_PATH", "invoke_client_api_asgi", "is_secret_answer_path"]
+
+SECRET_ANSWER_PATH = "/api/rooms/{room_id}/secret-requests/{request_id}"  # noqa: S105 - route template
+_SECRET_ANSWER_ROUTE, _, _ = compile_path(SECRET_ANSWER_PATH)
+
+
+def is_secret_answer_path(decoded_path: str) -> bool:
+    """Match the ASGI path, including the slash variant that Starlette would redirect."""
+    return _SECRET_ANSWER_ROUTE.fullmatch(decoded_path.removesuffix("/")) is not None
 
 
 async def invoke_client_api_asgi(  # noqa: C901 - ASGI framing and body limits are checked at the boundary

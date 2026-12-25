@@ -43,6 +43,7 @@ from mindroom.event_journal.approval_calls import ApprovalDecision, tool_job_run
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.runs import RunStatus
+from mindroom.matrix.authenticated_user import MatrixDeviceAddress
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import _oauth_credential_database_path
@@ -1189,6 +1190,7 @@ async def test_request_posts_card_and_returns_saved(tmp_path: Path) -> None:
     request_id = _request_id(card)
     pending = secret_request_registry().claim(request_id, room_id=_ROOM, now=time.time())
     assert pending is not None
+    assert pending.asking_device == MatrixDeviceAddress(context.client.user_id, context.client.device_id)
     secret_request_registry().resolve(request_id, "saved")
     result = json.loads(await task)
 
@@ -1714,6 +1716,31 @@ async def test_an_answer_saving_as_the_wait_ends_is_not_expired(
 
     assert result["status"] == "saved"
     assert _final_card(context, "saved")["body"] == "🔑 GitHub key saved."
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_a_claim_before_the_card_reaches_a_final_state(tmp_path: Path) -> None:
+    """Repeated cancellation doesn't discard a card or mark it expired while its accepted answer is being saved."""
+    tool, context = _asking(tmp_path)
+    task = _start(tool, context)
+    request_id = _request_id(await _posted_card(context, task))
+    registry = secret_request_registry()
+    pending = registry.claim(request_id, room_id=_ROOM, now=time.time())
+    assert pending is not None
+    try:
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not pending.outcome.done()
+        assert not task.done()
+        assert len(_sent(context)) == 1
+    finally:
+        registry.resolve(request_id, "saved")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    _final_card(context, "saved")
+    assert registry.claim(request_id, room_id=_ROOM, now=time.time()) is None
 
 
 @pytest.mark.asyncio

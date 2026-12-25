@@ -751,9 +751,9 @@ It can also give the `url` of the page where the user gets or creates the key an
   Other people in the thread see who the card waits for.
   When the service already has a key in that scope, the card says that saving replaces it.
 - A `url` becomes a button that names the page's host and opens it in the browser, and a `placeholder` becomes the hint in the empty field, as on a [temporary secret's card](../tools/execution-and-coding.md#temporary_secrets).
-- Chat sends the key to this MindRoom's API with the user's client session.
+- Chat sends the key to this MindRoom's API over direct HTTPS or encrypted inline Matrix HTTP to the asking device, after verifying the device through the chosen HTTPS origin.
   MindRoom stores it as that service's Agent Keys key in the agent's scope, and the broker sends it only to the service's hosts.
-  The key never goes through Matrix, the model, the worker, or the logs.
+  The key never appears in a Matrix room message, the model, the worker, or the logs.
 - For a service that does not exist yet, the agent passes `new_service` with the fields of a [user service](#user-services) (`display_name`, `description`, `preset`, `rules`, `placeholder_env`, `restrict_to_rules`), and `service` names the new service.
   The card then also shows the new service: each rule's host, path prefix, port, and how the key is sent, and the variables the agent's commands get.
   Saving adds it as one of the requester's own services in the agent's scope and stores the key, both or neither; declining or expiring adds nothing.
