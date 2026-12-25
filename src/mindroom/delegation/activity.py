@@ -44,6 +44,8 @@ _MAX_TOOL_ITEMS = 20
 # tool rows with their markers, and the rest of the envelope after previews and transcript text are dropped.
 _MAX_TASK_JSON_BYTES = 10_000
 _MAX_RESULT_CHARACTERS = 1_000
+# The JSON string contents of a displayed tool name, including its Markdown marker escapes.
+_MAX_TOOL_NAME_JSON_BYTES = 64
 _MAX_PREVIEW_CHARACTERS = 300
 # Extra context in the bounded head scanned by _clip before it cuts the redacted text.
 _REDACTION_MARGIN = 4_000
@@ -121,6 +123,14 @@ def _clip(text: str, limit: int) -> str:
     return redact_sensitive_text(text[: limit + _REDACTION_MARGIN])[:limit]
 
 
+def _clip_json(text: str, limit: int, *, suffix: str = "", encode: Callable[[str], str] = json.dumps) -> str:
+    """Fit a string to its serialized size limit without cutting partway through an escape."""
+    if len(encode(text)) <= limit:
+        return text
+    end = bisect_right(range(len(text)), limit, key=lambda n: len(encode(text[:n] + suffix)))
+    return text[: end - 1] + suffix
+
+
 def _clip_task(text: str) -> str:
     """Redact a bounded head of the prompt, then fit its nio JSON string, including quotes and any ellipsis."""
     end = min(len(text), REDACTION_MAX_TEXT_INPUT_CHARS)
@@ -131,11 +141,7 @@ def _clip_task(text: str) -> str:
             end -= 1
     redacted = redact_sensitive_text(text[:end])
     shown = redacted + "…" if sliced else redacted
-    if len(json.dumps(shown)) <= _MAX_TASK_JSON_BYTES:
-        return shown
-    # The encoded size grows with each code point; never cut partway through a JSON escape.
-    end = bisect_right(range(len(redacted)), _MAX_TASK_JSON_BYTES, key=lambda n: len(json.dumps(redacted[:n] + "…")))
-    return redacted[: end - 1] + "…"
+    return _clip_json(shown, _MAX_TASK_JSON_BYTES, suffix="…")
 
 
 def _cut_preview(preview: str | None) -> tuple[str | None, bool]:
@@ -169,13 +175,18 @@ def _cut_oldest_text(items: list[_SubagentItem], excess: int) -> int:
 
 
 def _public_entry(entry: ToolTraceEntry) -> ToolTraceEntry:
-    """Return a new entry with only the public fields a shown tool trace carries, with previews cut to 300 characters."""
+    """Project a sub-agent tool row with bounded public name and previews."""
     args, result = entry.public_previews()
     args_preview, args_cut = _cut_preview(args)
     result_preview, result_cut = _cut_preview(result)
     return ToolTraceEntry(
         type=entry.type,
-        tool_name=entry.tool_name,
+        # Count the wider marker form, which neutralizes mentions and escapes backticks.
+        tool_name=_clip_json(
+            entry.tool_name[:_MAX_TOOL_NAME_JSON_BYTES],
+            _MAX_TOOL_NAME_JSON_BYTES + 2,  # JSON quotes
+            encode=lambda name: json.dumps(name.replace("@", "@\u200b").replace("`", r"\`")),
+        ),
         args_preview=args_preview,
         result_preview=result_preview,
         truncated=entry.truncated or args_cut or result_cut,

@@ -20,7 +20,8 @@ from mindroom.live_frames.frames import LiveDocs
 from mindroom.live_frames.subagents import _run_docs
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_match_trace
-from tests.subagent_activity_helpers import FRAME_ROOM_ID, FrameRoom, make_snapshot
+from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
+from tests.subagent_activity_helpers import FRAME_ACCOUNT, FRAME_ROOM_ID, FrameRoom, make_snapshot
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -514,24 +515,36 @@ async def test_frames_at_the_caps_fit_the_room(character: str, encrypted: bool) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("previews", [False, True], ids=["hidden", "previews"])
-async def test_an_encrypted_snapshot_shortens_its_task_only_after_dropping_text(previews: bool) -> None:
-    """Long tool names are kept whole even when they crowd out part of a snapshot's task."""
+async def test_long_refused_tool_names_leave_room_for_the_task_and_next_delta() -> None:
+    """Bound the names in an encrypted snapshot without shortening its task or losing the next text."""
     room = FrameRoom(encrypted=True)
-    task = "t" * 9_000
-    name = "f" * 21_000
-    entry = ToolTraceEntry(type="tool_call_completed", tool_name=name, args_preview="sample")
-    items = (_text("Drop this."), _tool(entry, "done"))
-    room.publish(make_snapshot(task=task, items=items, status="completed", ended_at=1001.0), previews=previews)
-    await _until(_forgotten)
+    task = "Task: " + "😀" * 832 + "!!…"
+    activity = _activity(task=task)
+    name = '@`😀"\\' * 2_000
+    for index in range(20):
+        call = ReportedCall(f"call-{index}", f"{name}{index}", None, MISSING_TOOL_ERROR_TEXT, is_error=True)
+        activity.tool_started(ToolStarted(call=call), now=1000.0)
+        activity.tool_completed(ToolCompleted(call=call), now=1000.5)
+    try:
+        room.publish(activity.snapshot())
+        await _until(lambda: len(room.sent) == 1)
+        activity.add_text("Hello")
+        room.publish(activity.snapshot())
+        await _until(lambda: len(room.sent) == 2)
+    finally:
+        subagents_module.stop_stream(FRAME_ACCOUNT, room.room_id, activity.delegation_id)
+        await _until(_forgotten)
 
-    [frame] = room.sent
-    assert frame["meta"]["task"] == "t" * 994 + "…"
-    assert len(nio.Api.to_json(frame["meta"]["task"])) == len(nio.Api.to_json(task[:1_000]))
-    assert frame["snapshot"]["md"] == f"🔧 `{name}` [1]"
-    [tool] = _frame_tools(frame)
-    assert tool["tool_name"] == name
-    assert "args_preview" not in tool
+    first, second = room.sent
+    assert first["meta"]["task"] == task
+    assert len(nio.Api.to_json(task)) == 10_000
+    # The first 12 characters render as 62 JSON bytes in the marker; the next emoji would add 12.
+    displayed_name = name[:12]
+    assert [row["tool_name"] for row in _frame_tools(first)] == [displayed_name] * 20
+    marker_name = displayed_name.replace("@", "@\u200b").replace("`", r"\`")
+    assert first["snapshot"]["md"].split("\n\n")[0] == f"🔧 `{marker_name}` [1]"
+    assert second["delta"]["md"]["del"] == 0
+    assert second["delta"]["md"]["ins"] == "\n\nHello"
     assert max(room.sent_bytes) <= _MAX_FRAME_BYTES
 
 

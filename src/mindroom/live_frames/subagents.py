@@ -7,7 +7,6 @@ projected into a reply's live documents, and ``meta`` says whose run it is and w
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from bisect import bisect_left
 from contextlib import suppress
@@ -290,7 +289,7 @@ class _Stream(RunFrameStream["tuple[SubagentSnapshot, LiveDocs]"]):
         return self.envelope(snapshot.delegation_id, meta, delta=delta)
 
     def _fitted_snapshot(self, snapshot: SubagentSnapshot, fits: Callable[[_Frame], bool]) -> tuple[_Frame, LiveDocs]:
-        """Fit a snapshot by dropping progress, previews, the oldest text, and finally shortening the task.
+        """Return a snapshot frame within the size limit: without progress, then previews, then the oldest text.
 
         Running progress is dropped before any text is cut. After that, the run's usage never costs the previews: a
         frame that would fit with previews if it left the usage out keeps both, without that much of the oldest text
@@ -316,28 +315,17 @@ class _Stream(RunFrameStream["tuple[SubagentSnapshot, LiveDocs]"]):
 
             return built(previews, progress, bisect_left(range(text_length + 1), True, lo=1, key=fits_cut))
 
-        if self.previews:
-            has_progress = any("progress" in tool for tool in docs.tools)
-            if has_progress:
-                frame, docs = built(True, False, 0)
-            if not fits(frame) and fits({**frame, "meta": _run_meta(snapshot, full=True)}):
-                frame, docs = cut(True, not has_progress)
-            frame, docs = (frame, docs) if fits(frame) else built(False, False, 0)
-            if fits(frame):
-                return frame, docs
-
-        # Uncapped tool names can still make the frame too large after cutting all the text.
-        frame, docs = cut(False, False)
-        task = snapshot.task
-        # Reserve six JSON bytes for the ellipsis within main's 1,000-character prefix.
-        # An emoji-only task capped at 10 kB is already below main's 12 kB allowance; never grow it.
-        shortened = task[:994] + "…"
-        if not fits(frame) and len(json.dumps(shortened)) < len(json.dumps(task)):
-            meta = frame["meta"]
-            assert isinstance(meta, dict)
-            meta["task"] = shortened
-        # As on main, the transport refuses a frame that still exceeds the send limit.
-        return frame, docs
+        if not self.previews:
+            return cut(False, False)
+        has_progress = any("progress" in tool for tool in docs.tools)
+        if has_progress:
+            frame, docs = built(True, False, 0)
+        if not fits(frame) and fits({**frame, "meta": _run_meta(snapshot, full=True)}):
+            frame, docs = cut(True, not has_progress)
+        if not fits(frame):
+            frame, docs = built(False, False, 0)
+        # The frame without any text always fits, as the caps bound the rest.
+        return (frame, docs) if fits(frame) else cut(False, False)
 
 
 class _Publisher:
