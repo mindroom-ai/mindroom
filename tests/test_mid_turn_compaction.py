@@ -3420,6 +3420,7 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
     assert result["function_response"]["id"] == "one"
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("window", "compaction", "tool", "thresholds"),
     [
@@ -3442,6 +3443,7 @@ async def test_reply_explains_automatic_compaction_only_when_available(
 ) -> None:
     """The first request describes the scope's real budget and only recommends reachable tools."""
     config, paths = _make_config(tmp_path, context_window=window, defaults_compaction=compaction)
+    config.memory.backend = "none"
     config.agents["test_agent"].tools = [] if tool is None else [ToolConfigEntry(name="compact_context", defer=tool)]
     model = ScriptedModel([answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})

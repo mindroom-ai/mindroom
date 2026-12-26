@@ -46,7 +46,7 @@ from mindroom.execution_preparation import (
     render_prepared_messages_text,
 )
 from mindroom.history.conversation_text import _own_thread_message_text
-from mindroom.history.policy import _resolve_history_execution_plan
+from mindroom.history.policy import _resolve_history_execution_plan, resolve_history_preparation_inputs
 from mindroom.history.runtime import PreparedScopeHistory
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.storage import read_scope_state, set_force_compaction
@@ -126,17 +126,13 @@ async def _prepare_common(
 
     inputs = _prepared_scope_with_persisted_replay().resolved_inputs
     inputs = replace(inputs, execution_plan=replace(inputs.execution_plan, limit_tokens=100))
-    with (
-        patch.object(execution_preparation, "prepare_scope_history", scope_history),
-        patch.object(execution_preparation, "resolve_history_preparation_inputs", return_value=inputs),
-    ):
+    with patch.object(execution_preparation, "prepare_scope_history", scope_history):
         return await prepare_execution_context(
             replace(ctx, thread_history=thread_history, current_sender_id=current_sender_id),
             model=_MODEL,
-            runtime_model=_runtime_model(10_000),
             request_template=ModelRequest(messages=()),
             system_messages=(),
-            history_settings=inputs.history_settings,
+            resolved_inputs=inputs,
             runtime_paths=_runtime_paths(Path("/nonexistent")),
             pruned_tool_output_version=1,  # This request has no lookup tool.
             transient_context_messages=transient_context_messages,
@@ -207,6 +203,7 @@ async def _prepare_agent_turn_for_test(
     ctx: ResponseTurnContext,
     *,
     build: AgentBuild,
+    runtime_model: TurnModel,
     config: Config,
     thread_history: Sequence[ResolvedVisibleMessage] | None,
     current_sender_id: str | None = None,
@@ -226,7 +223,12 @@ async def _prepare_agent_turn_for_test(
         ),
         model=build.spec.model,
         request_template=_offered_request(build),
-        history_settings=build.history_settings,
+        resolved_inputs=resolve_history_preparation_inputs(
+            config=config,
+            history_settings=build.history_settings,
+            active_model_name=runtime_model.model_name,
+            active_context_window=runtime_model.context_window,
+        ),
         transient_context_messages=(),
         response_sender_id="@mindroom_test_agent:localhost",
         config=config,
@@ -242,6 +244,7 @@ async def _prepare_team_turn_for_test(
     config: Config,
     leader_tools: tuple[ToolSpec, ...],
     thread_history: Sequence[ResolvedVisibleMessage] | None,
+    runtime_model: TurnModel,
     response_sender_id: str | None = None,
     current_sender_id: str | None = None,
     **options: Any,  # noqa: ANN401
@@ -250,7 +253,12 @@ async def _prepare_team_turn_for_test(
     return await prepare_execution_context(
         replace(ctx, thread_history=thread_history, current_sender_id=current_sender_id),
         request_template=ModelRequest(messages=(), tools=leader_tools),
-        history_settings=config.resolve_scope(None).history_settings,
+        resolved_inputs=resolve_history_preparation_inputs(
+            config=config,
+            history_settings=config.resolve_scope(None).history_settings,
+            active_model_name=runtime_model.model_name,
+            active_context_window=runtime_model.context_window,
+        ),
         transient_context_messages=(),
         response_sender_id=response_sender_id,
         config=config,

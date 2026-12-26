@@ -45,7 +45,6 @@ from mindroom.teams.envelope import _prepare_materialized_team_execution
 from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers, build_team_spec, resolve_exact_team_members
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_jobs.runtime import BackgroundOutcome
-from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import TurnIntent
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import approval_continuation, resumed_approval
@@ -442,7 +441,6 @@ async def test_a_team_turn_renders_system_enrichment_for_the_leader_and_every_me
         message="Coordinate",
         config=config,
         runtime_paths=runtime_paths_for(config),
-        runtime_model=resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity=None), None),
         response_sender_id="@mindroom_code:localhost",
     )
 
@@ -472,7 +470,6 @@ async def test_a_prepared_team_turn_sends_the_prompt_without_unseen_context(
         message="Coordinate",
         config=config,
         runtime_paths=runtime_paths_for(config),
-        runtime_model=resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity=None), None),
         response_sender_id="@mindroom_code:localhost",
     )
 
@@ -517,7 +514,6 @@ async def test_a_routed_team_reads_each_message_of_its_batch_once(
         message="The release date is Thursday.\n\nWhat day did I say?",
         config=config,
         runtime_paths=runtime_paths_for(config),
-        runtime_model=resolve_turn_model(config, runtime_paths_for(config), ModelScope(entity=None), None),
         response_sender_id="@mindroom_code:localhost",
     )
 

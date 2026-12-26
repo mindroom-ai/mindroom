@@ -262,6 +262,7 @@ def test_minimal_mode_includes_room_instructions_in_system_messages() -> None:
 
     minimal = minimal_turn(
         build,
+        meter_instructions="",
         session_preamble="",
         transient_memory="",
         system_enrichment=(item,),

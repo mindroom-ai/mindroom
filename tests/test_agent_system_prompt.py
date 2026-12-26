@@ -576,7 +576,14 @@ def test_secret_tool_prompt_absent_in_minimal_mode(
     """Keep secret hints out of both the prompt build and the rendered minimal system messages."""
     build, _ = _build(tmp_path, monkeypatch, agent_cfg={"tools": ["shell", *toolkits]}, agent_mode="minimal")
     assert not _secret_tool_hints(build)
-    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    turn = minimal_turn(
+        build,
+        meter_instructions="",
+        session_preamble="",
+        transient_memory="",
+        system_enrichment=(),
+        transient_enrichment=(),
+    )
     assert all("Never ask the user to paste" not in str(message.content) for message in turn.system_messages)
 
 

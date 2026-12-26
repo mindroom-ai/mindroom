@@ -376,7 +376,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
         )
         await _build_paused_members(built.spec, persisted)
         plan = configured_replay_plan(
-            history_settings=built.history_settings,
+            history_settings=built.history_inputs.history_settings,
             estimated_tokens=0,
             add_history_to_context=replay_stored_history,
         )
@@ -385,7 +385,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
             persisted_run=persisted,
             session=scope.session,
             replay_plan=plan,
-            history_settings=built.history_settings,
+            history_settings=built.history_inputs.history_settings,
         )
         presentation = TeamStreamPresentation.restore(
             config_names=member_names,

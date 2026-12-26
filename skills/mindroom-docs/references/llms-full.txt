@@ -4104,6 +4104,8 @@ Team members, workflow participants, and scheduled tasks with a `history_limit` 
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
 
 With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
+When automatic text compaction is available, the agent's system prompt explains the trigger and limit and tells it to continue the same work after earlier messages are summarized.
+If the agent can use `compact_context` for its own context, the prompt also tells it that it can compact sooner.
 During multi-step turns, the meter can appear after three completed model answers or two minutes since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.

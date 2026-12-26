@@ -22,6 +22,7 @@ from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
+from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity
@@ -167,9 +168,14 @@ def team_spec(
 
 def built_team(spec: TeamSpec) -> BuiltTeam:
     """Return ``spec`` as a built team under the default history settings in UTC, with no leader middleware or jobs."""
+    config = Config()
     return BuiltTeam(
         spec=spec,
-        history_settings=Config().resolve_scope(None).history_settings,
+        history_inputs=resolve_history_preparation_inputs(
+            config=config,
+            history_settings=config.resolve_scope(None).history_settings,
+            active_model_name="default",
+        ),
         timezone="UTC",
         leader_middleware=(),
         leader_jobs=None,

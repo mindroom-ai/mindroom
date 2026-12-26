@@ -15,7 +15,7 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import CONTEXT_GAUGE_KEY, is_context_gauge_message, is_media_follow_up
 from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.native_compaction import native_replay
-from mindroom.token_counting.counts import count, format_token_threshold
+from mindroom.token_counting.counts import count, format_meter_tokens, format_token_threshold
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -297,24 +297,15 @@ def _price_label(base: ModelPricing, tier: ModelPricingTier) -> str:
     return f">{format_token_threshold(tier.above_input_tokens)} ({hint})"
 
 
-def _format_tokens(tokens: int) -> str:
-    if tokens < 1000:
-        return str(tokens)
-    if tokens < 10_000:
-        # Round in hundreds first so a float just below 9.95 still displays as 10k.
-        return f"{round(tokens / 100) / 10:g}k"
-    return f"{round(tokens / 1000)}k"
-
-
 def _context_part(size: RequestSize, trigger: int | None, limit: int | None, new_tier: _Tier) -> str:
     target = trigger if trigger is not None and trigger > 0 else limit
-    part = f"ctx {'' if size.reported else '~'}{_format_tokens(size.tokens)}"
+    part = f"ctx {'' if size.reported else '~'}{format_meter_tokens(size.tokens)}"
     if target is not None and target > 0:
         # The persisted percentage identifies the crossing's tier. Rounding could turn 79.9% into 80%.
         pct = size.tokens * 100 // target if new_tier else round(size.tokens * 100 / target)
-        part += f"/{_format_tokens(target)} {pct}%"
+        part += f"/{format_meter_tokens(target)} {pct}%"
     if new_tier:
-        marker = f"lim {_format_tokens(limit)}" if limit is not None else f"{new_tier}%+"
+        marker = f"lim {format_meter_tokens(limit)}" if limit is not None else f"{new_tier}%+"
         part += f" ({marker})"
     return part
 

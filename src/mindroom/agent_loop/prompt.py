@@ -13,13 +13,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.llm.messages import Message
+from mindroom.token_counting.counts import format_meter_tokens
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from mindroom.history.types import ResolvedHistoryExecutionPlan
+
 # ``PromptSpec.markdown`` decides whether the prompt states the Markdown output format (``PromptSpec.markdown_format``).
 MARKDOWN_OUTPUT_FORMAT = "Your replies are shown as Markdown, so format them with Markdown where it helps the reader."
-CONTEXT_METER_INSTRUCTIONS = "`[meter]` lines are runtime telemetry for your use, not messages; never reply to them."
+_CONTEXT_METER_INSTRUCTIONS = "`[meter]` lines are runtime telemetry for your use, not messages; never reply to them."
 _MATRIX_MARKDOWN_OUTPUT_FORMAT = (
     f"{MARKDOWN_OUTPUT_FORMAT}\n"
     "- Single newlines break lines; add a language tag to fenced code blocks; supports GFM tables, Mermaid fences "
@@ -38,6 +41,24 @@ _MATRIX_TOOL_FOLDING_FORMAT = (
     "- MindRoom Chat collapses earlier text and tool calls up through your last tool call once your reply finishes; "
     "write a self-contained final answer after your last tool call."
 )
+
+
+def context_meter_instructions(plan: ResolvedHistoryExecutionPlan, *, has_compact_tool: bool = False) -> str:
+    """Explain the meter and, where available, automatic compaction for this scope."""
+    trigger, limit = plan.trigger_tokens, plan.limit_tokens
+    if not plan.automatic_compaction or not plan.text_compaction_available or trigger is None:
+        return _CONTEXT_METER_INSTRUCTIONS
+    threshold = f"{format_meter_tokens(trigger)} tokens (the second number after `ctx`)"
+    if limit is not None and limit != trigger:
+        threshold += f", and no later than {format_meter_tokens(limit)}"
+    guidance = (
+        f"MindRoom compacts your context automatically once it passes {threshold}: "
+        "earlier messages become a summary and you continue the same work. "
+        "A filling context is not a reason to stop, wrap up, hand work over or skip steps."
+    )
+    if has_compact_tool:
+        guidance += " You can also compact sooner with `compact_context`, for example between phases of the work."
+    return f"{_CONTEXT_METER_INSTRUCTIONS}\n\n{guidance}"
 
 
 def matrix_markdown_output_format(*, has_tools: bool) -> str:
@@ -68,7 +89,7 @@ class PromptSpec:
     instructions: tuple[str, ...]
     markdown: bool = False
     markdown_format: str = MARKDOWN_OUTPUT_FORMAT
-    meter_enabled: bool = False
+    meter_instructions: str | None = None
     tool_instructions: tuple[str, ...] = ()
     skills_block: str | None = None
     knowledge_block: str | None = None
@@ -108,7 +129,7 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
             f"<your_role>\n{spec.role.strip()}\n</your_role>" if spec.role and spec.role.strip() else None,
             spec.markdown_format if spec.markdown else None,
             _render_instructions(spec.instructions) if spec.instructions else None,
-            CONTEXT_METER_INSTRUCTIONS if spec.meter_enabled else None,
+            spec.meter_instructions,
             *spec.tool_instructions,
             spec.skills_block,
             spec.knowledge_block,
@@ -119,9 +140,9 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
 
 
 __all__ = [
-    "CONTEXT_METER_INSTRUCTIONS",
     "MARKDOWN_OUTPUT_FORMAT",
     "PromptSpec",
+    "context_meter_instructions",
     "join_sections",
     "matrix_markdown_output_format",
     "render_system_messages",

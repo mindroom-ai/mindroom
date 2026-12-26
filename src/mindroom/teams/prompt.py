@@ -82,6 +82,7 @@ def render_leader_system_messages(
     identity: str,
     markdown: bool,
     markdown_format: str = MARKDOWN_OUTPUT_FORMAT,
+    meter_instructions: str,
     tool_instructions: Sequence[str],
     turn_context: str,
 ) -> tuple[Message, ...]:
@@ -111,7 +112,7 @@ def render_leader_system_messages(
             role=identity,
             markdown=markdown,
             markdown_format=markdown_format,
-            meter_enabled=True,
+            meter_instructions=meter_instructions,
             instructions=(team,),
             tool_instructions=tuple(tool_instructions),
             turn_context=turn_context,

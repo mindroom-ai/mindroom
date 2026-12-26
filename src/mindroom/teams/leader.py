@@ -93,7 +93,7 @@ class LeaderRun:
         request, context = resume_inputs(
             paused,
             self.storage,
-            self.built.history_settings,
+            self.built.history_inputs.history_settings,
             plan,
             user_id=user_id,
             model_name=self.model_name,
@@ -106,7 +106,7 @@ class LeaderRun:
             persisted_run=paused,
             session=self.storage.session if self.storage.scope is not None else None,
             replay_plan=plan,
-            history_settings=self.built.history_settings,
+            history_settings=self.built.history_inputs.history_settings,
         )
         return continue_team(
             self.built.spec,

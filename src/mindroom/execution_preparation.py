@@ -25,7 +25,6 @@ from mindroom.constants import (
 from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
-from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history, with_media
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import (
@@ -72,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import (
+        HistoryPreparationInputs,
         PreparedHistoryState,
         ResolvedHistorySettings,
         ResolvedReplayPlan,
@@ -82,7 +82,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.turn_model import TurnModel
 
 __all__ = [
     "PreparedExecutionContext",
@@ -878,10 +877,9 @@ async def prepare_execution_context(
     *,
     scope_context: ScopeSessionContext | None,
     model: ModelProvider,
-    runtime_model: TurnModel,
     request_template: ModelRequest,
     system_messages: Sequence[Message],
-    history_settings: ResolvedHistorySettings,
+    resolved_inputs: HistoryPreparationInputs,
     prompt: str,
     transient_context_messages: Sequence[Message],
     response_sender_id: str | None,
@@ -894,22 +892,16 @@ async def prepare_execution_context(
     """Prepare what one attempt of an agent or team turn sends its model, and the replay plan behind it.
 
     ``request_template`` holds the settings and tools of the run's requests, and ``system_messages`` what they start
-    with; they size the static part of every request. ``runtime_model`` is the model the turn runs on, whose window
-    bounds its history, and ``history_settings`` are the build's, whose replay policy and compaction config the scope
-    follows. ``response_sender_id`` is the Matrix account that answers, and ``timezone`` the zone the current message's
+    with; they size the static part of every request. ``resolved_inputs`` carries the scope's history settings and
+    the execution plan for the active model. ``response_sender_id`` is the Matrix account that answers, and ``timezone`` the zone the current message's
     time is written in. Each size holds the media ``ctx`` puts on the prompt when they fit beside what the reply cannot
     trim (``_frame_holding_attachments``). A fallback thread replay stands in for persisted replay, so the history
     plan's request limit bounds it too.
     """
     request = request_template.without_tools() if turn_disallows_tools() else request_template
     frame = partial(RequestFrame, request, tuple(system_messages))
-    sizer = request_sizer(model, config, runtime_model.model_name)
-    resolved_inputs = resolve_history_preparation_inputs(
-        config=config,
-        history_settings=history_settings,
-        active_model_name=runtime_model.model_name,
-        active_context_window=runtime_model.context_window,
-    )
+    model_name = resolved_inputs.execution_plan.active_model_name
+    sizer = request_sizer(model, config, model_name)
     attachment_context = _ThreadAttachmentContext(storage_path=runtime_paths.storage_root, room_id=ctx.room_id)
     # Outside Matrix no message has a sender to name; a restored prompt is already rendered.
     current_sender_id = (
@@ -1079,12 +1071,16 @@ async def prepare_execution_context(
     if pipeline_timing is not None:
         pipeline_timing.mark("prompt_assembly_ready")
 
-    history, summary = _replayed_scope_history(scope_context, history_settings, prepared_history.replay_plan)
+    history, summary = _replayed_scope_history(
+        scope_context,
+        resolved_inputs.history_settings,
+        prepared_history.replay_plan,
+    )
     return PreparedExecutionContext(
         turn=final_messages.with_history_prompt(ctx.prompt if ctx.preserve_raw_prompt else None),
         unseen_event_ids=unseen_event_ids,
         prepared_history=prepared_history,
-        runtime_model_name=runtime_model.model_name,
+        runtime_model_name=model_name,
         history=tuple(history),
         summary=summary,
         media=media,

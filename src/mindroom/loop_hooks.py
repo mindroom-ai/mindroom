@@ -238,13 +238,16 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     jobs = built.leader_jobs
     # A rebuilt leader can resume without prepared history; its current surface bounds new marks too.
     version = min(turn.pruned_tool_output_version, offered_tool_output_version(built.spec.leader))
-    if version != turn.pruned_tool_output_version:
-        turn = replace(turn, pruned_tool_output_version=version)
+    turn = replace(
+        turn,
+        pruned_tool_output_version=version,
+        history_inputs=turn.history_inputs or built.history_inputs,
+    )
     return _loop_hooks(
         turn,
         model=built.spec.leader.model,
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
-        history_settings=built.history_settings,
+        history_settings=built.history_inputs.history_settings,
         deferred_tools=DeferredTools(),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,

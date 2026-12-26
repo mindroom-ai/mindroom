@@ -157,7 +157,14 @@ async def _persona_request(
 
 def _minimal(build: AgentBuild) -> MinimalTurn:
     """Render one minimal turn of ``build`` without memory or enrichment."""
-    return minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    return minimal_turn(
+        build,
+        meter_instructions="",
+        session_preamble="",
+        transient_memory="",
+        system_enrichment=(),
+        transient_enrichment=(),
+    )
 
 
 def _bootstrap(build: AgentBuild) -> str:

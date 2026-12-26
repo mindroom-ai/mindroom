@@ -242,6 +242,7 @@ def test_minimal_reply_discovers_auxiliary_shell_without_switching_workspace(
         build = build_agent(paths, config, reply, minimal=True)
     turn = minimal_turn(
         build,
+        meter_instructions="",
         session_preamble="",
         transient_memory="",
         system_enrichment=(),

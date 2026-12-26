@@ -90,7 +90,14 @@ def _function_names(build) -> list[str]:
 
 
 def _turn(build):
-    return minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
+    return minimal_turn(
+        build,
+        meter_instructions="",
+        session_preamble="",
+        transient_memory="",
+        system_enrichment=(),
+        transient_enrichment=(),
+    )
 
 
 def _session(runtime) -> ConversationSession:

@@ -966,6 +966,8 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.history.policy",
+    "mindroom.agent_loop.prompt",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
     "mindroom.providers.login_notices",
@@ -5805,7 +5807,6 @@ depends_on = [
     "mindroom.matrix_content_keys",
     "mindroom.entity_resolution",
     "mindroom.history.conversation_text",
-    "mindroom.history.policy",
     "mindroom.history.request_messages",
     "mindroom.history.request_size",
     "mindroom.history.runtime",
@@ -7296,6 +7297,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.teams"
 depends_on = [
+    "mindroom.history.policy",
     "mindroom.providers.login_notices",
     "mindroom.tool_system.owner_tools",
     "mindroom.owner_run_options",
@@ -11620,7 +11622,7 @@ depends_on = ["mindroom.agent_loop.prompt"]
 
 [[modules]]
 path = "mindroom.agent_loop.prompt"
-depends_on = ["mindroom.llm"]
+depends_on = ["mindroom.token_counting.counts", "mindroom.llm"]
 
 [[modules]]
 path = "mindroom.agent_loop.structured"
@@ -17130,7 +17132,6 @@ path = "mindroom.agent_cli.minimal_agent"
 depends_on = [
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.bash",
-    "mindroom.agent_loop.prompt",
     "mindroom.agent_cli.context",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",

@@ -92,7 +92,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream, con
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk
 from mindroom.tool_system.runtime_context import detached_tool_scope, live_config_context
 from mindroom.tool_system.worker_routing import execution_channel
-from mindroom.turn_model import ModelScope, TurnModel, resolve_team_turn_models, resolve_turn_model
+from mindroom.turn_model import ModelScope, resolve_team_turn_models, resolve_turn_model
 from mindroom.usage.turn import project_turn_usage, turn_members, with_prior_usage
 
 if TYPE_CHECKING:
@@ -148,7 +148,6 @@ async def _prepare_materialized_team_execution(
     message: str,
     config: Config,
     runtime_paths: RuntimePaths,
-    runtime_model: TurnModel,
     response_sender_id: str | None,
     thread_history_render_limits: ThreadHistoryRenderLimits | None = None,
     owner_effects: OwnerRunEffects = NO_OWNER_EFFECTS,
@@ -165,10 +164,9 @@ async def _prepare_materialized_team_execution(
         ctx,
         scope_context=scope_context,
         model=leader.model,
-        runtime_model=runtime_model,
         request_template=ModelRequest(messages=(), tools=leader_tool_specs(spec)),
         system_messages=leader.system_messages,
-        history_settings=built.history_settings,
+        resolved_inputs=built.history_inputs,
         prompt=message,
         transient_context_messages=(
             *owner_effects.context_messages(),
@@ -393,12 +391,6 @@ async def detached_team_events(
             message=ctx.prompt if model_prompt is None else model_prompt,
             config=config,
             runtime_paths=runtime_paths,
-            runtime_model=resolve_turn_model(
-                config,
-                runtime_paths,
-                ModelScope(entity=team_name, explicit=team_models.team_model_name),
-                None,
-            ),
             response_sender_id=None,
         )
     prompt_text = prepared.prompt_text
@@ -645,7 +637,6 @@ class _TeamTurn:
             message=ctx.prompt,
             config=config,
             runtime_paths=self.runtime_paths,
-            runtime_model=runtime_model,
             response_sender_id=self.spec.response_sender_id,
             thread_history_render_limits=_MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS,
         )
