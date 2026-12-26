@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.authorization import addressable_responder_names
+from mindroom.config.model_policy import check_model_allowed, selectable_models
 from mindroom.config.models import unsupported_level_message
 from mindroom.model_selection import ModelSelectionRequest, model_selection_result, parse_model_selection
 from mindroom.model_selection_scope import ModelPickerScope, validate_model_picker_scope
@@ -16,7 +17,7 @@ from mindroom.thread_models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     import nio
 
@@ -31,6 +32,19 @@ _LIST_ARGUMENTS = frozenset({"list", "show"})
 _THREAD_REQUIRED_MESSAGE = (
     "❌ `/model` overrides only work inside a thread. Start a thread (or reply in one) and run it there."
 )
+
+
+def _fence_denial(config: Config, model_name: str, entity_names: Sequence[str]) -> str | None:
+    """Return why no addressable entity may run ``model_name``, naming the ones whose fence refuses it."""
+    refused = [
+        entity
+        for entity in entity_names
+        if check_model_allowed(config, entity, model_name, site="thread model override") is not None
+    ]
+    if not refused:
+        return None
+    allowed = ", ".join(sorted(selectable_models(config, entity_names))) or "none"
+    return f"`{model_name}` is not allowed for {', '.join(refused)}; the models you may set here are: {allowed}."
 
 
 def _apply_model_selection(
@@ -52,6 +66,10 @@ def _apply_model_selection(
         if request.model not in config.models:
             reason = unsupported_level_message(config.models, request.model) or f"Unknown model `{request.model}`"
             error = f"{reason}. Refresh the model picker."
+            return f"❌ {error}", error, False
+        # One override covers every entity the requester may address, so it must suit all of them.
+        if denial := _fence_denial(config, request.model, entity_names):
+            error = f"{denial} Refresh the model picker."
             return f"❌ {error}", error, False
         text = _set_thread_model(
             request.model,

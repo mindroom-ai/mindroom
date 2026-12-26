@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.authorization import addressable_responder_names
+from mindroom.config.model_policy import check_model_allowed, selectable_models
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
@@ -23,6 +24,7 @@ from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -194,12 +196,20 @@ class ThreadModelTools(Toolkit):
         # The turn runs on its own config while live reloads move on: a model removed since must not be saved for
         # later turns, and this turn cannot continue on one added since.
         current = context.current_config
-        switchable = context.config.models.keys() & current.models.keys()
+        entity_names = self._addressable_entities(context)
+        # One override covers every entity the requester may address, so it must suit all of them.
+        switchable = context.config.models.keys() & current.models.keys() & selectable_models(context.config, entity_names)
         allowed = self._child_allowed_models(context, immediate=when == "after-toolcall")
         if allowed is not None:
             switchable &= allowed
         available = sorted(switchable)
-        refusal = _switch_refusal(model_name, context.config.models, current.models, allowed, available)
+        refusal = _fence_refusal(context.config, model_name, entity_names) or _switch_refusal(
+            model_name,
+            context.config.models,
+            current.models,
+            allowed,
+            available,
+        )
         if refusal is not None:
             return self._payload(
                 "error",
@@ -207,7 +217,6 @@ class ThreadModelTools(Toolkit):
                 message=refusal,
                 available_models=available,
             )
-        entity_names = self._addressable_entities(context)
         try:
             set_thread_model_override(
                 context.runtime_paths,
@@ -301,6 +310,19 @@ class ThreadModelTools(Toolkit):
             thread_id=thread_id,
             cleared=cleared,
         )
+
+
+def _fence_refusal(config: Config, model_name: str, entity_names: tuple[str, ...]) -> str | None:
+    """Return why no addressable entity may run ``model_name``, naming the ones whose fence refuses it."""
+    refused = [
+        entity
+        for entity in entity_names
+        if check_model_allowed(config, entity, model_name, site="thread model switch") is not None
+    ]
+    if not refused:
+        return None
+    allowed = ", ".join(sorted(selectable_models(config, entity_names))) or "none"
+    return f"`{model_name}` is not allowed for {', '.join(refused)}; the models you may set here are: {allowed}."
 
 
 def _switch_refusal(

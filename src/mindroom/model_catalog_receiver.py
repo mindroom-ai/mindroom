@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, TypeIs, cast
 
 import nio
 
+from mindroom.config.model_policy import selectable_models
 from mindroom.config.models import split_model_reference
 from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -210,7 +211,8 @@ class _Receiver:
             raise ToDeviceDroppedError(reason=scope)
 
         timing.enter("preparation")
-        entries, revision = await self.catalog.snapshot(config)
+        entities = tuple(name for name, _ in scope.entity_user_ids)
+        entries, revision = await self.catalog.snapshot(config, only=selectable_models(config, entities))
         selection = await asyncio.to_thread(self._selection, request, config, scope)
         content: dict[str, object] = {
             "version": 1,

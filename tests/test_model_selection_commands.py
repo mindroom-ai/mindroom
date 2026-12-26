@@ -1071,3 +1071,75 @@ async def test_model_command_reply_names_only_the_model_the_command_named(
     assert [reply[1]["io.mindroom.model_selection_result"]["status"] for reply in replies] == ["applied", "applied"]
     sent = json.dumps(replies)
     assert not [secret for secret in ("hidden", "Concealed label", "concealed-model-id") if secret in sent]
+
+
+def fenced_config(tmp_path: Path) -> Config:
+    """Return ``coder`` fenced to local models and ``planner`` fenced to cloud models, both addressable by USER."""
+    return bind_runtime_paths(
+        Config(
+            agents={
+                "coder": AgentConfig(
+                    display_name="Coder",
+                    access=ResponderAccessConfig(users=[USER]),
+                    model="local",
+                    allowed_models=["local"],
+                ),
+                "planner": AgentConfig(
+                    display_name="Planner",
+                    access=ResponderAccessConfig(users=[USER]),
+                    model="cloud",
+                    allowed_models=["cloud"],
+                ),
+            },
+            models={
+                "default": ModelConfig(provider="openai", id="test-model"),
+                "local": ModelConfig(provider="ollama", id="local-model"),
+                "cloud": ModelConfig(provider="openai", id="cloud-model"),
+            },
+        ),
+        test_runtime_paths(tmp_path),
+    )
+
+
+def test_thread_override_outside_every_addressable_fence_is_refused(tmp_path: Path) -> None:
+    """One override covers every addressable entity, so a model one fence refuses is refused for the thread."""
+    config = fenced_config(tmp_path)
+    paths = runtime_paths_for(config)
+    text = _run_model_command(config, "cloud", USER)
+    assert text.startswith("❌")
+    assert "`cloud` is not allowed for coder" in text
+    # No model suits both fences, so the command names none rather than offering one that would be refused.
+    assert "the models you may set here are: none" in text
+    # Nothing was persisted, so the thread keeps inheriting each entity's own model.
+    assert _get_thread_model_override(paths, "$root") is None
+
+
+def test_thread_override_allowed_for_every_addressable_entity_is_applied(tmp_path: Path) -> None:
+    """A model both fences allow still switches the whole thread."""
+    config = bind_runtime_paths(
+        Config(
+            agents={
+                "coder": AgentConfig(
+                    display_name="Coder",
+                    access=ResponderAccessConfig(users=[USER]),
+                    model="local",
+                    allowed_models=["local", "shared"],
+                ),
+                "planner": AgentConfig(
+                    display_name="Planner",
+                    access=ResponderAccessConfig(users=[USER]),
+                    model="shared",
+                    allowed_models=["local", "shared"],
+                ),
+            },
+            models={
+                "default": ModelConfig(provider="openai", id="test-model"),
+                "local": ModelConfig(provider="ollama", id="local-model"),
+                "shared": ModelConfig(provider="openai", id="shared-model"),
+            },
+        ),
+        test_runtime_paths(tmp_path),
+    )
+    paths = runtime_paths_for(config)
+    assert _run_model_command(config, "shared", USER).startswith("✅")
+    assert resolve_thread_model_override(paths, "$root", config=config).active == {"coder": "shared", "planner": "shared"}
