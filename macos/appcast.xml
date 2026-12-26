@@ -5,6 +5,32 @@
         <link>https://github.com/mindroom-ai/mindroom</link>
         <description>Signed MindRoom macOS app updates.</description>
         <item>
+            <title>2026.12.702</title>
+            <pubDate>Sat, 26 Dec 2026 16:22:13 +0000</pubDate>
+            <link>https://github.com/mindroom-ai/mindroom</link>
+            <sparkle:version>4018</sparkle:version>
+            <sparkle:shortVersionString>2026.12.702</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# Release 2026.12.702
+
+## 📊 Statistics
+- 📦 **1** commits
+- 👥 **1** contributors
+
+## 📝 Changes
+
+- [Keep screenshots in bounded batches in the turn and on replay (#5432)](https://github.com/mindroom-ai/mindroom/commit/61c789e27) by @basnijholt
+## 👥 Contributors
+@basnijholt
+
+
+---
+🙏 Thank you for using this project! Please report any issues or feedback on the GitHub repository.
+]]></description>
+            <enclosure url="https://github.com/mindroom-ai/mindroom/releases/download/v2026.12.702/MindRoom.zip" length="129434396" type="application/octet-stream" sparkle:edSignature="j45h4dXruu587sXqbmaOiKDrfEQaOkbE0dMICgrnixJgQtL3YyCsbupOFywuvWr2q7jYn9zF9IS4x5A+9+X6Cg=="/>
+        </item>
+        <item>
             <title>2026.12.589</title>
             <pubDate>Mon, 21 Dec 2026 01:35:37 +0000</pubDate>
             <link>https://github.com/mindroom-ai/mindroom</link>
