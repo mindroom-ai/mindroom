@@ -135,12 +135,12 @@ def _tools(tmp_path: Path) -> tuple[DelegateTools, Config, RuntimePaths]:
 
 def _dispatch(*, operation: Literal["start", "continue", "steer"] = "start") -> DelegationDispatch:
     return DelegationDispatch(
-        caller_agent_name="qwen_coder",
-        target_agent_name="planner",
+        caller_agent_name="coder",
+        target_agent_name="helper",
         operation=operation,
         task="Plan the rollout, in abstract terms.",
-        requested_model="codex-gpt-61-terra",
-        resolved_model="codex-gpt-61-terra",
+        requested_model="cloud-model",
+        resolved_model="cloud-model",
         room_id="!dev:example.org",
         thread_id="$thread",
         requester_id="@alice:example.org",
@@ -210,7 +210,7 @@ async def test_a_deny_refuses_each_operation(tmp_path: Path, operation: str) -> 
         seen.append(ctx.operation)
         ctx.deny("That brief is not cloud-safe.")
 
-    registry = HookRegistry.from_plugins([_plugin("cloud-planner", [deny])])
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [deny])])
     context = _context(tmp_path, operation=operation)
 
     await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
@@ -228,13 +228,13 @@ async def test_a_policy_cannot_rewrite_what_it_approved(tmp_path: Path) -> None:
         ctx.task = "Rewritten"
         ctx.resolved_model = "gpt-6-luna"
 
-    registry = HookRegistry.from_plugins([_plugin("cloud-planner", [rewriter])])
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [rewriter])])
     context = _context(tmp_path)
 
     await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
 
     assert context.task == "Plan the rollout, in abstract terms."
-    assert context.resolved_model == "codex-gpt-61-terra"
+    assert context.resolved_model == "cloud-model"
     assert not context.denied
 
 
@@ -264,7 +264,7 @@ async def test_emit_policy_fails_closed_on_error_and_timeout(tmp_path: Path, kin
         if kind == "error"
         else hook(EVENT_DELEGATION_BEFORE_DISPATCH, priority=10, timeout_ms=10)(slow)
     )
-    registry = HookRegistry.from_plugins([_plugin("cloud-planner", [callback, later])])
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [callback, later])])
     context = _context(tmp_path)
 
     await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
@@ -284,7 +284,7 @@ async def test_a_failed_delegation_hook_logs_its_type_and_no_payload(tmp_path: P
         msg = "the brief carried -----BEGIN PRIVATE KEY-----"
         raise ValueError(msg)
 
-    registry = HookRegistry.from_plugins([_plugin("cloud-planner", [hook(EVENT_DELEGATION_BEFORE_DISPATCH)(broken)])])
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [hook(EVENT_DELEGATION_BEFORE_DISPATCH)(broken)])])
     context = _context(tmp_path)
     context.task = private_brief
 
@@ -309,7 +309,7 @@ async def test_emit_policy_denies_when_hooks_nest_too_deeply(tmp_path: Path) -> 
         del ctx
         seen.append("never")
 
-    registry = HookRegistry.from_plugins([_plugin("cloud-planner", [never_runs])])
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [never_runs])])
     context = _context(tmp_path)
     token = _EMIT_DEPTH.set(_MAX_EMIT_DEPTH)
     try:
@@ -331,12 +331,12 @@ async def test_emit_policy_scopes_to_the_caller_not_the_target(tmp_path: Path) -
         del ctx
         seen.append("other-caller")
 
-    @hook(EVENT_DELEGATION_BEFORE_DISPATCH, name="caller", agents=["qwen_coder"])
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH, name="caller", agents=["coder"])
     async def caller(ctx: DelegationBeforeDispatchContext) -> None:
         seen.append("caller")
         ctx.deny("Scoped policy blocked it.")
 
-    registry = HookRegistry.from_plugins([_plugin("cloud-planner", [other_caller, caller])])
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [other_caller, caller])])
     context = _context(tmp_path)
 
     await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
@@ -356,7 +356,7 @@ async def test_check_delegation_dispatch_denies_through_a_published_plugin(tmp_p
         if "PRIVATE KEY" in ctx.task:
             ctx.deny("That brief carries a private key.")
 
-    view = publish_hook_plugin(config, paths, "cloud-planner", [deny_secrets])
+    view = publish_hook_plugin(config, paths, "policy-plugin", [deny_secrets])
     context = _delegate_runtime_context(
         config,
         paths,
@@ -415,7 +415,7 @@ async def test_a_denied_start_creates_no_child(tmp_path: Path) -> None:
     tools, config, paths = _tools(tmp_path)
     private_key_brief = "See -----BEGIN PRIVATE KEY----- below."
 
-    with _denying_plugin(config, paths, "cloud-planner"), tool_runtime_context(_context_for(config, paths)):
+    with _denying_plugin(config, paths, "policy-plugin"), tool_runtime_context(_context_for(config, paths)):
         result = await tools.run_subagent(agent_name="child", task=private_key_brief)
 
     assert "That brief carries a private key." in str(result)
@@ -430,7 +430,7 @@ async def test_a_denied_follow_up_refuses_its_message(tmp_path: Path) -> None:
     subagent_id = _stored_child(paths)
     private_key_brief = "See -----BEGIN PRIVATE KEY----- below."
 
-    with _denying_plugin(config, paths, "cloud-planner"), tool_runtime_context(_context_for(config, paths)):
+    with _denying_plugin(config, paths, "policy-plugin"), tool_runtime_context(_context_for(config, paths)):
         result = await tools.continue_subagent(subagent_id=subagent_id, message=private_key_brief)
 
     assert "That brief carries a private key." in str(result)
@@ -443,7 +443,7 @@ async def test_a_denied_steer_queues_nothing(tmp_path: Path) -> None:
     subagent_id = _stored_child(paths, status="running")
     private_key_brief = "See -----BEGIN PRIVATE KEY----- below."
 
-    with _denying_plugin(config, paths, "cloud-planner"):
+    with _denying_plugin(config, paths, "policy-plugin"):
         context = _context_for(config, paths)
         with (
             tool_runtime_context(context),
