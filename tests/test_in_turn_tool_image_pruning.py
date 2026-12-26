@@ -9,7 +9,7 @@ import pytest
 from mindroom import loop_hooks
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
 from mindroom.config.main import Config
-from mindroom.history.message_content import _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES, prune_in_turn_tool_images
+from mindroom.history.message_content import prune_in_turn_tool_images
 from mindroom.history.run_checkpoint import CheckpointHooks
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, Image
@@ -73,8 +73,8 @@ def test_is_media_follow_up_recognizes_live_and_pruned_prefixes() -> None:
     assert not is_media_follow_up(Message(role="user", content=[{"type": "text", "text": MEDIA_FOLLOW_UP_TEXT}]))
 
 
-def test_transient_hysteresis_prunes_at_11_down_to_2_and_preserves_invariants() -> None:
-    """Steps 1..10 do nothing, step 11 prunes to 2 preserving metadata/history/unseen, steps 12..19 do nothing."""
+def test_transient_hysteresis_prunes_at_31_down_to_2_and_preserves_invariants() -> None:
+    """Steps 1 through 30 do nothing, step 31 prunes to 2, and steps 32 through 59 do nothing."""
     history_msg = Message(
         role="user",
         content=MEDIA_FOLLOW_UP_TEXT,
@@ -88,16 +88,16 @@ def test_transient_hysteresis_prunes_at_11_down_to_2_and_preserves_invariants() 
     )
     messages: list[Message] = [history_msg, human_msg]
     slots: list[tuple[int, Message]] = []
-    for step in range(1, 11):
+    for step in range(1, 31):
         slots.append((len(messages) + 2, _step(messages, step, [_transient(step)])))
         assert prune_in_turn_tool_images(messages) is False
 
-    slots.append((len(messages) + 2, _step(messages, 11, [_transient(11)])))
+    slots.append((len(messages) + 2, _step(messages, 31, [_transient(31)])))
     assert prune_in_turn_tool_images(messages) is True
-    assert _image_ids(messages) == ["history-shot", "human-photo", "shot-10", "shot-11"]
+    assert _image_ids(messages) == ["history-shot", "human-photo", "shot-30", "shot-31"]
     assert messages[0] is history_msg
     assert messages[1] is human_msg
-    for slot_index, original in slots[:9]:
+    for slot_index, original in slots[:29]:
         pruned = messages[slot_index]
         assert pruned is not original
         assert original.images is not None
@@ -105,12 +105,12 @@ def test_transient_hysteresis_prunes_at_11_down_to_2_and_preserves_invariants() 
         assert pruned.content == PRUNED_MEDIA_FOLLOW_UP_TEXT
         assert is_media_follow_up(pruned)
 
-    for step in range(12, 20):
+    for step in range(32, 60):
         _step(messages, step, [_transient(step)])
         assert prune_in_turn_tool_images(messages) is False
-    _step(messages, 20, [_transient(20)])
+    _step(messages, 60, [_transient(60)])
     assert prune_in_turn_tool_images(messages) is True
-    assert _image_ids(messages) == ["history-shot", "human-photo", "shot-19", "shot-20"]
+    assert _image_ids(messages) == ["history-shot", "human-photo", "shot-59", "shot-60"]
 
 
 def test_transient_byte_trigger_and_unseen_oversized_batch_retention() -> None:
@@ -121,12 +121,13 @@ def test_transient_byte_trigger_and_unseen_oversized_batch_retention() -> None:
     assert prune_in_turn_tool_images(unseen) is False
     assert len(unseen[0].images or ()) == 12
 
-    chunk = _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES // 3
+    chunk, remainder = divmod(4 * 1024 * 1024, 3)
     messages: list[Message] = [Message(role="user", content="start")]
     _step(messages, 1, [Image(id="shot-file", filepath="/nonexistent/must-not-stat.png")])
     _step(messages, 2, [_transient(2, size=chunk)])
     _step(messages, 3, [_transient(3, size=chunk)])
-    _step(messages, 4, [_transient(4, size=chunk + 64)])
+    _step(messages, 4, [_transient(4, size=chunk + remainder)])
+    assert prune_in_turn_tool_images(messages) is False
     _step(messages, 5, [_transient(5, size=500_000)])
     assert prune_in_turn_tool_images(messages) is True
     assert _image_ids(messages) == ["shot-5"]
@@ -137,10 +138,10 @@ def test_viewed_images_exempt_from_transient_cap_and_bounded_by_backstop() -> No
     messages: list[Message] = [Message(role="user", content="inspect")]
     for step in range(1, 6):
         _step(messages, step, [_viewed(step)])
-    for step in range(6, 17):
+    for step in range(6, 37):
         _step(messages, step, [_transient(step)])
     assert prune_in_turn_tool_images(messages) is True
-    assert _image_ids(messages) == [*(f"{VIEWED_IMAGE_ID_PREFIX}{i}" for i in range(1, 6)), "shot-15", "shot-16"]
+    assert _image_ids(messages) == [*(f"{VIEWED_IMAGE_ID_PREFIX}{i}" for i in range(1, 6)), "shot-35", "shot-36"]
 
     for step in range(6, 14):
         _step(messages, 100 + step, [_viewed(step)])
@@ -168,7 +169,7 @@ def test_mixed_media_slot_preserves_other_media_and_transitions_cleanly() -> Non
     audio_clip = Audio(content=b"audio", mime_type="audio/ogg")
     _step(messages, 1, [_transient(1), _viewed(1)], audio=[audio_clip])
     _step(messages, 2, [_transient(2), _viewed(2)])
-    for step in range(3, 12):
+    for step in range(3, 32):
         _step(messages, step, [_transient(step)])
 
     assert prune_in_turn_tool_images(messages) is True
@@ -208,7 +209,7 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         counter += 1
         return ToolValue(content=f"shot {counter}", images=[_transient(counter)])
 
-    model = ScriptedModel([*(calls(tool_call("snap", f"c-{i}")) for i in range(1, 12)), answer("done")])
+    model = ScriptedModel([*(calls(tool_call("snap", f"c-{i}")) for i in range(1, 32)), answer("done")])
     compaction_counts: list[int] = []
     checkpoint_counts: list[int] = []
 
@@ -256,22 +257,22 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         steering=False,
     )
 
-    messages = [Message(role="system", content="You are Code."), Message(role="user", content="capture 11")]
+    messages = [Message(role="system", content="You are Code."), Message(role="user", content="capture 31")]
     await run_loop(spec(model, toolkit(snap)), messages, hooks=hooks, request_template=EMPTY_REQUEST)
 
-    expected = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2]
+    expected = [*range(31), 2]
     assert compaction_counts == expected
     assert checkpoint_counts == expected
     assert [sum(len(m.images or ()) for m in req.messages) for req in model.requests] == expected
-    assert [img.id for m in model.requests[10].messages for img in m.images or ()] == [
-        f"shot-{i}" for i in range(1, 11)
+    assert [img.id for m in model.requests[30].messages for img in m.images or ()] == [
+        f"shot-{i}" for i in range(1, 31)
     ]
-    assert [img.id for m in model.requests[11].messages for img in m.images or ()] == ["shot-10", "shot-11"]
+    assert [img.id for m in model.requests[31].messages for img in m.images or ()] == ["shot-30", "shot-31"]
 
 
 def test_oversized_seen_images_never_prune_to_zero_when_no_unseen_image_follows() -> None:
     """After an observation='none' step, pruning still keeps the single newest seen image instead of dropping to 0."""
-    oversized = _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES + 1024
+    oversized = (4 * 1024 * 1024) + 1024
     single: list[Message] = [Message(role="user", content="start")]
     _step(single, 1, [_transient(1, size=oversized)])
     single.append(Message(role="assistant", content="clicked with observation=none"))
@@ -279,7 +280,7 @@ def test_oversized_seen_images_never_prune_to_zero_when_no_unseen_image_follows(
     assert _image_ids(single) == ["shot-1"]
 
     two_large: list[Message] = [Message(role="user", content="start")]
-    half_plus = (_IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES // 2) + 1024
+    half_plus = ((4 * 1024 * 1024) // 2) + 1024
     _step(two_large, 1, [_transient(1, size=half_plus)])
     _step(two_large, 2, [_transient(2, size=half_plus)])
     two_large.append(Message(role="assistant", content="clicked with observation=none"))
@@ -291,7 +292,7 @@ def test_oversized_seen_images_never_prune_to_zero_when_no_unseen_image_follows(
 async def test_prune_hook_skips_in_turn_fallback_but_ignores_history_fallback() -> None:
     """An in-turn fallback assistant message skips pruning, whereas a prior history turn's fallback does not."""
     in_turn: list[Message] = [Message(role="user", content="start")]
-    for step in range(1, 12):
+    for step in range(1, 32):
         _step(in_turn, step, [_transient(step)])
     in_turn[1] = Message(
         role="assistant",
@@ -306,7 +307,7 @@ async def test_prune_hook_skips_in_turn_fallback_but_ignores_history_fallback() 
         request_template=EMPTY_REQUEST,
     )
     assert [img.id for m in in_turn_model.requests[0].messages for img in m.images or ()] == [
-        f"shot-{i}" for i in range(1, 12)
+        f"shot-{i}" for i in range(1, 32)
     ]
 
     prior_turn: list[Message] = [
@@ -319,7 +320,7 @@ async def test_prune_hook_skips_in_turn_fallback_but_ignores_history_fallback() 
         ),
         Message(role="user", content="start"),
     ]
-    for step in range(1, 12):
+    for step in range(1, 32):
         _step(prior_turn, step, [_transient(step)])
     prior_model = ScriptedModel([answer("done")])
     await run_loop(
@@ -328,4 +329,4 @@ async def test_prune_hook_skips_in_turn_fallback_but_ignores_history_fallback() 
         hooks=LoopHooks(before_request=(_prune_in_turn_tool_images_hook(prior_model),)),
         request_template=EMPTY_REQUEST,
     )
-    assert [img.id for m in prior_model.requests[0].messages for img in m.images or ()] == ["shot-10", "shot-11"]
+    assert [img.id for m in prior_model.requests[0].messages for img in m.images or ()] == ["shot-30", "shot-31"]

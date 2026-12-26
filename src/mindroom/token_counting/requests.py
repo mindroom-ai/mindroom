@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import codecs
 import io
+import math
 import stat
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.llm.media import File, file_text, is_text_mime_type
+from mindroom.llm.media import File, Image, file_text, image_header_dimensions, is_text_mime_type
 from mindroom.llm.messages import media_items, stable_serialize
 from mindroom.native_compaction import native_replay
 from mindroom.token_counting.counts import count
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from typing import BinaryIO
 
+    from mindroom.llm.media import Audio, Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, TokenCounter
 
@@ -256,13 +258,28 @@ def file_tokens_within_budget(
     return _fits_file_budget(MEDIA_ALLOWANCE_TOKENS, 0, headroom_budget)
 
 
+def _media_item_tokens(counter: TokenCounter, item: File | Image | Audio | Video) -> int:
+    """Price files and known image tiles; unknown media costs the flat allowance."""
+    if isinstance(item, File):
+        return _file_tokens(counter, item)
+    if (
+        isinstance(item, Image)
+        and (patch := counter.image_patch_size)
+        and item.content
+        and (dimensions := image_header_dimensions(item.content))
+    ):
+        width, height = dimensions
+        return min(math.ceil(width / patch) * math.ceil(height / patch), MEDIA_ALLOWANCE_TOKENS)
+    return MEDIA_ALLOWANCE_TOKENS
+
+
 def _media_tokens(counter: TokenCounter, messages: Sequence[Message], *, keep_images: bool) -> int:
-    """Return what the media ``messages`` carry count: a file by its bytes, any other item the allowance.
+    """Return what the media ``messages`` carry count under this route's policy.
 
     Images are left out when the route prices them itself. Empty audio has no bytes for the route to send.
     """
     return sum(
-        _file_tokens(counter, item) if isinstance(item, File) else MEDIA_ALLOWANCE_TOKENS
+        _media_item_tokens(counter, item)
         for message in messages
         for kind, item in media_items(message)
         if not (keep_images and kind == "image") and not (kind == "audio" and item.content == b"")

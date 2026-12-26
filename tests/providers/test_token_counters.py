@@ -96,6 +96,8 @@ def test_routes_that_know_their_family_estimate_with_its_margin_whatever_the_mod
     )
     assert count(claude.token_counter, text) == math.ceil(_o200k(text) * 1.8)
     assert count(gemini.token_counter, text) == math.ceil(_o200k(text) * 1.35)
+    assert claude.token_counter.image_patch_size == 28
+    assert gemini.token_counter.image_patch_size is None
 
 
 def test_wrapped_provider_forwards_the_token_counter(tmp_path: Path) -> None:

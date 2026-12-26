@@ -9,16 +9,22 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
+from io import BytesIO
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import httpx2
 import pytest
+from PIL import Image as PillowImage
 
+from mindroom.history.request_messages import scope_history_messages
+from mindroom.history.request_size import RequestSizer
+from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, stable_serialize
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, stable_serialize
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.claude_code.prompt import rebuild_input
@@ -35,7 +41,12 @@ from tests.providers.claude_code.support import LOOKUP, PNG, fake_cli, user
 from tests.providers.gemini_ollama_support import FAMILIES as GEMINI_OLLAMA_FAMILIES
 from tests.providers.gemini_ollama_support import build_adapter
 from tests.providers.golden_support import golden_id, golden_paths, golden_request, load_golden, pipeline_provider
-from tests.providers.openai_family_support import OPENAI_FAMILIES, golden_provider, responses_adapter
+from tests.providers.openai_family_support import (
+    OPENAI_FAMILIES,
+    golden_provider,
+    openai_family_adapter,
+    responses_adapter,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -88,7 +99,7 @@ _CONTEXT_FIELDS = ("messages", "input", "contents", "system", "systemInstruction
 
 
 def test_request_tokens_count_rendered_text_but_not_disabled_tools(tmp_path: Path) -> None:
-    """A cold request counts the renderer's text and media allowance, but not tools it omits."""
+    """A cold request counts the renderer's text and image tiles, but not tools it omits."""
     provider = fake_cli(tmp_path).provider()
     request = ModelRequest(
         messages=[
@@ -107,7 +118,7 @@ def test_request_tokens_count_rendered_text_but_not_disabled_tools(tmp_path: Pat
     assert provider.request_tokens(request, start=3) == count(provider.token_counter, "More?")
     image = Message(role="user", images=[Image(content=PNG)])
     with_image = replace(request, messages=[*request.messages, image])
-    assert provider.request_tokens(with_image) == provider.request_tokens(request) + MEDIA_ALLOWANCE_TOKENS
+    assert provider.request_tokens(with_image) == provider.request_tokens(request) + 1
 
 
 def _recording_counter(texts: list[str]) -> TokenCounter:
@@ -590,6 +601,48 @@ def test_gemini_sizes_and_identifies_the_tools_its_generation_config_authors(tmp
 
     assert long.request_tokens(request) > short.request_tokens(request)
     assert long.context_key(request) != short.context_key(request)
+
+
+@pytest.mark.parametrize("family", ["anthropic", "openrouter"])
+def test_unanchored_claude_request_sizes_thirty_replayed_screenshots(tmp_path: Path, family: str) -> None:
+    """Size a cold next turn through the Claude route; measured input was about 59k for thirty 1568x980 shots."""
+    buffer = BytesIO()
+    PillowImage.new("RGB", (1568, 980)).save(buffer, format="PNG")
+    pixels = buffer.getvalue()
+    messages = [Message(role="user", content="Inspect the screen.")]
+    for index in range(30):
+        call = {"id": f"toolu_{index}", "type": "function", "function": {"name": "snap", "arguments": "{}"}}
+        messages.extend(
+            (
+                Message(role="assistant", tool_calls=[call]),
+                Message(role="tool", content="Captured.", tool_call_id=call["id"]),
+                Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(content=pixels)]),
+            ),
+        )
+    messages.append(Message(role="assistant", content="Finished inspecting."))
+    history = scope_history_messages(
+        [RunRecord(run_id="capture", agent_id="desk", status=RunStatus.completed, messages=messages)],
+        scope=HistoryScope(kind="agent", scope_id="desk"),
+        num_history_runs=None,
+        num_history_messages=None,
+        max_tool_calls_from_history=None,
+    )
+    route = (
+        _route(family, tmp_path)
+        if family == "anthropic"
+        else openai_family_adapter(
+            {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.6", "api": "chat_completions", "api_key": "k"},
+            tmp_path,
+            lambda _: pytest.fail("Request sizing must not call the provider"),
+        )
+    )
+    sizer = RequestSizer(route, family)
+    request = ModelRequest(messages=[*history, Message(role="user", content="What did you see?")])
+    estimate = sizer.size(request)
+
+    assert sum(len(message.images or ()) for message in history) == 30
+    assert not estimate.reported
+    assert 58_800 <= estimate.tokens <= 62_000
 
 
 def test_request_sizing_never_counts_attached_file_bytes(tmp_path: Path) -> None:

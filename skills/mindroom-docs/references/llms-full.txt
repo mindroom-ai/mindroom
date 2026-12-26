@@ -7269,7 +7269,7 @@ Images larger than 2048 pixels on the longest edge or 5 MiB are scaled down, ani
 Image viewing through `attachment(action="get", attachment_id=..., view=True)` follows the same limits.
 Viewing does not post anything to Matrix; to share the image, pass the returned attachment ID to `matrix_message`.
 That ID works within the same tool run; in later turns, view the original path again.
-Conversation history keeps up to four recently viewed images within 10 MiB in total, and older ones are replaced by a notice.
+When conversation history exceeds 8 viewed images or 10 MiB of viewed images, MindRoom drops the oldest in a batch to keep at most 4 images and 5 MiB, and adds a notice where each image was omitted.
 
 ### Saving Files to the Workspace
 
@@ -12793,6 +12793,8 @@ These checks do not cover all browser traffic and are not a network sandbox.
 
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
+During a turn or on replay, MindRoom drops older screenshots in a batch with a notice once that group exceeds 30 screenshots or 4 MiB, aiming to keep at most 2 screenshots and 1 MiB.
+In-turn pruning is skipped on routes with strict thinking-prefix checks or after a fallback model has answered.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
 Accessibility text fields (element names, values, descriptions, placeholders, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.

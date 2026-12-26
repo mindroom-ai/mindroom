@@ -16,7 +16,12 @@ from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
 from mindroom.history.types import history_scope_state_from_metadata
-from mindroom.llm.messages import is_continuation_notice, is_point_in_time_notice, is_queued_notice_message
+from mindroom.llm.messages import (
+    is_continuation_notice,
+    is_media_follow_up,
+    is_point_in_time_notice,
+    is_queued_notice_message,
+)
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -80,8 +85,8 @@ def scope_history_messages(
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
-    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
-    item except the newest viewed images.
+    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out. Tool images replay
+    within their budgets, and audio metadata stays so the provider can render a stable omission note.
     """
     return _project_history(
         [run for run in runs if replays_in_scope(run, scope)],
@@ -192,24 +197,28 @@ def filter_tool_calls(messages: Sequence[Message], max_tool_calls: int) -> list[
     """Return ``messages`` keeping only the newest ``max_tool_calls`` tool results and the calls they answer.
 
     Only results that carry a call id count toward the window. An assistant message keeps only its calls in the window,
-    as a copy, and is dropped when it has neither a call nor content left. Messages holding at most ``max_tool_calls``
-    results are returned unchanged.
+    as a copy, and is dropped when it has neither a call nor content left. A media follow-up is dropped when none of
+    the immediately preceding batch's results survive. At most ``max_tool_calls`` results need no filtering.
     """
     results = [message for message in messages if message.role == "tool"]
     if len(results) <= max_tool_calls:
         return list(messages)
     kept_ids = set(islice((result.tool_call_id for result in reversed(results) if result.tool_call_id), max_tool_calls))
     filtered: list[Message] = []
+    kept_result: bool | None = None
     for message in messages:
         if message.role == "tool":
+            kept_result = bool(kept_result or message.tool_call_id in kept_ids)
             if message.tool_call_id in kept_ids:
                 filtered.append(message)
         elif message.role == "assistant" and message.tool_calls:
             kept = with_tool_calls(message, [call for call in message.tool_calls if call.get("id") in kept_ids])
             if kept is not None:
                 filtered.append(kept)
-        else:
+        elif kept_result is not False or not is_media_follow_up(message):
             filtered.append(message)
+        if message.role != "tool":
+            kept_result = None
     return filtered
 
 

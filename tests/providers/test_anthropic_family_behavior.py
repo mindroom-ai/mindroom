@@ -3650,7 +3650,7 @@ async def test_in_turn_tool_image_pruning_respects_claude_thinking_prefix_bindin
     *,
     pruned: bool,
 ) -> None:
-    """Crossing 11 screenshots keeps the exact wire prefix on Bedrock and still prunes with Anthropic drop_block."""
+    """Crossing 31 screenshots keeps the exact wire prefix on Bedrock and still prunes with Anthropic drop_block."""
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
     )
@@ -3663,7 +3663,7 @@ async def test_in_turn_tool_image_pruning_respects_claude_thinking_prefix_bindin
                 ],
                 stop_reason="tool_use",
             )
-            for i in range(1, 12)
+            for i in range(1, 32)
         ),
         sse_reply([{"type": "text", "text": "Done."}]),
     ]
@@ -3680,7 +3680,7 @@ async def test_in_turn_tool_image_pruning_respects_claude_thinking_prefix_bindin
             images=[Image(id=f"shot-{counter}", content=png, mime_type="image/png")],
         )
 
-    messages = _user("Capture 11 shots.")
+    messages = _user("Capture 31 shots.")
     await run_loop(
         spec(provider, toolkit(snap)),
         messages,
@@ -3688,34 +3688,34 @@ async def test_in_turn_tool_image_pruning_respects_claude_thinking_prefix_bindin
         request_template=EMPTY_REQUEST,
     )
 
-    body_10, body_11 = wire.body(10), wire.body(11)
-    images_11 = [
+    body_30, body_31 = wire.body(30), wire.body(31)
+    images_31 = [
         block
-        for message in body_11["messages"]
+        for message in body_31["messages"]
         for block in message["content"]
         if isinstance(block, dict) and block.get("type") == "image"
     ]
-    sigs_11 = [
+    sigs_31 = [
         block["signature"]
-        for message in body_11["messages"]
+        for message in body_31["messages"]
         if message["role"] == "assistant"
         for block in message["content"]
         if isinstance(block, dict) and block.get("type") == "thinking"
     ]
-    assert sigs_11 == [f"sig-{i}" for i in range(1, 12)]
+    assert sigs_31 == [f"sig-{i}" for i in range(1, 32)]
     if pruned:
-        assert body_11["thinking"]["block_binding"] == _DROP_STALE
-        assert len(images_11) == 2
-        assert PRUNED_MEDIA_FOLLOW_UP_TEXT in json.dumps(body_11["messages"])
+        assert body_31["thinking"]["block_binding"] == _DROP_STALE
+        assert len(images_31) == 2
+        assert PRUNED_MEDIA_FOLLOW_UP_TEXT in json.dumps(body_31["messages"])
     else:
-        assert "block_binding" not in (body_11.get("thinking") or {})
-        assert len(images_11) == 11
+        assert "block_binding" not in (body_31.get("thinking") or {})
+        assert len(images_31) == 31
 
-        sent = len(body_10["messages"])
-        assert json.dumps(_without_cache_control(body_10["messages"])) == json.dumps(
-            _without_cache_control(body_11["messages"][:sent]),
+        sent = len(body_30["messages"])
+        assert json.dumps(_without_cache_control(body_30["messages"])) == json.dumps(
+            _without_cache_control(body_31["messages"][:sent]),
         )
-        assert PRUNED_MEDIA_FOLLOW_UP_TEXT not in json.dumps(body_11["messages"])
+        assert PRUNED_MEDIA_FOLLOW_UP_TEXT not in json.dumps(body_31["messages"])
 
 
 def _without_cache_control(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -3756,7 +3756,7 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
         json={"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
     )
     primary_wire = Wire(_tool_reply(1), overloaded)
-    bedrock_wire = Wire(*(_tool_reply(i) for i in range(2, 12)), sse_reply([{"type": "text", "text": "Done."}]))
+    bedrock_wire = Wire(*(_tool_reply(i) for i in range(2, 32)), sse_reply([{"type": "text", "text": "Done."}]))
 
     primary = route_provider("anthropic", tmp_path, primary_wire, id="claude-sonnet-5-6")
     bedrock = route_provider("bedrock_claude", tmp_path, bedrock_wire, id="anthropic.claude-sonnet-5-5")
@@ -3783,7 +3783,7 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
             images=[Image(id=f"shot-{counter}", content=png, mime_type="image/png")],
         )
 
-    messages = _user("Capture 11 shots across failover.")
+    messages = _user("Capture 31 shots across failover.")
     await run_loop(
         spec(provider, toolkit(snap)),
         messages,
@@ -3792,31 +3792,31 @@ async def test_in_turn_tool_image_pruning_preserves_prefix_after_failover_to_bed
     )
 
     assert len(primary_wire.requests) == 2
-    assert len(bedrock_wire.requests) == 11
+    assert len(bedrock_wire.requests) == 31
     assert any(not msg.from_history and msg.meta.fallback_model == "bedrock" for msg in messages)
 
-    body_10, body_11 = bedrock_wire.body(9), bedrock_wire.body(10)
-    images_11 = [
+    body_30, body_31 = bedrock_wire.body(29), bedrock_wire.body(30)
+    images_31 = [
         block
-        for message in body_11["messages"]
+        for message in body_31["messages"]
         for block in message["content"]
         if isinstance(block, dict) and block.get("type") == "image"
     ]
-    sigs_11 = [
+    sigs_31 = [
         block["signature"]
-        for message in body_11["messages"]
+        for message in body_31["messages"]
         if message["role"] == "assistant"
         for block in message["content"]
         if isinstance(block, dict) and block.get("type") == "thinking"
     ]
-    assert "block_binding" not in (body_11.get("thinking") or {})
-    assert len(images_11) == 11
-    assert sigs_11 == [f"sig-{i}" for i in range(1, 12)]
-    sent = len(body_10["messages"])
-    assert json.dumps(_without_cache_control(body_10["messages"])) == json.dumps(
-        _without_cache_control(body_11["messages"][:sent]),
+    assert "block_binding" not in (body_31.get("thinking") or {})
+    assert len(images_31) == 31
+    assert sigs_31 == [f"sig-{i}" for i in range(1, 32)]
+    sent = len(body_30["messages"])
+    assert json.dumps(_without_cache_control(body_30["messages"])) == json.dumps(
+        _without_cache_control(body_31["messages"][:sent]),
     )
-    assert PRUNED_MEDIA_FOLLOW_UP_TEXT not in json.dumps(body_11["messages"])
+    assert PRUNED_MEDIA_FOLLOW_UP_TEXT not in json.dumps(body_31["messages"])
 
 
 def _message_breakpoints(body: dict[str, Any]) -> tuple[list[tuple[str, Any]], list[int]]:

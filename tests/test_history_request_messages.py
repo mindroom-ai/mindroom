@@ -40,7 +40,14 @@ from mindroom.history.types import (
 from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import COMPACTION_STATUS_KEY, Message, included_in_summary_input, is_continuation_notice
+from mindroom.llm.messages import (
+    COMPACTION_STATUS_KEY,
+    MEDIA_FOLLOW_UP_TEXT,
+    PRUNED_MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    included_in_summary_input,
+    is_continuation_notice,
+)
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
@@ -217,6 +224,15 @@ def test_scoped_selection_matches_the_scoped_selection_golden(session_key: str, 
     assert history == [_as_replayed(message) for message in selection["messages"]]
 
 
+def _filtered_golden_messages(case: dict[str, Any]) -> list[dict[str, Any]]:
+    # Agno kept the image follow-up even at a zero tool-call limit, when no result from its batch could replay.
+    return [
+        message
+        for message in case["messages"]
+        if case["max_tool_calls"] or message.get("content") != MEDIA_FOLLOW_UP_TEXT
+    ]
+
+
 @pytest.mark.parametrize(("golden_name", "case_name"), _filter_cases())
 def test_filter_tool_calls_matches_the_history_golden(golden_name: str, case_name: str) -> None:
     golden = _golden(golden_name)
@@ -228,14 +244,14 @@ def test_filter_tool_calls_matches_the_history_golden(golden_name: str, case_nam
 
     filtered = filter_tool_calls(copies, case["max_tool_calls"])
 
-    assert filtered == [Message.from_dict(message) for message in case["messages"]]
+    assert filtered == [Message.from_dict(message) for message in _filtered_golden_messages(case)]
 
 
 @pytest.mark.parametrize("golden_path", _HISTORY_GOLDENS, ids=lambda path: path.stem)
 @pytest.mark.parametrize("max_tool_calls", [0, 1, 2])
 def test_replayed_history_limits_tool_calls_as_the_history_golden_does(golden_path: Path, max_tool_calls: int) -> None:
     golden = _golden(golden_path.name)
-    expected = golden["filter_tool_calls"][f"all/max_tool_calls_{max_tool_calls}"]["messages"]
+    expected = _filtered_golden_messages(golden["filter_tool_calls"][f"all/max_tool_calls_{max_tool_calls}"])
 
     history = scope_history_messages(
         _stored_runs(golden),
@@ -432,17 +448,23 @@ def test_filter_tool_calls_copies_what_it_changes() -> None:
     messages = [
         assistant,
         Message(role="tool", tool_call_id="old", content="5"),
+        _media_follow_up(Image(content=b"old screenshot")),
+        Message(role="assistant", tool_calls=[{**call, "id": "new"}]),
         Message(role="tool", tool_call_id="new", content="6"),
+        _media_follow_up(Image(content=b"new screenshot")),
     ]
 
     filtered = filter_tool_calls(messages, 1)
 
     assert [(message.role, message.content, message.tool_calls) for message in filtered] == [
         ("assistant", "Checking.", None),
+        ("assistant", None, [{**call, "id": "new"}]),
         ("tool", "6", None),
+        ("user", MEDIA_FOLLOW_UP_TEXT, None),
     ]
     assert assistant.tool_calls == [call]
-    assert len(messages) == 3
+    assert filtered[-1] is messages[-1]
+    assert len(messages) == 6
 
 
 def test_filter_tool_calls_within_the_limit_returns_the_same_messages() -> None:
@@ -463,7 +485,7 @@ def _viewed_image(index: int, content: bytes) -> Image:
 
 
 def _media_follow_up(*images: Image) -> Message:
-    return Message(role="user", content="The tool call above generated the attached media.", images=list(images))
+    return Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=list(images))
 
 
 def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images() -> None:
@@ -480,6 +502,30 @@ def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images
         'Reopen the original workspace path with view_file, or an authorized attachment ID with attachment(action="get", attachment_id=..., view=True).]'
     )
     assert _contents(history[:15]) == [notice] * 15
+    assert all(message.images for message in stored)
+
+
+def test_history_screenshots_drop_in_batches_without_resurrecting_older_images() -> None:
+    stored = [_media_follow_up(Image(id=f"shot-{i}", content=b"screenshot")) for i in range(32)]
+    stored[0] = _media_follow_up(Image(id="shot-0", content=b"screenshot"), _viewed_image(0, b"viewed"))
+    runs = [_agent_run(f"run-{i}", messages=stored[i : i + 10]) for i in range(0, 30, 10)]
+
+    assert _replay(runs) == [replace(message, from_history=True) for message in stored[:30]]
+    runs.append(_agent_run("overflow", messages=stored[30:31]))
+    pruned = _replay(runs)
+    assert pruned[0].images == [_viewed_image(0, b"viewed")]
+    assert pruned[0].content == f"{MEDIA_FOLLOW_UP_TEXT}\n\n[1 earlier tool image omitted to keep context bounded.]"
+    assert _contents(pruned[1:29]) == [PRUNED_MEDIA_FOLLOW_UP_TEXT] * 28
+    assert all(not message.images for message in pruned[1:29])
+    assert pruned[29:] == [replace(message, from_history=True) for message in stored[29:31]]
+
+    external = _media_follow_up(Image(url="https://example.com/image.png"), Image(filepath="/unavailable/image.png"))
+    runs.append(_agent_run("next", messages=[stored[31], external]))
+    assert _replay(runs) == [
+        *pruned,
+        replace(stored[31], from_history=True),
+        replace(external, from_history=True, images=None, content=PRUNED_MEDIA_FOLLOW_UP_TEXT),
+    ]
     assert all(message.images for message in stored)
 
 
