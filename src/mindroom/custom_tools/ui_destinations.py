@@ -6,6 +6,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from functools import cache
 from importlib.resources import files
+from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Annotated, Literal
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -41,16 +42,26 @@ _SERVER_ORIGIN = re.compile(r"https?://(?:[\w.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)
 
 
 @dataclass(frozen=True)
+class _EnumBy:
+    param: str
+    values: dict[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
 class _ParamSpec:
     name: str
     required: bool
     description: str
     enum: tuple[str, ...] | None = None
     pattern: str | None = None
+    enum_by: _EnumBy | None = None
 
-    def accepts(self, value: str) -> bool:
+    def accepts(self, value: str, params: Mapping[str, str]) -> bool:
+        allowed = self.enum
+        if self.enum_by is not None and (key := params.get(self.enum_by.param)) is not None:
+            allowed = self.enum_by.values.get(key, allowed)
         return (
-            (self.enum is None or value in self.enum)
+            (allowed is None or value in allowed)
             and (self.pattern is None or re.fullmatch(self.pattern, value) is not None)
             and (self.name != "server" or _is_server_origin(value))
         )
@@ -89,7 +100,7 @@ class _Declaration:
 
     def allows(self, params: Mapping[str, str]) -> bool:
         specs = {spec.name: spec for spec in self.params}
-        return all(key in specs and specs[key].accepts(value) for key, value in params.items()) and all(
+        return all(key in specs and specs[key].accepts(value, params) for key, value in params.items()) and all(
             not spec.required or spec.name in params for spec in self.params
         )
 
@@ -161,8 +172,17 @@ def _is_server_origin(value: str) -> bool:
     if _SERVER_ORIGIN.fullmatch(value) is None:
         return False
     try:
+        origin = urlsplit(value)
         # Reading .port verifies its range; urlsplit itself only parses the authority.
-        port = urlsplit(value).port
+        port = origin.port
+        if (host := origin.hostname) and ":" not in host:
+            ascii_host = host.encode("idna").decode("ascii").removesuffix(".")
+            # Verify punycoded labels too; the encoder passes ASCII through unchanged.
+            ascii_host.encode("ascii").decode("idna")
+            last_label = ascii_host.rsplit(".", 1)[-1]
+            if last_label.isdecimal() or re.fullmatch(r"0x[0-9a-f]*", last_label):
+                # Browsers treat numeric-ending hosts as IPv4. Require unambiguous dotted decimal.
+                IPv4Address(ascii_host)
     except ValueError:
         return False
     return port is None or 0 <= port <= 65535
@@ -195,17 +215,29 @@ def parse_ui_destination_catalog(source: str) -> _Catalog:
 
 
 def _check_parameter_specs(declaration: _Declaration) -> None:
-    names = {spec.name for spec in declaration.params}
+    specs = {spec.name: spec for spec in declaration.params}
     room_scope = declaration.scope == "room"
     if (
-        len(names) != len(declaration.params)
+        len(specs) != len(declaration.params)
         or room_scope != declaration.id.startswith("room/")
-        or (room_scope and not {"room", "thread"} <= names)
+        or (room_scope and not {"room", "thread"} <= specs.keys())
     ):
         msg = f"Invalid parameter declarations for {declaration.id}"
         raise ValueError(msg)
     try:
         for spec in declaration.params:
+            if condition := spec.enum_by:
+                sibling = specs.get(condition.param)
+                if (
+                    sibling is None
+                    or sibling is spec
+                    or sibling.enum is None
+                    or spec.enum is None
+                    or not condition.values.keys() <= set(sibling.enum)
+                    or any(not set(allowed) <= set(spec.enum) for allowed in condition.values.values())
+                ):
+                    msg = f"Invalid conditional enum for {declaration.id}: {spec.name}"
+                    raise ValueError(msg)
             if spec.pattern is not None:
                 re.compile(spec.pattern)
         if isinstance(declaration, _DestinationPattern):
@@ -228,7 +260,15 @@ def _check_entry(entry: _DestinationEntry, bases: Mapping[str, _DestinationEntry
         or not is_mindroom_ui_href(entry.url)
         or entry.url != _format_url(entry.target_destination, entry.fixed_params)
         or not all(is_ui_destination_id(alias) for alias in entry.aliases)
-        or (entry.fixed_params and (entry.aliases or entry.wire or not base.allows(entry.fixed_params)))
+        or (
+            entry.fixed_params
+            and (
+                entry.aliases
+                or entry.wire
+                or not base.allows(entry.fixed_params)
+                or not entry.allows(entry.fixed_params)
+            )
+        )
     ):
         msg = f"Invalid catalog entry: {entry.id}"
         raise ValueError(msg)
@@ -354,13 +394,6 @@ def _rank(declaration: _Declaration, query: str) -> int:
 
 
 def _search_metadata(entry: _Declaration) -> dict[str, object]:
-    fixed = entry.fixed_params if isinstance(entry, _DestinationEntry) else {}
-    params = []
-    for spec in entry.params:
-        values = {key: value for key, value in asdict(spec).items() if value is not None}
-        if spec.name in fixed:
-            values["enum"] = [fixed[spec.name]]
-        params.append(values)
     return {
         "kind": entry.kind,
         "scope": entry.scope,
@@ -368,7 +401,7 @@ def _search_metadata(entry: _Declaration) -> dict[str, object]:
         "description": entry.description,
         "availability": asdict(entry.availability),
         "auto_openable": entry.auto_openable,
-        "params": params,
+        "params": [{key: value for key, value in asdict(spec).items() if value is not None} for spec in entry.params],
     }
 
 

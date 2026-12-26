@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from mindroom.custom_tools import chat_ui
 from mindroom.custom_tools.chat_ui import ChatUITools
+from mindroom.custom_tools.ui_destinations import ValidatedDestination
 from tests.chat_ui_contract_fixture import build_chat_ui_contract, serialize_chat_ui_contract
 
 
@@ -37,7 +40,7 @@ def _assert_destination_notice(case: dict[str, object]) -> None:
 @pytest.mark.asyncio
 async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path: Path) -> None:
     """Dropping an action, Settings destination, or scope must break the exported contract."""
-    contract = await build_chat_ui_contract(tmp_path)
+    contract = await build_chat_ui_contract(tmp_path, include_destinations=True)
     cases = contract["cases"]
     expected_case_ids = {
         f"{scope}/{case}"
@@ -80,6 +83,10 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
 
     for case in cases:
         _assert_destination_notice(case)
+        if case["id"].endswith("/open_panel/members"):
+            assert case["event"]["content"]["body"] == "Open the Members panel in MindRoom Chat."
+        if case["id"].endswith("/open_settings/privacy"):
+            assert case["event"]["content"]["io.mindroom.ui_action"]["section"] == "devices"
         content = case["event"]["content"]
         metadata = content["io.mindroom.ui_action"]
         if case["id"].startswith("thread/"):
@@ -124,6 +131,23 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_legacy_members_notice_does_not_use_the_catalog_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new discovery label must not change the fixture used by older Chat checkouts."""
+    validate = chat_ui.validate_ui_destination
+
+    def with_relabelled_members(destination: str, params: dict[str, str] | None = None) -> ValidatedDestination:
+        result = validate(destination, params)
+        return replace(result, title="Room members") if destination == "room/panel/members" else result
+
+    monkeypatch.setattr(chat_ui, "validate_ui_destination", with_relabelled_members)
+    contract = await build_chat_ui_contract(tmp_path)
+    case = next(item for item in contract["cases"] if item["id"] == "room/open_panel/members")
+    assert case["event"]["content"]["body"] == "Open the Members panel in MindRoom Chat."
+
+
+@pytest.mark.asyncio
 async def test_contract_rejects_unmapped_registered_action(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Adding a public tool must require a corresponding client contract case."""
     original_init = ChatUITools.__init__
@@ -139,20 +163,28 @@ async def test_contract_rejects_unmapped_registered_action(tmp_path: Path, monke
 
 
 @pytest.mark.asyncio
-async def test_contract_serialization_is_deterministic_and_formatter_compatible(tmp_path: Path) -> None:
+@pytest.mark.parametrize("include_destinations", [False, True])
+async def test_contract_serialization_is_deterministic_and_formatter_compatible(
+    tmp_path: Path, *, include_destinations: bool
+) -> None:
     """Independent exports must produce the same canonical pretty-printed JSON bytes."""
-    first = serialize_chat_ui_contract(await build_chat_ui_contract(tmp_path / "first"))
-    second = serialize_chat_ui_contract(await build_chat_ui_contract(tmp_path / "second"))
+    first = serialize_chat_ui_contract(
+        await build_chat_ui_contract(tmp_path / "first", include_destinations=include_destinations),
+    )
+    second = serialize_chat_ui_contract(
+        await build_chat_ui_contract(tmp_path / "second", include_destinations=include_destinations),
+    )
 
     assert first == second
     assert first.endswith("\n")
     assert json.dumps(json.loads(first), indent=2, sort_keys=True) + "\n" == first
 
 
-def test_contract_cli_exports_without_test_dependencies() -> None:
+@pytest.mark.parametrize(("flags", "case_count"), [((), 30), (("--include-destinations",), 50)])
+def test_contract_cli_exports_without_test_dependencies(flags: tuple[str, ...], case_count: int) -> None:
     """The Chat workflow uses a no-dev environment to run this module as a CLI."""
     result = subprocess.run(
-        [sys.executable, "-X", "importtime", "-m", "tests.chat_ui_contract_fixture", "--output", "-"],
+        [sys.executable, "-X", "importtime", "-m", "tests.chat_ui_contract_fixture", *flags, "--output", "-"],
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
@@ -166,5 +198,6 @@ def test_contract_cli_exports_without_test_dependencies() -> None:
     }
     assert not imports & {"aioresponses", "pytest", "pytest_asyncio", "tests.conftest"}
     contract = json.loads(result.stdout)
-    assert contract["cases"]
+    assert len(contract["cases"]) == case_count
+    assert any("/open_ui/" in case["id"] for case in contract["cases"]) is bool(flags)
     assert result.stdout == serialize_chat_ui_contract(contract)

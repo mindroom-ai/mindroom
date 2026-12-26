@@ -1,4 +1,8 @@
-"""Generate the real backend wire fixture consumed by MindRoom Chat."""
+"""Generate the real backend wire fixture consumed by MindRoom Chat.
+
+Run `uv run --frozen --no-dev python -m tests.chat_ui_contract_fixture --include-destinations --output <path>`
+for a destination-aware Chat checkout. Omitting the flag preserves the legacy fixture byte for byte.
+"""
 
 from __future__ import annotations
 
@@ -128,8 +132,10 @@ class _ContractCase:
     params: dict[str, str] | None = None
 
 
-def _contract_cases() -> tuple[_ContractCase, ...]:
-    sections = ("general", "account", "notifications", "devices", "emojis-stickers", "developer", "about", "privacy")
+def _contract_cases(*, include_destinations: bool) -> tuple[_ContractCase, ...]:
+    sections = ("general", "account", "notifications", "devices", "emojis-stickers", "developer", "about")
+    if include_destinations:
+        sections = (*sections, "privacy")
     destinations = (
         ("settings/notifications", {"setting": "notificationSound"}),
         ("settings/appearance", {"setting": "messageSpacing"}),
@@ -147,6 +153,7 @@ def _contract_cases() -> tuple[_ContractCase, ...]:
         *(
             _ContractCase(f"open_ui/{destination}", "", "open_ui", destination, params)
             for destination, params in destinations
+            if include_destinations
         ),
         _ContractCase("show_canvas", "", "show_canvas"),
         _ContractCase("show_canvas/update", "", "show_canvas", "update"),
@@ -157,6 +164,8 @@ def _contract_cases() -> tuple[_ContractCase, ...]:
     )
     # Discovery and state reads send no UI actions for Chat to handle.
     registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"find_ui", "read_canvas_state"}
+    if not include_destinations:
+        registered_actions.discard("open_ui")
     exported_actions = {case.action for case in actions}
     if registered_actions != exported_actions:
         msg = (
@@ -215,10 +224,10 @@ async def _update_contract_canvas(context: ToolRuntimeContext, original: dict[st
         )
 
 
-async def build_chat_ui_contract(tmp_path: Path) -> dict[str, object]:
+async def build_chat_ui_contract(tmp_path: Path, *, include_destinations: bool = False) -> dict[str, object]:
     """Execute every real Chat UI tool variant and capture its Matrix event."""
     exported_cases: list[dict[str, object]] = []
-    for case in _contract_cases():
+    for case in _contract_cases(include_destinations=include_destinations):
         case_id = f"{case.scope}/{case.case_id}"
         event_id = f"$chat-ui-contract-{case_id.replace('/', '-')}"
         threaded = case.scope == "thread"
@@ -264,6 +273,7 @@ def serialize_chat_ui_contract(contract: dict[str, object]) -> str:
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, help="Output JSON path, or - for stdout")
+    parser.add_argument("--include-destinations", action="store_true", help="Include the shared UI destination cases")
     return parser.parse_args(argv)
 
 
@@ -272,7 +282,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(argv)
     # Keep incidental runtime logs out of the JSON stdout stream.
     with TemporaryDirectory(prefix="mindroom-chat-ui-contract-") as tmp_root, redirect_stdout(sys.stderr):
-        serialized = serialize_chat_ui_contract(asyncio.run(build_chat_ui_contract(Path(tmp_root))))
+        serialized = serialize_chat_ui_contract(
+            asyncio.run(build_chat_ui_contract(Path(tmp_root), include_destinations=args.include_destinations)),
+        )
     if args.output == "-":
         print(serialized, end="")
         return

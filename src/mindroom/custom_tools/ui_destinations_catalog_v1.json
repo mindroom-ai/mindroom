@@ -406,6 +406,21 @@
             "views",
             "activity"
           ],
+          "enum_by": {
+            "param": "level",
+            "values": {
+              "quick": [
+                "conversation",
+                "start",
+                "reply",
+                "title",
+                "order",
+                "states",
+                "resolve",
+                "filters"
+              ]
+            }
+          },
           "name": "step",
           "required": false
         }
@@ -1602,12 +1617,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "model",
-            "reply_mode",
-            "thread_mode",
-            "agent_instructions",
-            "thread_summary_instructions",
-            "thread_summary_model"
+            "agent_instructions"
           ],
           "name": "setting",
           "required": false
@@ -1660,12 +1670,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "model",
-            "reply_mode",
-            "thread_mode",
-            "agent_instructions",
-            "thread_summary_instructions",
-            "thread_summary_model"
+            "model"
           ],
           "name": "setting",
           "required": false
@@ -1719,12 +1724,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "model",
-            "reply_mode",
-            "thread_mode",
-            "agent_instructions",
-            "thread_summary_instructions",
-            "thread_summary_model"
+            "reply_mode"
           ],
           "name": "setting",
           "required": false
@@ -1778,12 +1778,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "model",
-            "reply_mode",
-            "thread_mode",
-            "agent_instructions",
-            "thread_summary_instructions",
-            "thread_summary_model"
+            "thread_mode"
           ],
           "name": "setting",
           "required": false
@@ -1838,12 +1833,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "model",
-            "reply_mode",
-            "thread_mode",
-            "agent_instructions",
-            "thread_summary_instructions",
-            "thread_summary_model"
+            "thread_summary_instructions"
           ],
           "name": "setting",
           "required": false
@@ -1897,11 +1887,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "model",
-            "reply_mode",
-            "thread_mode",
-            "agent_instructions",
-            "thread_summary_instructions",
             "thread_summary_model"
           ],
           "name": "setting",
@@ -2168,13 +2153,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
-            "tour"
+            "appUpdates"
           ],
           "name": "setting",
           "required": false
@@ -2213,13 +2192,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
-            "tour"
+            "debugMode"
           ],
           "name": "setting",
           "required": false
@@ -2259,13 +2232,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
-            "tour"
+            "deepTrace"
           ],
           "name": "setting",
           "required": false
@@ -2305,13 +2272,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
-            "tour"
+            "diagnosticsExport"
           ],
           "name": "setting",
           "required": false
@@ -2357,13 +2318,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
-            "tour"
+            "errorReports"
           ],
           "name": "setting",
           "required": false
@@ -2410,13 +2365,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
-            "tour"
+            "macApp"
           ],
           "name": "setting",
           "required": false
@@ -2462,12 +2411,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "appUpdates",
-            "macApp",
-            "debugMode",
-            "diagnosticsExport",
-            "deepTrace",
-            "errorReports",
             "tour"
           ],
           "name": "setting",
@@ -2553,10 +2496,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "avatar",
-            "displayName",
-            "email",
-            "deactivateAccount"
+            "avatar"
           ],
           "name": "setting",
           "required": false
@@ -2596,9 +2536,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "avatar",
-            "displayName",
-            "email",
             "deactivateAccount"
           ],
           "name": "setting",
@@ -2642,10 +2579,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "avatar",
-            "displayName",
-            "email",
-            "deactivateAccount"
+            "displayName"
           ],
           "name": "setting",
           "required": false
@@ -2685,10 +2619,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "avatar",
-            "displayName",
-            "email",
-            "deactivateAccount"
+            "email"
           ],
           "name": "setting",
           "required": false
@@ -2745,7 +2676,7 @@
       "wire": {
         "legacy_action": "open_settings",
         "legacy_field": "section",
-        "legacy_value": "appearance"
+        "legacy_value": "general"
       }
     },
     {
@@ -2783,15 +2714,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "applyThemeToConversations"
           ],
           "name": "setting",
           "required": false
@@ -2834,15 +2757,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "conversationAppearance"
           ],
           "name": "setting",
           "required": false
@@ -2885,15 +2800,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "darkTheme"
           ],
           "name": "setting",
           "required": false
@@ -2936,15 +2843,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "lightTheme"
           ],
           "name": "setting",
           "required": false
@@ -2987,15 +2886,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "messageLayout"
           ],
           "name": "setting",
           "required": false
@@ -3039,14 +2930,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
             "messageSpacing"
           ],
           "name": "setting",
@@ -3092,15 +2975,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "pageZoom"
           ],
           "name": "setting",
           "required": false
@@ -3144,15 +3019,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "systemTheme"
           ],
           "name": "setting",
           "required": false
@@ -3195,15 +3062,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "systemTheme",
-            "theme",
-            "lightTheme",
-            "darkTheme",
-            "applyThemeToConversations",
-            "conversationAppearance",
-            "pageZoom",
-            "messageLayout",
-            "messageSpacing"
+            "theme"
           ],
           "name": "setting",
           "required": false
@@ -3244,12 +3103,7 @@
       "scope": "global",
       "target_destination": "settings/apple-watch",
       "title": "Apple Watch",
-      "url": "mindroom://ui/settings/apple-watch",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "apple-watch"
-      }
+      "url": "mindroom://ui/settings/apple-watch"
     },
     {
       "aliases": [],
@@ -3336,12 +3190,7 @@
       "scope": "global",
       "target_destination": "settings/archived-rooms",
       "title": "Archived Rooms",
-      "url": "mindroom://ui/settings/archived-rooms",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "archived-rooms"
-      }
+      "url": "mindroom://ui/settings/archived-rooms"
     },
     {
       "aliases": [],
@@ -3434,7 +3283,7 @@
       "wire": {
         "legacy_action": "open_settings",
         "legacy_field": "section",
-        "legacy_value": "chats"
+        "legacy_value": "emojis-stickers"
       }
     },
     {
@@ -3473,20 +3322,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "autoZipLargeFiles"
           ],
           "name": "setting",
           "required": false
@@ -3532,20 +3368,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "enterForNewline"
           ],
           "name": "setting",
           "required": false
@@ -3588,20 +3411,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "favoritePacks"
           ],
           "name": "setting",
           "required": false
@@ -3647,20 +3457,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "hideMembershipEvents"
           ],
           "name": "setting",
           "required": false
@@ -3706,20 +3503,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "hideNickAvatarEvents"
           ],
           "name": "setting",
           "required": false
@@ -3766,20 +3550,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "iosMicrophonePriority"
           ],
           "name": "setting",
           "required": false
@@ -3823,20 +3594,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "markdown"
           ],
           "name": "setting",
           "required": false
@@ -3881,20 +3639,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "mediaAutoLoad"
           ],
           "name": "setting",
           "required": false
@@ -3940,20 +3685,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "mediaCompression"
           ],
           "name": "setting",
           "required": false
@@ -3996,20 +3728,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "personalPack"
           ],
           "name": "setting",
           "required": false
@@ -4051,19 +3770,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
             "serverEmoji"
           ],
           "name": "setting",
@@ -4114,20 +3820,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "threadLayout"
           ],
           "name": "setting",
           "required": false
@@ -4168,20 +3861,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "urlPreview"
           ],
           "name": "setting",
           "required": false
@@ -4234,20 +3914,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "enterForNewline",
-            "voiceHoldShortcut",
-            "iosMicrophonePriority",
-            "markdown",
-            "mediaCompression",
-            "autoZipLargeFiles",
-            "hideMembershipEvents",
-            "hideNickAvatarEvents",
-            "mediaAutoLoad",
-            "urlPreview",
-            "threadLayout",
-            "personalPack",
-            "favoritePacks",
-            "serverEmoji"
+            "voiceHoldShortcut"
           ],
           "name": "setting",
           "required": false
@@ -4300,7 +3967,7 @@
       "wire": {
         "legacy_action": "open_settings",
         "legacy_field": "section",
-        "legacy_value": "developer-tools"
+        "legacy_value": "developer"
       }
     },
     {
@@ -4336,10 +4003,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "developerTools",
-            "showHiddenEvents",
-            "accessToken",
-            "accountData"
+            "accessToken"
           ],
           "name": "setting",
           "required": false
@@ -4384,9 +4048,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "developerTools",
-            "showHiddenEvents",
-            "accessToken",
             "accountData"
           ],
           "name": "setting",
@@ -4432,10 +4093,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "developerTools",
-            "showHiddenEvents",
-            "accessToken",
-            "accountData"
+            "developerTools"
           ],
           "name": "setting",
           "required": false
@@ -4482,10 +4140,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "developerTools",
-            "showHiddenEvents",
-            "accessToken",
-            "accountData"
+            "showHiddenEvents"
           ],
           "name": "setting",
           "required": false
@@ -4531,12 +4186,7 @@
       "scope": "global",
       "target_destination": "settings/language",
       "title": "Language & region",
-      "url": "mindroom://ui/settings/language",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "language"
-      }
+      "url": "mindroom://ui/settings/language"
     },
     {
       "aliases": [],
@@ -4570,8 +4220,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "language",
-            "hour24Clock",
             "dateFormat"
           ],
           "name": "setting",
@@ -4617,9 +4265,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "language",
-            "hour24Clock",
-            "dateFormat"
+            "hour24Clock"
           ],
           "name": "setting",
           "required": false
@@ -4659,9 +4305,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "language",
-            "hour24Clock",
-            "dateFormat"
+            "language"
           ],
           "name": "setting",
           "required": false
@@ -4714,12 +4358,7 @@
       "scope": "global",
       "target_destination": "settings/mindroom",
       "title": "Agents & servers",
-      "url": "mindroom://ui/settings/mindroom",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "mindroom"
-      }
+      "url": "mindroom://ui/settings/mindroom"
     },
     {
       "aliases": [
@@ -4759,12 +4398,7 @@
       "scope": "global",
       "target_destination": "settings/mindroom.local-mindroom",
       "title": "Local MindRoom",
-      "url": "mindroom://ui/settings/mindroom.local-mindroom",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "mindroom.local-mindroom"
-      }
+      "url": "mindroom://ui/settings/mindroom.local-mindroom"
     },
     {
       "aliases": [],
@@ -4801,7 +4435,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "pairLocalMindroom",
             "linkedInstallations"
           ],
           "name": "setting",
@@ -4852,8 +4485,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "pairLocalMindroom",
-            "linkedInstallations"
+            "pairLocalMindroom"
           ],
           "name": "setting",
           "required": false
@@ -4898,11 +4530,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "midTurnSend",
-            "showToolCalls",
-            "showUsageDetails",
-            "connectedAccounts",
-            "computerServerInUse",
             "computerServer"
           ],
           "name": "setting",
@@ -4947,12 +4574,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "midTurnSend",
-            "showToolCalls",
-            "showUsageDetails",
-            "connectedAccounts",
-            "computerServerInUse",
-            "computerServer"
+            "computerServerInUse"
           ],
           "name": "setting",
           "required": false
@@ -4996,12 +4618,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "midTurnSend",
-            "showToolCalls",
-            "showUsageDetails",
-            "connectedAccounts",
-            "computerServerInUse",
-            "computerServer"
+            "connectedAccounts"
           ],
           "name": "setting",
           "required": false
@@ -5049,12 +4666,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "midTurnSend",
-            "showToolCalls",
-            "showUsageDetails",
-            "connectedAccounts",
-            "computerServerInUse",
-            "computerServer"
+            "midTurnSend"
           ],
           "name": "setting",
           "required": false
@@ -5100,12 +4712,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "midTurnSend",
-            "showToolCalls",
-            "showUsageDetails",
-            "connectedAccounts",
-            "computerServerInUse",
-            "computerServer"
+            "showToolCalls"
           ],
           "name": "setting",
           "required": false
@@ -5155,12 +4762,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "midTurnSend",
-            "showToolCalls",
-            "showUsageDetails",
-            "connectedAccounts",
-            "computerServerInUse",
-            "computerServer"
+            "showUsageDetails"
           ],
           "name": "setting",
           "required": false
@@ -5255,21 +4857,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "androidPushNotifications"
           ],
           "name": "setting",
           "required": false
@@ -5311,21 +4899,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "desktopNotifications"
           ],
           "name": "setting",
           "required": false
@@ -5365,21 +4939,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "emailNotifications"
           ],
           "name": "setting",
           "required": false
@@ -5421,21 +4981,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notificationSound"
           ],
           "name": "setting",
           "required": false
@@ -5479,21 +5025,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyDirect"
           ],
           "name": "setting",
           "required": false
@@ -5538,21 +5070,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyDirectEncrypted"
           ],
           "name": "setting",
           "required": false
@@ -5595,21 +5113,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyDisplayName"
           ],
           "name": "setting",
           "required": false
@@ -5651,20 +5155,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
             "notifyKeywords"
           ],
           "name": "setting",
@@ -5706,21 +5196,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyRoomMention"
           ],
           "name": "setting",
           "required": false
@@ -5762,21 +5238,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyRoomText"
           ],
           "name": "setting",
           "required": false
@@ -5818,21 +5280,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyRooms"
           ],
           "name": "setting",
           "required": false
@@ -5875,21 +5323,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyRoomsEncrypted"
           ],
           "name": "setting",
           "required": false
@@ -5933,21 +5367,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyUserMention"
           ],
           "name": "setting",
           "required": false
@@ -5990,21 +5410,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "notifyUsername"
           ],
           "name": "setting",
           "required": false
@@ -6046,21 +5452,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "desktopNotifications",
-            "notificationSound",
-            "pushNotifications",
-            "androidPushNotifications",
-            "emailNotifications",
-            "notifyDirect",
-            "notifyDirectEncrypted",
-            "notifyRooms",
-            "notifyRoomsEncrypted",
-            "notifyUserMention",
-            "notifyDisplayName",
-            "notifyUsername",
-            "notifyRoomMention",
-            "notifyRoomText",
-            "notifyKeywords"
+            "pushNotifications"
           ],
           "name": "setting",
           "required": false
@@ -6105,12 +5497,7 @@
       "scope": "global",
       "target_destination": "settings/plugins",
       "title": "Plugins",
-      "url": "mindroom://ui/settings/plugins",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "plugins"
-      }
+      "url": "mindroom://ui/settings/plugins"
     },
     {
       "aliases": [],
@@ -6203,7 +5590,7 @@
       "wire": {
         "legacy_action": "open_settings",
         "legacy_field": "section",
-        "legacy_value": "privacy"
+        "legacy_value": "devices"
       }
     },
     {
@@ -6238,16 +5625,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "blockedUsers"
           ],
           "name": "setting",
           "required": false
@@ -6290,16 +5668,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "currentSession"
           ],
           "name": "setting",
           "required": false
@@ -6345,16 +5714,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "deviceVerification"
           ],
           "name": "setting",
           "required": false
@@ -6398,16 +5758,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "encUrlPreview"
           ],
           "name": "setting",
           "required": false
@@ -6455,16 +5806,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "exportKeys"
           ],
           "name": "setting",
           "required": false
@@ -6507,16 +5849,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "hideActivity"
           ],
           "name": "setting",
           "required": false
@@ -6564,15 +5897,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
             "importKeys"
           ],
           "name": "setting",
@@ -6618,16 +5942,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "keyBackup"
           ],
           "name": "setting",
           "required": false
@@ -6670,16 +5985,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "otherSessions"
           ],
           "name": "setting",
           "required": false
@@ -6724,16 +6030,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "hideActivity",
-            "encUrlPreview",
-            "blockedUsers",
-            "deviceVerification",
-            "recoveryPassword",
-            "keyBackup",
-            "currentSession",
-            "otherSessions",
-            "exportKeys",
-            "importKeys"
+            "recoveryPassword"
           ],
           "name": "setting",
           "required": false
@@ -6777,12 +6074,7 @@
       "scope": "global",
       "target_destination": "settings/server-accounts",
       "title": "Server accounts",
-      "url": "mindroom://ui/settings/server-accounts",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "server-accounts"
-      }
+      "url": "mindroom://ui/settings/server-accounts"
     },
     {
       "aliases": [],
@@ -6825,12 +6117,7 @@
       "scope": "global",
       "target_destination": "settings/sidebar",
       "title": "Sidebar",
-      "url": "mindroom://ui/settings/sidebar",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "sidebar"
-      }
+      "url": "mindroom://ui/settings/sidebar"
     },
     {
       "aliases": [],
@@ -6866,16 +6153,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarCanvases"
           ],
           "name": "setting",
           "required": false
@@ -6920,16 +6198,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarConnections"
           ],
           "name": "setting",
           "required": false
@@ -6975,16 +6244,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarCreateSpace"
           ],
           "name": "setting",
           "required": false
@@ -7030,16 +6290,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarDirect"
           ],
           "name": "setting",
           "required": false
@@ -7085,16 +6336,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarExplore"
           ],
           "name": "setting",
           "required": false
@@ -7140,16 +6382,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarHelp"
           ],
           "name": "setting",
           "required": false
@@ -7195,15 +6428,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
             "sidebarLocalMindroom"
           ],
           "name": "setting",
@@ -7249,16 +6473,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarSearch"
           ],
           "name": "setting",
           "required": false
@@ -7303,16 +6518,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarThreads"
           ],
           "name": "setting",
           "required": false
@@ -7357,16 +6563,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "sidebarDirect",
-            "sidebarThreads",
-            "sidebarExplore",
-            "sidebarCreateSpace",
-            "sidebarSearch",
-            "sidebarHelp",
-            "sidebarCanvases",
-            "sidebarUsage",
-            "sidebarConnections",
-            "sidebarLocalMindroom"
+            "sidebarUsage"
           ],
           "name": "setting",
           "required": false
@@ -7413,12 +6610,7 @@
       "scope": "global",
       "target_destination": "settings/storage",
       "title": "Storage & offline",
-      "url": "mindroom://ui/settings/storage",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "storage"
-      }
+      "url": "mindroom://ui/settings/storage"
     },
     {
       "aliases": [],
@@ -7451,10 +6643,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "recall",
-            "prefetchScope",
-            "cacheBudget",
-            "clearCache"
+            "cacheBudget"
           ],
           "name": "setting",
           "required": false
@@ -7495,9 +6684,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "recall",
-            "prefetchScope",
-            "cacheBudget",
             "clearCache"
           ],
           "name": "setting",
@@ -7541,10 +6727,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "recall",
-            "prefetchScope",
-            "cacheBudget",
-            "clearCache"
+            "prefetchScope"
           ],
           "name": "setting",
           "required": false
@@ -7584,10 +6767,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "recall",
-            "prefetchScope",
-            "cacheBudget",
-            "clearCache"
+            "recall"
           ],
           "name": "setting",
           "required": false
@@ -7637,12 +6817,7 @@
       "scope": "global",
       "target_destination": "settings/thisMac",
       "title": "This Mac",
-      "url": "mindroom://ui/settings/thisMac",
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "thisMac"
-      }
+      "url": "mindroom://ui/settings/thisMac"
     },
     {
       "aliases": [],
@@ -7681,9 +6856,6 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "thisMacAccess",
-            "thisMacRevokeAll",
-            "thisMacBrowserControl",
             "meetingDetection"
           ],
           "name": "setting",
@@ -7730,10 +6902,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "thisMacAccess",
-            "thisMacRevokeAll",
-            "thisMacBrowserControl",
-            "meetingDetection"
+            "thisMacAccess"
           ],
           "name": "setting",
           "required": false
@@ -7781,10 +6950,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "thisMacAccess",
-            "thisMacRevokeAll",
-            "thisMacBrowserControl",
-            "meetingDetection"
+            "thisMacBrowserControl"
           ],
           "name": "setting",
           "required": false
@@ -7832,10 +6998,7 @@
         {
           "description": "Focus a specific setting.",
           "enum": [
-            "thisMacAccess",
-            "thisMacRevokeAll",
-            "thisMacBrowserControl",
-            "meetingDetection"
+            "thisMacRevokeAll"
           ],
           "name": "setting",
           "required": false

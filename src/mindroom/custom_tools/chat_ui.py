@@ -555,7 +555,7 @@ class ChatUITools(Toolkit):
             body = (
                 f"Open Settings ({value}) in MindRoom Chat."
                 if action == "open_settings"
-                else f"Open the {resolved.title} panel in MindRoom Chat."
+                else "Open the Members panel in MindRoom Chat."
             )
             return body, {wire.legacy_field: value}
         action_fields: dict[str, object] = {"destination": resolved.destination}
