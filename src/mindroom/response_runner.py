@@ -709,7 +709,11 @@ class ResponseRunner:
                                 else None
                             ),
                             locked_operation=lambda: self._run_locked_ending_span(request, locked_operation),
-                            signal_queued_message=signal_queued_message and not request.allows_no_report,
+                            signal_queued_message=(
+                                signal_queued_message
+                                and not request.allows_no_report
+                                and not request.replayed_queued_stop
+                            ),
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
                             source_event_ids=(

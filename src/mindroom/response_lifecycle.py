@@ -852,8 +852,7 @@ class ResponseLifecycleCoordinator:
     def _is_news(self, response_envelope: MessageEnvelope) -> bool:
         """Return whether a waiting message may tell the active turn that a newer message arrived."""
         return (
-            not response_envelope.replayed_queued_stop
-            and self._should_signal_queued_message(response_envelope)
+            self._should_signal_queued_message(response_envelope)
             and response_envelope.source_event_id not in self.continued_replies
         )
 

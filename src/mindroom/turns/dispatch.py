@@ -1444,8 +1444,6 @@ class TurnDispatcher:
             attachment_ids=turn.payload.attachment_ids,
             active_follow_up=turn.active_follow_up,
         )
-        if event.replayed_queued_stop:
-            envelope = replace(envelope, replayed_queued_stop=True)
         emit_elapsed_timing(
             "dispatch_handoff.prepare_dispatch.build_message_envelope",
             envelope_start,
@@ -1632,6 +1630,7 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
+                replayed_queued_stop=event.replayed_queued_stop,
                 source_event_revisions=source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
