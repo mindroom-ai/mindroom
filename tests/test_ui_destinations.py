@@ -108,6 +108,7 @@ def test_legacy_wire_does_not_claim_newer_settings() -> None:
     assert wire is not None
     assert wire.legacy_value == "devices"
     assert validate_ui_destination("settings/archived-rooms").wire is None
+    assert validate_ui_destination("settings/privacy", {"setting": "exportKeys"}).wire is None
 
 
 @pytest.mark.parametrize(
@@ -143,6 +144,8 @@ def test_validate_canonicalizes_only_known_targets(path: str, params: dict[str, 
         "http://localhost:8400/",
         "http://127.0.0.1:9000",
         "http://[::1]:9000",
+        "https://[2001:db8:0:0:0:0:0:1]/",
+        "https://[::ffff:192.0.2.1]:443",
         "https://bücher.test",
         "https://xn--bcher-kva.test",
     ],
@@ -175,6 +178,8 @@ def test_connections_preserves_supported_origins(server: str) -> None:
                 "https://999.999.999.999",
                 "https://server.123",
                 "https://[2001::db8::1]",
+                "https://[:::1]",
+                "https://[192.0.2.1]",
                 "https://example.test:65536",
                 "https://xn--a.test",
             )

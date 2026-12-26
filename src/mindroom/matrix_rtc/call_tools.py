@@ -37,7 +37,7 @@ from mindroom.ai_policy import (
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
-from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
+from mindroom.approval.tool_approval import non_resumable_passthrough_alias, tool_may_require_approval
 from mindroom.background_tasks import (
     drain_tasks,
     run_blocking_until_complete,
@@ -88,7 +88,6 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.background_scope import ShellBackgroundScope, bind_shell_background_scope
 from mindroom.tool_jobs.execution import agent_tool_middleware
-from mindroom.tool_system.declarations import ApprovalAlias
 from mindroom.tool_system.invocation import CallResult, ToolCallContext, client_tool_result, run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import (
@@ -116,6 +115,7 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage, RealtimeCallUsage
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.declarations import ApprovalAlias
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.registry import ToolRegistry
@@ -1309,20 +1309,19 @@ def _refuse_text_chat_functions(
             function.gate in {ToolGate.POLICY, ToolGate.JOB}
             and function.name not in _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS
             and not tool_may_require_approval(config, function.name, agent_name=agent_name)
-            and isinstance(
-                alias := toolkit_approval_alias(
+            and (
+                alias := non_resumable_passthrough_alias(
                     config,
                     tools,
                     function.registered_toolkit or function.toolkit,
                     function.name,
-                ),
-                ApprovalAlias,
+                )
             )
-            and alias.allow_non_resumable_passthrough
+            is not None
         ):
             passthrough_aliases[function.name] = alias
-            return replace(function, gate=None)
-        refused.add(function.name)
+        else:
+            refused.add(function.name)
         # A gate pauses the run before any tool-call policy can refuse the call.
         return replace(function, gate=None)
 

@@ -11,7 +11,8 @@ import asyncio
 import json
 import sys
 from contextlib import redirect_stdout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -125,8 +126,6 @@ def sent_chat_ui_content(context: ToolRuntimeContext) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class _ContractCase:
-    case_id: str
-    scope: str
     action: str
     argument: str = ""
     params: dict[str, str] | None = None
@@ -148,19 +147,19 @@ def _contract_cases(*, include_destinations: bool) -> tuple[_ContractCase, ...]:
         ("page/plugin/example-plugin/reports", None),
     )
     actions = (
-        *(_ContractCase(f"open_settings/{section}", "", "open_settings", section) for section in sections),
-        *(_ContractCase(f"open_panel/{panel}", "", "open_panel", panel) for panel in ("members", "computer")),
+        *(_ContractCase("open_settings", section) for section in sections),
+        *(_ContractCase("open_panel", panel) for panel in ("members", "computer")),
         *(
-            _ContractCase(f"open_ui/{destination}", "", "open_ui", destination, params)
+            _ContractCase("open_ui", destination, params)
             for destination, params in destinations
             if include_destinations
         ),
-        _ContractCase("show_canvas", "", "show_canvas"),
-        _ContractCase("show_canvas/update", "", "show_canvas", "update"),
-        _ContractCase("show_canvas/document", "", "show_canvas", "document"),
-        _ContractCase("show_canvas/shared", "", "show_canvas", "shared"),
-        _ContractCase("show_canvas/inline", "", "show_canvas", "inline"),
-        _ContractCase("show_canvas/page", "", "show_canvas", "page"),
+        _ContractCase("show_canvas"),
+        _ContractCase("show_canvas", "update"),
+        _ContractCase("show_canvas", "document"),
+        _ContractCase("show_canvas", "shared"),
+        _ContractCase("show_canvas", "inline"),
+        _ContractCase("show_canvas", "page"),
     )
     # Discovery and state reads send no UI actions for Chat to handle.
     registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"find_ui", "read_canvas_state"}
@@ -173,7 +172,7 @@ def _contract_cases(*, include_destinations: bool) -> tuple[_ContractCase, ...]:
             f"registered={sorted(registered_actions)}, exported={sorted(exported_actions)}"
         )
         raise RuntimeError(msg)
-    return tuple(replace(case, scope=scope) for scope in ("thread", "room") for case in actions)
+    return actions
 
 
 async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
@@ -227,12 +226,15 @@ async def _update_contract_canvas(context: ToolRuntimeContext, original: dict[st
 async def build_chat_ui_contract(tmp_path: Path, *, include_destinations: bool = False) -> dict[str, object]:
     """Execute every real Chat UI tool variant and capture its Matrix event."""
     exported_cases: list[dict[str, object]] = []
-    for case in _contract_cases(include_destinations=include_destinations):
-        case_id = f"{case.scope}/{case.case_id}"
-        event_id = f"$chat-ui-contract-{case_id.replace('/', '-')}"
-        threaded = case.scope == "thread"
+    for scope, case in product(("thread", "room"), _contract_cases(include_destinations=include_destinations)):
+        case_id = f"{scope}/{case.action}"
+        if case.argument:
+            case_id += f"/{case.argument}"
+        slug = case_id.replace("/", "-")
+        event_id = f"$chat-ui-contract-{slug}"
+        threaded = scope == "thread"
         context = make_chat_ui_context(
-            tmp_path / case_id.replace("/", "-"),
+            tmp_path / slug,
             room_id=CONTRACT_ROOM_ID,
             thread_id=CONTRACT_THREAD_ID if threaded else None,
             reply_to_event_id="$request" if threaded else None,
@@ -247,11 +249,12 @@ async def build_chat_ui_contract(tmp_path: Path, *, include_destinations: bool =
         if result.get("status") != "ok" or result.get("event_id") != event_id:
             msg = f"Chat UI contract case {case_id!r} failed to emit: {result!r}"
             raise RuntimeError(msg)
-        exported: dict[str, object] = {"id": case_id, "event": _contract_event(context, event_id)}
+        event = _contract_event(context, event_id)
+        exported: dict[str, object] = {"id": case_id, "event": event}
         # A page preview is checked as first shown, so the client reads its raw presentation and width.
         if case.argument in {"update", "shared", "inline"}:
             edit_id = f"{event_id}-edit"
-            update = json.loads(await _update_contract_canvas(context, exported["event"], edit_id))  # type: ignore[arg-type]
+            update = json.loads(await _update_contract_canvas(context, event, edit_id))
             if update.get("status") != "ok" or update.get("revision_event_id") != edit_id:
                 msg = f"Chat UI contract case {case_id!r} failed to update: {update!r}"
                 raise RuntimeError(msg)

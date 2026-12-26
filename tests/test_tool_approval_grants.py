@@ -18,7 +18,7 @@ from mindroom.approval.inbound import _parse_approval_response_event
 from mindroom.approval.manager import ApprovalManager
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
-from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, scheduled_call_offers_any_arguments
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
@@ -655,21 +655,53 @@ async def test_republished_receipt_aliases_remain_terminal(
 
 
 @pytest.mark.asyncio
-async def test_computer_timed_grant_does_not_approve_settings_in_the_same_thread(
+@pytest.mark.parametrize(
+    ("origin", "equivalent", "other"),
+    [
+        pytest.param(
+            {"destination": "room/panel/computer"},
+            {"destination": "room/panel/computer"},
+            {"destination": "settings/appearance"},
+            id="different-families",
+        ),
+        pytest.param(
+            {"destination": "settings", "params": {"setting": "notificationSound"}},
+            {"destination": "settings/notifications"},
+            {"destination": "settings", "params": {"setting": "exportKeys"}},
+            id="focused-settings",
+        ),
+        pytest.param(
+            {"destination": "settings"},
+            {"destination": "settings"},
+            {"destination": "settings", "params": {"setting": "exportKeys"}},
+            id="settings-root",
+        ),
+        pytest.param(
+            {"destination": "settings/general"},
+            {"destination": "settings/appearance"},
+            {"destination": "settings/privacy"},
+            id="legacy-section",
+        ),
+    ],
+)
+async def test_open_ui_timed_grant_only_approves_the_same_resolved_destination(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
+    origin: dict[str, object],
+    equivalent: dict[str, object],
+    other: dict[str, object],
 ) -> None:
-    """Approving Computer for a duration cannot satisfy an independent Settings approval."""
+    """A timed open_ui grant follows the resolved destination, not the caller's spelling."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     config = Config()
     tools = builtin_tool_registry()
 
-    async def card(name: str, destination: str) -> str:
+    async def card(name: str, arguments: dict[str, object]) -> str:
         tool = ToolExecution(
             tool_call_id=f"call-{name}",
             tool_name="open_ui",
-            tool_args={"destination": destination},
+            tool_args=arguments,
             requires_confirmation=True,
             approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
         )
@@ -685,12 +717,12 @@ async def test_computer_timed_grant_does_not_approve_settings_in_the_same_thread
         return await _card(journal, manager, name, tool_name="open_ui", grant_op=operation)
 
     try:
-        first = await card("computer", "room/panel/computer")
+        first = await card("first", origin)
         assert (await _approve(manager, first)).consumed
-        await card("computer-later", "room/panel/computer")
-        await card("settings", "settings/appearance")
-        assert await _call_row(journal, "computer-later") == ("approved", "@human:test")
-        assert await _call_row(journal, "settings") == (None, None)
+        await card("equivalent", equivalent)
+        await card("other", other)
+        assert await _call_row(journal, "equivalent") == ("approved", "@human:test")
+        assert await _call_row(journal, "other") == (None, None)
     finally:
         await manager.shutdown()
 
@@ -1426,8 +1458,6 @@ def test_action_dispatched_scheduled_calls_never_offer_any_arguments(
     action: str,
 ) -> None:
     """Action-dispatched tools cannot offer any-arguments scheduled approvals that could switch actions."""
-    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
-
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
     assert (
         scheduled_call_offers_any_arguments(
@@ -1450,12 +1480,6 @@ def test_action_dispatched_scheduled_calls_never_offer_any_arguments(
         ("unsplash", "unsplash", "action", ("search", "get", "download")),
         ("file_generation", "generate_file", "format", ("txt", "pdf", "code")),
         ("visualization", "create_chart", "chart_type", ("bar", "line", "scatter")),
-        (
-            "chat_ui",
-            "open_ui",
-            "destination",
-            ("room/panel/computer", "settings/general", "connections/models"),
-        ),
     ],
 )
 def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
@@ -1465,7 +1489,6 @@ def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
     values: tuple[str, str, str],
 ) -> None:
     """Wave 5 dispatch-scoped tools bind per (toolkit_name, value) without hijacking other toolkits."""
-    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.tool_system.registry import builtin_tool_registry  # noqa: PLC0415
 
     config = Config()
@@ -1528,6 +1551,62 @@ def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
         )
         is True
     )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"destination": ""},
+        {"destination": "   "},
+        {"destination": 123},
+        {"destination": " settings/general "},
+        {"destination": "settings/unknown"},
+        {"destination": "settings", "params": []},
+        {"destination": "settings", "params": {"setting": 12}},
+        {"destination": "settings", "params": {"setting": "noSuchSetting"}},
+        {"destination": "settings/appearance", "params": {"setting": "exportKeys"}},
+    ],
+)
+def test_invalid_open_ui_calls_cannot_receive_a_timed_grant(arguments: dict[str, object]) -> None:
+    """Approving a malformed request never produces a grant for a well-formed request."""
+    assert grant_operation(Config(), "open_ui", arguments, toolkit_name="chat_ui") is None
+
+
+@pytest.mark.parametrize("toolkit", [None, "chat_ui", "other_toolkit"])
+@pytest.mark.parametrize(
+    ("destination", "canonical"),
+    [
+        ("room/panel/computer", "room/panel/computer"),
+        ("settings/general", "settings/appearance"),
+        ("connections/models", "connections/models"),
+    ],
+)
+def test_open_ui_grant_and_schedule_scope_respects_toolkit_owner(
+    toolkit: str | None,
+    destination: str,
+    canonical: str,
+) -> None:
+    """Only Chat UI binds its validated destination and disallows any-arguments scheduling."""
+    config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
+    registry = builtin_tool_registry()
+    arguments: dict[str, object] = {"destination": destination}
+    operation = grant_operation(config, "open_ui", arguments, tools=registry, toolkit_name=toolkit)
+    assert operation is not None
+    assert operation.tool_name == "open_ui"
+    is_chat_ui = toolkit != "other_toolkit"
+    assert operation.mcp_server_id == ("chat_ui" if is_chat_ui else None)
+    assert operation.mcp_tool_name == (canonical if is_chat_ui else None)
+    assert scheduled_call_offers_any_arguments(
+        config,
+        "open_ui",
+        arguments,
+        requester_id="@alice:example.org",
+        approver_id="@alice:example.org",
+        authored_confirmation=False,
+        tools=registry,
+        toolkit_name=toolkit,
+    ) is (not is_chat_ui)
 
 
 @pytest.mark.parametrize(
@@ -2181,7 +2260,6 @@ async def test_plugin_action_scoped_grants_scope_timed_approvals_per_action(
     tmp_path: Path,
 ) -> None:
     """Plugin tools declaring action_scoped_grants bind timed grants to (tool_name, action)."""
-    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.tool_system.plugins import refresh_plugins  # noqa: PLC0415
 
     plugin_root = _write_consolidated_plugin(tmp_path)
@@ -2282,7 +2360,6 @@ async def test_plugin_action_scoped_grants_scope_timed_approvals_per_action(
 
 def test_plugin_action_scoped_grants_stay_isolated_to_owning_toolkit(tmp_path: Path) -> None:
     """A plugin's action_scoped_grants must not affect a same-named tool owned by another toolkit."""
-    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.tool_system.plugins import refresh_plugins  # noqa: PLC0415
 
     plugin_root = _write_consolidated_plugin(
@@ -4374,8 +4451,6 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
 
 def test_attachment_action_scoped_grants_when_implied_by_matrix_message_and_openclaw_compat() -> None:
     """Action-scoped grants and scheduled_any_arguments stay per-action when attachments is implied or preset."""
-    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
-
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
     registry = builtin_tool_registry()
 
@@ -4712,7 +4787,6 @@ def test_attachments_exclude_view_file_override_loads_cleanly(tmp_path: Path) ->
 
 def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) -> None:
     """Consolidated runtime/session/thread CRUD tools enforce action-scoped grants, wildcard scripts, and filter migration."""
-    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     registry = builtin_tool_registry()

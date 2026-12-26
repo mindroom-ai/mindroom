@@ -64,84 +64,7 @@ Rejected alternatives:
 
 ### Catalog schema (`ui-destinations-catalog-v1.json`)
 
-```json
-{
-  "schema_version": 1,
-  "scheme": "mindroom://ui/",
-  "destinations": [
-    {
-      "id": "settings/notifications",
-      "target_destination": "settings/notifications",
-      "kind": "settings_page",
-      "scope": "global",
-      "title": "Notifications",
-      "description": "Configure desktop, push, and sound notifications.",
-      "keywords": ["alerts", "push", "sounds"],
-      "aliases": [],
-      "url": "mindroom://ui/settings/notifications",
-      "auto_openable": true,
-      "params": [
-        { "name": "setting", "required": false, "enum": ["notificationSound"], "description": "Focus a specific setting tile." }
-      ],
-      "availability": {
-        "platforms": ["web", "desktop", "ios", "android"],
-        "requires": []
-      },
-      "wire": {
-        "legacy_action": "open_settings",
-        "legacy_field": "section",
-        "legacy_value": "notifications"
-      }
-    }
-  ],
-  "patterns": [
-    {
-      "id": "room/panel/plugin/{pluginId}/{panelId}",
-      "kind": "plugin_panel",
-      "scope": "room",
-      "title": "Enabled plugin room panel",
-      "description": "Open a side panel contributed by an enabled client plugin in a room.",
-      "keywords": ["plugin", "panel", "extension"],
-      "url_template": "mindroom://ui/room/panel/plugin/{pluginId}/{panelId}",
-      "auto_openable": true,
-      "segments": {
-        "pluginId": "^[a-z0-9][a-z0-9-]{0,63}$",
-        "panelId": "^[a-z0-9][a-z0-9-]{0,63}$"
-      },
-      "params": [
-        { "name": "room", "required": false, "pattern": "^[!#].{1,254}$", "description": "Optional target Matrix room ID or alias." },
-        { "name": "thread", "required": false, "pattern": "^\\$.{1,254}$", "description": "Optional target Matrix thread root event ID." }
-      ],
-      "availability": {
-        "platforms": ["web", "desktop", "ios", "android"],
-        "requires": ["plugin_enabled"]
-      }
-    },
-    {
-      "id": "page/plugin/{pluginId}",
-      "kind": "plugin_page",
-      "scope": "global",
-      "title": "Enabled plugin page",
-      "description": "Open a static page contributed by an enabled client plugin.",
-      "keywords": ["plugin", "page", "extension"],
-      "url_template": "mindroom://ui/page/plugin/{pluginId}",
-      "auto_openable": true,
-      "segments": {
-        "pluginId": "^[a-z0-9][a-z0-9-]{0,63}$"
-      },
-      "optional_tail_segments": {
-        "max": 3,
-        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
-      },
-      "params": [],
-      "availability": {
-        "platforms": ["web", "desktop", "ios", "android"],
-        "requires": ["plugin_enabled"]
-      }
-    }
-  ]
-}
-```
+The [catalog snapshot](../../src/mindroom/custom_tools/ui_destinations_catalog_v1.json) is the exported wire data, and [the backend validator](../../src/mindroom/custom_tools/ui_destinations.py) owns the accepted v1 shape and invariants.
 
 Every individual app setting from `SETTINGS` and every MindRoom room setting from `ROOM_SETTING_SECTIONS` also appears as a searchable `destinations` entry (`kind: "setting"` or `"room_setting"`) with `target_destination` (`settings/<pageId>` or `room/settings/mindroom`), `fixed_params: { "setting": "<id>" }`, canonical `url` (such as `mindroom://ui/settings/notifications?setting=notificationSound` or `mindroom://ui/settings/appearance?setting=messageSpacing`), and `advanced: true` when inside an `AdvancedFold`.
 Every `scope: "room"` destination declares optional `room` and `thread` parameters in `params` with bounded lengths up to 255 characters to accommodate Matrix room IDs, aliases, and event IDs.
@@ -224,7 +147,6 @@ The following surfaces are intentionally excluded from `mindroom://ui/` and enfo
 
 ## Delivery and cross-repo handoff
 
-1. **Independent implementation**: Chat implements `src/app/destinations/`, type-enforced `destination` bindings and atom coverage tests, the unified `useOpenDestination()` runner with `pendingRoomDestinationAtom`, full message rendering and human composer link support, `/ui/*` and mobile native ingress, the shell-level Back/swipe return hook, existing-path migrations, and the catalog exporter.
-   Backend implements `src/mindroom/custom_tools/ui_destinations.py` (catalog loader, search, validator), `find_ui`, `open_ui`, migrated `open_settings` and `open_panel`, `exclude_tools` and multi-alias `approval_aliases` equivalence, `mindroom://ui/` href sanitization in `message_builder.py`, `classify.py` updates, `tach.toml`, and `chat_ui_contract_fixture.py` updates against a schema-valid bootstrap fixture using real setting IDs (`notificationSound`, `messageSpacing`).
-2. **Catalog convergence**: Once Chat exports the real `ui-destinations-catalog-v1.json`, sync it into `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, regenerate backend tool metadata and Agno parity schemas (`tools_metadata.json`, `schemas.json`, `schemas_all_enabled.json`), regenerate Chat's `chatUiBackendContract.json`, and run `sharedFixturesParity.test.ts` plus `chatUiBackendContract.test.ts` against both checkouts.
-3. **Compatible rollout**: Because `sharedFixturesParity.test.ts` checks catalog schema and live resolution compatibility (allowing Chat to be ahead of Backend) and contract tests gate `open_destination` assertions on fixture capability, either PR can merge cleanly while reciprocal `Depends-On` verifies full end-to-end compatibility before merge; older Chat builds degrade gracefully by stripping unknown link schemes to plain labels and continuing to honor legacy `open_settings`, `open_panel`, `show_computer`, and readable fallback notice bodies.
+1. **Sync the catalog**: Use Chat's `scripts/export-ui-destinations-catalog.mjs --out` to write the backend's `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, refresh Chat's fixture from the backend's `tests.chat_ui_contract_fixture` exporter, and check both with `sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`.
+2. **Roll out independently**: Chat can be ahead of the backend catalog, and the contract tests check new wire cases when the fixture has them, so either PR can merge first while reciprocal `Depends-On` verifies full compatibility before merge.
+   Older Chat builds still honor `open_settings`, `open_panel`, and `show_computer` and render fallback text for newer notices.

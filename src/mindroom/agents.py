@@ -33,8 +33,8 @@ from mindroom.approval.tool_approval import (
     ToolApprovalScriptError,
     approval_policy_names,
     evaluate_tool_approval,
+    non_resumable_passthrough_alias,
     tool_may_require_approval,
-    toolkit_approval_alias,
 )
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
@@ -103,7 +103,7 @@ from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
 from mindroom.tool_system.agent_tools import AgentTools, offered_without_room, turn_keeps_room_tools
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
-from mindroom.tool_system.declarations import ApprovalAlias, ToolFileAccess
+from mindroom.tool_system.declarations import ToolFileAccess
 from mindroom.tool_system.dynamic_toolkits import DeferredToolkit, ToolDeferral, defer_toolkit
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, current_tool_workdir
 from mindroom.tool_system.owner_tools import (
@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.llm.provider import ModelProvider
     from mindroom.tool_system.authoring import Toolkit
+    from mindroom.tool_system.declarations import ApprovalAlias
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.plugins import ConfigPlugins
@@ -939,12 +940,8 @@ def _apply_tool_approval_capability(
             return None
         if not may_gate:
             return function
-        alias = toolkit_approval_alias(config, tools, registered_tool_name, function.name)
-        return (
-            _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias)
-            if isinstance(alias, ApprovalAlias) and alias.allow_non_resumable_passthrough
-            else None
-        )
+        alias = non_resumable_passthrough_alias(config, tools, registered_tool_name, function.name)
+        return _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias) if alias is not None else None
 
     def offered(function: ToolFunction) -> ToolFunction | None:
         if function.require_explicit_approval and job_owns_execution():

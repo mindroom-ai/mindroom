@@ -157,21 +157,24 @@ def test_show_canvas_schema_documents_state_lifecycle_and_update_inputs() -> Non
     assert "still needs html or path, cannot reopen unchanged" in props["canvas_event_id"]["description"]
 
 
+def _configured_chat_ui(context: ToolRuntimeContext, overrides: dict[str, object]) -> ChatUITools:
+    toolkit = get_tool_by_name(
+        "chat_ui",
+        context.runtime_paths,
+        tool_config_overrides=overrides,
+        worker_target=None,
+        tools=builtin_tool_registry(),
+    )
+    assert isinstance(toolkit, ChatUITools)
+    return toolkit
+
+
 @pytest.mark.asyncio
 async def test_excluding_legacy_settings_does_not_offer_a_bypass(tmp_path: Path) -> None:
     """Excluding the legacy function blocks its destinations without hiding open_ui or unrelated destinations."""
     context = _context(tmp_path)
-
-    toolkit = get_tool_by_name(
-        "chat_ui",
-        context.runtime_paths,
-        tool_config_overrides={"exclude_tools": ["show_canvas", "open_settings"]},
-        worker_target=None,
-        tools=builtin_tool_registry(),
-    )
-
+    toolkit = _configured_chat_ui(context, {"exclude_tools": ["show_canvas", "open_settings"]})
     assert toolkit_function_names(toolkit) == ("find_ui", "open_ui", "open_panel")
-    assert isinstance(toolkit, ChatUITools)
     with tool_runtime_context(context):
         for destination in ("settings", "settings/notifications", "settings/general"):
             result = json.loads(await toolkit.open_ui(destination))
@@ -2160,14 +2163,7 @@ async def test_open_ui_cannot_redirect_the_notice_room_thread_or_computer(tmp_pa
 async def test_configured_panel_filters_cannot_be_bypassed(tmp_path: Path, filter_name: str) -> None:
     """Explicit panel exclusions cover plugins, but an include-only legacy tool does not restore open_ui."""
     context = _context(tmp_path)
-    toolkit = get_tool_by_name(
-        "chat_ui",
-        context.runtime_paths,
-        tool_config_overrides={filter_name: ["open_panel"]},
-        worker_target=None,
-        tools=builtin_tool_registry(),
-    )
-    assert isinstance(toolkit, ChatUITools)
+    toolkit = _configured_chat_ui(context, {filter_name: ["open_panel"]})
     if filter_name == "include_tools":
         assert toolkit_function_names(toolkit) == ("open_panel",)
         return
@@ -2181,15 +2177,8 @@ async def test_configured_panel_filters_cannot_be_bypassed(tmp_path: Path, filte
 async def test_explicitly_including_only_open_ui_allows_legacy_destinations(tmp_path: Path) -> None:
     """Opting in to open_ui is sufficient unless the operator explicitly excludes a destination family."""
     context = _context(tmp_path)
-    toolkit = get_tool_by_name(
-        "chat_ui",
-        context.runtime_paths,
-        tool_config_overrides={"include_tools": ["open_ui"]},
-        worker_target=None,
-        tools=builtin_tool_registry(),
-    )
+    toolkit = _configured_chat_ui(context, {"include_tools": ["open_ui"]})
     assert toolkit_function_names(toolkit) == ("open_ui",)
-    assert isinstance(toolkit, ChatUITools)
     with tool_runtime_context(context):
         assert json.loads(await toolkit.open_ui("settings/notifications"))["status"] == "ok"
         assert json.loads(await toolkit.open_ui("room/panel/members"))["status"] == "ok"

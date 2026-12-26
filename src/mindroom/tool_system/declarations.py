@@ -182,11 +182,13 @@ class ApprovalAlias:
     ``judge`` returns the arguments of each call of ``judged_as`` one call amounts to, read from that call's arguments
     alone, since an approval covers exactly those: an empty list for a call that amounts to none, and None when its
     arguments cannot tell, which asks for approval whenever ``judged_as``'s rules may.
+    Set ``equivalent_spellings`` only when the argument maps spell the same operation, not independent calls.
     """
 
     judged_as: str
     judge: Callable[[Mapping[str, object]], Sequence[Mapping[str, object]] | None]
     allow_non_resumable_passthrough: bool = False
+    equivalent_spellings: bool = False
 
 
 @dataclass(frozen=True)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from mindroom.custom_tools.ui_destinations import validate_ui_destination
 from mindroom.tool_system.declarations import (
@@ -26,11 +26,8 @@ __all__ = ["chat_ui_tools"]
 
 
 def _resolve_call(destination: object, params: object) -> ValidatedDestination | None:
-    if not isinstance(destination, str) or (params is not None and not isinstance(params, dict)):
-        return None
     try:
-        # The destination validator checks key and value types in the untrusted argument map.
-        return validate_ui_destination(destination, cast("dict[str, str] | None", params))
+        return validate_ui_destination(destination, params)
     except ValueError:
         return None
 
@@ -124,11 +121,15 @@ def _judge_panel_default(arguments: Mapping[str, object]) -> list[Mapping[str, o
     function_names=("find_ui", "open_ui", "open_settings", "open_panel", "show_canvas", "read_canvas_state"),
     approval_aliases={
         "open_ui": (
-            ApprovalAlias(judged_as="open_settings", judge=_judge_open_ui_as_settings),
+            ApprovalAlias(judged_as="open_settings", judge=_judge_open_ui_as_settings, equivalent_spellings=True),
             ApprovalAlias(judged_as="open_panel", judge=_judge_open_ui_as_panel),
         ),
-        "open_settings": ApprovalAlias(judged_as="open_settings", judge=_judge_settings_aliases),
-        "open_panel": ApprovalAlias(judged_as="open_panel", judge=_judge_panel_default),
+        "open_settings": ApprovalAlias(
+            judged_as="open_settings",
+            judge=_judge_settings_aliases,
+            equivalent_spellings=True,
+        ),
+        "open_panel": ApprovalAlias(judged_as="open_panel", judge=_judge_panel_default, equivalent_spellings=True),
     },
     managed_init_args=(ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT, ToolManagedInitArg.FILE_ACCESS),
 )

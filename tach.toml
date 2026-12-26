@@ -5432,7 +5432,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.ui_destinations"
 depends_on = ["mindroom.matrix.ui_destination_links"]
-visibility = ["mindroom.custom_tools.chat_ui", "mindroom.tools.chat_ui"]
+visibility = ["mindroom.custom_tools.chat_ui", "mindroom.tool_approval_grants", "mindroom.tools.chat_ui"]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_authority"
@@ -9640,7 +9640,6 @@ depends_on = [
 [[modules]]
 path = "mindroom.matrix_rtc.call_tools"
 depends_on = [
-    "mindroom.tool_system.declarations",
     "mindroom.matrix_rtc.screen_share",
     "mindroom.desktop.client",
     "mindroom.matrix_rtc.live_control",
@@ -14172,6 +14171,7 @@ expose = [
     "effective_tool_approval_policy",
     "evaluate_tool_approval",
     "human_gate",
+    "non_resumable_passthrough_alias",
     "resolve_tool_approval_approver",
     "scheduled_call_offers_any_arguments",
     "tool_may_require_approval",
@@ -23094,6 +23094,7 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.tool_aliases",
     "mindroom.credentials.manager",
+    "mindroom.custom_tools.ui_destinations",
     "mindroom.mcp.config",
     "mindroom.reactive_triggers.authoring",
     "mindroom.tool_system.placement",

@@ -823,28 +823,6 @@ def test_background_after_schema_omits_default_description_and_formats_caps(tmp_
 
 
 @pytest.mark.asyncio
-async def test_legacy_chat_ui_calls_keep_their_managed_job_schema(tmp_path: Path) -> None:
-    """Managed replies still offer the legacy wait budgets and the bounded panel enum."""
-    context, runtime = await _managed_context(tmp_path)
-    tools = toolkit_job_tools(ChatUITools(), authored_name="chat_ui")
-    actor = job_actor(*tools.values())
-    raw_defs = tuple(tool.function.definition() for tool in tools.values())
-    try:
-        async with execution_resources():
-            with tool_runtime_context(context):
-                projected = {definition.name: definition for definition in offered_definitions(actor, raw_defs)}
-        for name in ("open_settings", "open_panel"):
-            schema = projected[name].parameters
-            assert schema["properties"]["background_after"] == background_after_schema(None)
-            assert "background_after" not in schema.get("required", [])
-        assert projected["open_panel"].parameters["properties"]["panel"]["enum"] == ["members", "computer"]
-        for name in ("find_ui", "open_ui"):
-            assert "background_after" not in projected[name].parameters["properties"]
-    finally:
-        await runtime.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_intact(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -862,6 +840,7 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
         **toolkit_job_tools(dyn, authored_name="dynamic_tools"),
         **toolkit_job_tools(att, authored_name="attachments"),
         **toolkit_job_tools(shell, authored_name="shell"),
+        **toolkit_job_tools(ChatUITools(), authored_name="chat_ui"),
     }
     # Opting out of schema projection must never disable ToolGate.JOB async approvals or managed execution.
     assert approval_can_run_as_job(job_tools["calculate"].function, calc)
@@ -876,11 +855,23 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
             with tool_runtime_context(context):
                 projected = {defn.name: defn for defn in offered_definitions(actor, raw_defs)}
                 assert wait_mode(gated_add, depth=0, context=context) == "managed"
-        for hidden in ("calculate", "write_file", "read_file", "tool_search", "view_file"):
+        for hidden in ("calculate", "write_file", "read_file", "tool_search", "view_file", "find_ui", "open_ui"):
             assert "background_after" not in projected[hidden].parameters["properties"]
-        for shown in ("grep", "find_files", "call_tool", "attachment", "run_shell_command"):
+        for shown in (
+            "grep",
+            "find_files",
+            "call_tool",
+            "attachment",
+            "run_shell_command",
+            "open_settings",
+            "open_panel",
+        ):
             assert "background_after" in projected[shown].parameters["properties"]
             assert "background_after" not in projected[shown].parameters.get("required", [])
+
+        for name in ("open_settings", "open_panel"):
+            assert projected[name].parameters["properties"]["background_after"] == background_after_schema(None)
+        assert projected["open_panel"].parameters["properties"]["panel"]["enum"] == ["members", "computer"]
 
         approved_calls: list[str] = []
 

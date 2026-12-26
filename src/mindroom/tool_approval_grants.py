@@ -15,6 +15,7 @@ from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.models import TOOL_PRESETS, ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
+from mindroom.custom_tools.ui_destinations import validate_ui_destination
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
 from mindroom.tool_system.placement import primary_owns_tool_settings
@@ -380,9 +381,15 @@ def grant_operation(
     if (action_scope := _action_scoped_tool(config, tool_name, tools=tools, toolkit_name=toolkit_name)) is not None:
         scope_owner, dispatch_arg = action_scope
         dispatch_value = arguments.get(dispatch_arg)
-        if not isinstance(dispatch_value, str) or not dispatch_value.strip():
-            return None
-        scope_value = dispatch_value.strip()
+        if (scope_owner, tool_name) == ("chat_ui", "open_ui"):
+            try:
+                scope_value = validate_ui_destination(dispatch_value, arguments.get("params")).destination
+            except ValueError:
+                return None
+        else:
+            if not isinstance(dispatch_value, str) or not dispatch_value.strip():
+                return None
+            scope_value = dispatch_value.strip()
     toolkit_scope = toolkit_name if tool_name == "run_worker_command" else None
     return ApprovalOperation(approval_binding(config), tool_name, scope_owner, scope_value, toolkit_scope=toolkit_scope)
 

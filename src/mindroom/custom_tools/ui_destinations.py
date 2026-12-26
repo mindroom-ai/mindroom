@@ -172,8 +172,8 @@ def _is_server_origin(value: str) -> bool:
     if _SERVER_ORIGIN.fullmatch(value) is None:
         return False
     try:
+        # urlsplit validates bracketed IPv6 hosts; reading .port also verifies its range.
         origin = urlsplit(value)
-        # Reading .port verifies its range; urlsplit itself only parses the authority.
         port = origin.port
         if (host := origin.hostname) and ":" not in host:
             ascii_host = host.encode("idna").decode("ascii").removesuffix(".")
@@ -252,12 +252,11 @@ def _check_parameter_specs(declaration: _Declaration) -> None:
 
 def _check_entry(entry: _DestinationEntry, bases: Mapping[str, _DestinationEntry]) -> None:
     base = bases.get(entry.target_destination)
-    # Compare to the link produced from the actual inputs rather than trusting a copied URL.
-    expected_id = entry.target_destination + entry.url[len(UI_DESTINATION_SCHEME + entry.target_destination) :]
     if (
         base is None
-        or entry.id != expected_id
+        or entry.url != UI_DESTINATION_SCHEME + entry.id
         or not is_mindroom_ui_href(entry.url)
+        # Compare to the link produced from the actual inputs rather than trusting a copied URL.
         or entry.url != _format_url(entry.target_destination, entry.fixed_params)
         or not all(is_ui_destination_id(alias) for alias in entry.aliases)
         or (
@@ -290,14 +289,14 @@ def _check_entry(entry: _DestinationEntry, bases: Mapping[str, _DestinationEntry
 
 
 def _check_pattern(pattern: _DestinationPattern) -> None:
-    parts = pattern.id.split("/")
-    variables = [match[1] for part in parts if (match := _PLUGIN_PLACEHOLDER.fullmatch(part))]
+    variables = [match[1] for part in pattern.id.split("/") if (match := _PLUGIN_PLACEHOLDER.fullmatch(part))]
+    longest_id = _PLUGIN_PLACEHOLDER.sub("x", pattern.id)
+    if tail := pattern.optional_tail_segments:
+        longest_id += "/x" * tail.max
     if (
         not variables
-        or len(variables) != len(pattern.segments)
-        or set(variables) != set(pattern.segments)
-        or not is_ui_destination_id("/".join(_PLUGIN_PLACEHOLDER.sub("x", part) for part in parts))
-        or len(parts) + (pattern.optional_tail_segments.max if pattern.optional_tail_segments else 0) > 6
+        or sorted(variables) != sorted(pattern.segments)
+        or not is_ui_destination_id(longest_id)
         or pattern.url_template != UI_DESTINATION_SCHEME + pattern.id
     ):
         msg = f"Invalid destination template: {pattern.id}"
@@ -311,15 +310,15 @@ def load_ui_destination_catalog() -> _Catalog:
     return parse_ui_destination_catalog(resource.read_text(encoding="utf-8"))
 
 
-def validate_ui_destination(destination: str, params: Mapping[str, str] | None = None) -> ValidatedDestination:
-    """Resolve a fixed or plugin target; client-specific availability is checked in Chat."""
-    values = dict(params) if params is not None else {}
+def validate_ui_destination(destination: object, params: object = None) -> ValidatedDestination:
+    """Validate tool arguments and resolve a target; client-specific availability is checked in Chat."""
     if not is_ui_destination_id(destination):
         msg = "Use a destination ID from find_ui, not a URL."
         raise ValueError(msg)
-    if not valid_ui_destination_params(values):
+    if params is not None and (not isinstance(params, dict) or not valid_ui_destination_params(params)):
         msg = "Use at most eight bounded string parameters."
         raise ValueError(msg)
+    values: dict[str, str] = dict(params) if params is not None else {}
     catalog = load_ui_destination_catalog()
     if destination == "settings" and "setting" in values:
         # The root can focus a setting, but the emitted action names its actual owning page.
@@ -351,7 +350,8 @@ def validate_ui_destination(destination: str, params: Mapping[str, str] | None =
                 focus.title if focus is not None else entry.title,
                 entry.scope,
                 entry.aliases,
-                entry.wire,
+                # A legacy open_settings action cannot focus a specific setting.
+                entry.wire if "setting" not in values else None,
             )
     for pattern in catalog.patterns:
         if pattern.matches(destination):

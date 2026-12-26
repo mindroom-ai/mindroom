@@ -234,18 +234,16 @@ class ChatUITools(Toolkit):
             lines.append("Use find_ui to include copyable in-app links in ordinary replies.")
         if "show_canvas" in enabled:
             lines.append(_CANVAS_EXAMPLES_HINT)
-        if {"show_canvas", "open_panel"} <= enabled:
-            lines.append(_REAL_WEBSITE_HINT)
-        if {"show_canvas", "read_canvas_state"} <= enabled:
-            lines.append("Use read_canvas_state to read state from canvases shown with share_state=true.")
-        # Remote assets include the library source, and the libraries hint says no other source works.
-        if "show_canvas" in enabled and self._canvas_remote_assets:
-            lines.append(_CANVAS_REMOTE_ASSETS_HINT)
-        elif "show_canvas" in enabled and self._canvas_libraries:
-            lines.append(_CANVAS_LIBRARIES_HINT)
-        if not lines:
-            return _CHAT_UI_INSTRUCTIONS
-        return "\n".join([_CHAT_UI_INSTRUCTIONS, *(f"- {line}" for line in lines)])
+            if "open_panel" in enabled:
+                lines.append(_REAL_WEBSITE_HINT)
+            if "read_canvas_state" in enabled:
+                lines.append("Use read_canvas_state to read state from canvases shown with share_state=true.")
+            # Remote assets include the library source, and the libraries hint says no other source works.
+            if self._canvas_remote_assets:
+                lines.append(_CANVAS_REMOTE_ASSETS_HINT)
+            elif self._canvas_libraries:
+                lines.append(_CANVAS_LIBRARIES_HINT)
+        return "\n- ".join([_CHAT_UI_INSTRUCTIONS, *lines])
 
     @staticmethod
     def _payload(status: str, **fields: object) -> str:
@@ -489,7 +487,7 @@ class ChatUITools(Toolkit):
     ) -> str:
         try:
             resolved = validate_ui_destination(destination, params)
-            action = self._destination_action(resolved)
+            action = resolved.wire.legacy_action if resolved.wire is not None else "open_destination"
             self._check_destination_offered(resolved, source, action)
         except ValueError as exc:
             return self._payload("error", action=source, message=str(exc))
@@ -503,7 +501,7 @@ class ChatUITools(Toolkit):
             return self._payload("error", action=source, message=values)
         if action == "show_computer":
             return await self._show_computer(context, requester_id)
-        body, action_fields = self._destination_notice(resolved, action, values)
+        body, action_fields = self._destination_notice(resolved, values)
         return await self._send_validated_action(context, requester_id, action, body, action_fields)
 
     def _check_destination_offered(self, resolved: ValidatedDestination, source: str, action: str) -> None:
@@ -514,13 +512,6 @@ class ChatUITools(Toolkit):
         if finishing is not None and resolved.legacy_tool in finishing.excluded:
             msg = f"{resolved.legacy_tool} destinations are excluded."
             raise ValueError(msg)
-
-    @staticmethod
-    def _destination_action(resolved: ValidatedDestination) -> str:
-        wire = resolved.wire
-        if wire is not None and (wire.legacy_action != "open_settings" or "setting" not in resolved.params):
-            return wire.legacy_action
-        return "open_destination"
 
     @staticmethod
     def _destination_params_for_context(
@@ -543,7 +534,6 @@ class ChatUITools(Toolkit):
     @staticmethod
     def _destination_notice(
         resolved: ValidatedDestination,
-        action: str,
         values: dict[str, str],
     ) -> tuple[str, dict[str, object]]:
         # LEGACY_COMPAT: Retain v1 notices accepted by Chat clients predating open_destination.
@@ -552,11 +542,11 @@ class ChatUITools(Toolkit):
         # Handling: use only the exact legacy action and value declared for the resolved destination.
         # Coverage: tests/test_chat_ui_contract_fixture.py and tests/test_chat_ui_tools.py.
         wire = resolved.wire
-        if wire is not None and action == wire.legacy_action and wire.legacy_field is not None:
+        if wire is not None and wire.legacy_field is not None:
             value = wire.legacy_value
             body = (
                 f"Open Settings ({value}) in MindRoom Chat."
-                if action == "open_settings"
+                if wire.legacy_action == "open_settings"
                 else "Open the Members panel in MindRoom Chat."
             )
             return body, {wire.legacy_field: value}
