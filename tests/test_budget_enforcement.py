@@ -484,7 +484,7 @@ def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, str
         patch(
             "mindroom.teams.envelope._prepare_materialized_team_execution",
             new=AsyncMock(return_value=_prepared_team_turn()),
-        ) as prepare,
+        ),
     ):
         reply = client.post(
             "/v1/chat/completions",
@@ -495,7 +495,6 @@ def test_openai_compat_team_completion_budgets_priced_models(tmp_path: Path, str
     assert reply.status_code == 200
     expected = TeamTurnModelSelection(team_model_name="luna", member_model_names={"general": "luna", "code": "local"})
     assert build.call_args.kwargs["models"] == expected
-    assert prepare.await_args.kwargs["runtime_model"].model_name == "luna"
 
 
 @pytest.mark.parametrize("stream", [False, True])

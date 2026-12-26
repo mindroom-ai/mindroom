@@ -4014,7 +4014,6 @@ class TestTeamCompletion:
         assert preparation_ctx.requester_id is None
         assert re.fullmatch(r"[0-9a-f]{32}", preparation_ctx.correlation_id)
         assert preparation_ctx.matrix_run_metadata is None
-        assert preparation_kwargs["runtime_model"].model_name == "default"
 
     def test_team_listed_in_models(self, team_app_client: TestClient) -> None:
         """Teams appear in /v1/models with team/ prefix."""

@@ -364,7 +364,7 @@ async def test_prepare_agent_and_prompt_joins_overlapping_branches_before_histor
         assert len(kwargs["transient_context_messages"]) == 1
         assert kwargs["transient_context_messages"][0].content == render_transient_context(("turn memory",))
         assert kwargs["transient_context_messages"][0].is_turn_context is True
-        assert kwargs["runtime_model"].model_name == "default"
+        assert kwargs["resolved_inputs"].execution_plan.active_model_name == "default"
         return _prepared_execution(kwargs["prompt"], kwargs["transient_context_messages"])
 
     monkeypatch.setattr(ai_module, "build_memory_prompt_parts", gated_memory)
@@ -470,7 +470,7 @@ async def test_prepare_agent_and_prompt_keeps_cold_default_workspace_serial(
     )
 
     assert prepared.build is build
-    assert prepare_history.await_args.kwargs["runtime_model"].model_name == "default"
+    assert prepare_history.await_args.kwargs["resolved_inputs"].execution_plan.active_model_name == "default"
     assert pipeline_timing.metadata["prompt_branches_parallel"] is False
     assert pipeline_timing.metadata["prompt_branches_serial_reason"] == "default_workspace_scaffold_pending"
 
@@ -588,7 +588,7 @@ async def test_prepare_agent_and_prompt_file_memory_preserves_reusable_build(
 
     async def prepare_history(*_args: object, **kwargs: object) -> PreparedExecutionContext:
         assert kwargs["model"] is reusable_build.spec.model
-        assert kwargs["runtime_model"].model_name == "default"
+        assert kwargs["resolved_inputs"].execution_plan.active_model_name == "default"
         transient_messages = kwargs["transient_context_messages"]
         assert [message.content for message in transient_messages] == [render_transient_context(("turn memory",))]
         return _prepared_execution(
@@ -652,7 +652,7 @@ async def test_parallel_file_prompt_matches_sequential_output_and_bookkeeping(
             (
                 kwargs["prompt"],
                 tuple(message.content for message in transient_messages),
-                kwargs["runtime_model"].model_name,
+                kwargs["resolved_inputs"].execution_plan.active_model_name,
             ),
         )
         return _prepared_execution(
