@@ -17,6 +17,7 @@ from mindroom.config.models import ToolConfigEntry
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EVENT_SYSTEM_ENRICH, EnrichmentItem
+from mindroom.llm.media import Image
 from mindroom.llm.messages import is_transient_context, system_text
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
@@ -25,6 +26,8 @@ from mindroom.response_sources import Owned
 from mindroom.runtime_resolution import resolve_shared_agent_state_root
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
+from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.tool_function import ToolValue
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
 from tests.bot_helpers import _hook_plugin
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -32,6 +35,7 @@ from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
 from tests.response_runner_helpers import _noop_typing, _plain_request, _target
 from tests.runtime_fixture_helpers import runtime_paths_for
+from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import message_origin
 from tests.support.turn_mocks import install_model_providers, patch_response_runner_module
@@ -120,6 +124,8 @@ def _first_change(previous: ModelRequest, current: ModelRequest) -> str | None:
             return (
                 "system prompt" if old.role == "system" or (new and new.role == "system") else f"message index {index}"
             )
+        if old.images != new.images:
+            return f"images at message index {index}"
     return None
 
 
@@ -248,6 +254,40 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: C901, PLR091
             before, silent = model.requests[2 * number : 2 * number + 2]
             appended = "\n".join(m.get_content_string() for m in silent.messages[len(before.messages) :])
             assert appended.count('key="silent_schedule_delivery"') == 1
+
+
+@pytest.mark.asyncio
+async def test_screenshots_extend_the_previous_turns_prompt_cache_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dispatch real tool results, persist the turn, then check the next provider request replays those bytes."""
+    shots = [Image(id=f"shot-{i}", content=f"screenshot {i}".encode(), mime_type="image/png") for i in range(2)]
+
+    class SnapTools(Toolkit):
+        name = "snapshots"
+
+        @tool(read_only=True)
+        def snap(self) -> ToolValue:
+            """Capture two screenshots."""
+            return ToolValue(content="Captured the screen.", images=shots)
+
+    bot = await _streaming_bot(tmp_path)
+    bot.config.agents[bot.agent_name].tools = [ToolConfigEntry(name="snapshots")]
+    model = ScriptedModel([calls(tool_call("snap", "capture")), answer("Captured."), answer("Next turn.")])
+    install_model_providers(monkeypatch, {"default": model})
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    with (
+        registered_toolkit("snapshots", SnapTools, function_names=("snap",)),
+        patch_response_runner_module(should_use_streaming=AsyncMock(return_value=False), typing_indicator=_noop_typing),
+    ):
+        for event_id in ("$event1", "$event2"):
+            target = _target(thread_id="$root", reply_to_event_id=event_id)
+            assert await runner.generate_response(_plain_request(target, source_event_id=event_id)) == Owned()
+
+    _, captured, following = model.requests
+    assert [image for message in captured.messages for image in message.images or ()] == shots
+    assert _first_change(captured, following) is None
 
 
 @pytest.mark.asyncio

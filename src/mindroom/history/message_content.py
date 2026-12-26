@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX
@@ -33,22 +33,25 @@ def has_in_turn_fallback(messages: Sequence[Message]) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _ImageBudget:
+    """Prune to the target once either trigger is exceeded."""
+
+    trigger_count: int
+    trigger_bytes: int
+    target_count: int
+    target_bytes: int
+
+
+_MIB = 1024 * 1024
 # Budget 8 + 12 viewed pictures against Claude's 20-image limit when one exceeds 2000 px.
 # Attached images and other tool images count against Claude's limit too, but not this viewed-picture budget.
-_HISTORY_VIEWED_IMAGE_TRIGGER_COUNT = 8
-_HISTORY_VIEWED_IMAGE_TRIGGER_BYTES = 10 * 1024 * 1024
-_HISTORY_VIEWED_IMAGE_TARGET_COUNT = 4
-_HISTORY_VIEWED_IMAGE_TARGET_BYTES = 5 * 1024 * 1024
+_HISTORY_VIEWED_IMAGE_BUDGET = _ImageBudget(8, 10 * _MIB, 4, 5 * _MIB)
+_IN_TURN_VIEWED_IMAGE_BUDGET = _ImageBudget(12, 15 * _MIB, 4, 10 * _MIB)
 
-_IN_TURN_TRANSIENT_IMAGE_TRIGGER_COUNT = 10
-_IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES = 4 * 1024 * 1024
-_IN_TURN_TRANSIENT_IMAGE_TARGET_COUNT = 2
-_IN_TURN_TRANSIENT_IMAGE_TARGET_BYTES = 1 * 1024 * 1024
-
-_IN_TURN_VIEWED_IMAGE_TRIGGER_COUNT = 12
-_IN_TURN_VIEWED_IMAGE_TRIGGER_BYTES = 15 * 1024 * 1024
-_IN_TURN_VIEWED_IMAGE_TARGET_COUNT = 4
-_IN_TURN_VIEWED_IMAGE_TARGET_BYTES = 10 * 1024 * 1024
+# Cached steps take ~0.25 s longer per MB sent. 5 MiB each of replay and in-turn screenshots stay
+# under Bedrock/OpenRouter's 16 MB BEDROCK_MAX_INLINE_MEDIA_BYTES budget even after base64 encoding.
+_TRANSIENT_IMAGE_BUDGET = _ImageBudget(30, 5 * _MIB, 2, _MIB)
 
 _VIEWED_IMAGE_REOPEN_HINT = (
     "Reopen the original workspace path with view_file, or an authorized attachment ID "
@@ -71,33 +74,35 @@ def media_payload_snapshot(media: Sequence[Image | Audio | Video | File]) -> lis
     return [item.to_dict(include_content=False) for item in media]
 
 
-def _retained_viewed_images(messages: Sequence[Message]) -> set[tuple[int, int]]:
-    """Fold oldest to newest so extending the history cannot bring back a dropped picture."""
-    retained: list[tuple[int, int, int, bool]] = []
+def _retained_replay_images(messages: Sequence[Message]) -> set[tuple[int, int]]:
+    """Fold both budgets oldest to newest so extending history cannot bring back a dropped image."""
+    viewed: list[tuple[int, int, int, bool]] = []
+    transient: list[tuple[int, int, int, bool]] = []
     for message_index, message in enumerate(messages):
+        tool_media = is_media_follow_up(message)
         for image_index, image in enumerate(message.images or ()):
-            if not _is_viewed_image(image) or not image.content:
+            if _is_viewed_image(image):
+                if not image.content:
+                    continue
+                entries, budget = viewed, _HISTORY_VIEWED_IMAGE_BUDGET
+            elif tool_media:
+                entries, budget = transient, _TRANSIENT_IMAGE_BUDGET
+            else:
                 continue
-            retained.append((message_index, image_index, len(image.content), True))
-            dropped = _select_images_to_drop(
-                retained,
-                trigger_count=_HISTORY_VIEWED_IMAGE_TRIGGER_COUNT,
-                trigger_bytes=_HISTORY_VIEWED_IMAGE_TRIGGER_BYTES,
-                target_count=_HISTORY_VIEWED_IMAGE_TARGET_COUNT,
-                target_bytes=_HISTORY_VIEWED_IMAGE_TARGET_BYTES,
-            )
-            if dropped:
-                retained = [entry for entry in retained if entry[:2] not in dropped]
-    return {(message_index, image_index) for message_index, image_index, _, _ in retained}
+            entries.append((message_index, image_index, len(image.content or b""), True))
+            if dropped := _select_images_to_drop(entries, budget):
+                entries[:] = [entry for entry in entries if entry[:2] not in dropped]
+    return {
+        (message_index, image_index) for entries in (viewed, transient) for message_index, image_index, _, _ in entries
+    }
 
 
 def project_history_media_for_replay(messages: Sequence[Message]) -> list[Message]:
-    """Drop the media of replayed history except batch-pruned viewed images, noting the viewed images left out.
+    """Replay batch-pruned tool images with omission notices, without changing stored runs.
 
-    Keep viewed images in batches and audio items for the provider to render the same omission note as in the turn.
-    Other attachments replay as the text that names them. Stored runs never change.
+    Audio items let the provider render the same omission note as in the turn. Other attachments replay as text.
     """
-    retained = _retained_viewed_images(messages)
+    retained = _retained_replay_images(messages)
     projected: list[Message] = []
     for message_index, message in enumerate(messages):
         if not (message.images or message.videos or message.files):
@@ -105,57 +110,61 @@ def project_history_media_for_replay(messages: Sequence[Message]) -> list[Messag
             continue
         images = message.images or ()
         kept = [image for image_index, image in enumerate(images) if (message_index, image_index) in retained]
-        omitted = sum(_is_viewed_image(image) for image in images) - len(kept)
+        omitted_viewed = sum(_is_viewed_image(image) for image in images) - sum(
+            _is_viewed_image(image) for image in kept
+        )
+        omitted_transient = len(images) - len(kept) - omitted_viewed if is_media_follow_up(message) else 0
         copy = replace(message, images=kept or None, videos=None, files=None)
-        if omitted:
-            copy = replace(copy, content=_content_with_viewed_image_omission(message, omitted), compressed_content=None)
+        if omitted_viewed or omitted_transient:
+            content = render_message_content(message)
+            if omitted_transient:
+                content = _content_after_tool_image_drop(content, omitted_transient, has_media=bool(kept or copy.audio))
+            if omitted_viewed:
+                content = _content_with_viewed_image_omission(content, omitted_viewed)
+            copy = replace(copy, content=content, compressed_content=None)
         projected.append(copy)
     return projected
 
 
 def _is_viewed_image(image: Image) -> bool:
-    """Return whether an image is a viewed one ``image_result`` attached, the only historical media history replays."""
+    """Return whether an image is a viewed one ``image_result`` attached."""
     return image.id.startswith(VIEWED_IMAGE_ID_PREFIX)
 
 
-def _content_with_viewed_image_omission(message: Message, omitted: int) -> str:
-    """Return the message's content followed by the notice that ``omitted`` of its viewed images do not replay."""
+def _content_with_viewed_image_omission(content: str, omitted: int) -> str:
+    """Append the notice that ``omitted`` viewed images do not replay."""
     noun = "image" if omitted == 1 else "images"
+    budget = _HISTORY_VIEWED_IMAGE_BUDGET
     notice = (
         f"[{omitted} historical viewed {noun} omitted from replay to keep history within the "
-        f"{_HISTORY_VIEWED_IMAGE_TARGET_COUNT}-image, {_HISTORY_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
-        f"{_VIEWED_IMAGE_REOPEN_HINT}]"
+        f"{budget.target_count}-image, {budget.target_bytes // _MIB} MiB limit. {_VIEWED_IMAGE_REOPEN_HINT}]"
     )
-    content = render_message_content(message)
     return f"{content}\n\n{notice}" if content else notice
 
 
 def _in_turn_viewed_omission_notice(omitted: int) -> str:
     """Return the notice appended when in-turn pruning drops ``omitted`` viewed images."""
     noun = "image" if omitted == 1 else "images"
+    budget = _IN_TURN_VIEWED_IMAGE_BUDGET
     return (
         f"[{omitted} earlier viewed {noun} omitted to keep context within the "
-        f"{_IN_TURN_VIEWED_IMAGE_TARGET_COUNT}-image, {_IN_TURN_VIEWED_IMAGE_TARGET_BYTES // (1024 * 1024)} MiB limit. "
+        f"{budget.target_count}-image, {budget.target_bytes // _MIB} MiB limit. "
         f"{_VIEWED_IMAGE_REOPEN_HINT}]"
     )
 
 
 def _select_images_to_drop(
     entries: Sequence[tuple[int, int, int, bool]],
-    *,
-    trigger_count: int,
-    trigger_bytes: int,
-    target_count: int,
-    target_bytes: int,
+    budget: _ImageBudget,
 ) -> set[tuple[int, int]]:
     """Return ``(message, image)`` indexes of oldest seen entries to drop when totals exceed the trigger."""
     total_count = len(entries)
     total_bytes = sum(size for _, _, size, _ in entries)
-    if total_count <= trigger_count and total_bytes <= trigger_bytes:
+    if total_count <= budget.trigger_count and total_bytes <= budget.trigger_bytes:
         return set()
     dropped: set[tuple[int, int]] = set()
     for message_index, image_index, size, seen in entries:
-        if (total_count <= target_count and total_bytes <= target_bytes) or total_count <= 1:
+        if (total_count <= budget.target_count and total_bytes <= budget.target_bytes) or total_count <= 1:
             break
         if not seen:
             continue
@@ -163,6 +172,17 @@ def _select_images_to_drop(
         total_count -= 1
         total_bytes -= size
     return dropped
+
+
+def _content_after_tool_image_drop(content: str, omitted: int, *, has_media: bool) -> str:
+    """Use the same tool-image omission text in the turn and on replay."""
+    if not has_media:
+        _, separator, notes = content.partition("\n\n")
+        return f"{PRUNED_MEDIA_FOLLOW_UP_TEXT}{separator}{notes}"
+    if not omitted:
+        return content
+    noun = "image" if omitted == 1 else "images"
+    return f"{content}\n\n[{omitted} earlier tool {noun} omitted to keep context bounded.]"
 
 
 def _prune_follow_up_message(message: Message, message_index: int, dropped: set[tuple[int, int]]) -> Message:
@@ -178,16 +198,14 @@ def _prune_follow_up_message(message: Message, message_index: int, dropped: set[
                 dropped_transient += 1
         else:
             kept.append(image)
-    has_remaining_media = bool(kept or message.audio or message.videos or message.files)
-    notes: list[str] = []
-    if has_remaining_media and dropped_transient:
-        noun = "image" if dropped_transient == 1 else "images"
-        notes.append(f"[{dropped_transient} earlier tool {noun} omitted to keep context bounded.]")
+    content = _content_after_tool_image_drop(
+        message.content if isinstance(message.content, str) else "",
+        dropped_transient,
+        has_media=bool(kept or message.audio or message.videos or message.files),
+    )
     if dropped_viewed:
-        notes.append(_in_turn_viewed_omission_notice(dropped_viewed))
-    existing = message.content if isinstance(message.content, str) else ""
-    base = existing if has_remaining_media else PRUNED_MEDIA_FOLLOW_UP_TEXT
-    return replace(message, images=kept or None, content="\n\n".join((base, *notes)))
+        content = f"{content}\n\n{_in_turn_viewed_omission_notice(dropped_viewed)}"
+    return replace(message, images=kept or None, content=content)
 
 
 def prune_in_turn_tool_images(messages: list[Message]) -> bool:
@@ -207,18 +225,9 @@ def prune_in_turn_tool_images(messages: list[Message]) -> bool:
         for image_index, image in enumerate(message.images):
             size = len(image.content) if image.content else 0
             (viewed if _is_viewed_image(image) else transient).append((message_index, image_index, size, seen))
-    dropped = _select_images_to_drop(
-        transient,
-        trigger_count=_IN_TURN_TRANSIENT_IMAGE_TRIGGER_COUNT,
-        trigger_bytes=_IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES,
-        target_count=_IN_TURN_TRANSIENT_IMAGE_TARGET_COUNT,
-        target_bytes=_IN_TURN_TRANSIENT_IMAGE_TARGET_BYTES,
-    ) | _select_images_to_drop(
+    dropped = _select_images_to_drop(transient, _TRANSIENT_IMAGE_BUDGET) | _select_images_to_drop(
         viewed,
-        trigger_count=_IN_TURN_VIEWED_IMAGE_TRIGGER_COUNT,
-        trigger_bytes=_IN_TURN_VIEWED_IMAGE_TRIGGER_BYTES,
-        target_count=_IN_TURN_VIEWED_IMAGE_TARGET_COUNT,
-        target_bytes=_IN_TURN_VIEWED_IMAGE_TARGET_BYTES,
+        _IN_TURN_VIEWED_IMAGE_BUDGET,
     )
     if not dropped:
         return False

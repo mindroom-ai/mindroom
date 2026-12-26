@@ -80,8 +80,8 @@ def scope_history_messages(
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
     Each message is a copy marked ``from_history``, so a request never changes a stored run and is never stored again.
-    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out, as is every media
-    item except the newest viewed images.
+    Prompt messages never replay. Tool calls beyond ``max_tool_calls_from_history`` are left out. Tool images replay
+    within their budgets, and audio metadata stays so the provider can render a stable omission note.
     """
     return _project_history(
         [run for run in runs if replays_in_scope(run, scope)],

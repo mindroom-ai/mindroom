@@ -40,7 +40,14 @@ from mindroom.history.types import (
 from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import COMPACTION_STATUS_KEY, Message, included_in_summary_input, is_continuation_notice
+from mindroom.llm.messages import (
+    COMPACTION_STATUS_KEY,
+    MEDIA_FOLLOW_UP_TEXT,
+    PRUNED_MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    included_in_summary_input,
+    is_continuation_notice,
+)
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_inputs import MediaInputs
 from mindroom.run_metadata_keys import MATRIX_EVENT_ID_METADATA_KEY
@@ -463,7 +470,7 @@ def _viewed_image(index: int, content: bytes) -> Image:
 
 
 def _media_follow_up(*images: Image) -> Message:
-    return Message(role="user", content="The tool call above generated the attached media.", images=list(images))
+    return Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=list(images))
 
 
 def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images() -> None:
@@ -480,6 +487,25 @@ def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images
         'Reopen the original workspace path with view_file, or an authorized attachment ID with attachment(action="get", attachment_id=..., view=True).]'
     )
     assert _contents(history[:15]) == [notice] * 15
+    assert all(message.images for message in stored)
+
+
+def test_history_screenshots_drop_in_batches_without_resurrecting_older_images() -> None:
+    stored = [_media_follow_up(Image(id=f"shot-{i}", content=b"screenshot")) for i in range(32)]
+    stored[0] = _media_follow_up(Image(id="shot-0", content=b"screenshot"), _viewed_image(0, b"viewed"))
+    runs = [_agent_run(f"run-{i}", messages=stored[i : i + 10]) for i in range(0, 30, 10)]
+
+    assert _replay(runs) == [replace(message, from_history=True) for message in stored[:30]]
+    runs.append(_agent_run("overflow", messages=stored[30:31]))
+    pruned = _replay(runs)
+    assert pruned[0].images == [_viewed_image(0, b"viewed")]
+    assert pruned[0].content == f"{MEDIA_FOLLOW_UP_TEXT}\n\n[1 earlier tool image omitted to keep context bounded.]"
+    assert _contents(pruned[1:29]) == [PRUNED_MEDIA_FOLLOW_UP_TEXT] * 28
+    assert all(not message.images for message in pruned[1:29])
+    assert pruned[29:] == [replace(message, from_history=True) for message in stored[29:31]]
+
+    runs.append(_agent_run("next", messages=stored[31:]))
+    assert _replay(runs) == [*pruned, replace(stored[31], from_history=True)]
     assert all(message.images for message in stored)
 
 
