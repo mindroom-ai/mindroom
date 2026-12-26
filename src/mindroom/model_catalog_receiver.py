@@ -23,7 +23,6 @@ from mindroom.matrix.olm_to_device import (
     register_admitted_to_device_callback,
     send_encrypted_to_device,
 )
-from mindroom.matrix.room_membership import room_membership_snapshot
 from mindroom.model_catalog import ModelCatalog
 from mindroom.model_selection_scope import model_picker_thread_root_denial, validate_model_picker_scope
 from mindroom.thread_models import resolve_thread_model_override
@@ -36,7 +35,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.olm_to_device import ToDeviceCallbackWrapper
-    from mindroom.model_catalog import ModelCatalogEntry
     from mindroom.model_selection_scope import ModelPickerScope
 
 __all__ = ["register_model_catalog_receiver"]
@@ -167,48 +165,14 @@ class _Receiver:
         reason = self.admission.reserve(key, target)
         return True if reason is None else _drop(event, request, reason)
 
-    async def _prepare(
-        self,
-        request: _Request,
-        config: Config,
-        sender: str,
-    ) -> tuple[tuple[list[ModelCatalogEntry], str], dict[str, str]]:
-        # Prefer an application snapshot over the partial Sliding Sync projection.
-        if (room := self.client.rooms.get(request.room_id)) is None:
-            raise ToDeviceDroppedError(reason="room_unavailable")
-        if (membership := room_membership_snapshot(room)) is not None:
-            joined = sender in membership.joined_user_ids
-        else:
-            joined = (member := room.users.get(sender)) is not None and not member.invited
-        if not joined and room.members_synced:
-            raise ToDeviceDroppedError(reason="not_joined")
-
-        snapshot = self.catalog.snapshot(config, upload_icons=joined)
-        if (thread_id := request.thread_id) is None:
-            return await snapshot, {}
-        catalog = asyncio.create_task(snapshot)
-        try:
-            if (denial := await model_picker_thread_root_denial(self.client, request.room_id, thread_id)) is None:
-                overrides = await asyncio.to_thread(resolve_thread_model_override, self.paths, thread_id, config=config)
-                return await catalog, overrides.active
-        finally:
-            catalog.cancel()
-            await asyncio.gather(catalog, return_exceptions=True)
-        raise ToDeviceDroppedError(reason=denial)
-
-    def _selection(
-        self,
-        room_id: str,
-        config: Config,
-        scope: ModelPickerScope,
-        thread_overrides: Mapping[str, str],
-    ) -> dict[str, object]:
+    def _selection(self, request: _Request, config: Config, scope: ModelPickerScope) -> dict[str, object]:
+        thread_overrides = resolve_thread_model_override(self.paths, request.thread_id, config=config).active
         # One reported override must govern every entity in the picker, never only some of them.
         shared_overrides = {thread_overrides.get(name) for name, _ in scope.entity_user_ids}
         override = shared_overrides.pop() if len(shared_overrides) == 1 else None
         inherited = []
         for name, user_id in scope.entity_user_ids:
-            model, source = resolve_inherited_model(config, self.paths, name, room_id)
+            model, source = resolve_inherited_model(config, self.paths, name, request.room_id)
             inherited.append({"entity": name, "user_id": user_id, **_model_choice("model", model), "source": source})
         return {**_model_choice("override", override), "inherited": inherited}
 
@@ -220,16 +184,18 @@ class _Receiver:
         timing: ToDevicePhaseTiming,
     ) -> int:
         """Send the catalog and return its model count, or raise why the request is dropped."""
-        timing.enter("preparation")
+        timing.enter("scope")
         room_id, thread_id = request.room_id, request.thread_id
         config = self.config_getter()
         if len(config.models) > _MAX_MODELS:
             raise ToDeviceDroppedError(reason="too_many_models")
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
-        (entries, revision), thread_overrides = await self._prepare(request, config, event.sender)
-
-        timing.enter("scope")
+        if (
+            thread_id is not None
+            and (denial := await model_picker_thread_root_denial(self.client, room_id, thread_id)) is not None
+        ):
+            raise ToDeviceDroppedError(reason=denial)
         scope = await validate_model_picker_scope(
             client=self.client,
             config=config,
@@ -237,11 +203,14 @@ class _Receiver:
             membership_index=self.membership_index,
             room_id=room_id,
             requester_user_id=event.sender,
-            thread_id=None,  # Preparation already proved the root.
+            thread_id=None,  # The root was already checked.
         )
         if isinstance(scope, str):
             raise ToDeviceDroppedError(reason=scope)
-        selection = await asyncio.to_thread(self._selection, room_id, config, scope, thread_overrides)
+
+        timing.enter("preparation")
+        entries, revision = await self.catalog.snapshot(config)
+        selection = await asyncio.to_thread(self._selection, request, config, scope)
         content: dict[str, object] = {
             "version": 1,
             "request_id": request.request_id,

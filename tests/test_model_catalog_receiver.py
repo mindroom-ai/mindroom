@@ -22,7 +22,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.olm_to_device import send_encrypted_to_device
-from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.model_catalog_receiver import (
     _MAX_USER_REQUESTS,
     _Receiver,
@@ -148,22 +147,11 @@ async def test_catalog_reads_only_the_scope_needed_for_delivery(
     monkeypatch: pytest.MonkeyPatch,
     threaded: bool,
 ) -> None:
-    """Prove the root and prepare the catalog before the only membership read."""
+    """Authorize the root and room before uploading a local icon."""
     callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
     current[0].models["default"].icon = "icon.png"
-    upload_started = asyncio.Event()
-
-    async def upload(*_args: object, **_kwargs: object) -> tuple:
-        upload_started.set()
-        return nio.UploadResponse("mxc://localhost/image"), None
-
-    async def fetch_root(*_args: str) -> nio.RoomGetEventResponse:
-        await upload_started.wait()  # Preparation must make progress while the root read is in flight.
-        return client.room_get_event.return_value
-
-    client.upload.side_effect = upload
-    client.room_get_event.side_effect = fetch_root
+    client.upload.return_value = (nio.UploadResponse("mxc://localhost/image"), None)
     event = request()
     if not threaded:
         del event.source["content"]["thread_id"]
@@ -173,7 +161,7 @@ async def test_catalog_reads_only_the_scope_needed_for_delivery(
     sent.assert_awaited_once()
     reads = [call[0] for call in client.mock_calls if call[0] in {"joined_members", "room_get_event", "upload"}]
     root = ["room_get_event"] if threaded else []
-    assert reads == [*root, "upload", "joined_members"]
+    assert reads == [*root, "joined_members", "upload"]
 
 
 @pytest.mark.asyncio
@@ -242,8 +230,10 @@ async def test_requester_departure_during_root_read_prevents_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The authoritative membership check catches a requester leaving during the root read."""
-    callback, client, _, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
+    """The live scope read blocks icon uploads and replies despite a stale cached join."""
+    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
+    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
+    current[0].models["default"].icon = "icon.png"
 
     async def fetch_root(*_args: str) -> nio.RoomGetEventResponse:
         client.joined_members.return_value = joined_response(router, agent)
@@ -252,6 +242,8 @@ async def test_requester_departure_during_root_read_prevents_reply(
     client.room_get_event.side_effect = fetch_root
     with capture_logs() as logs:
         await callback(request())
+    client.joined_members.assert_awaited_once_with(ROOM)
+    client.upload.assert_not_awaited()
     sent.assert_not_awaited()
     assert dropped(logs) == ["not_joined"]
 
@@ -341,197 +333,26 @@ async def test_unauthorized_requests_receive_nothing(
         event = request(thread_id="$other")
     else:
         event = request(room_id="!other:localhost")
+        del event.source["content"]["thread_id"]
     with capture_logs() as logs:
         await callback(event)
     sent.assert_not_awaited()
     assert dropped(logs) == ([] if reason is None else [reason])
 
 
-@pytest.mark.parametrize(
-    ("joined", "local_icon"),
-    [(True, False), (True, True), (False, True)],
-    ids=["joined-no-icon", "joined-local-icon", "not-joined-local-icon"],
-)
 @pytest.mark.asyncio
-async def test_requester_missing_from_partial_projection_gets_live_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    joined: bool,
-    local_icon: bool,
-) -> None:
-    """A Sliding Sync projection can omit a joined requester, but cannot authorize icon uploads for them."""
-    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
-    room = client.rooms[ROOM]
-    room.members_synced = False
-    room.remove_member(USER)
-    if local_icon:
-        Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
-        current[0].models["default"].icon = "icon.png"
-        current[0].models["hosted"] = ModelConfig(provider="openai", id="test-hosted", icon="mxc://localhost/hosted")
-    if not joined:
-        client.joined_members.return_value = joined_response(router, agent)
-
-    with capture_logs() as logs:
-        await callback(request())
-
-    client.joined_members.assert_awaited_once_with(ROOM)
-    client.upload.assert_not_awaited()
-    if joined:
-        sent.assert_awaited_once()
-        models = {entry["key"]: entry for entry in sent.call_args.kwargs["content"]["models"]}
-        assert "icon_url" not in models["default"]
-        if local_icon:
-            assert models["hosted"]["icon_url"] == "mxc://localhost/hosted"
-    else:
-        sent.assert_not_awaited()
-        assert dropped(logs) == ["not_joined"]
-
-
-@pytest.mark.asyncio
-async def test_unknown_requester_reuses_published_icons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Existing icon URIs do not require permission to upload during preparation."""
-    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
-    icon = tmp_path / "icon.png"
-    Image.new("RGB", (1, 1), "red").save(icon)
-    current[0].models["default"].icon = icon.name
-    client.upload.return_value = nio.UploadResponse("mxc://localhost/image"), None
-    await callback(request())
-    published = sent.call_args.kwargs["content"]
-    assert published["models"][0]["icon_url"] == "mxc://localhost/image"
-
-    room = client.rooms[ROOM]
-    room.members_synced = False
-    room.remove_member(USER)
-    client.joined_members.reset_mock()
-    sent.reset_mock()
-    await callback(request())
-
-    sent.assert_awaited_once()
-    assert sent.call_args.kwargs["content"] == published
-    client.upload.assert_awaited_once()  # Only the request with a cached join uploaded.
-    client.joined_members.assert_awaited_once_with(ROOM)
-
-    Image.new("RGB", (1, 1), "blue").save(icon)
-    await callback(request())
-
-    assert "icon_url" not in sent.call_args.kwargs["content"]["models"][0]
-    client.upload.assert_awaited_once()
-
-
-@pytest.mark.parametrize(
-    ("cached_joined", "live_joined"),
-    [(False, False), (False, True), (True, True)],
-    ids=["not-joined", "recently-joined", "cached-join"],
-)
-@pytest.mark.asyncio
-async def test_membership_snapshot_supersedes_projection_for_icon_uploads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cached_joined: bool,
-    live_joined: bool,
-) -> None:
-    """The cached snapshot gates uploads; only the live joined list decides whether to reply."""
-    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
-    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
-    current[0].models["default"].icon = "icon.png"
-    uri = "mxc://localhost/image"
-    client.upload.return_value = nio.UploadResponse(uri), None
-    room = client.rooms[ROOM]
-    room.members_synced = False
-    if live_joined:
-        room.remove_member(USER)  # The bot has not seen the join in sync.
-    if not cached_joined:
-        client.joined_members.return_value = joined_response(router, agent)
-    assert await ensure_room_membership_synced(client, room, sender_id=USER)
-    client.joined_members.reset_mock()
-    if live_joined:
-        client.joined_members.return_value = joined_response(router, agent, USER)
-
-    with capture_logs() as logs:
-        await callback(request())
-
-    client.joined_members.assert_awaited_once_with(ROOM)
-    assert client.upload.await_count == int(cached_joined)
-    if live_joined:
-        sent.assert_awaited_once()
-        assert sent.call_args.kwargs["content"]["models"][0].get("icon_url") == (uri if cached_joined else None)
-    else:
-        sent.assert_not_awaited()
-        assert dropped(logs) == ["not_joined"]
-
-
-@pytest.mark.parametrize("invited", [False, True], ids=["absent", "invited"])
-@pytest.mark.asyncio
-async def test_cached_nonmember_does_not_trigger_icon_upload(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    invited: bool,
-) -> None:
-    """A requester known not to be joined must not cause preparation work."""
+async def test_denied_root_prevents_icon_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bad root prevents icon uploads even for a joined requester."""
     callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
     current[0].models["default"].icon = "icon.png"
-    room = client.rooms[ROOM]
-    room.remove_member(USER)
-    if invited:
-        room.add_member(USER, None, None, invited=True)
-
-    with capture_logs() as logs:
-        await callback(request())
-
-    assert dropped(logs) == ["not_joined"]
-    client.upload.assert_not_awaited()
-    client.room_get_event.assert_not_awaited()
-    client.joined_members.assert_not_awaited()
-    sent.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_departure_during_icon_upload_prevents_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cached join does not authorize a reply after the requester leaves during preparation."""
-    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
-    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
-    current[0].models["default"].icon = "icon.png"
-
-    async def upload(*_args: object, **_kwargs: object) -> tuple:
-        client.joined_members.return_value = joined_response(router, agent)
-        return nio.UploadResponse("mxc://localhost/image"), None
-
-    client.upload.side_effect = upload
-    with capture_logs() as logs:
-        await callback(request())
-    sent.assert_not_awaited()
-    assert dropped(logs) == ["not_joined"]
-
-
-@pytest.mark.asyncio
-async def test_invalid_root_cancels_in_flight_icon_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A denied root does not wait for icon work or reach the membership read."""
-    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
-    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
-    current[0].models["default"].icon = "icon.png"
-    upload_started = asyncio.Event()
-    upload_cancelled = asyncio.Event()
-
-    async def upload(*_args: object, **_kwargs: object) -> None:
-        upload_started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            upload_cancelled.set()
-
-    async def fetch_root(*_args: str) -> nio.RoomGetEventResponse:
-        await upload_started.wait()
-        return client.room_get_event.return_value
-
-    client.upload.side_effect = upload
-    client.room_get_event.side_effect = fetch_root
     with capture_logs() as logs:
         await callback(request(thread_id="$other"))
 
     assert dropped(logs) == ["thread_root_unreadable"]
-    assert upload_cancelled.is_set()
+    client.room_get_event.assert_awaited_once_with(ROOM, "$other")
     client.joined_members.assert_not_awaited()
+    client.upload.assert_not_awaited()
     sent.assert_not_awaited()
 
 
@@ -910,7 +731,11 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
 ) -> None:
     """A deadline cancels the current phase, not the next query with a fresh ID."""
     monkeypatch.setattr("mindroom.model_catalog_receiver._DEADLINE_SECONDS", 0.25)
-    callback, client, _, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    if phase == "preparation":
+        Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
+        current[0].models["default"].icon = "icon.png"
+        client.upload.return_value = (nio.UploadResponse("mxc://localhost/image"), None)
     cancelled = asyncio.Event()
 
     async def stalled(*_args: object, **_kwargs: object) -> None:
@@ -920,10 +745,10 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
             cancelled.set()
 
     async def fetch_root(*_args: object) -> nio.RoomGetEventResponse:
-        await asyncio.sleep(0.03)  # Preparation time must not count toward later phases.
+        await asyncio.sleep(0.03)  # Scope time must not count toward later phases.
         return client.room_get_event.return_value
 
-    active_phase = {"preparation": client.room_get_event, "scope": client.joined_members, "encrypted_send": sent}
+    active_phase = {"scope": client.joined_members, "preparation": client.upload, "encrypted_send": sent}
     client.room_get_event.side_effect = fetch_root
     active_phase[phase].side_effect = stalled
     with capture_logs() as logs:
@@ -939,7 +764,7 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
     assert dropped(logs) == ["timeout"]
     assert logs[0]["phase"] == phase
     assert 0 <= logs[0]["queue_ms"] < logs[0]["phase_ms"] <= logs[0]["elapsed_ms"]
-    if phase != "preparation":
+    if phase != "scope":
         assert logs[0]["elapsed_ms"] - logs[0]["phase_ms"] - logs[0]["queue_ms"] >= 29
     await callback(request(request_id="fresh"))
     sent.assert_awaited_once()
@@ -1072,8 +897,6 @@ async def test_final_authorization_rechecks_after_selection_work(
     async def selection_work(*args: object, **kwargs: object) -> object:
         nonlocal prepared, still_poster
         result = await to_thread(*args, **kwargs)
-        if not client.joined_members.await_count:
-            return result  # The scope-independent thread override is loaded before membership.
         prepared = True
         if change == "blocked":
             client.olm.device_store[USER]["REQUESTER"].trust_state = TrustState.blacklisted
