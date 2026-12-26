@@ -655,7 +655,7 @@ class TurnDispatcher:
         room_id = turn.room.room_id
         if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
             return False
-        if turn.command is not None and await self.deps.turn_policy.command_has_checkpoint(
+        if turn.command is not None and await self.deps.turn_policy.command_checkpoint_is_local(
             room_id,
             turn.event.event_id,
         ):

@@ -766,13 +766,12 @@ class TurnIngress:
         ):
             return event
         deleted = await self.deps.turn_store.redacted_event_ids(event.room_id, (event.event_id, revision[1]))
-        if event.event_id in deleted:
-            return None
-        if revision[1] not in deleted or await self.deps.turn_policy.command_has_checkpoint(
-            event.room_id,
-            event.event_id,
-        ):
-            return event
+        source_deleted = event.event_id in deleted
+        if source_deleted or revision[1] not in deleted:
+            return None if source_deleted else event
+        checkpoint_is_local = await self.deps.turn_policy.command_checkpoint_is_local(event.room_id, event.event_id)
+        if checkpoint_is_local is not None:
+            return event if checkpoint_is_local else None
         hydrator = self.deps.resolver.deps.conversation_reader.hydrator
         surviving = await hydrator.read_queued_revision(
             event.room_id,

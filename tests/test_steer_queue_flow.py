@@ -1002,7 +1002,7 @@ async def _elect_queued_command(turn: _Turn, *, started_elsewhere: bool) -> None
         await rows.write(turn_rows.record_command_started, turn_key=pending.record.turn_key)
 
 
-def _record_snapshot_hook_bodies(
+def _record_queued_edit_hook_bodies(
     monkeypatch: pytest.MonkeyPatch,
     *,
     withdraw_at: str,
@@ -1012,9 +1012,9 @@ def _record_snapshot_hook_bodies(
 
     async def suppress_withdrawn(_self: IngressHookRunner, *, envelope: MessageEnvelope, **_kwargs: object) -> bool:
         bodies.append(envelope.body)
-        return envelope.body == edited_body
+        return withdraw_at == "snapshot" and envelope.body == edited_body
 
-    if withdraw_at == "snapshot":
+    if withdraw_at == "snapshot" or withdraw_at.startswith("command-started-elsewhere"):
         monkeypatch.setattr(IngressHookRunner, "emit_message_received_hooks", suppress_withdrawn)
     return bodies
 
@@ -1027,6 +1027,7 @@ def _record_snapshot_hook_bodies(
         ("snapshot", "Original question"),
         ("command", "Original question"),
         ("command-started-elsewhere", None),
+        ("command-started-elsewhere-then-text", None),
         ("mentions", "Original question"),
         ("sidecar", "Original question"),
         ("claimed", "Original question"),
@@ -1065,12 +1066,15 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
     mentions = {"user_ids": [_AGENT_ID]}
     original["content"]["m.mentions"] = mentions
-    edited_body = "!help" if withdraw_at.startswith("command") else "Latest question"
+    started_elsewhere = withdraw_at.startswith("command-started-elsewhere")
+    second_edit = withdraw_at == "command-started-elsewhere-then-text"
+    has_previous = withdraw_at == "earlier" or authored or second_edit
+    edited_body = "!help" if withdraw_at.startswith("command") and not second_edit else "Latest question"
     edit = raw(latest, edited_body, ts=4, sender=_REQUESTER, replaces=_SOURCE)
     if withdraw_at == "mentions":
         turn.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
     edit["content"]["m.new_content"]["m.mentions"] = {"user_ids": []} if withdraw_at == "mentions" else mentions
-    previous = raw(earlier, "Earlier revision", ts=3, sender=_REQUESTER, replaces=_SOURCE)
+    previous = raw(earlier, "!help" if second_edit else "Earlier revision", ts=3, sender=_REQUESTER, replaces=_SOURCE)
     previous["content"]["m.new_content"]["m.mentions"] = mentions
     marker = {AGENT_AUTHORED_KEY: _AGENT_ID}
     previous["content"].update({"authored-wrapper": marker, "authored-both": marker}.get(withdraw_at, {}))
@@ -1080,7 +1084,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     # The server deliberately does not bundle m.replace in the original event.
     server = FakeClient(
         events={_SOURCE: original},
-        relations={_SOURCE: [previous] if withdraw_at == "earlier" or authored else []},
+        relations={_SOURCE: [previous] if has_previous else []},
     )
     original_kind = EventKind.MESSAGE
     if withdraw_at == "sidecar":
@@ -1102,7 +1106,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
 
-    hook_bodies = _record_snapshot_hook_bodies(monkeypatch, withdraw_at=withdraw_at, edited_body=edited_body)
+    hook_bodies = _record_queued_edit_hook_bodies(monkeypatch, withdraw_at=withdraw_at, edited_body=edited_body)
     prompt_summary = AsyncMock()
     if root is None:
         turn.bot.config.defaults.thread_summary_first_threshold = 1
@@ -1129,13 +1133,14 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
                 ("snapshot", 1),
                 ("command", 1),
                 ("command-started-elsewhere", 1),
+                ("command-started-elsewhere-then-text", 1),
                 ("mentions", 1),
                 ("claimed", 2),
                 ("M_NOT_FOUND", 1),
                 ("M_FORBIDDEN", 1),
             }:
                 if withdraw_at.startswith("command"):
-                    await _elect_queued_command(turn, started_elsewhere=withdraw_at == "command-started-elsewhere")
+                    await _elect_queued_command(turn, started_elsewhere=started_elsewhere)
                 await withdraw(latest)
         return thread_history_result(messages, is_full_history=True)
 
@@ -1151,7 +1156,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
             )
         await _dispatch_room_message(turn, _SOURCE, 2, original["content"], kind=original_kind)
         assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
-        if withdraw_at == "earlier" or authored:
+        if has_previous:
             marked = nio.Event.parse_event(previous)
             event_class = _event_class_for(
                 nio.TimelineEventProvenance.LIVE,
