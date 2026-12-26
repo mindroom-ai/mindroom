@@ -50,7 +50,7 @@ def test_search_sends_headers_and_trims_results() -> None:
     kwargs = request.call_args.kwargs
     assert (method, url) == ("GET", "https://api.search.tinyfish.ai")
     assert kwargs["headers"]["X-API-Key"] == "tf-key"
-    assert kwargs["headers"]["X-TF-Client-Name"] == "mindroom"
+    assert "X-TF-Client-Name" not in kwargs["headers"]
     assert kwargs["params"] == {"query": "q", "location": "DE", "language": "de"}
 
 
@@ -216,7 +216,7 @@ def test_fetch_accepts_valid_urls_that_look_unusual() -> None:
     ("action", "body"),
     [
         *[(action, body) for action in ("search", "fetch") for body in ({}, {"results": None}, {"results": "x"})],
-        ("fetch", {"results": [], "errors": "x"}),
+        *[("fetch", {"results": [], "errors": bad}) for bad in ("x", {}, False, 0, "")],
     ],
 )
 def test_malformed_results_are_an_error_not_an_empty_answer(action: str, body: dict) -> None:

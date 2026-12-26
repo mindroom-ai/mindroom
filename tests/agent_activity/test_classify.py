@@ -36,6 +36,12 @@ from mindroom.tool_system.registry import builtin_tool_registry
         ("spotify", "spotify_play", {"error": {"status": 403, "message": "provider detail"}}),
         ("spotify", "spotify_play", {"error": "provider detail", "reason": "NO_ACTIVE_DEVICE"}),
         ("shopify", "shopify_store", {"error": [{"message": "provider detail"}]}),
+        ("tinyfish", "tinyfish", {"pages": [], "errors": [{"url": "https://a.example/", "error": "timeout"}]}),
+        (
+            "tinyfish",
+            "tinyfish",
+            {"pages": [], "errors": [{"url": "https://a.example/", "status": 404}], "request_id": "req"},
+        ),
     ],
 )
 def test_native_error_envelopes_only_apply_to_their_producers(
@@ -133,3 +139,17 @@ def test_native_text_errors_do_not_match_successes(toolkit: str, name: str, fail
     assert native_tool_reported_error((toolkit, name), failure, is_builtin=True)
     assert not native_tool_reported_error((toolkit, name), success, is_builtin=True)
     assert not native_tool_reported_error((toolkit, name), failure, is_builtin=False)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"pages": [{"url": "https://a.example/", "text": "ok"}], "errors": [{"url": "https://b.example/"}]},
+        {"pages": [{"url": "https://a.example/", "text": "ok"}], "errors": []},
+        {"pages": [], "errors": []},
+        {"results": []},
+    ],
+)
+def test_tinyfish_partial_or_empty_fetches_are_not_failures(output: dict[str, object]) -> None:
+    """Only a fetch where every URL failed is recorded as a tool error."""
+    assert not native_tool_reported_error(("tinyfish", "tinyfish"), json.dumps(output), is_builtin=True)

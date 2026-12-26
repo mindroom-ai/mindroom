@@ -348,7 +348,7 @@ _JSON_ERROR_TOOLKITS = (
     | _TAGGED_STATUS_TOOLKITS
     | _STATUS_MESSAGE_TOOLKITS
     | _EXTENDED_ERROR_OBJECT_KEYS.keys()
-    | {"notion", "visualization"}
+    | {"notion", "tinyfish", "visualization"}
 )
 
 
@@ -409,6 +409,10 @@ def _native_error_object(tool: tuple[str, str], result: dict[str, object]) -> bo
             if keys == {"error"} and isinstance(error, dict):
                 return isinstance(error.get("message"), str) and isinstance(error.get("status"), int)
             return name == "spotify_playlist_write" and isinstance(result.get("track_add_error"), (str, dict))
+        case "tinyfish":
+            # Every fetched URL failed; a partial batch still counts as success.
+            errors = result.get("errors")
+            return result.get("pages") == [] and isinstance(errors, list) and bool(errors)
         case _:
             return False
 
