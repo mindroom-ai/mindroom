@@ -16,7 +16,6 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.output_limit import OutputLimitPolicy
-from mindroom.history import message_content
 from mindroom.history.interrupted_replay import (
     _build_interrupted_replay_run,
     build_interrupted_replay_snapshot,
@@ -137,10 +136,10 @@ def _stored_scope(golden: dict[str, Any]) -> HistoryScope:
 
 
 def _as_replayed(stored: dict[str, Any]) -> Message:
-    """Return a stored message dict as history replays it: a history copy whose only media are viewed images."""
+    """Return a stored message dict as history replays it: a history copy with viewed images and audio omission inputs."""
     message = Message.from_dict(stored)
     viewed = [image for image in message.images or () if image.id.startswith(VIEWED_IMAGE_ID_PREFIX)]
-    return replace(message, images=viewed or None, audio=None, videos=None, files=None, from_history=True)
+    return replace(message, images=viewed or None, videos=None, files=None, from_history=True)
 
 
 def _selection_cases() -> list[Any]:
@@ -467,53 +466,56 @@ def _media_follow_up(*images: Image) -> Message:
     return Message(role="user", content="The tool call above generated the attached media.", images=list(images))
 
 
-def test_history_replays_only_the_newest_four_viewed_images_and_says_so() -> None:
-    stored = [_media_follow_up(_viewed_image(index, f"image-{index}".encode())) for index in range(6)]
+def test_history_viewed_images_drop_in_batches_without_resurrecting_older_images() -> None:
+    stored = [_media_follow_up(_viewed_image(index, f"image-{index}".encode())) for index in range(23)]
 
     history = _replay([_agent_run("run", messages=stored)])
 
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(2, 6)
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in range(15, 23)
     ]
     notice = (
         "The tool call above generated the attached media.\n\n"
-        "[1 historical viewed image omitted from replay to keep history within the 4-image, 10 MiB limit. "
+        "[1 historical viewed image omitted from replay to keep history within the 4-image, 5 MiB limit. "
         'Reopen the original workspace path with view_file, or an authorized attachment ID with attachment(action="get", attachment_id=..., view=True).]'
     )
-    assert _contents(history[:2]) == [notice, notice]
+    assert _contents(history[:15]) == [notice] * 15
     assert all(message.images for message in stored)
 
 
-def test_history_viewed_images_fit_the_aggregate_byte_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(message_content, "_MAX_HISTORY_VIEWED_IMAGE_BYTES", 5)
-    stored = [_media_follow_up(_viewed_image(index, b"x" * size)) for index, size in enumerate((3, 2, 3))]
+def test_history_viewed_images_fit_the_aggregate_byte_cap() -> None:
+    mib = 1024 * 1024
+    stored = [_media_follow_up(_viewed_image(index, b"x" * (size * mib))) for index, size in enumerate((4, 3, 3, 1))]
     # A shortened copy Agno's retired ``compress_tool_results`` stored beside a message still stands for its content.
     stored[0] = replace(stored[0], compressed_content="compressed earlier content")
 
-    history = _replay([_agent_run("run", messages=stored)])
+    at_limit = _replay([_agent_run("run", messages=stored[:3])])
+    assert [message.images for message in at_limit] == [message.images for message in stored[:3]]
 
+    history = _replay([_agent_run("run", messages=stored)])
     assert [image.id for message in history for image in message.images or []] == [
-        f"{VIEWED_IMAGE_ID_PREFIX}1",
-        f"{VIEWED_IMAGE_ID_PREFIX}2",
+        f"{VIEWED_IMAGE_ID_PREFIX}{index}" for index in (2, 3)
     ]
     assert str(history[0].content).startswith("compressed earlier content\n\n[1 historical viewed image omitted")
     # The notice replaces the content, so the copy, which the notice now quotes, goes.
     assert history[0].compressed_content is None
 
 
-def test_history_drops_every_other_media_kind() -> None:
+@pytest.mark.parametrize("content", [b"audio", b""])
+def test_history_preserves_voice_metadata_but_drops_other_attachments(content: bytes) -> None:
     stored = Message(
         role="user",
         content="voice note",
-        audio=[Audio(content=b"audio", mime_type="audio/ogg")],
+        audio=[Audio(content=content, mime_type="audio/ogg")],
         images=[Image(content=b"photo"), _viewed_image(1, b"viewed")],
         files=[File(content=b"file", mime_type="text/plain")],
         videos=[Video(content=b"video")],
     )
 
-    (replayed,) = _replay([_agent_run("run", messages=[stored])])
+    (replayed,) = _replay([_agent_run("run", messages=[Message.from_dict(stored.to_dict())])])
 
-    assert (replayed.audio, replayed.files, replayed.videos) == (None, None, None)
+    assert replayed.audio == stored.audio
+    assert (replayed.files, replayed.videos) == (None, None)
     assert [image.id for image in replayed.images or []] == [f"{VIEWED_IMAGE_ID_PREFIX}1"]
     assert replayed.content == "voice note"
     assert stored.audio

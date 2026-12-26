@@ -19,11 +19,11 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS, join_sections
+from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
-from mindroom.llm.messages import Message, render_transient_context, system_text
+from mindroom.llm.messages import Message, is_transient_context, render_transient_context, system_text
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import DetachedToolRuntime, current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
@@ -148,14 +148,22 @@ def minimal_turn(
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
+    stored_turn_context: Sequence[Message] = (),
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
-    Only enrichment marked ``minimal_required`` reaches the model directly: system items in the turn part after the
-    date and session context, transient ones in the transient context. Everything else, memory included, is a context
-    document. Sandboxed minimal turns render only the allowlisted sandbox prompt and drop all ambient context.
+    System enrichment marked ``minimal_required`` goes in the system prompt; transient items marked the same way
+    go in the transient context alongside the date, unless that exact session context already stands on replay.
+    Everything else, memory included, is a context document.
+    Sandboxed minimal turns send the allowlisted sandbox prompt and the date, but drop other ambient context.
     """
     surface = build.surface
+    session_context = build.prompt.turn_context or ""
+    if session_context and any(
+        is_transient_context(text := message.get_content_string()) and f"\n{session_context}\n" in text
+        for message in stored_turn_context
+    ):
+        session_context = ""
     if surface.worker_sandbox is not None:
         bootstrap = minimal_system_message(
             agent_name=build.spec.id,
@@ -166,10 +174,9 @@ def minimal_turn(
             sandbox_note=_minimal_sandbox_note(build),
             subagent_context=surface.subagent_context,
         )
-        turn = build.prompt.turn_context or ""
         return MinimalTurn(
-            system_messages=_minimal_system_messages(bootstrap, turn),
-            transient_context="",
+            system_messages=_minimal_system_messages(bootstrap, ""),
+            transient_context=render_transient_context((session_context,)),
             context_documents={},
         )
     bootstrap = minimal_system_message(
@@ -186,11 +193,14 @@ def minimal_turn(
         subagent_context=surface.subagent_context,
     )
     required = [item for item in system_enrichment if item.minimal_required]
-    turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(required)))
+    turn = render_system_enrichment_block(required)
     return MinimalTurn(
         system_messages=_minimal_system_messages(bootstrap, turn),
         transient_context=render_transient_context(
-            (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),
+            (
+                session_context,
+                render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),
+            ),
         ),
         context_documents=minimal_context_documents(
             build,

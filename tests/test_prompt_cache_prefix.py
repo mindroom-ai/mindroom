@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
@@ -17,6 +17,7 @@ from mindroom.config.models import ToolConfigEntry
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EVENT_SYSTEM_ENRICH, EnrichmentItem
+from mindroom.llm.messages import is_transient_context, system_text
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities
 from mindroom.personal_status.store import new_status, save_status
@@ -148,7 +149,8 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: C901, PLR091
 ) -> None:
     """Run all source kinds and intents in one thread, each between two ordinary messages."""
     clock = Mock()
-    clock.now.side_effect = lambda tz: datetime(2026, 12, 23, 12, tzinfo=tz) + timedelta(minutes=clock.now.call_count)
+    start = datetime(2026, 12, 23, 23, 59, tzinfo=UTC)
+    clock.now.side_effect = lambda tz: start.replace(tzinfo=tz)
     monkeypatch.setattr("mindroom.system_prompt.datetime", clock)
     origins = _origins()
     assert {origin.intent for origin in origins.values()} == set(TurnIntent)
@@ -203,6 +205,8 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: C901, PLR091
         typing_indicator=_noop_typing,
     ):
         await turn(0, ordinary)
+        if mode == "minimal":
+            start += timedelta(minutes=2)
         assert any(tool.name == "bash" for tool in model.requests[0].tools) is (mode == "minimal")
         for number, (label, origin) in enumerate(origins.items()):
             index = 2 * number + 1
@@ -221,6 +225,15 @@ async def test_every_turn_extends_the_prompt_cache_prefix(  # noqa: C901, PLR091
 
     assert not changes, "Prompt cache prefix changed:\n" + "\n".join(changes)
     _assert_hook_notes(model.requests, notes)
+    if mode == "minimal":
+        for request, day in zip(model.requests[:2], (23, 24), strict=True):
+            date = f"December {day}, 2026"
+            assert date not in system_text(request.messages)
+            user, context = request.messages[-2:]
+            assert "Current message:" in user.get_content_string()
+            assert context.is_turn_context
+            assert is_transient_context(context.content)
+            assert date in context.get_content_string()
 
     for number, status in status_by_turn.items():
         current, following = model.requests[2 * number + 1 : 2 * number + 3]

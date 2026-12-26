@@ -2,9 +2,10 @@
 
 A request's identity before message ``i`` digests the route's context key (``ModelProvider.context_key``: the cache
 route and what it renders besides the messages) and each message before ``i``: its fields a route can send, and the
-content of its media rather than their references. A queued-message notice adds nothing, since a reply only removes
-one, or moves it last, after the request that held it. An unknown context has no identities; a URL media item or a
-local file that is gone makes identities unknown from that message on.
+content of its media rather than their references. When audio is replaced by a note, only its clip ID matters.
+A queued-message notice adds nothing, since a reply only removes one, or moves it last, after the request that held it.
+An unknown context has no identities. Media sent from a URL or a missing local file makes identities unknown
+from that message on.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, ModelRequest
 
 __all__ = [
+    "audio_omission_boundary",
     "is_v2_stamp",
     "matching_answer_indices",
     "message_digest",
@@ -80,6 +82,13 @@ def plain_context_key(cache_route_key: str, request: ModelRequest, *, flags: Seq
     return wire_context_key(cache_route_key=cache_route_key, body=body, request=request, flags=flags)
 
 
+def audio_omission_boundary(model: ModelProvider, messages: Sequence[Message]) -> int:
+    """Return the index before which media fallback replaces audio with a note, apart from replayed audio."""
+    if "audio" in model.capabilities.omitted_media:
+        return len(messages)
+    return max((index for index, message in enumerate(messages) if message.role == "assistant"), default=-1)
+
+
 def request_prefixes(
     model: ModelProvider,
     request: ModelRequest,
@@ -96,8 +105,11 @@ def request_prefixes(
         return [None] * (len(request.messages) + 1)
     digest = hashlib.sha256(key.encode())
     identities: list[str | None] = [_STAMP_VERSION + digest.hexdigest()]
-    for message in request.messages:
-        piece = None if identities[-1] is None else message_digest(message, count_queued_notices=count_queued_notices)
+    boundary = audio_omission_boundary(model, request.messages)
+    for index, message in enumerate(request.messages):
+        piece = None
+        if identities[-1] is not None:
+            piece = message_digest(message, count_queued_notices=count_queued_notices, omit_audio=index < boundary)
         if piece is None:
             identities.append(None)
             continue
@@ -131,10 +143,10 @@ def matching_answer_indices(
         yield index
 
 
-def message_digest(message: Message, *, count_queued_notices: bool = False) -> bytes | None:
+def message_digest(message: Message, *, count_queued_notices: bool = False, omit_audio: bool = False) -> bytes | None:
     """Return the digest of what ``message`` can give a model, empty for a queued notice unless counted by text.
 
-    None when its content cannot be known here: a media item at a URL, or a local file that is gone.
+    None when media to be sent cannot be identified here: an item at a URL, or a local file that is gone.
     """
     if is_queued_notice_message(message):
         if not count_queued_notices:
@@ -144,7 +156,7 @@ def message_digest(message: Message, *, count_queued_notices: bool = False) -> b
     fields = {key: value for key, value in without_media.to_dict().items() if key not in _UNSENT_FIELDS}
     media: list[object] = []
     for kind, item in media_items(message):
-        identity = _media_identity(item)
+        identity = item.id if kind == "audio" and (message.from_history or omit_audio) else _media_identity(item)
         if identity is None:
             return None
         media.append([kind, identity])

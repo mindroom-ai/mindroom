@@ -65,6 +65,7 @@ MASKS: dict[str, str] = {
     "row_ids_fill_the_record": "spec v4 3.1 and the v2 codec: a run row's ids win, so a record without a session id "
     "reads with its row's",
     "history_copies_not_stored": "spec v4 3.15, row 6, and 4.5: a stored run's history copies are dropped",
+    "history_replays_stored_audio": "the canonical history request retains audio for the provider to render its omission note",
     "stored_copy_hides_folded_messages": "spec v4 3.15, row 11",
     "fold_stores_cancelled_row": "spec v4 3.15, row 7, and 4.5: a fold whose run has no row gets a cancelled one",
     "repeated_message_id_derived": "spec v4 4.5, messages: a repeated id within one run gets a derived one",
@@ -95,7 +96,11 @@ MASKS: dict[str, str] = {
 }
 # The masks each golden and legacy input uses; every other input compares unmasked.
 _PINS: dict[str, set[str]] = {
-    "goldens/agent_code": {"stored_copy_hides_folded_messages", "silence_flag_not_stored"},
+    "goldens/agent_code": {
+        "history_replays_stored_audio",
+        "stored_copy_hides_folded_messages",
+        "silence_flag_not_stored",
+    },
     "goldens/agent_code__before_run-delegation-approved": {"silence_flag_not_stored"},
     "goldens/agent_helper": {"paused_notice_reads_as_no_content"},
     "goldens/agent_helper__before_run-delegation-approved": {"paused_notice_reads_as_no_content"},
@@ -366,6 +371,20 @@ def _messages(value: object) -> list[dict[str, Any]]:
         return []
     inner = [message for item in value.values() for message in _messages(item)]
     return [value, *inner] if "role" in value and "id" in value else inner
+
+
+def _restore_replayed_audio(recorded: dict[str, Any], used: set[str]) -> None:
+    """Expect each replayed message to carry exactly the audio in its recorded run."""
+    audio_by_id = {
+        message["id"]: message["audio"]
+        for run in _runs(recorded)
+        for message in _messages(run.get("messages"))
+        if message.get("audio")
+    }
+    for message in _messages([recorded["request"], recorded["resume_requests"]]):
+        if message.get("from_history") and "audio" not in message and message["id"] in audio_by_id:
+            message["audio"] = audio_by_id[message["id"]]
+            used.add("history_replays_stored_audio")
 
 
 def _unminted(observed: dict[str, Any]) -> None:
@@ -645,6 +664,7 @@ def _mask_session(
     _preserved_seen_ids_not_read(recorded, observed, used)
     readers_in_creation_order(observed, used)
     _drop_history_copies(recorded, observed, used)
+    _restore_replayed_audio(recorded, used)
     _hide_folded(recorded, facts, used)
     created = _hide_fold_rows(observed, facts, used)
     _restore_repeated_ids(observed, facts, used)

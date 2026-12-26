@@ -23,9 +23,10 @@ from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_fork import compaction_fork_request
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.media import Image
+from mindroom.llm.media import Audio, Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete
+from mindroom.llm.request_identity import request_prefixes
 from mindroom.media_inputs import MediaInputs
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state
 from mindroom.participation import ParticipationGate
@@ -63,6 +64,7 @@ from tests.test_approval_turn_continuation import (
     _identity,
     _usage_config,
 )
+from tests.test_media_delivery import image_bytes
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -282,6 +284,132 @@ def _system_texts(body: dict[str, Any]) -> list[str]:
 
 def _default_answer(provider: str) -> httpx.Response:
     return sse_reply(_assistant()["content"]) if provider in _DIRECT else _answer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("full_turn", [False, True], ids=["batch drop", "combined limit"])
+async def test_viewed_pictures_extend_a_warm_hold_until_one_batch_is_dropped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    full_turn: bool,
+) -> None:
+    """Keep the prompt update anchored after a viewed picture until the next batch drop."""
+    conversation = _Conversation.start(tmp_path, monkeypatch)
+    conversation.config.agents["test_agent"].tools = ["attachments"]
+    (conversation.workspace / "diagram.png").write_bytes(image_bytes())
+
+    async def view(index: int, pictures: int = 1) -> list[dict[str, Any]]:
+        function = {"name": "view_file", "arguments": json.dumps({"path": "diagram.png"})}
+        call = {"index": 0, "type": "function", "function": function}
+        conversation.wire.replies = [
+            *(
+                _reply({"tool_calls": [{**call, "id": f"view-{index}-{slot}"}]}, "tool_calls")
+                for slot in range(pictures)
+            ),
+            _answer(),
+        ]
+        return await conversation.turn(f"Look at diagram {index}.")
+
+    def count_pictures(body: dict[str, Any]) -> int:
+        return json.dumps(body["messages"]).count("data:image/png;base64,")
+
+    if full_turn:
+        # Eighteen earlier views fold to the history limit of eight.
+        await view(1, pictures=9)
+        await view(2, pictures=9)
+        requests = await view(3, pictures=12)
+        assert [count_pictures(body) for body in requests] == list(range(8, 21))
+        return
+
+    _, last = await view(1)
+    assert count_pictures(last) == 1
+    conversation.write_rules(_VIOLET)
+    for index in range(2, 9):
+        first, final = await view(index)
+        _extends(first, last, _assistant())
+        assert len(_updates(final)) == 1
+        assert count_pictures(final) == index
+        last = final
+
+    _, ninth = await view(9)
+    assert count_pictures(ninth) == 9
+    # The ninth view is first included in the fold when the next turn replays it.
+    replayed, tenth = await view(10)
+    assert count_pictures(replayed) == 4
+    assert json.dumps(replayed["messages"]).count("omitted from replay") == 5
+    assert count_pictures(tenth) == 5
+    [next_turn] = await conversation.turn("Describe what you can still see.")
+    _extends(next_turn, tenth, _assistant())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model_id"), [("anthropic", _DIRECT_OPUS), ("openrouter", "example/listener")])
+@pytest.mark.parametrize("file_disappears", [False, True])
+async def test_voice_replay_extends_the_last_request_and_keeps_its_usage_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model_id: str,
+    file_disappears: bool,
+) -> None:
+    """The first request can hear the clip; later requests agree on what they send and size."""
+    claude = provider == "anthropic"
+    arguments = {"action": "add", "a": 2, "b": 3}
+    tool_use = {"type": "tool_use", "id": "call_1", "name": "calculate", "input": arguments}
+    chat_call = {
+        "index": 0,
+        "type": "function",
+        "id": "call_1",
+        "function": {"name": "calculate", "arguments": json.dumps(arguments)},
+    }
+    call = (
+        sse_reply([tool_use], stop_reason="tool_use") if claude else _reply({"tool_calls": [chat_call]}, "tool_calls")
+    )
+    conversation = _Conversation.start(tmp_path, monkeypatch, call, provider=provider, model_id=model_id)
+    seen = _observe_last_request(conversation, monkeypatch)
+    wav = b"RIFF....WAVE"
+    path = tmp_path / "voice.wav"
+    path.write_bytes(wav)
+    clip = Audio(filepath=str(path), format="wav") if file_disappears else Audio(content=wav, format="wav")
+
+    initial, final = await conversation.turn("What is my voice note asking?", media=MediaInputs(audio=(clip,)))
+    marker = "[Inline media unavailable for this model]" if claude else "[Earlier inline audio omitted]"
+    assert ("input_audio" in json.dumps(initial)) is not claude
+    assert (marker in json.dumps(initial)) is claude
+    assert marker in json.dumps(final)
+    assert "input_audio" not in json.dumps(final)
+    hold = conversation.hold.read_bytes() if claude else None
+    if not claude:
+        first_model, first_answered = seen[0]
+        first_request = replace(first_answered, messages=first_answered.messages[:-1])
+        different = replace(clip, filepath=None, content=b"RIFF different WAVE")
+        changed = replace(
+            first_request,
+            messages=[
+                replace(message, audio=[different]) if message.audio else message for message in first_request.messages
+            ],
+        )
+        assert request_prefixes(first_model, first_request)[-1] != request_prefixes(first_model, changed)[-1]
+    if file_disappears:
+        path.unlink()
+    [replayed] = await conversation.turn("Now explain your answer.")
+    if claude:
+        assert _plain(replayed["system"]) == _plain(final["system"])
+        assert conversation.hold.read_bytes() == hold
+    _extends(replayed, final, _assistant() if claude else {"role": "assistant", "content": "ok"})
+    model, answered = seen[-1]
+    request = replace(answered, messages=answered.messages[:-1])
+    assert any(message.audio for message in request.messages if message.from_history)
+    anchor = RequestSizer(model, provider).size(request).anchor_index
+    assert anchor == len(seen[-2][1].messages) - 1
+    larger = replace(
+        request,
+        messages=[
+            replace(message, audio=[Audio(id=clip.id, content=wav * 1024, format="wav")]) if message.audio else message
+            for message in request.messages
+        ],
+    )
+    assert model.request_tokens(request) == model.request_tokens(larger)
 
 
 @pytest.mark.asyncio

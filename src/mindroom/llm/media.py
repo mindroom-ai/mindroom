@@ -149,8 +149,12 @@ class Audio:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Audio:
-        """Rebuild from a stored dict, ignoring keys this type does not model; a missing rate or channel count is None."""
-        return cls(id=_id_from(data), content=_bytes_from(data), **_stored_fields(cls, data))
+        """Rebuild from storage; a metadata-only clip still carries its ID for the replay omission note."""
+        stored = _stored_fields(cls, data)
+        content = _bytes_from(data)
+        if content is None and stored["url"] is None and stored["filepath"] is None:
+            content = b""
+        return cls(id=_id_from(data), content=content, **stored)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
