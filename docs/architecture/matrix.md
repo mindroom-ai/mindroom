@@ -105,7 +105,7 @@ Admission caps queued/in-flight requests at eight, and at four per Matrix user a
 Discovery checks the thread root, if provided, then reads joined membership once, not counting retries.
 Both checks must succeed before discovery can upload local icons.
 Before handing the response to nio, the answering account rechecks the config, its room poster role, and the requesting device without another network call.
-A requester who loses room access after the authoritative member read can still receive that already-authorized catalog.
+Losing room access, responder permission or the thread root after those reads does not retract that one already-authorized catalog; model changes are authorized separately.
 Clients must independently enforce current joined-agent eligibility and discard expired responses.
 
 Clients register their response listener before sending, correlate request, room, thread, and actual authenticated runtime device, and independently check returned agent membership.
