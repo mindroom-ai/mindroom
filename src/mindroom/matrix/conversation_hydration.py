@@ -462,6 +462,10 @@ def _reduce_current_revision(
     Uses the same ordering rule as the live projection, so a refetched message
     and a message built from live events cannot disagree about which edit won.
     """
+    return _visible_revision(_current_revision_event(original, relations))
+
+
+def _current_revision_event(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> ProjectedEvent:
     winner = original
     for relation in relations:
         if not _is_replacement_of(relation, original):
@@ -472,6 +476,10 @@ def _reduce_current_revision(
         ):
             continue
         winner = relation
+    return winner
+
+
+def _visible_revision(winner: ProjectedEvent) -> _Revision:
     content = visible_content(winner.content)
     # Legacy edits may carry wire provenance only on the wrapper. Keep it when resolving the visible sidecar.
     fallback = {
@@ -1507,6 +1515,7 @@ class ConversationHydrator:
             projected,
             previous_edit_id=request.revision_event_id,
         )
+        assert revision is not None
         return await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
@@ -1523,6 +1532,7 @@ class ConversationHydrator:
         event_id: str,
         *,
         previous_edit_id: str,
+        is_actionable: Callable[[ProjectedEvent], bool],
     ) -> _Revision | None:
         """Recover a queued source, or skip it when the server explicitly no longer serves it."""
         client = self._client()
@@ -1539,7 +1549,12 @@ class ConversationHydrator:
         if projected is None or projected.redacts_event_id is not None:
             return None
         # Let ordinary ingress resolve an original long-text preview using its admitted event kind.
-        return await self._read_projected_revision(projected, previous_edit_id=previous_edit_id, keep_preview=True)
+        return await self._read_projected_revision(
+            projected,
+            previous_edit_id=previous_edit_id,
+            keep_preview=True,
+            is_actionable=is_actionable,
+        )
 
     async def _read_projected_revision(
         self,
@@ -1547,7 +1562,8 @@ class ConversationHydrator:
         *,
         previous_edit_id: str,
         keep_preview: bool = False,
-    ) -> _Revision:
+        is_actionable: Callable[[ProjectedEvent], bool] | None = None,
+    ) -> _Revision | None:
         room_id, event_id = projected.room_id, projected.event_id
         unreadable = _UnreadableHistory(revision_of=(event_id, projected.sender))
         # Its direct edits, not its relation tree: they are all the reduction
@@ -1560,7 +1576,10 @@ class ConversationHydrator:
             edits_only=True,
             edit_event_type=projected.event_type,
         )
-        revision = _reduce_current_revision(projected, relations.events)
+        winner = _current_revision_event(projected, relations.events)
+        if is_actionable is not None and not is_actionable(winner):
+            return None
+        revision = _visible_revision(winner)
         content = revision.content
         if not keep_preview or revision.event_id != event_id:
             content = await self._resolved_content(revision.event_id, revision.sender, content)

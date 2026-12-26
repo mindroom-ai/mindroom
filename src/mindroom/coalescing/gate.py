@@ -8,10 +8,11 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import islice
+from itertools import groupby, islice
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
+from mindroom.dispatch_handoff import dispatch_prompt_for_event
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
@@ -23,6 +24,7 @@ from mindroom.runtime_shutdown import (
     ShutdownBudget,
 )
 from mindroom.timing import elapsed_ms_since, emit_elapsed_timing, event_timing_scope
+from mindroom.turns.facts import command_for
 
 from .batch import (
     CoalescingKey,
@@ -250,6 +252,7 @@ class CoalescingGate:
         hold_interrupted_replay: Callable[[TurnClaim, str, str | None], None] | None = None,
         timestamp_formatter: TimestampFormatter | None = None,
         on_dispatch_failure: Callable[[str, tuple[str, ...]], None] | None = None,
+        prepare_pending_event: Callable[[PendingEvent], Awaitable[bool]] | None = None,
         on_undelivered_source: Callable[[str, str], None] | None = None,
         on_intentionally_ignored_sources: Callable[[tuple[str, ...]], Awaitable[None]] | None = None,
     ) -> None:
@@ -261,6 +264,7 @@ class CoalescingGate:
         sources the gate no longer owns back to the journal.
         """
         self._dispatch_turn = dispatch_turn
+        self._prepare_pending_event = prepare_pending_event
         self._debounce_seconds = debounce_seconds
         self._is_shutting_down = is_shutting_down
         self._wait_for_thread_response_idle = wait_for_thread_response_idle
@@ -1310,6 +1314,31 @@ class CoalescingGate:
             gate.phase = _GatePhase.DEBOUNCE
             gate.deadline = None
 
+    async def _prepare_claimed_batches(self, events: list[PendingEvent]) -> list[list[PendingEvent]]:
+        """Recheck queued revisions before freezing the turn, without releasing any surviving ownership."""
+        prepare = self._prepare_pending_event
+        if prepare is None:
+            return [events]
+        retained: list[tuple[PendingEvent, str | bool | None]] = []
+        repartition = False
+        for pending in events:
+            before = pending.event
+            addressing = pending_event_addressing(pending)
+            if not await prepare(pending):
+                if self._on_intentionally_ignored_sources is not None:
+                    await self._on_intentionally_ignored_sources((before.event_id,))
+                pending.close()
+                continue
+            group: str | bool | None = pending_event_addressing(pending)
+            if pending.event is not before and command_for(pending.facts, dispatch_prompt_for_event(pending.event)):
+                # A command restored from an earlier revision cannot share a prompt with its peers.
+                group = before.event_id
+            repartition |= group != addressing
+            retained.append((pending, group))
+        if repartition:
+            return [[pending for pending, _ in batch] for _, batch in groupby(retained, key=lambda item: item[1])]
+        return [[pending for pending, _ in retained]] if retained else []
+
     async def _dispatch_claimed_events(
         self,
         key: CoalescingKey,
@@ -1322,7 +1351,8 @@ class CoalescingGate:
                     pending_event.event.turn_dispatch_recovery for pending_event in segment_owner.pending_events
                 ),
             ):
-                await self._dispatch_events(key, gate, segment_owner.pending_events)
+                for batch in await self._prepare_claimed_batches(segment_owner.pending_events):
+                    await self._dispatch_events(key, gate, batch)
         except asyncio.CancelledError:
             segment_owner.close_once()
             # Bounded abandonment clears drain_task after accounting for cancellation.

@@ -655,6 +655,12 @@ class TurnDispatcher:
         room_id = turn.room.room_id
         if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
             return False
+        if turn.command is not None:
+            if await self.deps.turn_policy.has_command_claim(room_id, turn.event.event_id):
+                return False
+            # Direct command ingress would otherwise report this early return as terminal.
+            msg = "Queued command revision changed before dispatch"
+            raise RevisionSnapshotChangedError(msg)
         self.deps.turn_store.retry_when_claim_releases(room_id, turn.handled_turn.source_event_ids)
         return True
 

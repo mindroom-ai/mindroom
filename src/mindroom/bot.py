@@ -834,6 +834,7 @@ class AgentBot:
         lifecycle = self._response_runner.lifecycle_coordinator
         self._coalescing_gate = CoalescingGate(
             dispatch_turn=self._turn_dispatcher.handle_prepared_turn,
+            prepare_pending_event=lambda pending: self._turn_ingress.prepare_queued_revision(pending),
             debounce_seconds=lambda: self.config.defaults.coalescing.debounce_ms / 1000,
             is_shutting_down=lambda: not self._accepting_work,
             wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,

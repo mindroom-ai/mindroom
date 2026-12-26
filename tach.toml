@@ -796,6 +796,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.turns.ingress",
     "mindroom.journal_dispatch",
     "mindroom.matrix.durable_ingestion",
 ]
@@ -12158,12 +12159,14 @@ depends_on = [
     "mindroom.coalescing.cleanup",
     "mindroom.coalescing.ingress_lanes",
     "mindroom.coalescing.policy",
+    "mindroom.dispatch_handoff",
     "mindroom.dispatch_recovery_context",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.runtime_shutdown",
     "mindroom.timing",
+    "mindroom.turns.facts",
 ]
 
 [[modules]]
@@ -12370,6 +12373,7 @@ depends_on = [
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_info",
     "mindroom.matrix.guarded_rooms",
+    "mindroom.matrix.journal_ingress",
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",
