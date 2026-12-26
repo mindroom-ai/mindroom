@@ -55,6 +55,7 @@ from mindroom.history.storage import (
     append_compaction_chunk,
     latest_summary_row_id,
     persist_native_after_checkpoint,
+    read_chunk_basis,
     read_scope_state,
     remove_history_of_redacted_events,
     set_pending_idle_compaction,
@@ -144,6 +145,7 @@ if TYPE_CHECKING:
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.llm.provider import ModelProvider
     from mindroom.response_runner import ResponseRunner
     from mindroom.session_storage.store import ConversationStore
@@ -1999,6 +2001,39 @@ def _seed_cold(
     return store
 
 
+async def _prepare_capped_tick(
+    case: _Environment,
+    model: ModelProvider,
+    route: str,
+    limit: int,
+) -> PreparedExecutionContext:
+    return await prepare_execution_context(
+        make_turn_context(
+            "agent",
+            reply_to_event_id="$tick",
+            scheduled_history_budget=ScheduledHistoryBudget(limit, "$tick"),
+        ),
+        scope_context=load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None),
+        model=model,
+        runtime_model=resolve_turn_model(
+            case.config,
+            case.paths,
+            ModelScope("agent", _ROOM, _THREAD, explicit=route),
+            None,
+        ),
+        request_template=ModelRequest(messages=()),
+        system_messages=(),
+        history_settings=case.config.resolve_scope("agent").history_settings,
+        prompt="Scheduled check",
+        transient_context_messages=(),
+        response_sender_id=None,
+        config=case.config,
+        runtime_paths=case.paths,
+        timezone="UTC",
+        pruned_tool_output_version=1,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("limit", "allow", "older_runs", "schedule_window", "compacts"),
@@ -2034,31 +2069,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
         case.xml.turns[:] = [summary_steps("Old detail. " * 130)]
 
     async def capped_replay(*, stamp: bool = False) -> tuple[list[str | list[dict[str, Any]] | None], str | None]:
-        prepared = await prepare_execution_context(
-            make_turn_context(
-                "agent",
-                reply_to_event_id="$tick",
-                scheduled_history_budget=ScheduledHistoryBudget(limit, "$tick"),
-            ),
-            scope_context=load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None),
-            model=schedule_model,
-            runtime_model=resolve_turn_model(
-                case.config,
-                case.paths,
-                ModelScope("agent", _ROOM, _THREAD, explicit="schedule"),
-                None,
-            ),
-            request_template=ModelRequest(messages=()),
-            system_messages=(),
-            history_settings=case.config.resolve_scope("agent").history_settings,
-            prompt="Scheduled check",
-            transient_context_messages=(),
-            response_sender_id=None,
-            config=case.config,
-            runtime_paths=case.paths,
-            timezone="UTC",
-            pruned_tool_output_version=1,
-        )
+        prepared = await _prepare_capped_tick(case, schedule_model, "schedule", limit)
         decision = prepared.prepared_history.compaction_decision
         assert decision is not None
         assert decision.mode == "none"
@@ -2109,6 +2120,75 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
         assert read_scope_state(saved).pending_idle_compaction is not None
         assert "Details about a fictional project" in str(case.xml.requests[0].messages[-1].content)
         assert "Latest scheduled question" not in str(case.xml.requests[0].messages[-1].content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latest_kind", ["large_schedule", "ordinary", "after_fold"])
+async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    latest_kind: str,
+) -> None:
+    """A later turn cannot erase another schedule's replay constraint, even after a fold."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch, older_runs=0)
+    case.config.models["small"] = ModelConfig(provider="synthetic", id="small-model", context_window=2_100)
+    small_model = ScriptedModel(
+        [],
+        identity=model_identity(case.config.models["small"]),
+        token_counter=TokenCounter(estimate=utf8_byte_bound),
+    )
+    small = _run("small-tick", "Small scheduled question", at=_T0 + 11)
+    small.model, small.model_provider = small_model.identity.id, small_model.identity.provider
+    prepared = await _prepare_capped_tick(case, small_model, "small", 2)
+    assert small.metadata is not None
+    small.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
+    small.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
+    session = _stored(store)
+    assert store.save_run(session, small, record_usage=False) == "written"
+    previous_summary = None
+    if latest_kind == "after_fold":
+        session = _stored(store)
+        basis = read_chunk_basis(store, session, session.runs, previous_summary=None)
+        assert basis is not None
+        previous_summary = "Earlier work was summarized."
+        assert append_compaction_chunk(
+            store,
+            session=session,
+            basis=basis,
+            included_run_ids=tuple(run.run_id for run in session.runs),
+            summary=previous_summary,
+        )
+        assert not _stored(store).runs
+
+    for i in range(3):
+        assert store.save_run(session, _run(f"debt-{i}", at=_T0 + 12 + i), record_usage=False) == "written"
+    latest = _run("last-tick", "Latest short question", at=_T0 + 15)
+    assert latest.metadata is not None
+    if latest_kind != "ordinary":
+        schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+        latest.model, latest.model_provider = schedule_model.identity.id, schedule_model.identity.provider
+        larger = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
+        latest.metadata.update(build_prepared_history_metadata_content(larger.prepared_history))
+        latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
+    assert store.save_run(session, latest, record_usage=False) == "written"
+    before = await _prepare_capped_tick(case, small_model, "small", 2)
+    decision = before.prepared_history.compaction_decision
+    assert decision is not None
+    assert decision.mode == "none"
+    case.xml.turns[:] = [summary_steps("Old detail. " * 130)]
+    case.note()
+    case.now += 60
+    await case.due()
+
+    assert len(case.xml.requests) == 1
+    saved = _stored(store)
+    assert (saved.summary.text if saved.summary is not None else None) == previous_summary
+    after = await _prepare_capped_tick(case, small_model, "small", 2)
+    decision = after.prepared_history.compaction_decision
+    assert decision is not None
+    assert decision.mode == "none"
+    assert [message.content for message in after.history] == [message.content for message in before.history]
 
 
 @pytest.mark.asyncio

@@ -41,7 +41,7 @@ from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, SCHEDULED_HISTORY_LI
 from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
@@ -124,9 +124,8 @@ def latest_idle_answer(visible_runs: Sequence[AnyRunRecord]) -> tuple[str, str |
 def idle_scheduled_history_limit(runs: Sequence[AnyRunRecord], answer_run_id: str) -> int | None:
     """Return the trusted schedule limit of the stored answer, if available."""
     metadata = next((run.metadata or {} for run in reversed(runs) if run.run_id == answer_run_id), {})
-    match metadata.get(SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY):
-        case int(limit) if type(limit) is int and limit >= 0:
-            return limit
+    if (limit := _scheduled_history_limit(metadata)) is not None:
+        return limit
     # Older records cannot distinguish zero from a positive cap exhausted by unseen thread context.
     match metadata.get(AI_RUN_METADATA_KEY):
         case {"compaction": {"reason": "scheduled_history_disabled"}}:
@@ -134,8 +133,13 @@ def idle_scheduled_history_limit(runs: Sequence[AnyRunRecord], answer_run_id: st
     return None
 
 
-def _cold_retained_runs(runs: Sequence[AnyRunRecord], scheduled_limit: int | None) -> int:
-    messages_needed = max(1, scheduled_limit or 0)
+def _scheduled_history_limit(metadata: Mapping[str, object]) -> int | None:
+    limit = metadata.get(SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY)
+    return limit if type(limit) is int and limit >= 0 else None
+
+
+def _cold_retained_runs(runs: Sequence[AnyRunRecord], scheduled_limit: int) -> int:
+    messages_needed = max(1, scheduled_limit)
     for kept, run in enumerate(reversed(runs), 1):
         messages_needed -= sum(not message.is_turn_context for message in run.messages)
         if messages_needed <= 0:
@@ -147,13 +151,24 @@ def _wire_text_bound(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=True)) + _PLAIN_ANSWER_WRAPPER_BYTES
 
 
-def _scheduled_summary_headroom(
-    run: AnyRunRecord,
+def _scheduled_tail_bound(
     session: ConversationSession,
     history_settings: ResolvedHistorySettings,
     limit: int,
-) -> int:
-    # The capped turn's plan reflects the route it actually used, without loading or calling that route for idle work.
+) -> int | None:
+    # The next capped tail can include the latest answer, which was not in the previous request's replay estimate.
+    # Bound serialized text across tokenizers, but don't guess how a different provider counts attachments.
+    tail = prompt_visible_history(session, history_settings, max_messages=limit)
+    if any(m.images or m.audio or m.videos or m.files for m in tail):
+        return None
+    return sum(
+        _wire_text_bound((m.content, m.tool_calls, m.provider_data, m.reasoning_content, m.redacted_reasoning_content))
+        for m in tail
+    )
+
+
+def _scheduled_summary_headroom(run: AnyRunRecord, tail_tokens: int | None) -> int:
+    # Use the capped turn's actual route without loading or calling it for maintenance.
     match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
         case {
             "prepared_context": {"tokens": int(total)},
@@ -163,20 +178,36 @@ def _scheduled_summary_headroom(
                 "limit_tokens": int(input_limit),
                 "replay_plan": {"estimated_tokens": int(history)},
             },
-        } if 0 <= history <= total and request >= 0:
-            pass
+        } if tail_tokens is not None and 0 <= history <= total and request >= 0:
+            return min(trigger, input_limit) - max(request, total - history + tail_tokens)
         case _:
             return 0
-    # The next capped tail can include the latest answer, which was not in the previous request's replay estimate.
-    # Bound serialized text across tokenizers, but don't guess how a different provider counts attachments.
-    tail = prompt_visible_history(session, history_settings, max_messages=limit)
-    if any(m.images or m.audio or m.videos or m.files for m in tail):
-        return 0
-    tail_tokens = sum(
-        _wire_text_bound((m.content, m.tool_calls, m.provider_data, m.reasoning_content, m.redacted_reasoning_content))
-        for m in tail
+
+
+def _capped_schedule_bounds(
+    storage: ConversationStore,
+    session: ConversationSession,
+    runs: Sequence[AnyRunRecord],
+    history_settings: ResolvedHistorySettings,
+) -> tuple[int, int | None]:
+    # A fold hides runs from replay, not from the log or from future schedule ticks.
+    recorded = (
+        runs
+        if session.summary is None
+        else scope_visible_runs(
+            replace(session, runs=[entry.run for entry in storage.logged_runs(session.session_id)]),
+        )
     )
-    return min(trigger, input_limit) - max(request, total - history + tail_tokens)
+    tails: dict[int, int | None] = {}
+    headroom = None
+    for run in recorded:
+        if not (limit := _scheduled_history_limit(run.metadata or {})):
+            continue
+        if limit not in tails:
+            tails[limit] = _scheduled_tail_bound(session, history_settings, limit)
+        available = _scheduled_summary_headroom(run, tails[limit])
+        headroom = available if headroom is None else min(headroom, available)
+    return max(tails, default=0), headroom
 
 
 def _scheduled_summary_bound(summary: str) -> int:
@@ -377,7 +408,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     runs = scope_visible_runs(session)
     if (anchor := latest_idle_answer(runs)) is None:
         return None
-    answer_run_id, requester_id, answer = anchor
+    _, requester_id, answer = anchor
     started_wall, started_mono = clock(), time.monotonic()
     timing = _idle_timing(session.updated_at, answer, started_wall)
     idle_elapsed_s, cache_age_s = timing
@@ -545,13 +576,24 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     trigger, limit = plan.trigger_tokens, plan.limit_tokens
     if cold_summarizer is None or not plan.text_compaction_available or trigger is None or limit is None:
         return None
-    scheduled_limit = idle_scheduled_history_limit(runs, answer_run_id)
-    keep_recent_runs = _cold_retained_runs(runs, scheduled_limit)
-    if keep_recent_runs == len(runs):
-        return None
     estimate = partial(estimate_prompt_visible_history_tokens, history_settings=inputs.history_settings, model=model)
     before = await asyncio.to_thread(estimate, session=session)
     if before <= trigger:
+        return None
+    scheduled_limit, headroom = await asyncio.to_thread(
+        _capped_schedule_bounds,
+        storage,
+        session,
+        runs,
+        inputs.history_settings,
+    )
+    validate_summary = None
+    if headroom is not None:
+        if headroom <= _scheduled_summary_bound(""):
+            return None
+        validate_summary = partial(_check_scheduled_summary, headroom=headroom)
+    keep_recent_runs = _cold_retained_runs(runs, scheduled_limit)
+    if keep_recent_runs == len(runs):
         return None
     retained = await asyncio.to_thread(
         estimate,
@@ -559,22 +601,10 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     )
     history_budget = history_budget_for_runs(runs, limit, model.identity)
     cap = min(trigger - retained, limit // 2, history_budget - retained)
+    if headroom is not None:
+        cap = min(cap, headroom)
     if cap <= 0:
         return None
-    validate_summary = None
-    if scheduled_limit is not None:
-        anchor_run = next(run for run in reversed(runs) if run.run_id == answer_run_id)
-        headroom = await asyncio.to_thread(
-            _scheduled_summary_headroom,
-            anchor_run,
-            session,
-            inputs.history_settings,
-            scheduled_limit,
-        )
-        if headroom <= _scheduled_summary_bound(""):
-            return None
-        cap = min(cap, headroom)
-        validate_summary = partial(_check_scheduled_summary, headroom=headroom)
 
     return await compact_text(
         summarizer=await cold_summarizer(on_usage),
