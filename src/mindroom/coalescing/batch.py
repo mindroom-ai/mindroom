@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
@@ -55,8 +56,10 @@ __all__ = [
     "build_prepared_turn",
     "coalesced_prompt",
     "coalescing_owner_log_label",
+    "edited_source_content",
     "is_active_follow_up_coalescing_key",
     "pending_event_addressing",
+    "queued_edit_id",
     "requester_coalescing_key",
     "split_reply_segment",
     "tagged_coalesced_prompt",
@@ -111,6 +114,34 @@ def coalescing_owner_log_label(owner: CoalescingOwner) -> str:
     if isinstance(owner, RequesterCoalescingOwner):
         return owner.requester_user_id
     return "active_follow_up"
+
+
+def queued_edit_id(content: object) -> str | None:
+    """Read the selected edit ID of a pending text source."""
+    if (
+        isinstance(content, Mapping)
+        and isinstance(revision := content.get(ROUTE_REVISION_KEY), list | tuple)
+        and len(revision) == 2
+        and isinstance(revision[1], str)
+    ):
+        return revision[1]
+    return None
+
+
+def edited_source_content(original: Mapping[str, object], edit: Mapping[str, object]) -> dict[str, object]:
+    """Replace a queued text body without moving its source or changing its send choices."""
+    content = dict(edit)
+    for key in (
+        "m.relates_to",
+        MID_TURN_MODE_KEY,
+        SUBMISSION_CONTENT_KEY,
+        THREAD_MODEL_CONTENT_KEY,
+        VOICE_RAW_AUDIO_FALLBACK_KEY,
+    ):
+        content.pop(key, None)
+        if key in original:
+            content[key] = original[key]
+    return content
 
 
 @dataclass
@@ -574,7 +605,10 @@ def build_prepared_turn(
         ),
         coalescing_key=key,
         active_follow_up=active_follow_up,
-        stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
+        stopped_reply=any(
+            item.event.replayed_queued_stop or (item.notice is not None and item.notice.stopped_reply)
+            for item in ordered_pending_events
+        ),
         payload=_batch_payload_metadata(ordered_pending_events),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(

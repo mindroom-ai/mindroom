@@ -163,6 +163,8 @@ class ResponseRequest:
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
     notices: tuple[QueuedHumanNoticeReservation, ...] = ()
+    # A replay of a queued stop must acquire the lock without signaling another reply.
+    replayed_queued_stop: bool = False
     # The source revisions that chose this response before any locked history retry.
     source_event_revisions: Mapping[str, SourceEventRevision] | None = None
     # Which sources became terminal while the request waited for its lock: deleted, or answered elsewhere.

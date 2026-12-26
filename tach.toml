@@ -796,6 +796,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.turns.ingress",
     "mindroom.journal_dispatch",
     "mindroom.matrix.durable_ingestion",
 ]
@@ -844,6 +845,7 @@ depends_on = [
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
     "mindroom.event_journal",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.journal_ingress",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",
@@ -851,6 +853,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.runtime_shutdown",
+    "mindroom.turn_record",
 ]
 visibility = [
     "mindroom.bot",
@@ -873,6 +876,7 @@ depends_on = [
     "mindroom.event_journal.history_recovery",
 ]
 visibility = [
+    "mindroom.journal_dispatch",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.bot",
@@ -884,6 +888,7 @@ visibility = [
     "mindroom.model_selection_scope",
     "mindroom.custom_tools.room_read_history",
     "mindroom.response_runner",
+    "mindroom.turns.ingress",
 ]
 
 [[modules]]
@@ -12122,6 +12127,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.coalescing.batch"
 depends_on = [
+    "mindroom.constants",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
@@ -12157,9 +12163,7 @@ depends_on = [
     "mindroom.coalescing.cleanup",
     "mindroom.coalescing.ingress_lanes",
     "mindroom.coalescing.policy",
-    "mindroom.constants",
     "mindroom.dispatch_recovery_context",
-    "mindroom.model_selection",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
@@ -12369,8 +12373,10 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
     "mindroom.matrix.guarded_rooms",
+    "mindroom.matrix.journal_ingress",
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",

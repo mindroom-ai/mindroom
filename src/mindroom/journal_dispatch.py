@@ -34,13 +34,20 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.journal_ingress import TEXTUAL_MESSAGE_EVENT_TYPE, JournalCorruptionError, parse_journal_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_FILE_KEY, SILENT_SCHEDULE_EVENT_TYPE
-from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_REVISION_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+)
+from mindroom.pending_event_worker import DeferredEventRetryError, PendingEventWorker
 from mindroom.router.route_event import parse_route_payload, route_context_extra_content
 from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
+from mindroom.turn_record import RevisionSnapshotChangedError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -107,6 +114,8 @@ class JournalCallbacks:
     before_room_event: Callable[[str], Awaitable[object]] | None = None
     # Whether the owner of a runtime source takes it only once its runtime accepts work again.
     runtime_source_parked: Callable[[JournalEvent], bool] = lambda _event: False
+    # Repair the authored content before choosing the callback for an edited pending message.
+    recover_queued_edit: Callable[[JournalEvent], Awaitable[JournalEvent | None]] | None = None
 
 
 @dataclass
@@ -270,6 +279,25 @@ class JournalDispatcher:
 
     async def _parse_and_invoke(self, event: JournalEvent, *, needs_turn_replay: bool) -> bool:
         """Rebuild the admitted Matrix event and run its callback; an unreplayable one settles."""
+        if (
+            self.callbacks.recover_queued_edit is not None
+            and event.kind in (EventKind.MESSAGE, EventKind.MEDIA)
+            and isinstance(content := event.source.get("content"), dict)
+            and ROUTE_REVISION_KEY in content
+        ):
+            try:
+                recovered = await self.callbacks.recover_queued_edit(event)
+            except (ConversationReadError, RevisionSnapshotChangedError) as error:
+                logger.warning(
+                    "journal_queued_edit_recovery_deferred",
+                    event_id=event.event_id,
+                    room_id=event.room_id,
+                    exc_info=True,
+                )
+                raise DeferredEventRetryError from error
+            if recovered is None:
+                return True
+            event = recovered
         try:
             matrix_event = parse_journal_event(event)
         except JournalCorruptionError:
@@ -321,6 +349,11 @@ class JournalDispatcher:
             return settles
         finally:
             _RUNNING_EVENT.reset(token)
+
+    def queued_retry_value(self, event_id: str, key: str) -> object:
+        """Read private retry evidence for this callback's exact admitted source, not its Matrix payload."""
+        event = _RUNNING_EVENT.get()
+        return event.source.get(key) if event is not None and event.event_id == event_id else None
 
     def semantic_consumer(self) -> SemanticConsumer | None:
         """Return the durable consumer already claimed for the running event."""

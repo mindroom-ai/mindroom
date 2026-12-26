@@ -45,6 +45,8 @@ from .identity import agent_of_principal, decode_thread_id, encode_thread_id
 from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
+    QUEUED_BATCH_MEMBER_KEY,
+    QUEUED_FOLLOW_UP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
@@ -93,6 +95,7 @@ __all__ = [
     "pending_thread_events_after",
     "read_generation",
     "record_follow_up_turn_restrictions",
+    "record_queued_turn_retry",
     "redact_for_agent",
     "revise_pending",
     "room_history_recovery",
@@ -1481,17 +1484,63 @@ def load(
     return None if row is None else _journal_event(row)
 
 
-def revise_pending(transaction: Transaction, principal_id: str, event_id: str, content: Mapping[str, object]) -> None:
+def revise_pending(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+    content: Mapping[str, object],
+    *,
+    expected_edit_id: str | None = None,
+) -> JournalEvent | None:
     """Store the content its sender edited a pending message to, which names that edit under ``ROUTE_REVISION_KEY``.
 
     Its row keeps the kind it was admitted as, which a redelivery is matched against.
+    A repair only replaces the edit it read; a superseding edit is returned unchanged.
     """
     stored = load(transaction, principal_id, event_id)
-    if stored is not None:
-        transaction.execute(
-            "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
-            (json.dumps({**stored.source, "content": content}), principal_id, event_id),
-        )
+    if stored is None:
+        return None
+    if expected_edit_id is not None:
+        stored_content = stored.source.get("content")
+        revision = stored_content.get(ROUTE_REVISION_KEY) if isinstance(stored_content, dict) else None
+        if not isinstance(revision, list) or len(revision) != 2 or revision[1] != expected_edit_id:
+            return stored if is_pending(transaction, principal_id, event_id) else None
+    row = _replace_pending_source(transaction, principal_id, event_id, {**stored.source, "content": content})
+    return None if row is None else _journal_event(row)
+
+
+def record_queued_turn_retry(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    follow_ups: Mapping[str, bool],
+    grouped: frozenset[str],
+) -> None:
+    """Preserve active follow-ups, including whether they stopped a reply, and frozen batch membership."""
+    for event_id in follow_ups.keys() | grouped:
+        stored = load(transaction, principal_id, event_id)
+        if stored is not None and stored.kind in (EventKind.MESSAGE, EventKind.MEDIA):
+            source = dict(stored.source)
+            if event_id in follow_ups and source.get(QUEUED_FOLLOW_UP_KEY) is not True:
+                source[QUEUED_FOLLOW_UP_KEY] = follow_ups[event_id]
+            if event_id in grouped:
+                source[QUEUED_BATCH_MEMBER_KEY] = True
+            _replace_pending_source(transaction, principal_id, event_id, source)
+
+
+def _replace_pending_source(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+    source: Mapping[str, object],
+) -> Row | None:
+    return transaction.fetchone(
+        f"""
+        UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'
+        RETURNING {_JOURNAL_COLUMNS}
+        """,  # noqa: S608
+        (json.dumps(source), principal_id, event_id),
+    )
 
 
 def record_follow_up_turn_restrictions(

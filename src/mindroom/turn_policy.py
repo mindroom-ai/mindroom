@@ -589,6 +589,11 @@ class TurnPolicy:
         journal = self.deps.runtime.orchestrator.event_journal_store()
         return await journal.room_event_owner(room_id, event_id, COMMAND_CLAIM_PURPOSE) is not None
 
+    async def command_checkpoint_is_local(self, room_id: str, event_id: str) -> bool | None:
+        """Distinguish our command checkpoint (True), another agent's (False), and neither (None)."""
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        return await journal.command_checkpoint_is_local(self.deps.agent_name, room_id, event_id)
+
     async def aims_command_at_me(
         self,
         room: nio.MatrixRoom,

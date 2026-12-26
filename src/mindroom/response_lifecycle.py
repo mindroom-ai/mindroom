@@ -577,6 +577,11 @@ class QueuedHumanNoticeReservation:
         return (entry := self._entry) is not None and entry.followed_response
 
     @property
+    def source_event_id(self) -> str:
+        """Return the exact waiting source that owns this reservation."""
+        return self._source_event_id
+
+    @property
     def stopped_reply(self) -> bool:
         """Return whether this message steered or was judged unable to wait, even after lock acquisition."""
         if self._closed_stop is not None:

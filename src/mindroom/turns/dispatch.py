@@ -29,6 +29,7 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
+    ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
@@ -494,6 +495,13 @@ class TurnDispatchDeps:
     visible_voice_echo: VisibleVoiceEchoLifecycle
 
 
+def _queued_edit_ids(turn: PreparedTurn) -> tuple[str, ...]:
+    """Name the direct edits frozen into the batch's prompt, not revisions owned by a route."""
+    if turn.facts.routed_event_ids:
+        return ()
+    return tuple(revision_id for _, revision_id in (turn.handled_turn.source_event_revisions or {}).values())
+
+
 @dataclass
 class TurnDispatcher:
     """Own one turn from the coalescing gate's exit to its recorded outcome."""
@@ -642,6 +650,39 @@ class TurnDispatcher:
             if timing_scope_token is not None:
                 timing_scope_context.reset(timing_scope_token)
 
+    async def _retry_withdrawn_edits(self, turn: PreparedTurn) -> bool:
+        """Replay surviving content rather than planning or acting on withdrawn text and mentions."""
+        selected = _queued_edit_ids(turn)
+        room_id = turn.room.room_id
+        if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
+            return False
+        if turn.command is not None and await self.deps.turn_policy.command_checkpoint_is_local(
+            room_id,
+            turn.event.event_id,
+        ):
+            return False
+        await self._remember_queued_retry(turn.handled_turn, turn.notices, active_follow_up=turn.active_follow_up)
+        if turn.command is not None:
+            # Direct command ingress would otherwise report this early return as terminal.
+            msg = "Queued command revision changed before dispatch"
+            raise RevisionSnapshotChangedError(msg)
+        self.deps.turn_store.retry_when_claim_releases(room_id, turn.handled_turn.source_event_ids)
+        return True
+
+    async def _remember_queued_retry(
+        self,
+        turn: TurnRecord,
+        notices: tuple[QueuedHumanNoticeReservation, ...],
+        *,
+        active_follow_up: bool,
+    ) -> None:
+        follow_ups = dict.fromkeys(turn.source_event_ids, False) if active_follow_up else {}
+        follow_ups.update((notice.source_event_id, True) for notice in notices if notice.stopped_reply)
+        await self.deps.pending_turns.record_queued_turn_retry(
+            follow_ups=follow_ups,
+            grouped=frozenset(turn.source_event_revisions or ()) if turn.is_coalesced else frozenset(),
+        )
+
     @with_ai_policy_scope(
         lambda *, self, _action, **_: entity_ai_policy_scope(
             self.deps.runtime.config,
@@ -690,9 +731,11 @@ class TurnDispatcher:
         else:
             # A single-event turn has no coalescing wrapper or reply enrichment;
             # voice normalization has already replaced the audio filename with text.
-            prompt = turn.event.body
-            if turn.payload.voice_transcript:
-                prompt = prompt.removeprefix(VOICE_PREFIX)
+            prompt = turn.event.body.removeprefix(VOICE_PREFIX) if turn.payload.voice_transcript else turn.event.body
+        # Provisional titles already exclude edited prompts in the thread's history. Don't submit their frozen
+        # text as an unedited prompt if a withdrawal restores the original while the title task is reading.
+        if prompt is not None and _queued_edit_ids(turn):
+            return
         create_background_task(
             maybe_generate_prompt_summary(
                 self._client(),
@@ -854,6 +897,8 @@ class TurnDispatcher:
         event = prepared.turn.event
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
+            # A command ends here without going through the plan's revision check.
+            await self._retry_withdrawn_edits(prepared.turn)
             facts = prepared.turn.facts
             command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
@@ -943,6 +988,9 @@ class TurnDispatcher:
         take_claim: Callable[[], TurnClaim],
         detach_notices: Callable[[], None],
     ) -> None:
+        # An ignore or a relay never reaches the response runner's locked revision check.
+        if await self._retry_withdrawn_edits(prepared.turn):
+            return
         room = prepared.turn.room
         visible_responses = self.deps.visible_responses
         if plan.kind == "ignore":
@@ -1066,6 +1114,7 @@ class TurnDispatcher:
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
                 source_event_revisions=turn.handled_turn.source_event_revisions,
+                queued_edit_ids=_queued_edit_ids(turn),
                 matrix_run_metadata=matrix_run_metadata,
                 on_lifecycle_reserved=lifecycle_reserved
                 if handoff_on_reservation or claim.replay_preparations
@@ -1278,10 +1327,8 @@ class TurnDispatcher:
             active_follow_up=turn.active_follow_up,
         )
         if await self._message_received_hook_settles_turn(
-            room=room,
-            envelope=envelope,
-            handled_turn=handled_turn,
-            routed=bool(facts.routed_event_ids),
+            turn,
+            envelope,
         ):
             return True
         self.deps.logger.debug(
@@ -1300,33 +1347,32 @@ class TurnDispatcher:
 
     async def _message_received_hook_settles_turn(
         self,
-        *,
-        room: nio.MatrixRoom,
+        turn: PreparedTurn,
         envelope: MessageEnvelope,
-        handled_turn: TurnRecord,
-        routed: bool,
+        *,
         or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Run the authorized ingress hook and settle when it blocks dispatch."""
+        room_id = turn.room.room_id
         hooks_start = time.monotonic()
         async with self.deps.ingress.admitted_reply_decision(
             envelope.requester_id,
-            room.room_id,
-            unanswered=handled_turn.source_event_ids,
+            room_id,
+            unanswered=turn.handled_turn.source_event_ids,
             or_routed=True,
             or_desktop_disconnect=or_desktop_disconnect,
         ) as allowed:
-            if not allowed:
+            if not allowed or await self._retry_withdrawn_edits(turn):
                 return True
             # Routing and revoking a Desktop pairing grant neither chat access nor access to its hooks.
             suppressed = self.deps.turn_policy.can_reply_to_sender_in_room(
                 envelope.requester_id,
-                room.room_id,
+                room_id,
             ) and await self.deps.ingress_hook_runner.emit_message_received_hooks(
                 envelope=envelope,
                 correlation_id=envelope.source_event_id,
                 policy=hook_ingress_policy(envelope),
-                routed=routed,
+                routed=bool(turn.facts.routed_event_ids),
             )
         emit_elapsed_timing(
             "dispatch_handoff.prepare_dispatch.emit_message_received_hooks",
@@ -1335,7 +1381,7 @@ class TurnDispatcher:
         )
         if not suppressed:
             return False
-        await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
+        await self.deps.visible_responses.settle_source_events_ignored(turn.handled_turn)
         return True
 
     async def _prepare_dispatch(self, turn: PreparedTurn) -> PreparedDispatch | None:
@@ -1414,10 +1460,8 @@ class TurnDispatcher:
             source_kind=envelope.source_kind,
         )
         if await self._message_received_hook_settles_turn(
-            room=room,
-            envelope=envelope,
-            handled_turn=handled_turn,
-            routed=bool(facts.routed_event_ids),
+            turn,
+            envelope,
             or_desktop_disconnect=self._desktop_disconnect_admission(turn),
         ):
             return None
@@ -1495,6 +1539,7 @@ class TurnDispatcher:
         dispatch_started_at: float,
         handled_turn: TurnRecord,
         source_event_revisions: Mapping[str, SourceEventRevision] | None = None,
+        queued_edit_ids: tuple[str, ...] = (),
         matrix_run_metadata: dict[str, Any] | None = None,
         on_lifecycle_reserved: Callable[[], None] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
@@ -1595,13 +1640,26 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
+                replayed_queued_stop=isinstance(event, PreparedIngress) and event.replayed_queued_stop,
                 source_event_revisions=source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,
                     thread_history=history,
+                    selected_revision_ids=queued_edit_ids,
                 ),
             )
-            fate = await run_response_action(self.deps.response_runner, response_request, action)
+            try:
+                fate = await run_response_action(self.deps.response_runner, response_request, action)
+            except RevisionSnapshotChangedError:
+                if queued_edit_ids:
+                    await self._remember_queued_retry(
+                        handled_turn,
+                        notices,
+                        active_follow_up=(
+                            dispatch.envelope.dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
+                        ),
+                    )
+                raise
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

@@ -1171,6 +1171,7 @@ class TestMaybeGenerateThreadSummary:
                 event=event,
                 command=None,
                 facts=facts,
+                handled_turn=record,
                 payload=DispatchPayloadMetadata(),
                 media_events=(),
             ),

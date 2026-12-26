@@ -537,6 +537,19 @@ def get_turn_record(transaction: Transaction, agent_name: str, event_id: str) ->
     return None if turn is None else _record(transaction, agent_name, turn.turn_key)
 
 
+def command_checkpoint_is_local(transaction: Transaction, agent_name: str, room_id: str, event_id: str) -> bool | None:
+    """Return True for this agent's checkpoint, False for another's, and None if no command started."""
+    row = transaction.fetchone(
+        """
+        SELECT MAX(CASE WHEN t.agent_name = ? THEN 1 ELSE 0 END) AS is_local
+        FROM turn_sources s JOIN turns t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
+        WHERE t.room_id = ? AND s.event_id = ? AND t.command_execution_started
+        """,
+        (agent_name, room_id, event_id),
+    )
+    return None if row is None or row["is_local"] is None else bool(row["is_local"])
+
+
 def load_turn(transaction: Transaction, agent_name: str, turn_key: str) -> TurnRecord | None:
     """Return one turn by its key, as an edit that captured it reads it again."""
     rows = _load_rows(transaction, agent_name, (turn_key,)).get(turn_key)
@@ -1901,6 +1914,7 @@ __all__ = [
     "RevisionRegistration",
     "TurnRecordStore",
     "bind_final_delivery",
+    "command_checkpoint_is_local",
     "complete_bound_delivery",
     "complete_turn_of",
     "deleted_events",

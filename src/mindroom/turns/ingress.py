@@ -13,6 +13,8 @@ from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
     build_prepared_turn,
+    edited_source_content,
+    queued_edit_id,
     requester_coalescing_key,
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
@@ -38,15 +40,17 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal.models import SemanticConsumer
+from mindroom.event_journal.models import QUEUED_BATCH_MEMBER_KEY, QUEUED_FOLLOW_UP_KEY, SemanticConsumer
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
     TextNormalizationRequest,
 )
-from mindroom.matrix.client_visible_messages import extract_visible_edit_body
+from mindroom.matrix.client_visible_messages import extract_visible_edit_body, resolve_visible_event_source
+from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.event_info import EventInfo, origin_server_ts_from_event_source
 from mindroom.matrix.guarded_rooms import send_refused
+from mindroom.matrix.journal_ingress import queued_revision_is_actionable
 from mindroom.matrix.media import (
     FileMessageEvent,
     MatrixMediaEvent,
@@ -72,7 +76,7 @@ from mindroom.timing import (
     event_timing_scope,
     get_dispatch_pipeline_timing,
 )
-from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -87,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.ingress_validation import IngressValidator
@@ -159,6 +164,7 @@ class TurnIngressDeps:
     claim_semantic_consumer: Callable[[SemanticConsumer], Awaitable[bool]]
     # Runs a personal-room onboarding command for its requester; True when the text was one.
     personal_room_command: Callable[[nio.MatrixRoom, nio.RoomMessageFormatted, str], Awaitable[bool]]
+    queued_retry_value: Callable[[str, str], object] = lambda _id, _key: None
 
 
 @dataclass
@@ -277,7 +283,10 @@ class TurnIngress:
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
         mode = facts.mid_turn_mode(event)
-        may_be_for_me = not self.deps.turn_policy.not_for_this_agent(
+        follow_up = self.deps.queued_retry_value(event.event_id, QUEUED_FOLLOW_UP_KEY)
+        if isinstance(follow_up, bool):
+            event = replace(event, active_follow_up=True, replayed_queued_stop=follow_up)
+        may_be_for_me = not event.replayed_queued_stop and not self.deps.turn_policy.not_for_this_agent(
             room,
             event.source,
             target,
@@ -362,6 +371,26 @@ class TurnIngress:
                 return TurnDispatchOutcome.DEFERRED
         if facts.trusted_user_relay and isinstance(content, dict) and INTERACTIVE_ANSWER_TARGET_KEY in content:
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
+        return await self._dispatch_command_or_enqueue(
+            room,
+            prepared_event,
+            facts=facts,
+            envelope=envelope,
+            coalescing_thread_id=coalescing_thread_id,
+            ticket=ticket,
+        )
+
+    async def _dispatch_command_or_enqueue(
+        self,
+        room: nio.MatrixRoom,
+        prepared_event: PreparedIngress,
+        *,
+        facts: IngressFacts,
+        envelope: MessageEnvelope,
+        coalescing_thread_id: str | None,
+        ticket: IngressTicket,
+    ) -> TurnDispatchOutcome:
+        """Handle admitted controls or pass conversation to the queue."""
         command_text = dispatch_prompt_for_event(prepared_event)
         is_command = command_for(facts, command_text) is not None
         if (
@@ -372,6 +401,17 @@ class TurnIngress:
         ):
             facts = replace(facts, recovering_command=True)
             is_command = command_for(facts, command_text) is not None
+        grouped = self.deps.queued_retry_value(prepared_event.event_id, QUEUED_BATCH_MEMBER_KEY) is True
+        if is_command and (grouped or queued_edit_id(prepared_event.source.get("content")) is not None):
+            checkpoint = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
+            if checkpoint is False:
+                return TurnDispatchOutcome.INTENTIONALLY_IGNORED
+            if checkpoint is None:
+                # After a restart a batch that had reached response admission already has a turn record.
+                recorded = None if grouped else await self.deps.turn_store.get_turn_record(prepared_event.event_id)
+                if grouped or (recorded is not None and recorded.is_coalesced):
+                    facts = replace(facts, suppress_command=True)
+                    is_command = False
         if is_command:
             return await self._dispatch_command_control_input(
                 room=room,
@@ -470,17 +510,16 @@ class TurnIngress:
         if edited is None:
             return False
         key, pending_event = edited
-        edited_facts = self.deps.ingress.classify(pending_event.event, room_id=room.room_id)
-        # Keep admission-time provenance; only the command's mention facts follow the edited content.
-        pending_event.facts = replace(
-            pending_event.facts,
-            mention_names=edited_facts.mention_names,
-            aimed_at_owner=edited_facts.aimed_at_owner,
-        )
+        self._update_queued_mentions(pending_event)
         self._renew_queued_notice(room, key, pending_event)
         # The edit settles here, so after a crash only the message replays: the journal keeps it as edited.
         await self.deps.interactive_questions.revise_pending(original_event_id, pending_event.event.source["content"])
         return True
+
+    def _update_queued_mentions(self, pending: PendingEvent) -> None:
+        facts = self.deps.ingress.classify(pending.event, room_id=pending.room.room_id)
+        # Keep admission-time provenance; only the command's mention facts follow the edited content.
+        pending.facts = replace(pending.facts, mention_names=facts.mention_names, aimed_at_owner=facts.aimed_at_owner)
 
     def _renew_queued_notice(self, room: nio.MatrixRoom, key: CoalescingKey, pending_event: PendingEvent) -> None:
         """Ask again whether an edited queued message waits for this agent's running response, as ingress asked."""
@@ -509,11 +548,12 @@ class TurnIngress:
             steering=conversations.is_requester_steer(envelope, mode),
         ):
             if (notice := pending_event.notice) is not None:
-                if notice.active:
+                if notice.active and not notice.stopped_reply:
                     notice.release()
                     pending_event.notice = None
                 else:
-                    # Keep the held handle so a later edit cannot re-arm it.
+                    # Keep a held or stopped handle without signaling another reply.
+                    notice.disarm()
                     notice.hide_for_other_agent()
             return
         mentions_nobody = event.for_another_participant is None
@@ -742,6 +782,102 @@ class TurnIngress:
             source_kind=facts.source_kind,
             timing_scope=event_timing_scope(event.event_id),
         )
+
+    async def repair_waiting_edits(self, pending_events: tuple[PendingEvent, ...]) -> None:
+        """Restore withdrawn edits without moving their slots or arming a follow-up again."""
+        room_id = pending_events[0].room.room_id
+        candidates = [(pending, queued_edit_id(pending.event.source.get("content"))) for pending in pending_events]
+        deleted = await self.deps.turn_store.redacted_event_ids(
+            room_id,
+            tuple(edit_id for _, edit_id in candidates if edit_id is not None),
+        )
+        for pending, edit_id in candidates:
+            if edit_id is not None and edit_id in deleted:
+                try:
+                    await self._restore_waiting_edit(pending, edit_id)
+                except (ConversationReadError, RevisionSnapshotChangedError):
+                    # Leave the revision check to hand transient failures to the journal's backoff.
+                    continue
+
+    async def _restore_waiting_edit(self, pending: PendingEvent, edit_id: str) -> None:
+        room, event = pending.room, pending.event
+        if queued_edit_id(event.source.get("content")) != edit_id:
+            return
+        if await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, event.event_id) is not None:
+            return
+        updated = await self._surviving_queued_content(room.room_id, event, edit_id)
+        if updated is None:
+            return  # The dispatch fence sends unavailable sources to normal journal settlement.
+        source, body = await resolve_visible_event_source(
+            {**event.source, "content": updated},
+            self._client(),
+            fallback_body="",
+            config=self.deps.runtime.config,
+            runtime_paths=self.deps.runtime_paths,
+        )
+        # Persist the wire content before a restored command can start, without overwriting a newer queued edit.
+        stored = await self.deps.interactive_questions.revise_pending(event.event_id, updated, expected_edit_id=edit_id)
+        if stored is None or queued_edit_id(stored.source.get("content")) != queued_edit_id(updated):
+            return
+        restored = self.deps.coalescing_gate.apply_pending_edit(
+            room_id=room.room_id,
+            source_event_id=event.event_id,
+            sender=event.sender,
+            body=body,
+            new_content=source["content"],
+            for_another_participant=self._mentions_another_participant(room, source, pending.facts),
+            expected_edit_id=edit_id,
+        )
+        if restored is not None:
+            self._update_queued_mentions(restored[1])
+
+    async def recover_queued_edit(self, event: JournalEvent) -> JournalEvent | None:
+        """Replay a withdrawn edit from surviving Matrix content, before classifying the source."""
+        edit_id = queued_edit_id(event.source.get("content"))
+        if edit_id is None:
+            return event
+        deleted = await self.deps.turn_store.redacted_event_ids(event.room_id, (event.event_id, edit_id))
+        source_deleted = event.event_id in deleted
+        if source_deleted or edit_id not in deleted:
+            return None if source_deleted else event
+        checkpoint = await self.deps.turn_policy.command_checkpoint_is_local(event.room_id, event.event_id)
+        if checkpoint is not None:
+            return event if checkpoint else None
+        updated = await self._surviving_queued_content(event.room_id, event, edit_id)
+        if updated is None:
+            return None
+        return await self.deps.interactive_questions.revise_pending(event.event_id, updated, expected_edit_id=edit_id)
+
+    async def _surviving_queued_content(
+        self,
+        room_id: str,
+        event: PreparedIngress | JournalEvent,
+        edit_id: str,
+    ) -> dict[str, object] | None:
+        hydrator = self.deps.resolver.deps.conversation_reader.hydrator
+        surviving = await hydrator.read_queued_revision(
+            room_id,
+            event.event_id,
+            previous_edit_id=edit_id,
+            is_actionable=partial(
+                queued_revision_is_actionable,
+                sender_is_managed=self.deps.ingress.managed_entity_name_for_sender(event.sender) is not None,
+            ),
+        )
+        if surviving is None:
+            return None
+        deleted = await self.deps.turn_store.redacted_event_ids(room_id, (event.event_id, surviving.event_id))
+        if event.event_id in deleted:
+            return None
+        if surviving.sender != event.sender or surviving.event_id in deleted:
+            msg = "Could not recover the surviving queued message revision"
+            raise RevisionSnapshotChangedError(msg)
+        content = event.source.get("content")
+        updated = edited_source_content(content if isinstance(content, dict) else {}, surviving.content)
+        updated.pop(ROUTE_REVISION_KEY, None)
+        if surviving.event_id != event.event_id:
+            updated[ROUTE_REVISION_KEY] = [surviving.origin_server_ts, surviving.event_id]
+        return updated
 
     async def handle_text_event(self, room: nio.MatrixRoom, event: nio.RoomMessageFormatted) -> TurnDispatchOutcome:
         """Handle one inbound text event from its journal callback.

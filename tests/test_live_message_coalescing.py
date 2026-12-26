@@ -2233,7 +2233,8 @@ async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_pat
     release_revision = asyncio.Event()
     dispatched_bodies: list[str] = []
 
-    async def hold_revision(_event_id: str, _content: object) -> None:
+    async def hold_revision(_event_id: str, _content: object, *, expected_edit_id: str | None = None) -> None:
+        assert expected_edit_id is None
         revision_started.set()
         await release_revision.wait()
 

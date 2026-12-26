@@ -119,9 +119,15 @@ class ReplayView(PrincipalRows):
         """Return whether one event has already settled."""
         return await self._read(journal.is_settled, event_id)
 
-    async def revise_pending(self, event_id: str, content: Mapping[str, object]) -> None:
-        """Store the content its sender edited a pending message to, which a replay of the message then reads."""
-        await self._write(journal.revise_pending, event_id, content)
+    async def revise_pending(
+        self,
+        event_id: str,
+        content: Mapping[str, object],
+        *,
+        expected_edit_id: str | None = None,
+    ) -> JournalEvent | None:
+        """Replace the pending revision if it still matches, and return the current pending row."""
+        return await self._write(journal.revise_pending, event_id, content, expected_edit_id=expected_edit_id)
 
     async def settle(self, event_id: str) -> tuple[str, ...]:
         """Mark one event's semantic work terminal; return the replies that ends, as ``settle_many`` does."""
@@ -190,6 +196,11 @@ class PendingTurnView(PrincipalRows):
     """
 
     __slots__ = ()
+
+    async def record_queued_turn_retry(self, *, follow_ups: Mapping[str, bool], grouped: frozenset[str]) -> None:
+        """Keep follow-up and batch evidence on the pending receipts that will be retried."""
+        if follow_ups or grouped:
+            await self._write(journal.record_queued_turn_retry, follow_ups=follow_ups, grouped=grouped)
 
     async def pending_thread_events_after(
         self,

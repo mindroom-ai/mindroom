@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
+    "QUEUED_BATCH_MEMBER_KEY",
+    "QUEUED_FOLLOW_UP_KEY",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
     "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
@@ -127,6 +129,11 @@ class EventKind(StrEnum):
 TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
+
+# Private pending-receipt metadata, never accepted from a Matrix event.
+QUEUED_BATCH_MEMBER_KEY = "_mindroom_queued_batch_member"
+# False is an active follow-up that did not stop a reply; True preserves stop ownership too.
+QUEUED_FOLLOW_UP_KEY = "_mindroom_queued_reply_stop"
 
 FOLLOW_UP_ID_PREFIX = "job-follow-up:"
 # Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.

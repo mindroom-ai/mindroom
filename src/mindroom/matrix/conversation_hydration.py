@@ -55,6 +55,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import aiohttp
 import nio
 from nio.api import RelationshipType
 
@@ -462,6 +463,10 @@ def _reduce_current_revision(
     Uses the same ordering rule as the live projection, so a refetched message
     and a message built from live events cannot disagree about which edit won.
     """
+    return _visible_revision(_current_revision_event(original, relations))
+
+
+def _current_revision_event(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> ProjectedEvent:
     winner = original
     for relation in relations:
         if not _is_replacement_of(relation, original):
@@ -472,6 +477,10 @@ def _reduce_current_revision(
         ):
             continue
         winner = relation
+    return winner
+
+
+def _visible_revision(winner: ProjectedEvent) -> _Revision:
     content = visible_content(winner.content)
     # Legacy edits may carry wire provenance only on the wrapper. Keep it when resolving the visible sidecar.
     fallback = {
@@ -1503,19 +1512,91 @@ class ConversationHydrator:
             # and membership epoch this request was issued under, which
             # projecting the redaction would bypass.
             return 0 if await self.store.drop_refetched_message(request) else None
-        unreadable = _UnreadableHistory(revision_of=(request.logical_event_id, projected.sender))
+        revision = await self._read_projected_revision(
+            projected,
+            previous_edit_id=request.revision_event_id,
+        )
+        assert revision is not None
+        return await self.store.install_refetched_revision(
+            request,
+            revision_event_id=revision.event_id,
+            revision_event_type=revision.event_type,
+            revision_ts=revision.origin_server_ts,
+            revision_sender=revision.sender,
+            revision_transaction_id=revision.transaction_id,
+            content=revision.content,
+        )
+
+    async def read_queued_revision(
+        self,
+        room_id: str,
+        event_id: str,
+        *,
+        previous_edit_id: str,
+        is_actionable: Callable[[ProjectedEvent], bool],
+    ) -> _Revision | None:
+        """Recover a queued source, or skip it when the server explicitly no longer serves it."""
+        try:
+            return await self._read_queued_revision(room_id, event_id, previous_edit_id, is_actionable)
+        except (aiohttp.ClientConnectionError, TimeoutError) as error:
+            msg = f"Could not read queued revision of {event_id!r} in {room_id!r}"
+            raise ConversationReadError(msg) from error
+
+    async def _read_queued_revision(
+        self,
+        room_id: str,
+        event_id: str,
+        previous_edit_id: str,
+        is_actionable: Callable[[ProjectedEvent], bool],
+    ) -> _Revision | None:
+        client = self._client()
+        original = await client.room_get_event(room_id, event_id)
+        if isinstance(original, nio.RoomGetEventError) and original.status_code in _HIDDEN_EVENT_ERRCODES:
+            return None
+        if (
+            not isinstance(original, nio.RoomGetEventResponse)
+            or (readable := readable_event(client, original.event)) is None
+        ):
+            msg = f"Could not read source {event_id!r} in {room_id!r}"
+            raise ConversationReadError(msg)
+        projected = _projected_from_event(room_id, readable, self_sender=self.self_sender)
+        if projected is None or projected.redacts_event_id is not None:
+            return None
+        # Let ordinary ingress resolve an original long-text preview using its admitted event kind.
+        return await self._read_projected_revision(
+            projected,
+            previous_edit_id=previous_edit_id,
+            keep_preview=True,
+            is_actionable=is_actionable,
+        )
+
+    async def _read_projected_revision(
+        self,
+        projected: ProjectedEvent,
+        *,
+        previous_edit_id: str,
+        keep_preview: bool = False,
+        is_actionable: Callable[[ProjectedEvent], bool] | None = None,
+    ) -> _Revision | None:
+        room_id, event_id = projected.room_id, projected.event_id
+        unreadable = _UnreadableHistory(revision_of=(event_id, projected.sender))
         # Its direct edits, not its relation tree: they are all the reduction
         # reads, and a recursive walk can drop them.
         relations = await self._fetch_relations(
-            request.room_id,
-            request.logical_event_id,
+            room_id,
+            event_id,
             window_messages=None,
             unreadable=unreadable,
             edits_only=True,
             edit_event_type=projected.event_type,
         )
-        revision = _reduce_current_revision(projected, relations.events)
-        content = await self._resolved_content(revision.event_id, revision.sender, revision.content)
+        winner = _current_revision_event(projected, relations.events)
+        if is_actionable is not None and not is_actionable(winner):
+            return None
+        revision = _visible_revision(winner)
+        content = revision.content
+        if not keep_preview or revision.event_id != event_id:
+            content = await self._resolved_content(revision.event_id, revision.sender, content)
         hidden = unreadable.newest_hidden_revision
         if hidden is not None and is_newer_revision(hidden, (revision.origin_server_ts, revision.event_id)):
             # Only the sender's own edit can replace what is on screen, so no
@@ -1526,15 +1607,11 @@ class ConversationHydrator:
             # long as the edit stays unreadable, which its sender alone decides.
             logger.info(
                 "conversation_refresh_edit_unreadable",
-                room_id=request.room_id,
-                logical_event_id=request.logical_event_id,
+                room_id=room_id,
+                logical_event_id=event_id,
             )
             content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
-        elif (
-            relations.ceiling_reached
-            and revision.event_id == request.logical_event_id
-            and request.revision_event_id != request.logical_event_id
-        ):
+        elif relations.ceiling_reached and revision.event_id == event_id and previous_edit_id != event_id:
             # Edits arrive newest first, so a sender's edit found before the
             # ceiling is still their newest. Finding none proves nothing once
             # the screen held an edit, because anyone in the room can push the
@@ -1542,15 +1619,7 @@ class ConversationHydrator:
             # own. The original gets the same notice rather than passing as
             # unedited, and the debt still settles: another walk stops there too.
             content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
-        return await self.store.install_refetched_revision(
-            request,
-            revision_event_id=revision.event_id,
-            revision_event_type=revision.event_type,
-            revision_ts=revision.origin_server_ts,
-            revision_sender=revision.sender,
-            revision_transaction_id=revision.transaction_id,
-            content=content,
-        )
+        return replace(revision, content=content)
 
     async def _resolved_content(
         self,
