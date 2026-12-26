@@ -9,16 +9,22 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
+from io import BytesIO
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import httpx2
 import pytest
+from PIL import Image as PillowImage
 
+from mindroom.history.request_messages import scope_history_messages
+from mindroom.history.request_size import RequestSizer
+from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Audio, File, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import Message, stable_serialize
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, stable_serialize
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items
 from mindroom.providers.claude_code.prompt import rebuild_input
@@ -590,6 +596,39 @@ def test_gemini_sizes_and_identifies_the_tools_its_generation_config_authors(tmp
 
     assert long.request_tokens(request) > short.request_tokens(request)
     assert long.context_key(request) != short.context_key(request)
+
+
+def test_unanchored_claude_request_sizes_thirty_replayed_screenshots(tmp_path: Path) -> None:
+    """Size a cold next turn through the Claude route; measured input was about 59k for thirty 1568x980 shots."""
+    buffer = BytesIO()
+    PillowImage.new("RGB", (1568, 980)).save(buffer, format="PNG")
+    pixels = buffer.getvalue()
+    messages = [Message(role="user", content="Inspect the screen.")]
+    for index in range(30):
+        call = {"id": f"toolu_{index}", "type": "function", "function": {"name": "snap", "arguments": "{}"}}
+        messages.extend(
+            (
+                Message(role="assistant", tool_calls=[call]),
+                Message(role="tool", content="Captured.", tool_call_id=call["id"]),
+                Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(content=pixels)]),
+            ),
+        )
+    messages.append(Message(role="assistant", content="Finished inspecting."))
+    history = scope_history_messages(
+        [RunRecord(run_id="capture", agent_id="desk", status=RunStatus.completed, messages=messages)],
+        scope=HistoryScope(kind="agent", scope_id="desk"),
+        num_history_runs=None,
+        num_history_messages=None,
+        max_tool_calls_from_history=None,
+    )
+    route = _route("anthropic", tmp_path)
+    sizer = RequestSizer(route, "anthropic")
+    request = ModelRequest(messages=[*history, Message(role="user", content="What did you see?")])
+    estimate = sizer.size(request)
+
+    assert sum(len(message.images or ()) for message in history) == 30
+    assert not estimate.reported
+    assert 58_800 <= estimate.tokens <= 62_000
 
 
 def test_request_sizing_never_counts_attached_file_bytes(tmp_path: Path) -> None:

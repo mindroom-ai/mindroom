@@ -224,6 +224,15 @@ def test_scoped_selection_matches_the_scoped_selection_golden(session_key: str, 
     assert history == [_as_replayed(message) for message in selection["messages"]]
 
 
+def _filtered_golden_messages(case: dict[str, Any]) -> list[dict[str, Any]]:
+    # Agno kept the image follow-up even at a zero tool-call limit, when no result from its batch could replay.
+    return [
+        message
+        for message in case["messages"]
+        if case["max_tool_calls"] or message.get("content") != MEDIA_FOLLOW_UP_TEXT
+    ]
+
+
 @pytest.mark.parametrize(("golden_name", "case_name"), _filter_cases())
 def test_filter_tool_calls_matches_the_history_golden(golden_name: str, case_name: str) -> None:
     golden = _golden(golden_name)
@@ -235,14 +244,14 @@ def test_filter_tool_calls_matches_the_history_golden(golden_name: str, case_nam
 
     filtered = filter_tool_calls(copies, case["max_tool_calls"])
 
-    assert filtered == [Message.from_dict(message) for message in case["messages"]]
+    assert filtered == [Message.from_dict(message) for message in _filtered_golden_messages(case)]
 
 
 @pytest.mark.parametrize("golden_path", _HISTORY_GOLDENS, ids=lambda path: path.stem)
 @pytest.mark.parametrize("max_tool_calls", [0, 1, 2])
 def test_replayed_history_limits_tool_calls_as_the_history_golden_does(golden_path: Path, max_tool_calls: int) -> None:
     golden = _golden(golden_path.name)
-    expected = golden["filter_tool_calls"][f"all/max_tool_calls_{max_tool_calls}"]["messages"]
+    expected = _filtered_golden_messages(golden["filter_tool_calls"][f"all/max_tool_calls_{max_tool_calls}"])
 
     history = scope_history_messages(
         _stored_runs(golden),
@@ -439,17 +448,23 @@ def test_filter_tool_calls_copies_what_it_changes() -> None:
     messages = [
         assistant,
         Message(role="tool", tool_call_id="old", content="5"),
+        _media_follow_up(Image(content=b"old screenshot")),
+        Message(role="assistant", tool_calls=[{**call, "id": "new"}]),
         Message(role="tool", tool_call_id="new", content="6"),
+        _media_follow_up(Image(content=b"new screenshot")),
     ]
 
     filtered = filter_tool_calls(messages, 1)
 
     assert [(message.role, message.content, message.tool_calls) for message in filtered] == [
         ("assistant", "Checking.", None),
+        ("assistant", None, [{**call, "id": "new"}]),
         ("tool", "6", None),
+        ("user", MEDIA_FOLLOW_UP_TEXT, None),
     ]
     assert assistant.tool_calls == [call]
-    assert len(messages) == 3
+    assert filtered[-1] is messages[-1]
+    assert len(messages) == 6
 
 
 def test_filter_tool_calls_within_the_limit_returns_the_same_messages() -> None:

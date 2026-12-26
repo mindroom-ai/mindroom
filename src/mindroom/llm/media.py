@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import base64
 import codecs
+import io
 import mimetypes
+import struct
 from dataclasses import dataclass, field, fields, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -188,6 +190,64 @@ class Video:
     def from_dict(cls, data: Mapping[str, Any]) -> Video:
         """Rebuild from a stored dict, ignoring keys this type does not model."""
         return cls(id=_id_from(data), content=_bytes_from(data), **_stored_fields(cls, data))
+
+
+def image_header_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Return the dimensions of a supported image without decoding pixels, or None for an unreadable header."""
+    try:
+        return _header_dimensions(data)
+    except (TypeError, struct.error):
+        return None
+
+
+def _header_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Return the width and height a PNG, GIF, JPEG, or WebP header records, or None for any other data."""
+    if len(data) < 12:
+        return None
+    if data[0:8] == b"\x89PNG\r\n\x1a\n":
+        width, height = struct.unpack(">LL", data[16:24])
+    elif data[0:4] == b"GIF8" and data[5:6] == b"a":
+        width, height = struct.unpack("<HH", data[6:10])
+    elif data[0:3] == b"\xff\xd8\xff":
+        width, height = _jpeg_dimensions(data)
+    elif data[0:4] == b"RIFF" and data[8:12] == b"WEBP":
+        dimensions = _webp_dimensions(data)
+        if dimensions is None:
+            return None
+        width, height = dimensions
+    else:
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Scan for the first start-of-frame marker; markers 0xC4, 0xC8, and 0xCC are not frames."""
+    with io.BytesIO(data[: 64 * 1024]) as stream:
+        size = 2
+        marker = 0
+        while not 0xC0 <= marker <= 0xCF or marker in (0xC4, 0xC8, 0xCC):
+            stream.seek(size, 1)
+            byte = stream.read(1)
+            while ord(byte) == 0xFF:
+                byte = stream.read(1)
+            marker = ord(byte)
+            size = struct.unpack(">H", stream.read(2))[0] - 2
+        stream.seek(1, 1)
+        height, width = struct.unpack(">HH", stream.read(4))
+    return width, height
+
+
+def _webp_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Read the extended, lossy, or lossless WebP header; another chunk type has no known dimensions."""
+    chunk = data[12:16]
+    if chunk == b"VP8X":
+        return struct.unpack("<I", data[24:27] + b"\x00")[0] + 1, struct.unpack("<I", data[27:30] + b"\x00")[0] + 1
+    if chunk == b"VP8 ":
+        return struct.unpack("<H", data[26:28])[0] & 0x3FFF, struct.unpack("<H", data[28:30])[0] & 0x3FFF
+    if chunk == b"VP8L":
+        bits = struct.unpack("<I", data[21:25])[0]
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    return None
 
 
 def image_format(data: bytes) -> str | None:
@@ -469,6 +529,7 @@ __all__ = [
     "canonical_mime_type",
     "file_text",
     "image_format",
+    "image_header_dimensions",
     "image_mime_type",
     "is_document_mime_type",
     "is_text_mime_type",

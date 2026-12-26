@@ -47,9 +47,9 @@ _MIB = 1024 * 1024
 _HISTORY_VIEWED_IMAGE_BUDGET = _ImageBudget(8, 10 * _MIB, 4, 5 * _MIB)
 _IN_TURN_VIEWED_IMAGE_BUDGET = _ImageBudget(12, 15 * _MIB, 4, 10 * _MIB)
 
-# Cached steps take ~0.25 s longer per MB sent. 5 MiB each of replay and in-turn screenshots stay
-# under Bedrock/OpenRouter's 16 MB BEDROCK_MAX_INLINE_MEDIA_BYTES budget even after base64 encoding.
-_TRANSIENT_IMAGE_BUDGET = _ImageBudget(30, 5 * _MIB, 2, _MIB)
+# Cached steps take ~0.25 s longer per MB sent. Two 4 MiB screenshot groups use ~11.2 MB after base64,
+# leaving ~4.8 MB of Bedrock/OpenRouter's BEDROCK_MAX_INLINE_MEDIA_BYTES for attached and viewed images.
+_TRANSIENT_IMAGE_BUDGET = _ImageBudget(30, 4 * _MIB, 2, _MIB)
 
 _VIEWED_IMAGE_REOPEN_HINT = (
     "Reopen the original workspace path with view_file, or an authorized attachment ID "

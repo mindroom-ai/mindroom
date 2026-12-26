@@ -90,10 +90,12 @@ class TokenCounter:
 
     ``estimate`` counts locally, never over the network, and returns None while its encoder is still loading.
     ``pdf_page_tokens`` is the most the model charges for a PDF page, when that is less than the media allowance.
+    ``image_patch_size`` is the width and height in pixels of a one-token image tile when the route prices by tiles.
     """
 
     estimate: Callable[[str], int | None]
     pdf_page_tokens: int | None = None
+    image_patch_size: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -297,7 +297,7 @@ class ClaudeProvider:
     @property
     def token_counter(self) -> TokenCounter:
         """Claude's tokenizer does not run locally, so the route estimates; a Bedrock profile ARN need not name Claude."""
-        return counter_for_model(self.identity, family="claude")
+        return replace(counter_for_model(self.identity, family="claude"), image_patch_size=28)
 
     def native_compaction_settings(
         self,

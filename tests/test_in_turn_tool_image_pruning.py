@@ -121,12 +121,12 @@ def test_transient_byte_trigger_and_unseen_oversized_batch_retention() -> None:
     assert prune_in_turn_tool_images(unseen) is False
     assert len(unseen[0].images or ()) == 12
 
-    chunk = (5 * 1024 * 1024) // 3
+    chunk, remainder = divmod(4 * 1024 * 1024, 3)
     messages: list[Message] = [Message(role="user", content="start")]
     _step(messages, 1, [Image(id="shot-file", filepath="/nonexistent/must-not-stat.png")])
     _step(messages, 2, [_transient(2, size=chunk)])
     _step(messages, 3, [_transient(3, size=chunk)])
-    _step(messages, 4, [_transient(4, size=chunk + 2)])
+    _step(messages, 4, [_transient(4, size=chunk + remainder)])
     assert prune_in_turn_tool_images(messages) is False
     _step(messages, 5, [_transient(5, size=500_000)])
     assert prune_in_turn_tool_images(messages) is True
@@ -272,7 +272,7 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
 
 def test_oversized_seen_images_never_prune_to_zero_when_no_unseen_image_follows() -> None:
     """After an observation='none' step, pruning still keeps the single newest seen image instead of dropping to 0."""
-    oversized = (5 * 1024 * 1024) + 1024
+    oversized = (4 * 1024 * 1024) + 1024
     single: list[Message] = [Message(role="user", content="start")]
     _step(single, 1, [_transient(1, size=oversized)])
     single.append(Message(role="assistant", content="clicked with observation=none"))
@@ -280,7 +280,7 @@ def test_oversized_seen_images_never_prune_to_zero_when_no_unseen_image_follows(
     assert _image_ids(single) == ["shot-1"]
 
     two_large: list[Message] = [Message(role="user", content="start")]
-    half_plus = ((5 * 1024 * 1024) // 2) + 1024
+    half_plus = ((4 * 1024 * 1024) // 2) + 1024
     _step(two_large, 1, [_transient(1, size=half_plus)])
     _step(two_large, 2, [_transient(2, size=half_plus)])
     two_large.append(Message(role="assistant", content="clicked with observation=none"))
