@@ -21,6 +21,7 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.matrix.olm_to_device import send_encrypted_to_device
 from mindroom.model_catalog_receiver import (
     _MAX_USER_REQUESTS,
     _Receiver,
@@ -30,10 +31,11 @@ from mindroom.room_steward import room_poster
 from mindroom.thread_models import set_thread_model_override
 from tests.room_settings_helpers import set_room_model_override
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
-from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_client, picker_setup, root_event
+from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_client, picker_setup
 from tests.test_olm_to_device import olm_transport
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -74,7 +76,12 @@ def known_devices(devices: dict[str, list[str]]) -> SimpleNamespace:
     )
 
 
-def receiver_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
+def receiver_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    answers_in_room: Callable[[str], bool] = lambda _room_id: True,
+) -> tuple:
     """Retain real scope validation and catalog, replacing only outbound transport."""
     client, config, paths, index, router, agent = picker_setup(tmp_path)
     device = OlmDevice(USER, "REQUESTER", {"ed25519": "fingerprint", "curve25519": "curve"})
@@ -87,7 +94,7 @@ def receiver_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
         runtime_paths=paths,
         config_getter=lambda: current[0],
         membership_index=index,
-        answers_in_room=lambda _room_id: True,
+        answers_in_room=answers_in_room,
         callback_wrapper=lambda callback: callback,
     )
     callback = client.add_to_device_callback.call_args.args[0]
@@ -104,7 +111,8 @@ async def test_authenticated_catalog_reply_and_live_config(tmp_path: Path, monke
     assert answered["event"] == "model_catalog_answered"
     assert answered["log_level"] == "info"
     assert answered["model_count"] == 1
-    assert answered["elapsed_ms"] >= 0
+    phases = ("queue_ms", "preparation_ms", "scope_ms", "revalidation_ms", "encrypted_send_ms")
+    assert all(0 <= answered[phase] <= answered["elapsed_ms"] for phase in phases)
     assert {key: answered[key] for key in ("sender", "sender_device_id", "request_id", "room_id", "thread_id")} == {
         "sender": USER,
         "sender_device_id": "REQUESTER",
@@ -139,11 +147,22 @@ async def test_catalog_reads_only_the_scope_needed_for_delivery(
     monkeypatch: pytest.MonkeyPatch,
     threaded: bool,
 ) -> None:
-    """Probe a thread root on both sides of catalog preparation, before the final membership read."""
+    """Prove the root and prepare the catalog before the only membership read."""
     callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
     current[0].models["default"].icon = "icon.png"
-    client.upload.return_value = (nio.UploadResponse("mxc://localhost/image"), None)
+    upload_started = asyncio.Event()
+
+    async def upload(*_args: object, **_kwargs: object) -> tuple:
+        upload_started.set()
+        return nio.UploadResponse("mxc://localhost/image"), None
+
+    async def fetch_root(*_args: str) -> nio.RoomGetEventResponse:
+        await upload_started.wait()  # Preparation must make progress while the root read is in flight.
+        return client.room_get_event.return_value
+
+    client.upload.side_effect = upload
+    client.room_get_event.side_effect = fetch_root
     event = request()
     if not threaded:
         del event.source["content"]["thread_id"]
@@ -153,15 +172,51 @@ async def test_catalog_reads_only_the_scope_needed_for_delivery(
     sent.assert_awaited_once()
     reads = [call[0] for call in client.mock_calls if call[0] in {"joined_members", "room_get_event", "upload"}]
     root = ["room_get_event"] if threaded else []
-    assert reads == ["joined_members", *root, "upload", *root, "joined_members"]
+    assert reads == [*root, "upload", "joined_members"]
 
 
 @pytest.mark.asyncio
-async def test_catalog_drops_when_the_root_read_changes_eligible_agents(
+async def test_catalog_acquires_the_shared_crypto_lock_once_for_members_and_once_for_send(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An agent added after the initial scope proof must not silently change the answer's scope."""
+    """Only the authoritative membership read and the send contend with other encrypted traffic."""
+    callback, client, _, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    lock = asyncio.Lock()
+    membership_waiting = asyncio.Event()
+    acquisitions = []
+
+    async def joined_members(_room_id: str) -> nio.JoinedMembersResponse:
+        membership_waiting.set()
+        async with lock:
+            acquisitions.append("joined_members")
+            return client.joined_members.return_value
+
+    async def encrypted_to_device(message: nio.ToDeviceMessage, *, recipient_ed25519: str) -> nio.ToDeviceResponse:
+        assert recipient_ed25519 == "fingerprint"
+        async with lock:
+            acquisitions.append("encrypted_to_device")
+            return nio.ToDeviceResponse(message)
+
+    client.joined_members.side_effect = joined_members
+    client.encrypted_to_device.side_effect = encrypted_to_device
+    sent.side_effect = send_encrypted_to_device
+
+    async with lock:  # Another operation owns the client's shared lock.
+        answer = asyncio.create_task(callback(request()))
+        await membership_waiting.wait()
+        assert acquisitions == []
+    await answer
+
+    assert acquisitions == ["joined_members", "encrypted_to_device"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_reflects_eligible_agents_who_join_during_the_root_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Build the reply from the authoritative member list, not the cached projection."""
     callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
     config = current[0]
     config.agents["second"] = AgentConfig(display_name="Second", access=ResponderAccessConfig(users=[USER]))
@@ -174,25 +229,22 @@ async def test_catalog_drops_when_the_root_read_changes_eligible_agents(
         return client.room_get_event.return_value
 
     client.room_get_event.side_effect = fetch_root
-    with capture_logs() as logs:
-        await callback(request())
-    sent.assert_not_awaited()
-    assert dropped(logs) == ["scope_changed"]
+    await callback(request())
+    content = sent.call_args.kwargs["content"]
+    assert set(content["agent_user_ids"]) == {agent, second}
+    assert {entry["user_id"] for entry in content["selection"]["inherited"]} == {agent, second}
 
 
-@pytest.mark.parametrize("root_read", [1, 2], ids=["initial-root", "handoff-root"])
 @pytest.mark.asyncio
 async def test_requester_departure_during_root_read_prevents_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    root_read: int,
 ) -> None:
-    """The final membership check must still catch a requester leaving during either root read."""
+    """The authoritative membership check catches a requester leaving during the root read."""
     callback, client, _, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
 
     async def fetch_root(*_args: str) -> nio.RoomGetEventResponse:
-        if client.room_get_event.await_count == root_read:
-            client.joined_members.return_value = joined_response(router, agent)
+        client.joined_members.return_value = joined_response(router, agent)
         return client.room_get_event.return_value
 
     client.room_get_event.side_effect = fetch_root
@@ -293,9 +345,35 @@ async def test_unauthorized_requests_receive_nothing(
     assert dropped(logs) == ([] if reason is None else [reason])
 
 
+@pytest.mark.parametrize("invited", [False, True], ids=["absent", "invited"])
+@pytest.mark.asyncio
+async def test_cached_nonmember_does_not_trigger_icon_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invited: bool,
+) -> None:
+    """A requester not known to be joined must not cause preparation work."""
+    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
+    current[0].models["default"].icon = "icon.png"
+    room = client.rooms[ROOM]
+    room.remove_member(USER)
+    if invited:
+        room.add_member(USER, None, None, invited=True)
+
+    with capture_logs() as logs:
+        await callback(request())
+
+    assert dropped(logs) == ["not_joined"]
+    client.upload.assert_not_awaited()
+    client.room_get_event.assert_not_awaited()
+    client.joined_members.assert_not_awaited()
+    sent.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_departure_during_icon_upload_prevents_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A previously authorized requester cannot receive after awaited catalog work."""
+    """A cached join does not authorize a reply after the requester leaves during preparation."""
     callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
     Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
     current[0].models["default"].icon = "icon.png"
@@ -309,6 +387,37 @@ async def test_departure_during_icon_upload_prevents_reply(tmp_path: Path, monke
         await callback(request())
     sent.assert_not_awaited()
     assert dropped(logs) == ["not_joined"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_root_cancels_in_flight_icon_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A denied root does not wait for icon work or reach the membership read."""
+    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
+    current[0].models["default"].icon = "icon.png"
+    upload_started = asyncio.Event()
+    upload_cancelled = asyncio.Event()
+
+    async def upload(*_args: object, **_kwargs: object) -> None:
+        upload_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            upload_cancelled.set()
+
+    async def fetch_root(*_args: str) -> nio.RoomGetEventResponse:
+        await upload_started.wait()
+        return client.room_get_event.return_value
+
+    client.upload.side_effect = upload
+    client.room_get_event.side_effect = fetch_root
+    with capture_logs() as logs:
+        await callback(request(thread_id="$other"))
+
+    assert dropped(logs) == ["thread_root_unreadable"]
+    assert upload_cancelled.is_set()
+    client.joined_members.assert_not_awaited()
+    sent.assert_not_awaited()
 
 
 @pytest.mark.parametrize("large", ["count", "payload"])
@@ -677,7 +786,7 @@ async def test_selection_reports_only_an_override_governing_every_picker_entity(
     assert sent.call_args.kwargs["content"]["selection"]["override"] is None
 
 
-@pytest.mark.parametrize("phase", ["scope", "preparation", "revalidation"])
+@pytest.mark.parametrize("phase", ["preparation", "scope", "encrypted_send"])
 @pytest.mark.asyncio
 async def test_deadline_cancels_work_and_suppresses_duplicate(
     tmp_path: Path,
@@ -689,29 +798,25 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
     callback, client, _, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     cancelled = asyncio.Event()
 
-    async def stalled(*_args: object) -> None:
+    async def stalled(*_args: object, **_kwargs: object) -> None:
         try:
             await asyncio.Event().wait()
         finally:
             cancelled.set()
 
-    original = client.joined_members.return_value
+    async def fetch_root(*_args: object) -> nio.RoomGetEventResponse:
+        await asyncio.sleep(0.03)  # Preparation time must not count toward later phases.
+        return client.room_get_event.return_value
 
-    async def membership(*_args: object) -> object:
-        if phase == "scope" or client.joined_members.await_count == 2:
-            await stalled()
-        await asyncio.sleep(0.03)  # Time spent before revalidation should not count in its phase duration.
-        return original
-
-    if phase != "preparation":
-        client.joined_members.side_effect = membership
-    with monkeypatch.context() as patch, capture_logs() as logs:
-        if phase == "preparation":
-            patch.setattr(asyncio, "to_thread", stalled)
+    active_phase = {"preparation": client.room_get_event, "scope": client.joined_members, "encrypted_send": sent}
+    client.room_get_event.side_effect = fetch_root
+    active_phase[phase].side_effect = stalled
+    with capture_logs() as logs:
         await callback(request())
     assert cancelled.is_set()
-    sent.assert_not_awaited()
-    client.joined_members.side_effect = None
+    assert sent.await_count == (1 if phase == "encrypted_send" else 0)
+    active_phase[phase].side_effect = None
+    sent.reset_mock()
     with capture_logs() as retry_logs:
         await callback(request())
     sent.assert_not_awaited()
@@ -719,7 +824,7 @@ async def test_deadline_cancels_work_and_suppresses_duplicate(
     assert dropped(logs) == ["timeout"]
     assert logs[0]["phase"] == phase
     assert 0 <= logs[0]["queue_ms"] < logs[0]["phase_ms"] <= logs[0]["elapsed_ms"]
-    if phase == "revalidation":
+    if phase != "preparation":
         assert logs[0]["elapsed_ms"] - logs[0]["phase_ms"] - logs[0]["queue_ms"] >= 29
     await callback(request(request_id="fresh"))
     sent.assert_awaited_once()
@@ -832,7 +937,7 @@ async def test_queued_request_cannot_repin_replaced_device(tmp_path: Path, monke
     assert dropped(logs) == ["sender_device_changed"]
 
 
-@pytest.mark.parametrize("change", ["blocked", "left", "config", "redacted"])
+@pytest.mark.parametrize("change", ["blocked", "replaced", "config", "poster"])
 @pytest.mark.asyncio
 async def test_final_authorization_rechecks_after_selection_work(
     tmp_path: Path,
@@ -840,24 +945,31 @@ async def test_final_authorization_rechecks_after_selection_work(
     change: str,
 ) -> None:
     """Awaited selection preparation cannot authorize stale access at NIO handoff."""
-    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
+    still_poster = True
+    callback, client, current, sent, _, _ = receiver_setup(
+        tmp_path,
+        monkeypatch,
+        answers_in_room=lambda _room_id: still_poster,
+    )
     to_thread = asyncio.to_thread
     prepared = False
 
     async def selection_work(*args: object, **kwargs: object) -> object:
-        nonlocal prepared
+        nonlocal prepared, still_poster
         result = await to_thread(*args, **kwargs)
+        if not client.joined_members.await_count:
+            return result  # The scope-independent thread override is loaded before membership.
         prepared = True
         if change == "blocked":
             client.olm.device_store[USER]["REQUESTER"].trust_state = TrustState.blacklisted
-        elif change == "left":
-            client.joined_members.return_value = joined_response(router, agent)
-        elif change == "redacted":
-            redacted = root_event(
-                content={},
-                unsigned={"redacted_because": {"type": "m.room.redaction", "sender": USER, "content": {}}},
+        elif change == "replaced":
+            client.olm.device_store[USER]["REQUESTER"] = OlmDevice(
+                USER,
+                "REQUESTER",
+                {"ed25519": "replacement", "curve25519": "new-curve"},
             )
-            client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(redacted.source)
+        elif change == "poster":
+            still_poster = False
         else:
             current[0] = current[0].model_copy(deep=True)
         return result
@@ -870,15 +982,15 @@ async def test_final_authorization_rechecks_after_selection_work(
     assert dropped(logs) == [
         {
             "blocked": "sender_device_changed",
-            "left": "not_joined",
+            "replaced": "sender_device_changed",
             "config": "config_changed",
-            "redacted": "thread_root_unreadable",
+            "poster": "scope_changed",
         }[change],
     ]
 
 
 @pytest.mark.asyncio
-async def test_config_reload_during_final_scope_await_prevents_delivery(
+async def test_config_reload_during_member_read_prevents_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -886,20 +998,15 @@ async def test_config_reload_during_final_scope_await_prevents_delivery(
     callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     original_config = current[0]
     membership = client.joined_members.return_value
-    membership_reads = 0
 
     async def joined_members(*_args: object) -> nio.JoinedMembersResponse:
-        nonlocal membership_reads
-        membership_reads += 1
-        if membership_reads == 2:
-            await asyncio.sleep(0)
-            current[0] = original_config.model_copy(deep=True)
+        current[0] = original_config.model_copy(deep=True)
         return membership
 
     client.joined_members.side_effect = joined_members
     with capture_logs() as logs:
         await callback(request())
-    assert membership_reads == 2
+    client.joined_members.assert_awaited_once_with(ROOM)
     assert current[0] is not original_config
     sent.assert_not_awaited()
     assert dropped(logs) == ["config_changed"]
@@ -937,8 +1044,8 @@ async def test_catalog_receiver_delivers_through_public_nio_transport(
             peer_keys["keys"]["ed25519:DESKTOP"],
         )
         await registered.call_args.args[0](event)
-        assert scope_client.joined_members.await_count == 2
-        assert scope_client.room_get_event.await_count == 2
+        scope_client.joined_members.assert_awaited_once_with(ROOM)
+        scope_client.room_get_event.assert_awaited_once_with(ROOM, "$root")
         deliveries = [item for item in requests if "/sendToDevice/" in item["path"]]
         assert len(deliveries) == 1
         messages = deliveries[0]["body"]["messages"]

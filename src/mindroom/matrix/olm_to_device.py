@@ -170,18 +170,22 @@ type _WorkPhase = Literal["scope", "preparation", "revalidation", "encrypted_sen
 
 @dataclass(slots=True)
 class ToDevicePhaseTiming:
-    """Track where this request's callback was interrupted, not what caused the stall."""
+    """Track time spent in receiver phases, without attributing the cause of a stall."""
 
     _phase: Literal["queue"] | _WorkPhase = field(default="queue", init=False)
     _work_started: float | None = field(default=None, init=False)
     _phase_started: float | None = field(default=None, init=False)
+    _completed_ms: dict[str, int] = field(default_factory=dict, init=False)
 
     def enter(self, phase: _WorkPhase) -> None:
         """Mark a receiver phase, up to the handoff to the encrypted transport."""
-        self._phase = phase
-        self._phase_started = time.monotonic()
+        now = time.monotonic()
+        if self._phase_started is not None:
+            self._completed_ms[f"{self._phase}_ms"] = round((now - self._phase_started) * 1000)
         if self._work_started is None:
-            self._work_started = self._phase_started
+            self._work_started = now
+        self._phase = phase
+        self._phase_started = now
 
     def timeout_fields(self, received: float) -> dict[str, object]:
         """Time spent queued, in the interrupted phase, and in the receiver overall."""
@@ -194,6 +198,12 @@ class ToDevicePhaseTiming:
             "phase_ms": round((now - phase_started) * 1000),
             "elapsed_ms": round((now - received) * 1000),
         }
+
+    def answered_fields(self, received: float) -> dict[str, object]:
+        """Return queue, receiver, and individual phase durations for an answered request."""
+        fields = self.timeout_fields(received)
+        phase, phase_ms = fields.pop("phase"), fields.pop("phase_ms")
+        return {**self._completed_ms, **fields, f"{phase}_ms": phase_ms}
 
 
 @dataclass(kw_only=True)
