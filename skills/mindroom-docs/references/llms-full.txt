@@ -4171,6 +4171,7 @@ Warm compaction does not use a summary model on a different [Codex connection](h
 Set `defaults.compaction.idle.allow_cold: true` to pay for a fresh text summary when no usable warm prefix is available (boolean, default `false`).
 Cold compaction uses the scope's authorized summary model only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
 A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.
+MindRoom skips saving a cold summary if it cannot estimate that the new summary and capped tail fit the budgets of the schedule routes it has seen.
 A prompt-only schedule (`history_limit: 0`), a resolved thread, or an authored scope replay limit does not qualify.
 A fresh summary does not warm the conversation's cache, but it can spare the next ordinary reply from having to summarize the backlog.
 

@@ -167,46 +167,43 @@ def _scheduled_tail_bound(
     )
 
 
-def _scheduled_summary_headroom(run: AnyRunRecord, tail_tokens: int | None) -> int:
-    # Use the capped turn's actual route without loading or calling it for maintenance.
-    match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
-        case {
-            "prepared_context": {"tokens": int(total)},
-            "compaction": {
-                "request_tokens": int(request),
-                "trigger_tokens": int(trigger),
-                "limit_tokens": int(input_limit),
-                "replay_plan": {"estimated_tokens": int(history)},
-            },
-        } if tail_tokens is not None and 0 <= history <= total and request >= 0:
-            return min(trigger, input_limit) - max(request, total - history + tail_tokens)
-        case _:
-            return 0
-
-
 def _capped_schedule_bounds(
     storage: ConversationStore,
     session: ConversationSession,
     runs: Sequence[AnyRunRecord],
     history_settings: ResolvedHistorySettings,
 ) -> tuple[int, int | None]:
-    # A fold hides runs from replay, not from the log or from future schedule ticks.
+    # A fold hides payloads from replay, not the routes that will consume the next summary.
     recorded = (
-        runs
-        if session.summary is None
-        else scope_visible_runs(
-            replace(session, runs=[entry.run for entry in storage.logged_runs(session.session_id)]),
-        )
+        storage.capped_run_metadata(session.session_id, owner_scope(session))
+        if session.summary is not None
+        else [(run.model_name, run.model_provider, run.model, run.metadata or {}) for run in runs]
     )
-    tails: dict[int, int | None] = {}
-    headroom = None
-    for run in recorded:
-        if not (limit := _scheduled_history_limit(run.metadata or {})):
+    budgets: dict[tuple[int, str | None, str | None, str | None], int | None] = {}
+    for alias, provider, model, metadata in recorded:
+        if not (cap := _scheduled_history_limit(metadata)):
             continue
-        if limit not in tails:
-            tails[limit] = _scheduled_tail_bound(session, history_settings, limit)
-        available = _scheduled_summary_headroom(run, tails[limit])
-        headroom = available if headroom is None else min(headroom, available)
+        route = (cap, alias, provider, model)
+        budgets.setdefault(route, None)
+        match metadata.get(AI_RUN_METADATA_KEY):
+            case {
+                "prepared_context": {"tokens": int(total)},
+                "compaction": {
+                    "trigger_tokens": int(trigger),
+                    "limit_tokens": int(input_limit),
+                    "replay_plan": {"mode": "configured" | "limited", "estimated_tokens": int(history)},
+                },
+            } if 0 <= history <= total:
+                # Latest usable sizing for this route. Replace its old summary and tail, not its static prompt.
+                budgets[route] = min(trigger, input_limit) - (total - history)
+    tails = {cap: _scheduled_tail_bound(session, history_settings, cap) for cap in {route[0] for route in budgets}}
+    headroom = min(
+        (
+            budget - tail if budget is not None and (tail := tails[cap]) is not None else 0
+            for (cap, *_), budget in budgets.items()
+        ),
+        default=None,
+    )
     return max(tails, default=0), headroom
 
 
@@ -587,11 +584,8 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         runs,
         inputs.history_settings,
     )
-    validate_summary = None
-    if headroom is not None:
-        if headroom <= _scheduled_summary_bound(""):
-            return None
-        validate_summary = partial(_check_scheduled_summary, headroom=headroom)
+    if headroom is not None and headroom <= _scheduled_summary_bound(""):
+        return None
     keep_recent_runs = _cold_retained_runs(runs, scheduled_limit)
     if keep_recent_runs == len(runs):
         return None
@@ -613,5 +607,5 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         max_summary_tokens=cap,
         before_tokens=before,
         keep_recent_runs=keep_recent_runs,
-        validate_summary=validate_summary,
+        validate_summary=partial(_check_scheduled_summary, headroom=headroom) if headroom is not None else None,
     )

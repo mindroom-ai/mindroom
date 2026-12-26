@@ -40,7 +40,7 @@ from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
-from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY, SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
     RunColumns,
@@ -877,6 +877,30 @@ class ConversationStore:
         """Return the session's top-level runs with their places in its log, as ``logged_runs`` reads them."""
         with self.transaction(write=False) as connection:
             return logged_runs(connection, self.names, session_id)
+
+    def capped_run_metadata(
+        self,
+        session_id: str,
+        scope: HistoryScope,
+    ) -> list[tuple[str | None, str | None, str | None, dict[str, Any]]]:
+        """Read visible capped runs' model alias, provider, ID and metadata in log order, including folded runs."""
+        with self._read_connection() as connection:
+            field = "CAST({} AS json)->>'{}'" if isinstance(connection, PostgresSession) else "json_extract({}, '$.{}')"
+            cap = field.format("run.metadata", SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY)
+            model = ", ".join(field.format("run.record", key) for key in ("model_name", "model_provider", "model"))
+            summaries = relation(connection, self.names.log_summaries)
+            rows = connection.execute(
+                f"SELECT {model}, run.metadata FROM {relation(connection, self.names.log_runs)} AS run "  # noqa: S608
+                "WHERE run.session_id = ? AND run.scope_key = ? AND run.kind = ? AND run.parent_run_id IS NULL "
+                f"AND run.status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) AND {cap} IS NOT NULL "
+                f"AND {_after_latest_summary_sql('run', summaries, barrier_only=True)} ORDER BY run.seq",
+                (session_id, scope.key, scope.kind),
+            )
+            return [
+                (alias, provider, model_id, metadata)
+                for alias, provider, model_id, raw in rows
+                if (metadata := decoded_mapping(raw)) is not None
+            ]
 
     def log_end(self) -> int:
         """Return the last place the database's log handed out, or 0 before its first run; later saves place after it."""
