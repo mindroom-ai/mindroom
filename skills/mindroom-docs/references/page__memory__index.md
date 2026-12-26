@@ -54,6 +54,7 @@ OpenClaw-compatible agents use this same backend selection.
 ## Find Anything Embeddings
 
 Set `recall.enabled: true` to let eligible signed-in MindRoom Chat users opt into meaning search using this instance's `memory.embedder`.
+After startup or a valid config reload, Chat can discover that meaning search is enabled in rooms where MindRoom advertises a direct API address, but the API still checks eligibility for each request.
 The setting is a boolean and defaults to `false`; you can enable it with `memory.backend: none`.
 This service supports the `openai` embedder with either a local or hosted OpenAI-compatible endpoint and requires an explicit model and base URL.
 Set the base URL in `memory.embedder.config.host` or `OPENAI_BASE_URL`; for a keyed endpoint set an explicit `api_key` or `credentials_service` on that embedder.

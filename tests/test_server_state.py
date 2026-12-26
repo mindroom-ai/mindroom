@@ -11,10 +11,12 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import bot as bot_module
+from mindroom.api import main as api_main
 from mindroom.bot import AgentBot
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.recall import RecallConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.matrix import client_room_admin
 from mindroom.matrix.event_types import MINDROOM_SERVER_EVENT_TYPE
@@ -359,13 +361,66 @@ async def test_a_reload_that_changes_the_role_publishes_it_where_the_entity_is(
     assert publish.await_args_list == (expected if published else [])
 
 
+@pytest.mark.asyncio
+async def test_reloading_recall_adds_and_removes_the_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reloading recall replaces the published state in a joined room without replacing the bot."""
+    runtime_paths = orchestrator_runtime_paths(tmp_path)
+    api_main.initialize_api_app(api_main.app, runtime_paths)
+    config = bind_runtime_paths(
+        Config(
+            agents={"helper": AgentConfig(display_name="Helper")},
+            models={"default": ModelConfig(provider="openai", id="test-model")},
+        ),
+        runtime_paths,
+    )
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=config, api_enabled=True)
+    user = AgentMatrixUser(
+        agent_name="helper",
+        user_id=entity_ids(config, runtime_paths)["helper"].full_id,
+        display_name="Helper",
+        password=TEST_PASSWORD,
+    )
+    bot = AgentBot(user, rooms=[], orchestrator=orchestrator)
+    base = {"api_origin": "http://localhost:8765", "computer": False}
+    enabled = {**base, "recall": {"v": 1}}
+    client = make_matrix_client_mock(user_id=user.user_id)
+    client.rooms = {ROOM: MagicMock()}
+    client.room_put_state.return_value = nio.RoomPutStateResponse(event_id="$state", room_id=ROOM)
+    bot.client = client
+    bot.running = True
+    orchestrator.fleet.add("helper", bot)
+    monkeypatch.setattr(AgentBot, "refresh_presence", AsyncMock())
+    try:
+        for recall_enabled, before, after in [(True, base, enabled), (False, enabled, base)]:
+            edited = config.model_copy(update={"recall": RecallConfig(enabled=recall_enabled)})
+            client.room_get_state_event.return_value = nio.RoomGetStateEventResponse(
+                before,
+                MINDROOM_SERVER_EVENT_TYPE,
+                user.user_id,
+                ROOM,
+            )
+            client.room_put_state.reset_mock()
+            write_config_yaml(edited, runtime_paths.config_path)
+            assert await orchestrator.config_reload._update_config() is False
+            assert orchestrator.agent_bots["helper"].client is client
+            writes = [
+                write for write in client.room_put_state.await_args_list if write.args[1] == MINDROOM_SERVER_EVENT_TYPE
+            ]
+            assert writes == [call(ROOM, MINDROOM_SERVER_EVENT_TYPE, after, state_key=user.user_id)]
+    finally:
+        bot.client = None
+        await orchestrator.stop()
+
+
+@pytest.mark.parametrize("recall_enabled", [False, True], ids=["recall-off", "recall-on"])
 @pytest.mark.parametrize("public_origin", [True, False])
 def test_p1_server_state_advertises_matrix_http_independently_of_origin(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     public_origin: bool,
+    recall_enabled: bool,
 ) -> None:
-    """The two frozen hints use only the bot's active device, and only when the API runs."""
+    """Matrix HTTP needs an active device, while recall needs a direct API origin."""
     env = (
         {"MINDROOM_PUBLIC_URL": "https://mindroom.example.org"}
         if public_origin
@@ -373,10 +428,15 @@ def test_p1_server_state_advertises_matrix_http_independently_of_origin(
     )
     paths = _paths(tmp_path, **env)
     monkeypatch.setattr(server_state, "worker_computer_provider", lambda *_args: object())
-    config = Config(agents={"helper": AgentConfig(display_name="Helper", role=" Helper ")})
-    expected = {"role": "Helper", "matrix_http": {"v": 1, "device_id": "DEV1234567"}}
+    config = Config(
+        agents={"helper": AgentConfig(display_name="Helper", role=" Helper ")},
+        recall=RecallConfig(enabled=recall_enabled),
+    )
+    expected: dict[str, object] = {"role": "Helper", "matrix_http": {"v": 1, "device_id": "DEV1234567"}}
     if public_origin:
         expected |= {"api_origin": "https://mindroom.example.org", "computer": True}
+        if recall_enabled:
+            expected["recall"] = {"v": 1}
     assert (
         server_state_content("helper", config, paths, api_enabled=True, matrix_http_device_id="DEV1234567") == expected
     )
