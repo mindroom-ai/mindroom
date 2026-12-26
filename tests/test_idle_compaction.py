@@ -21,6 +21,7 @@ from structlog.testing import capture_logs
 
 from mindroom.active_runs import ActiveRunPublisher
 from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_run_metadata import build_prepared_history_metadata_content
 from mindroom.bot import AgentBot
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
@@ -68,8 +69,8 @@ from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
-from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
-from mindroom.llm.provider import Capabilities, ModelRequest
+from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE, PromptCachePolicy
+from mindroom.llm.provider import Capabilities, ModelRequest, TokenCounter
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
@@ -98,6 +99,7 @@ from mindroom.session_storage.postgres_backend import PostgresSession
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
+from mindroom.token_counting.counts import utf8_byte_bound
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
@@ -260,9 +262,9 @@ class _Environment:
         self.service.note_turn_finished("agent", target or _TARGET, _REQUESTER)
 
     async def due(self) -> None:
-        # Drive one due deadline without a real-time wait; the worker loop is exercised separately.
-        for key, candidate in tuple(self.service._pending.items()):
-            if candidate.wake_at <= self.now:
+        # Drain due candidates (including newly queued cold work) without waiting for real time.
+        while due := [(key, c) for key, c in self.service._pending.items() if c.wake_at <= self.now]:
+            for key, candidate in due:
                 await self.service._process_candidate(key, candidate)
 
     def seed(
@@ -274,6 +276,7 @@ class _Environment:
         report_usage: bool = True,
         target: MessageTarget = _TARGET,
         entity: str = "agent",
+        older_runs: int = 0,
     ) -> ConversationStore:
         run = _run("warm", text, at=_T0, session=target.session_id)
         run.agent_id = entity
@@ -281,7 +284,8 @@ class _Environment:
         reply = run.messages[-1]
         if report_usage:
             reply.metrics = usage(input_tokens=2500 if text == _LARGE else 20, output_tokens=10)
-        request = ModelRequest(messages=tuple(run.messages[:1]))
+        earlier = [_run(f"older-{i}", session=target.session_id, at=_T0 - 1) for i in range(older_runs)]
+        request = ModelRequest(messages=(*(msg for older in earlier for msg in older.messages), run.messages[0]))
         stamp_request_identity(reply, self.model, request)
         scope = HistoryScope("agent", entity)
         store = create_scope_session_storage(
@@ -292,7 +296,12 @@ class _Environment:
         )
         seed_session(
             store,
-            ConversationSession(session_id=target.session_id, kind="agent", owner_id=entity, runs=[run]),
+            ConversationSession(
+                session_id=target.session_id,
+                kind="agent",
+                owner_id=entity,
+                runs=[*earlier, run],
+            ),
         )
         with store.transaction(write=True) as connection:
             connection.execute(
@@ -1905,6 +1914,42 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
     assert [run.run_id for run in _stored(store).runs] == ["warm"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong_frame", [False, True])
+async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
+    idle_compaction_env: _Environment,
+    wrong_frame: bool,
+) -> None:
+    """A rejected warm prefix can fall back after the quiet interval, but a failed warm call cannot."""
+    case = idle_compaction_env
+    case.config.models["default"] = ModelConfig(
+        provider="ollama",
+        id="scripted-model",
+        context_window=32_000,
+        extra_kwargs={"keep_alive": "1m"},
+    )
+    case.model.identity = model_identity(case.config.models["default"])
+    case.model.capabilities = Capabilities(prompt_cache=PromptCachePolicy.fixed(60))
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    assert settings.idle is not None
+    settings.threshold_tokens = 5_000
+    settings.idle.allow_cold = True
+    case.model.turns[:] = [summary_steps(summary_turn(None, stop_reason="output_limit"))]
+    case.xml.turns[:] = [summary_steps("Short durable recap.")]
+    store = case.seed(wrong_frame=wrong_frame, older_runs=3, report_usage=False)
+    case.note()
+    case.now += 41  # Before the conservative warm cutoff for a nominal one-minute cache.
+    with capture_logs() as logs:
+        await case.due()
+    assert len(case.model.requests) == int(not wrong_frame), logs
+    assert not case.xml.requests
+    case.now += 19
+    await case.due()
+    assert len(case.xml.requests) == int(wrong_frame)
+    assert (_stored(store).summary is not None) is wrong_frame
+
+
 def _seed_cold(
     case: _Environment,
     monkeypatch: pytest.MonkeyPatch,
@@ -1941,15 +1986,30 @@ def _seed_cold(
     latest.messages[-1].metrics = usage(input_tokens=22, output_tokens=5)
     assert latest.metadata is not None
     latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = limit
-    latest.metadata[AI_RUN_METADATA_KEY] = {"compaction": {"replay_plan": {"mode": "limited" if limit else "disabled"}}}
+    latest.metadata[AI_RUN_METADATA_KEY] = {
+        "prepared_context": {"tokens": 200},
+        "compaction": {
+            "request_tokens": 200,
+            "trigger_tokens": 5_000,
+            "limit_tokens": 11_500,
+            "replay_plan": {"mode": "limited" if limit else "disabled", "estimated_tokens": 100},
+        },
+    }
     assert store.save_run(session, latest, record_usage=False) == "written"
     return store
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("limit", "allow", "older_runs", "compacts"),
-    [(2, True, 3, True), (0, True, 3, False), (2, False, 3, False), (2, True, 1, False)],
+    ("limit", "allow", "older_runs", "schedule_window", "compacts"),
+    [
+        (2, True, 3, 1_500, True),
+        (0, True, 3, 12_000, False),
+        (2, False, 3, 12_000, False),
+        (2, True, 1, 12_000, False),
+        (2, True, 3, 600, False),
+        (2, True, 3, 2_100, False),
+    ],
 )
 async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
     idle_compaction_env: _Environment,
@@ -1958,13 +2018,22 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
     limit: int,
     allow: bool,
     older_runs: int,
+    schedule_window: int,
     compacts: bool,
 ) -> None:
     """Cold compaction preserves the raw cap and the ordinary summary replay contract."""
     case = idle_compaction_env
     store = _seed_cold(case, monkeypatch, limit=limit, allow=allow, older_runs=older_runs)
+    case.config.models["schedule"].context_window = schedule_window
+    schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+    if schedule_window == 600:
+        case.xml.turns[:] = [summary_steps("Old detail. " * 80)]
+    elif schedule_window == 2_100:
+        # Simulate a different tokenizer: the ordinary route accepts this summary, but the schedule cannot.
+        schedule_model.token_counter = TokenCounter(estimate=utf8_byte_bound)
+        case.xml.turns[:] = [summary_steps("Old detail. " * 130)]
 
-    async def capped_replay() -> tuple[list[str | list[dict[str, Any]] | None], str | None]:
+    async def capped_replay(*, stamp: bool = False) -> tuple[list[str | list[dict[str, Any]] | None], str | None]:
         prepared = await prepare_execution_context(
             make_turn_context(
                 "agent",
@@ -1972,7 +2041,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
                 scheduled_history_budget=ScheduledHistoryBudget(limit, "$tick"),
             ),
             scope_context=load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None),
-            model=case.model,
+            model=schedule_model,
             runtime_model=resolve_turn_model(
                 case.config,
                 case.paths,
@@ -1990,6 +2059,15 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
             timezone="UTC",
             pruned_tool_output_version=1,
         )
+        decision = prepared.prepared_history.compaction_decision
+        assert decision is not None
+        assert decision.mode == "none"
+        if stamp:
+            session = _stored(store)
+            latest = session.runs[-1]
+            assert latest.metadata is not None
+            latest.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
+            assert store.save_interrupted_record(session, latest) == "written"
         return [
             msg.content for msg in prepared.history
         ], prepared.summary.text if prepared.summary is not None else None
@@ -2003,7 +2081,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
     case.bot.lifecycle.on_response_finished = partial(case.service.note_turn_finished, "agent")
 
     async def scheduled_turn() -> Owned:
-        assert await capped_replay() == (expected, None)
+        assert await capped_replay(stamp=True) == (expected, None)
         return Owned()
 
     await case.bot.lifecycle.run_locked_response(
@@ -2024,7 +2102,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
     assert [run.run_id for run in saved.runs][-1:] == ["latest"]
     assert await capped_replay() == (expected, saved.summary.text if saved.summary is not None else None)
     assert not case.model.requests
-    assert len(case.xml.requests) == int(compacts)
+    assert len(case.xml.requests) == int(compacts or schedule_window == 2_100)
     if compacts:
         assert saved.summary is not None
         assert saved.summary.text == "Short durable recap."
@@ -2145,7 +2223,6 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: PLR09
                     display_name="Warm",
                     role="Test",
                     model="warm",
-                    compaction={"idle": {"allow_cold": False}},
                 )
                 case.model.identity = model_identity(warm)
                 case.model.capabilities = Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE)

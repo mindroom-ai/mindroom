@@ -5909,6 +5909,7 @@ depends_on = ["mindroom.llm"]
 visibility = [
     "mindroom.plugin_loop_hooks",
     "mindroom.history.native_checkpoint",
+    "mindroom.history.idle_compaction",
     "mindroom.history.conversation_text",
     "mindroom.history.interrupted_replay",
     "mindroom.history.mid_turn_compaction",
@@ -5977,6 +5978,8 @@ depends_on = [
     "mindroom.history.replay",
     "mindroom.history.runtime",
     "mindroom.history.storage",
+    "mindroom.history.summary_call",
+    "mindroom.history.summary_message",
     "mindroom.history.summarizer",
     "mindroom.history.tool_pruning",
     "mindroom.history.types",

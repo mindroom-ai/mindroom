@@ -7,7 +7,7 @@ import json
 import time
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.history.compaction import compact_scope_history
@@ -16,10 +16,17 @@ from mindroom.history.native_checkpoint import (
     native_prefix_overhead,
     pending_idle_compaction_is_current,
 )
-from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_tokens, scope_visible_runs
+from mindroom.history.replay import (
+    estimate_prompt_visible_history_tokens,
+    estimate_summary_tokens,
+    prompt_visible_history,
+    scope_visible_runs,
+)
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
 from mindroom.history.storage import read_scope_state, record_summary_usage, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
+from mindroom.history.summary_call import SummaryBudgetExceededError
+from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
@@ -41,7 +48,12 @@ if TYPE_CHECKING:
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
-    from mindroom.history.types import CompactionOutcome, HistoryPreparationInputs, ResolvedHistoryExecutionPlan
+    from mindroom.history.types import (
+        CompactionOutcome,
+        HistoryPreparationInputs,
+        ResolvedHistoryExecutionPlan,
+        ResolvedHistorySettings,
+    )
     from mindroom.llm.messages import Message
     from mindroom.llm.prompt_cache import PromptCachePolicy
     from mindroom.llm.provider import ModelIdentity, ModelProvider
@@ -129,6 +141,52 @@ def _cold_retained_runs(runs: Sequence[AnyRunRecord], scheduled_limit: int | Non
         if messages_needed <= 0:
             return kept
     return len(runs)
+
+
+def _wire_text_bound(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=True)) + _PLAIN_ANSWER_WRAPPER_BYTES
+
+
+def _scheduled_summary_headroom(
+    run: AnyRunRecord,
+    session: ConversationSession,
+    history_settings: ResolvedHistorySettings,
+    limit: int,
+) -> int:
+    # The capped turn's plan reflects the route it actually used, without loading or calling that route for idle work.
+    match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
+        case {
+            "prepared_context": {"tokens": int(total)},
+            "compaction": {
+                "request_tokens": int(request),
+                "trigger_tokens": int(trigger),
+                "limit_tokens": int(input_limit),
+                "replay_plan": {"estimated_tokens": int(history)},
+            },
+        } if 0 <= history <= total and request >= 0:
+            pass
+        case _:
+            return 0
+    # The next capped tail can include the latest answer, which was not in the previous request's replay estimate.
+    # Bound serialized text across tokenizers, but don't guess how a different provider counts attachments.
+    tail = prompt_visible_history(session, history_settings, max_messages=limit)
+    if any(m.images or m.audio or m.videos or m.files for m in tail):
+        return 0
+    tail_tokens = sum(
+        _wire_text_bound((m.content, m.tool_calls, m.provider_data, m.reasoning_content, m.redacted_reasoning_content))
+        for m in tail
+    )
+    return min(trigger, input_limit) - max(request, total - history + tail_tokens)
+
+
+def _scheduled_summary_bound(summary: str) -> int:
+    return _wire_text_bound(compaction_summary_message(summary, run_local=False).content)
+
+
+def _check_scheduled_summary(summary: str, *, headroom: int) -> None:
+    if _scheduled_summary_bound(summary) > headroom:
+        msg = "The summary may exceed the capped schedule's replay budget."
+        raise SummaryBudgetExceededError(msg)
 
 
 def _idle_timing(
@@ -237,7 +295,7 @@ def fast_below_idle_threshold(
         return False
     # An ASCII JSON string bounds even escaped text on byte-level tokenizers. Allow room for the wire's wrapper.
     counts = answer.metrics.tokens
-    wire_bound = len(json.dumps(text, ensure_ascii=True)) + _PLAIN_ANSWER_WRAPPER_BYTES
+    wire_bound = _wire_text_bound(text)
     tail_bound = max(wire_bound, counts.output_tokens) + counts.reasoning_tokens
     return reported + tail_bound < idle_threshold
 
@@ -311,8 +369,8 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     cold_summarizer: Callable[[SummaryUsageRecorder], Awaitable[Summarizer]] | None = None,
     before_request: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.time,
-) -> CompactionOutcome | None:
-    """Compact an eligible warm prefix or, if opted in, summarize accumulated durable history."""
+) -> CompactionOutcome | Literal["warm_miss"] | None:
+    """Compact warm or cold history; report a warm miss only when no warm request was made."""
     storage, session, plan = context.storage, context.session, inputs.execution_plan
     if session is None or idle_session_blocked(session):
         return None
@@ -481,11 +539,14 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
             )
         if outcome is not None or attempted_warm:
             return outcome
+    if idle_threshold is not None:
+        return "warm_miss"
 
     trigger, limit = plan.trigger_tokens, plan.limit_tokens
     if cold_summarizer is None or not plan.text_compaction_available or trigger is None or limit is None:
         return None
-    keep_recent_runs = _cold_retained_runs(runs, idle_scheduled_history_limit(runs, answer_run_id))
+    scheduled_limit = idle_scheduled_history_limit(runs, answer_run_id)
+    keep_recent_runs = _cold_retained_runs(runs, scheduled_limit)
     if keep_recent_runs == len(runs):
         return None
     estimate = partial(estimate_prompt_visible_history_tokens, history_settings=inputs.history_settings, model=model)
@@ -500,6 +561,20 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     cap = min(trigger - retained, limit // 2, history_budget - retained)
     if cap <= 0:
         return None
+    validate_summary = None
+    if scheduled_limit is not None:
+        anchor_run = next(run for run in reversed(runs) if run.run_id == answer_run_id)
+        headroom = await asyncio.to_thread(
+            _scheduled_summary_headroom,
+            anchor_run,
+            session,
+            inputs.history_settings,
+            scheduled_limit,
+        )
+        if headroom <= _scheduled_summary_bound(""):
+            return None
+        cap = min(cap, headroom)
+        validate_summary = partial(_check_scheduled_summary, headroom=headroom)
 
     return await compact_text(
         summarizer=await cold_summarizer(on_usage),
@@ -508,4 +583,5 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         max_summary_tokens=cap,
         before_tokens=before,
         keep_recent_runs=keep_recent_runs,
+        validate_summary=validate_summary,
     )

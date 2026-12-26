@@ -246,13 +246,14 @@ async def compact_scope_history(
     kind: CompactionKind = "pre_reply",
     require_unmodified_tail: bool = False,
     keep_recent_runs: int = 0,
+    validate_summary: Callable[[str], None] | None = None,
 ) -> CompactionOutcome | None:
     """Compact the scope owning ``session`` by appending summary rows that fold its oldest runs, chunk by chunk.
 
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
     ``complete`` receives the outcome after the last stored chunk. Idle text compaction can leave a recent suffix
-    untouched; idle warm compaction folds a single fork only.
+    untouched; idle warm compaction folds a single fork only. ``validate_summary`` can reject any chunk before storage.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
@@ -368,6 +369,7 @@ async def compact_scope_history(
             fork=fork,
             fork_only=fork_only,
             require_unmodified_tail=require_unmodified_tail,
+            validate_summary=validate_summary,
         )
     except ConversationChangedError:
         await run_session_storage_operation(
@@ -542,6 +544,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
     fork: SummaryFork | None = None,
     fork_only: bool = False,
     require_unmodified_tail: bool = False,
+    validate_summary: Callable[[str], None] | None = None,
 ) -> None:
     """Fold ``runs``, oldest first, into one appended summary row per chunk.
 
@@ -629,6 +632,8 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
             if chunk is None:
                 break
             remaining_after = remaining[len(chunk.included_runs) :]
+            if validate_summary is not None:
+                validate_summary(chunk.summary)
             summarizer.check_request_allowed()
             await before_persist(chunk.included_runs)
             summarizer.check_request_allowed()

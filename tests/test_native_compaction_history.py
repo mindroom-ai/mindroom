@@ -1243,7 +1243,7 @@ async def _idle(
     age: float = 10,
     threshold: int = 8_000,
 ) -> CompactionOutcome | None:
-    return await compact_idle_scope(
+    result = await compact_idle_scope(
         context,
         _inputs(config),
         model,
@@ -1251,6 +1251,7 @@ async def _idle(
         idle_threshold=threshold,
         clock=lambda: _WARM_AT + age,
     )
+    return None if result == "warm_miss" else result
 
 
 @contextmanager
