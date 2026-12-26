@@ -102,7 +102,8 @@ Icons use Matrix `mxc://` URIs only; other local icon rules are on the [model co
 
 The answering account stops processing a request after 12 seconds, but a response already handed to nio is not retracted.
 Admission caps queued/in-flight requests at eight, and at four per Matrix user across all of that user's devices, and accepts at most eight fresh requests per user in 12 seconds; concurrent duplicate requests share the active request.
-A cached membership check filters requests before catalog preparation can upload icons, but never authorizes a reply.
+A cached membership check filters known nonmembers but never authorizes a reply.
+If the requester is missing from a partial roster, discovery skips local icons and lets the live membership read decide.
 Discovery prepares the catalog alongside the optional root read, then reads joined membership once to authorize the response and select its agents, not counting retries.
 Before handing the response to nio, the answering account rechecks the config, its room poster role, and the requesting device without another network call.
 A requester who loses room access after the authoritative member read can still receive that already-authorized catalog.

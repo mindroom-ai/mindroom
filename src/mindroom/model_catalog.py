@@ -151,8 +151,8 @@ class ModelCatalog:
                     for entry in entries:
                         entry["icon_url"] = uri
 
-    async def snapshot(self, config: Config) -> tuple[list[ModelCatalogEntry], str]:
-        """Publish only model labels/identifiers and Matrix-hosted icon references."""
+    async def snapshot(self, config: Config, *, local_icons: bool = True) -> tuple[list[ModelCatalogEntry], str]:
+        """Build the catalog with Matrix icon URIs, optionally publishing local icons first."""
         entries: list[ModelCatalogEntry] = []
         entries_by_icon: dict[str, list[ModelCatalogEntry]] = {}
         for key, model in sorted(config.models.items()):
@@ -168,7 +168,7 @@ class ModelCatalog:
                 # Never fetch network URLs or expose a configured filesystem path.
                 elif "://" in icon or Path(icon).is_absolute():
                     logger.warning("model_catalog_icon_unavailable", model=key)
-                else:
+                elif local_icons:
                     entries_by_icon.setdefault(icon, []).append(entry)
             if model.reasoning is not None:
                 entry["reasoning_levels"] = list(model.reasoning.levels)

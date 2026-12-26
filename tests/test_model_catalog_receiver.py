@@ -345,6 +345,46 @@ async def test_unauthorized_requests_receive_nothing(
     assert dropped(logs) == ([] if reason is None else [reason])
 
 
+@pytest.mark.parametrize(
+    ("joined", "local_icon"),
+    [(True, False), (True, True), (False, True)],
+    ids=["joined-no-icon", "joined-local-icon", "not-joined-local-icon"],
+)
+@pytest.mark.asyncio
+async def test_requester_missing_from_partial_projection_gets_live_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    joined: bool,
+    local_icon: bool,
+) -> None:
+    """A Sliding Sync projection can omit a joined requester, but cannot authorize icon uploads for them."""
+    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
+    room = client.rooms[ROOM]
+    room.members_synced = False
+    room.remove_member(USER)
+    if local_icon:
+        Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
+        current[0].models["default"].icon = "icon.png"
+        current[0].models["hosted"] = ModelConfig(provider="openai", id="test-hosted", icon="mxc://localhost/hosted")
+    if not joined:
+        client.joined_members.return_value = joined_response(router, agent)
+
+    with capture_logs() as logs:
+        await callback(request())
+
+    client.joined_members.assert_awaited_once_with(ROOM)
+    client.upload.assert_not_awaited()
+    if joined:
+        sent.assert_awaited_once()
+        models = {entry["key"]: entry for entry in sent.call_args.kwargs["content"]["models"]}
+        assert "icon_url" not in models["default"]
+        if local_icon:
+            assert models["hosted"]["icon_url"] == "mxc://localhost/hosted"
+    else:
+        sent.assert_not_awaited()
+        assert dropped(logs) == ["not_joined"]
+
+
 @pytest.mark.parametrize("invited", [False, True], ids=["absent", "invited"])
 @pytest.mark.asyncio
 async def test_cached_nonmember_does_not_trigger_icon_upload(
@@ -352,7 +392,7 @@ async def test_cached_nonmember_does_not_trigger_icon_upload(
     monkeypatch: pytest.MonkeyPatch,
     invited: bool,
 ) -> None:
-    """A requester not known to be joined must not cause preparation work."""
+    """A requester known not to be joined must not cause preparation work."""
     callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
     current[0].models["default"].icon = "icon.png"

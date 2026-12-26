@@ -172,15 +172,17 @@ class _Receiver:
         config: Config,
         sender: str,
     ) -> tuple[tuple[list[ModelCatalogEntry], str], dict[str, str]]:
-        # Filter known nonmembers before doing icon work; only the later network read grants scope.
+        # Sliding Sync may omit joined users. Only a cached join allows local icon publication.
         if (room := self.client.rooms.get(request.room_id)) is None:
             raise ToDeviceDroppedError(reason="room_unavailable")
-        if (member := room.users.get(sender)) is None or member.invited:
+        member = room.users.get(sender)
+        if (member is None and room.members_synced) or (member is not None and member.invited):
             raise ToDeviceDroppedError(reason="not_joined")
 
+        snapshot = self.catalog.snapshot(config, local_icons=member is not None)
         if (thread_id := request.thread_id) is None:
-            return await self.catalog.snapshot(config), {}
-        catalog = asyncio.create_task(self.catalog.snapshot(config))
+            return await snapshot, {}
+        catalog = asyncio.create_task(snapshot)
         try:
             if (denial := await model_picker_thread_root_denial(self.client, request.room_id, thread_id)) is None:
                 overrides = await asyncio.to_thread(resolve_thread_model_override, self.paths, thread_id, config=config)
