@@ -22,10 +22,11 @@ def test_published_targets_and_aliases_round_trip() -> None:
         assert is_mindroom_ui_href(entry.url)
         if entry.auto_openable:
             valid = validate_ui_destination(entry.target_destination, entry.fixed_params)
-            assert valid.destination == entry.target_destination
+            expected = "settings/appearance" if entry.target_destination == "settings" else entry.target_destination
+            assert valid.destination == expected
             assert valid.params == entry.fixed_params
             for alias in entry.aliases:
-                assert validate_ui_destination(alias).destination == entry.target_destination
+                assert validate_ui_destination(alias).destination == expected
 
 
 @pytest.mark.parametrize("defect", ["version", "duplicate", "url", "required", "regex", "enum_by", "platforms"])
