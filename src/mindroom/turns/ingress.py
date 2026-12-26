@@ -391,6 +391,9 @@ class TurnIngress:
             local = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
         # A command that started here finishes from its checkpoint, even when a withdrawal left no text to parse.
         resume = local is True
+        # Any other replay settles who owns the message before its text counts: a withdrawal can still change that text.
+        if local is None and await self._stays_conversation(prepared_event, facts, command_text, edited=edited):
+            facts = replace(facts, suppress_command=True)
         is_command = resume or command_for(facts, command_text) is not None
         if (
             not is_command
@@ -403,26 +406,8 @@ class TurnIngress:
         if is_command and edited and not resume:
             if local is False:
                 return TurnDispatchOutcome.INTENTIONALLY_IGNORED
-            # A message edited to a command inside a batch was conversation there, and replays as that.
-            recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
-            # So does one whose model reply already took effect.
-            if (recorded is not None and recorded.is_coalesced) or await self._reply_took_effect(prepared_event):
-                facts = replace(facts, suppress_command=True)
             # The queue still runs it as a command, and can wait for a withdrawn edit without holding up the room.
             is_command = False
-        elif (
-            not is_command
-            and turn_dispatch_recovery_active()
-            and (goal := source_disposition_for(facts, command_text)) is not None
-        ):
-            # A goal the turn recorded keeps its reply. One that only a withdrawal restored may not take a reply over.
-            recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
-            if (
-                recorded is not None
-                and (recorded.source_dispositions or {}).get(prepared_event.event_id) is not goal
-                and await self._reply_took_effect(prepared_event)
-            ):
-                facts = replace(facts, suppress_command=True)
         if is_command:
             return await self._dispatch_command_control_input(
                 room=room,
@@ -441,6 +426,34 @@ class TurnIngress:
             ticket=ticket,
         )
         return TurnDispatchOutcome.DEFERRED
+
+    async def _stays_conversation(
+        self,
+        event: PreparedIngress,
+        facts: IngressFacts,
+        text: str,
+        *,
+        edited: bool,
+    ) -> bool:
+        """Return whether a replayed message already belongs to a conversation, whatever text it holds now or later."""
+        goal = source_disposition_for(facts, text) if command_for(facts, text) is None else None
+        # Only these can have such a turn, so a new ordinary message is not looked up.
+        if not (
+            edited
+            or event.event_id in self.deps.response_runner.lifecycle_coordinator.continued_replies
+            or (goal is not None and turn_dispatch_recovery_active())
+        ):
+            return False
+        recorded = await self.deps.turn_store.get_turn_record(event.event_id)
+        if recorded is None:
+            return False
+        if goal is None and recorded.is_coalesced:
+            # Inside a batch it was conversation.
+            return True
+        if goal is not None and (recorded.source_dispositions or {}).get(event.event_id) is goal:
+            # The turn started as this goal and keeps it.
+            return False
+        return await self._reply_took_effect(event)
 
     async def _reply_took_effect(self, event: PreparedIngress) -> bool:
         """Return whether a model reply to this message wrote anything or started a tool, in any of its spans.

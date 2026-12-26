@@ -1710,6 +1710,7 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: C901, PLR09
 
 
 @pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("withdraw_at", ["before-restart", "replay-queue"])
 @pytest.mark.parametrize(
     ("restored", "first_text", "stage"),
     [
@@ -1721,12 +1722,13 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: C901, PLR09
         pytest.param("/goal write the report", True, "visible", id="goal-as-first-sent"),
     ],
 )
-async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_command(  # noqa: PLR0915 - one restart flow
+async def test_restart_keeps_reply_ownership_when_a_withdrawn_edit_restores_a_command(  # noqa: C901, PLR0915 - one restart flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restored: str,
     first_text: bool,
     stage: str,
+    withdraw_at: str,
 ) -> None:
     """A restored command or goal never takes over a reply that showed output or ran a tool."""
     shown = stage == "visible"
@@ -1788,7 +1790,8 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
             [call] = recorded
             assert (call.type, call.tool_name) == ("tool_call_completed", "echo")
             assert ("tool", "echoed hi") in [(m.role, m.content) for m in turn.models["default"].requests[1].messages]
-        await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
+        if withdraw_at == "before-restart":
+            await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
         await turn.runner.inbox.finish_process_shutdown(timeout_seconds=4)
         await draining
 
@@ -1814,7 +1817,11 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
                 end=None,
             )
         await recovered.bot._take_over_replies()
-        await recovered.bot._journal_dispatcher.drain_once()
+        dispatcher = recovered.bot._journal_dispatcher
+        await dispatcher.drain_once()
+        if withdraw_at == "replay-queue":
+            assert recovered.bot._coalescing_gate.has_pending_source_event(_SOURCE)
+            await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
         await drain_coalescing(recovered.bot)
 
     assert await recovered.bot.journal_principal().goals.get(_ROOM, _SOURCE) is None
