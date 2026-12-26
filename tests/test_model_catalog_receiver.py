@@ -22,6 +22,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.olm_to_device import send_encrypted_to_device
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.model_catalog_receiver import (
     _MAX_USER_REQUESTS,
     _Receiver,
@@ -381,6 +382,74 @@ async def test_requester_missing_from_partial_projection_gets_live_scope(
         if local_icon:
             assert models["hosted"]["icon_url"] == "mxc://localhost/hosted"
     else:
+        sent.assert_not_awaited()
+        assert dropped(logs) == ["not_joined"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_requester_reuses_published_icons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Existing icon URIs do not require permission to upload during preparation."""
+    callback, client, current, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
+    icon = tmp_path / "icon.png"
+    Image.new("RGB", (1, 1), "red").save(icon)
+    current[0].models["default"].icon = icon.name
+    client.upload.return_value = nio.UploadResponse("mxc://localhost/image"), None
+    await callback(request())
+    published = sent.call_args.kwargs["content"]
+    assert published["models"][0]["icon_url"] == "mxc://localhost/image"
+
+    room = client.rooms[ROOM]
+    room.members_synced = False
+    room.remove_member(USER)
+    client.joined_members.reset_mock()
+    sent.reset_mock()
+    await callback(request())
+
+    sent.assert_awaited_once()
+    assert sent.call_args.kwargs["content"] == published
+    client.upload.assert_awaited_once()  # Only the request with a cached join uploaded.
+    client.joined_members.assert_awaited_once_with(ROOM)
+
+    Image.new("RGB", (1, 1), "blue").save(icon)
+    await callback(request())
+
+    assert "icon_url" not in sent.call_args.kwargs["content"]["models"][0]
+    client.upload.assert_awaited_once()
+
+
+@pytest.mark.parametrize("joined", [False, True], ids=["snapshot-not-joined", "snapshot-joined"])
+@pytest.mark.asyncio
+async def test_membership_snapshot_supersedes_projection_for_icon_uploads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    joined: bool,
+) -> None:
+    """The newest cached joined list decides whether preparation may publish local icons."""
+    callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
+    Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
+    current[0].models["default"].icon = "icon.png"
+    client.upload.return_value = nio.UploadResponse("mxc://localhost/image"), None
+    room = client.rooms[ROOM]
+    room.members_synced = False
+    if joined:
+        room.remove_member(USER)
+    else:
+        client.joined_members.return_value = joined_response(router, agent)
+    assert await ensure_room_membership_synced(client, room, sender_id=USER)
+    client.joined_members.reset_mock()
+
+    with capture_logs() as logs:
+        await callback(request())
+
+    if joined:
+        client.upload.assert_awaited_once()
+        client.joined_members.assert_awaited_once_with(ROOM)
+        sent.assert_awaited_once()
+        assert sent.call_args.kwargs["content"]["models"][0]["icon_url"] == "mxc://localhost/image"
+    else:
+        client.upload.assert_not_awaited()
+        client.room_get_event.assert_not_awaited()
+        client.joined_members.assert_not_awaited()
         sent.assert_not_awaited()
         assert dropped(logs) == ["not_joined"]
 

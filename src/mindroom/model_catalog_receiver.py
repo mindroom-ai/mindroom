@@ -23,6 +23,7 @@ from mindroom.matrix.olm_to_device import (
     register_admitted_to_device_callback,
     send_encrypted_to_device,
 )
+from mindroom.matrix.room_membership import room_membership_snapshot
 from mindroom.model_catalog import ModelCatalog
 from mindroom.model_selection_scope import model_picker_thread_root_denial, validate_model_picker_scope
 from mindroom.thread_models import resolve_thread_model_override
@@ -172,14 +173,17 @@ class _Receiver:
         config: Config,
         sender: str,
     ) -> tuple[tuple[list[ModelCatalogEntry], str], dict[str, str]]:
-        # Sliding Sync may omit joined users. Only a cached join allows local icon publication.
+        # Prefer an application snapshot over the partial Sliding Sync projection.
         if (room := self.client.rooms.get(request.room_id)) is None:
             raise ToDeviceDroppedError(reason="room_unavailable")
-        member = room.users.get(sender)
-        if (member is None and room.members_synced) or (member is not None and member.invited):
+        if (membership := room_membership_snapshot(room)) is not None:
+            joined = sender in membership.joined_user_ids
+        else:
+            joined = (member := room.users.get(sender)) is not None and not member.invited
+        if not joined and (membership is not None or room.members_synced):
             raise ToDeviceDroppedError(reason="not_joined")
 
-        snapshot = self.catalog.snapshot(config, local_icons=member is not None)
+        snapshot = self.catalog.snapshot(config, upload_icons=joined)
         if (thread_id := request.thread_id) is None:
             return await snapshot, {}
         catalog = asyncio.create_task(snapshot)

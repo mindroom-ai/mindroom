@@ -16187,6 +16187,7 @@ path = "mindroom.model_catalog_receiver"
 depends_on = [
     "mindroom.config.models",
     "mindroom.matrix.olm_to_device",
+    "mindroom.matrix.room_membership",
     "mindroom.model_catalog",
     "mindroom.model_selection_scope",
     "mindroom.thread_models",
