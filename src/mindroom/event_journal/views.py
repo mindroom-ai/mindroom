@@ -123,11 +123,9 @@ class ReplayView(PrincipalRows):
         self,
         event_id: str,
         content: Mapping[str, object],
-        *,
-        stopped_reply: bool = False,
     ) -> JournalEvent | None:
         """Store and return the updated pending message, if it still awaits dispatch."""
-        return await self._write(journal.revise_pending, event_id, content, stopped_reply=stopped_reply)
+        return await self._write(journal.revise_pending, event_id, content)
 
     async def settle(self, event_id: str) -> tuple[str, ...]:
         """Mark one event's semantic work terminal; return the replies that ends, as ``settle_many`` does."""

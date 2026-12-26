@@ -88,6 +88,7 @@ class IngressFacts:
     # Keep the command resolver and its handlers on the same generation through async dispatch.
     command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
     recovering_command: bool = False
+    suppress_command: bool = False
     _mixed_authorship: bool = field(default=False, kw_only=True, repr=False)
 
     @property
@@ -226,7 +227,7 @@ def command_for(facts: IngressFacts, command_text: str, source_count: int = 1) -
     command. A turn of several sources carries no command, and neither does a
     message aimed at the owner account alone: no agent runs it as its own.
     """
-    if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner:
+    if source_count != 1 or facts.source_kind != MESSAGE_SOURCE_KIND or facts.aimed_at_owner or facts.suppress_command:
         return None
     resolver = facts.command_plugins.commands.canonical_plugin_name if facts.command_plugins is not None else None
     parsed = command_parser.parse(
@@ -251,6 +252,7 @@ def source_disposition_for(facts: IngressFacts, text: str) -> SourceDisposition 
         or facts.sender_is_managed
         or facts.acts_for_requester
         or facts.aimed_at_owner
+        or facts.suppress_command
         or facts.source_kind not in _AUTHORED_SOURCE_KINDS
         or facts.origin.intent is not TurnIntent.USER_MESSAGE
     ):

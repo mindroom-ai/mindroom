@@ -739,7 +739,9 @@ def _withdraw_stopped_steer(
             assert queued.event.source["content"][ROUTE_REVISION_KEY] == [6, "$queued-edit"]
             if case == "withdrawn-steer":
                 assert queued.event.for_another_participant is True
-                assert queued.notice is None
+                assert queued.notice is not None
+                assert not queued.notice.active
+                assert queued.notice.stopped_reply
                 await withdraw_edit()
         return await run_backlog(key, gate)
 
@@ -1196,6 +1198,107 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     if root is None:
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
         assert [call.kwargs["prompt"] for call in prompt_summary.await_args_list] == [expected]
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["before-selection", "after-snapshot"])
+async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - controlled intake and snapshot timing
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    late: bool,
+) -> None:
+    """Live Queue keeps Alice ahead of Bob; late replay cannot run a batched edit as a command."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": []}, seed_source=False)
+    bob, root = "@bob:localhost", "$thread"
+    room = _room(bob)
+    room.members_synced = True
+    client = turn.bot.client
+    client.rooms[_ROOM] = room
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    dispatcher = turn.bot._journal_dispatcher
+    selected, peer, bob_follow_up = "$alice", "$alice-peer", "$bob"
+    withdrawn = "$withdrawn"
+    original = raw(selected, "Alice original", ts=3, sender=_REQUESTER, thread_id=root)
+    original["content"][MID_TURN_MODE_KEY] = "queue"
+    server = FakeClient(events={selected: original})
+    monkeypatch.setattr(client, "room_get_event", server.room_get_event)
+    monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
+    executor = type(turn.bot._command_turn_executor)
+    command = AsyncMock(return_value=False)
+    monkeypatch.setattr(executor, "execute_if_owned", command)
+    withdrew = False
+
+    async def withdraw() -> None:
+        nonlocal withdrew
+        await admit_dispatch_event(dispatcher, room, _redaction(withdrawn), EventKind.REDACTION, EventClass.ACTIONABLE)
+        withdrew = True
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        messages = await _projected_thread_messages(resolver, room_id, thread_id)
+        if late and not withdrew and any(message.latest_event_id == withdrawn for message in messages):
+            await withdraw()
+        return thread_history_result(messages, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    mentioned = {"m.mentions": {"user_ids": [_AGENT_ID]}}
+    threaded: dict[str, object] = {
+        "msgtype": "m.text",
+        "m.relates_to": {"rel_type": "m.thread", "event_id": root},
+        MID_TURN_MODE_KEY: "queue",
+    }
+
+    async def queue_follow_ups() -> None:
+        await _dispatch_room_message(turn, selected, 3, original["content"])
+        await _dispatch_room_message(turn, peer, 4, threaded | {"body": "Alice peer"})
+        if late:
+            command_edit = raw("$command-edit", "/model default", ts=5, sender=_REQUESTER, replaces=peer)
+            await _dispatch_room_message(turn, "$command-edit", 5, command_edit["content"])
+        edit = raw(withdrawn, "Withdrawn Alice text", ts=6, sender=_REQUESTER, replaces=selected)
+        await _dispatch_room_message(turn, withdrawn, 6, edit["content"])
+        await _dispatch_room_message(
+            turn,
+            bob_follow_up,
+            7,
+            threaded | mentioned | {"body": "Bob follow-up"},
+            sender=bob,
+        )
+        if not late:
+            await withdraw()
+
+    model = turn.models["default"]
+    model.turns.extend([[Await(queue_follow_ups), *answer("First answer")], *[answer("Follow-up answer")] * 3])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(
+            turn,
+            root,
+            1,
+            {"msgtype": "m.text", "body": "Context from Bob"},
+            sender=bob,
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+        await _dispatch_room_message(turn, _SOURCE, 2, threaded | mentioned | {"body": "First question"})
+        await drain_coalescing(turn.bot)
+        await dispatcher.drain_once()
+        if retry := dispatcher._worker._room_retries.get(_ROOM):
+            await retry.task
+            await dispatcher.drain_once()
+        await drain_coalescing(turn.bot)
+
+    assert withdrew
+    command.assert_not_awaited()
+    if not late:
+        assert _answered_sources(turn) == [_SOURCE, peer, bob_follow_up]
+        alice_prompt = "\n".join(_contents(model.requests[1]))
+        assert "Alice original" in alice_prompt
+        assert "Alice peer" in alice_prompt
+        assert "Withdrawn Alice text" not in alice_prompt
+    for source_id in (selected, peer, bob_follow_up):
+        assert not await turn.bot.journal_principal().is_pending(source_id)
 
 
 async def test_withdrawn_queued_command_recovers_checkpointed_result(

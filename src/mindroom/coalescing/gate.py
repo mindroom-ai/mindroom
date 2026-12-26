@@ -35,6 +35,7 @@ from .batch import (
     edited_source_content,
     is_active_follow_up_coalescing_key,
     pending_event_addressing,
+    queued_edit_id,
     split_reply_segment,
 )
 from .cleanup import (
@@ -249,6 +250,7 @@ class CoalescingGate:
         is_preparing_replay: Callable[[str, str | None], bool] | None = None,
         hold_interrupted_replay: Callable[[TurnClaim, str, str | None], None] | None = None,
         timestamp_formatter: TimestampFormatter | None = None,
+        repair_queued_edits: Callable[[tuple[PendingEvent, ...]], Awaitable[None]] | None = None,
         on_dispatch_failure: Callable[[str, tuple[str, ...]], None] | None = None,
         on_undelivered_source: Callable[[str, str], None] | None = None,
         on_intentionally_ignored_sources: Callable[[tuple[str, ...]], Awaitable[None]] | None = None,
@@ -261,6 +263,7 @@ class CoalescingGate:
         sources the gate no longer owns back to the journal.
         """
         self._dispatch_turn = dispatch_turn
+        self._repair_queued_edits = repair_queued_edits
         self._debounce_seconds = debounce_seconds
         self._is_shutting_down = is_shutting_down
         self._wait_for_thread_response_idle = wait_for_thread_response_idle
@@ -312,6 +315,7 @@ class CoalescingGate:
         body: str,
         new_content: Mapping[str, Any],
         for_another_participant: bool | None,
+        expected_edit_id: str | None = None,
     ) -> tuple[CoalescingKey, PendingEvent] | None:
         """Give a text message still waiting in a queue the text its sender edited it to; return it and its queue's key.
 
@@ -326,6 +330,9 @@ class CoalescingGate:
                     or pending_event.room.room_id != room_id
                     or event.sender != sender
                     or event.raw_event is not None
+                    or (
+                        expected_edit_id is not None and queued_edit_id(event.source.get("content")) != expected_edit_id
+                    )
                 ):
                     continue
                 content = edited_source_content(event.source.get("content", {}), new_content)
@@ -1388,6 +1395,8 @@ class CoalescingGate:
             earlier = [task for task, (root_key, _) in self._root_dispatches.items() if root_key == key]
             if earlier:
                 await asyncio.wait(earlier)
+        if queued_edit_id(front.pending_event.event.source.get("content")) is not None:
+            await self._repair_waiting_text(gate)
         # A lane can insert an earlier event, or an edit can change the front's kind.
         if not gate.queue or gate.queue[0] is not front or self._queued_kind(front) is not QueueKind.BYPASS:
             return True
@@ -1482,6 +1491,9 @@ class CoalescingGate:
         if parallel_root and not await self._wait_for_root_preparation_capacity(gate, front):
             return
 
+        await self._repair_waiting_text(gate)
+        if self._normal_front(gate) is not front:
+            return
         candidate_count = self._turn_length(
             gate.queue,
             run_limit=self._run_limit(key, gate.queue),
@@ -1521,6 +1533,20 @@ class CoalescingGate:
             uploads_start = None
         return count
 
+    async def _repair_waiting_text(self, gate: _GateEntry) -> None:
+        """Refresh edited direct text in place before the existing selector sees its addressing."""
+        if self._repair_queued_edits is None:
+            return
+        candidates = tuple(
+            pending
+            for queued in gate.queue
+            if not (pending := queued.pending_event).facts.routed_event_ids
+            and pending.event.raw_event is None
+            and queued_edit_id(pending.event.source.get("content")) is not None
+        )
+        if candidates:
+            await self._repair_queued_edits(candidates)
+
     async def _dispatch_active_follow_up_backlog(self, key: CoalescingKey, gate: _GateEntry) -> bool:
         """Dispatch the post-idle active-response backlog as receive-ordered per-run-identity batches."""
         if not is_active_follow_up_coalescing_key(key):
@@ -1529,6 +1555,9 @@ class CoalescingGate:
         if self._queued_kind(front) is not QueueKind.NORMAL:
             return False
 
+        await self._repair_waiting_text(gate)
+        if self._normal_front(gate) is not front:
+            return True
         candidate_count = self._same_run_identity_length(
             gate.queue,
             count=self._normal_run_length(gate.queue, run_limit=None),

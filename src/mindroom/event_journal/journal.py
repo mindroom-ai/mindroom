@@ -1488,8 +1488,6 @@ def revise_pending(
     principal_id: str,
     event_id: str,
     content: Mapping[str, object],
-    *,
-    stopped_reply: bool = False,
 ) -> JournalEvent | None:
     """Store the content its sender edited a pending message to, which names that edit under ``ROUTE_REVISION_KEY``.
 
@@ -1498,10 +1496,7 @@ def revise_pending(
     stored = load(transaction, principal_id, event_id)
     if stored is None:
         return None
-    source = {**stored.source, "content": content}
-    if stopped_reply:
-        source[QUEUED_REPLY_STOP_KEY] = True
-    row = _replace_pending_source(transaction, principal_id, event_id, source)
+    row = _replace_pending_source(transaction, principal_id, event_id, {**stored.source, "content": content})
     return None if row is None else _journal_event(row)
 
 

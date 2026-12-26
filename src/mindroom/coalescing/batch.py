@@ -59,6 +59,7 @@ __all__ = [
     "edited_source_content",
     "is_active_follow_up_coalescing_key",
     "pending_event_addressing",
+    "queued_edit_id",
     "requester_coalescing_key",
     "split_reply_segment",
     "tagged_coalesced_prompt",
@@ -113,6 +114,18 @@ def coalescing_owner_log_label(owner: CoalescingOwner) -> str:
     if isinstance(owner, RequesterCoalescingOwner):
         return owner.requester_user_id
     return "active_follow_up"
+
+
+def queued_edit_id(content: object) -> str | None:
+    """Read the selected edit ID of a pending text source."""
+    if (
+        isinstance(content, Mapping)
+        and isinstance(revision := content.get(ROUTE_REVISION_KEY), list | tuple)
+        and len(revision) == 2
+        and isinstance(revision[1], str)
+    ):
+        return revision[1]
+    return None
 
 
 def edited_source_content(original: Mapping[str, object], edit: Mapping[str, object]) -> dict[str, object]:

@@ -120,6 +120,6 @@ def queue_kind(pending_event: PendingEvent) -> QueueKind:
     if source_kind_bypasses_coalescing(pending_event.facts.source_kind) or pending_event.facts.routed_event_ids:
         return QueueKind.BYPASS
     body, names = pending_event.event.body, pending_event.facts.mention_names
-    if parse_goal_text(command_input(body, names)) is not None:
+    if not pending_event.facts.suppress_command and parse_goal_text(command_input(body, names)) is not None:
         return QueueKind.BYPASS
     return QueueKind.NORMAL

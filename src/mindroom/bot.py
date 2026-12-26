@@ -842,6 +842,7 @@ class AgentBot:
             is_preparing_replay=lifecycle.is_preparing_replay,
             hold_interrupted_replay=lifecycle.hold_interrupted_replay,
             timestamp_formatter=format_local_timestamp,
+            repair_queued_edits=lambda pending: self._turn_ingress.repair_waiting_edits(pending),
             on_dispatch_failure=self._journal_dispatcher.retry_turn_sources,
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
             on_intentionally_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,

@@ -885,6 +885,7 @@ visibility = [
     "mindroom.model_selection_scope",
     "mindroom.custom_tools.room_read_history",
     "mindroom.response_runner",
+    "mindroom.turns.ingress",
 ]
 
 [[modules]]
@@ -12369,6 +12370,7 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.inbound_turn_normalizer",
     "mindroom.matrix.client_visible_messages",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.event_info",
     "mindroom.matrix.guarded_rooms",
     "mindroom.matrix.journal_ingress",
