@@ -188,6 +188,9 @@ def _capped_schedule_bounds(
         match diagnostics:
             case {"compaction": {"prepared_model": str(prepared_model)}}:
                 alias = prepared_model
+        if answering_alias is not None and answering_alias != alias:
+            # The answering fallback also replays the summary, but this run did not measure its budget.
+            budgets.setdefault((cap, answering_alias), {})
         windows = budgets.setdefault((cap, alias), {})
         match diagnostics:
             case {

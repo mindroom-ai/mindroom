@@ -2193,7 +2193,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "latest_kind",
-    ["large_schedule", "large_alias", "ordinary", "after_fold", "wider_raw_cap", "fallback"],
+    ["large_schedule", "large_alias", "ordinary", "after_fold", "wider_raw_cap", "fallback", "fallback_only"],
 )
 async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: PLR0915 - compare replay across the idle fold
     idle_compaction_env: _Environment,
@@ -2224,7 +2224,8 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     small.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
     small.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = small_cap
     session = _stored(store)
-    assert store.save_run(session, small, record_usage=False) == "written"
+    if latest_kind != "fallback_only":
+        assert store.save_run(session, small, record_usage=False) == "written"
     previous_summary = "Earlier work was summarized." if latest_kind == "after_fold" else None
     if previous_summary is not None:
         basis = read_chunk_basis(store, session, session.runs, previous_summary=None)
@@ -2245,7 +2246,8 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
 
     for i in range(3):
         assert store.save_run(session, _run(f"debt-{i}", at=_T0 + 12 + i), record_usage=False) == "written"
-    if latest_kind == "fallback":
+    took_fallback = latest_kind in {"fallback", "fallback_only"}
+    if took_fallback:
         # A large earlier backlog, but a recent raw tail that both aliases accept.
         assert store.save_run(session, _run("recent", "Short tick", at=_T0 + 15), record_usage=False) == "written"
     latest = _run("last-tick", "Latest short question", at=_T0 + 15)
@@ -2260,7 +2262,7 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         larger = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
         latest.metadata.update(build_prepared_history_metadata_content(larger.prepared_history))
         latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
-        if latest_kind == "fallback":
+        if took_fallback:
             await _answer_capped_tick_on_fallback(larger, latest, schedule_model, small_model)
     assert store.save_run(session, latest, record_usage=False) == "written"
     before = await _prepare_capped_tick(case, small_model, "small", small_cap)
@@ -2268,12 +2270,20 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     assert decision is not None
     assert decision.mode == "none"
     summary = "Short durable recap." if small_cap == 3 else "Old detail. " * 130
+    if latest_kind == "fallback_only":
+        summary = "Old detail. " * 195  # Fits the prepared route, but exceeds the fallback's window.
     case.xml.turns[:] = [summary_steps(summary)]
     case.note()
     case.now += 60
     await case.due()
 
-    assert len(case.xml.requests) == 1
+    if latest_kind == "fallback_only":
+        # The same scheduled request must still reach the smaller fallback on the next unchanged tick.
+        primary = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+        small_model.requests.clear()
+        next_tick = await _prepare_capped_tick(case, primary, "schedule", 2)
+        await _answer_capped_tick_on_fallback(next_tick, _run("next-tick"), primary, small_model)
+    assert len(case.xml.requests) == (0 if latest_kind == "fallback_only" else 1)
     after = await _prepare_capped_tick(case, small_model, "small", small_cap)
     decision = after.prepared_history.compaction_decision
     assert decision is not None

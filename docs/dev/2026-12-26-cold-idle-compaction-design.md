@@ -9,7 +9,8 @@ Let the operator pay that cost between replies without making healthy warm-cache
 - A positive scheduled limit is not a scope limit: it can prompt maintenance, but it continues to cap raw history and replay the saved summary as before.
 - A prompt-only schedule does not initiate idle compaction, and capped schedules never lend their run-only model to maintenance.
 - Use the latest usable sizing for each prepared route, effective budget, and positive raw cap, including turns whose payloads were folded, because a first or unusually busy tick is not a permanent limit.
-- The fallback that answered a turn did not size its first request, and a capped schedule's prompt does not set the ordinary route's budget even if both aliases point at the same upstream model.
+- An answering fallback also consumes the saved summary but cannot borrow the prepared route's sizing; skip the fold if there is no usable sizing for the fallback at that cap.
+- A capped schedule's prompt does not set the ordinary route's budget even if both aliases point at the same upstream model.
 - Budget the replacement summary beside the current capped tail and the measured static prompt, without also charging for the summary and tail from the measured request.
 - Keep the largest required raw suffix and skip publication if the recorded consumers do not leave enough provable headroom.
 - This is a guard for observed replay shapes, not a prediction of future schedule prompts or configuration changes.
