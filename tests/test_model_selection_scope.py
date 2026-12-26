@@ -96,7 +96,7 @@ async def test_scope_requires_actual_joined_authorized_agent(tmp_path: Path) -> 
     )
     assert isinstance(scope, ModelPickerScope)
     assert scope.agent_user_ids == (agent,)
-    assert scope.entity_names == ("helper",)
+    assert scope.entity_user_ids == (("helper", agent),)
     client.joined_members.return_value = joined_response(USER, router)
     assert (
         await validate_model_picker_scope(
@@ -263,10 +263,12 @@ async def test_missing_joined_member_denies_scope(tmp_path: Path, absent: str) -
             membership_index=index,
             room_id=ROOM,
             requester_user_id=USER,
-            thread_id=None,
+            thread_id="$root",
         )
         == "not_joined"
     )
+    client.joined_members.assert_awaited_once_with(ROOM)
+    client.room_get_event.assert_not_awaited()
 
 
 @pytest.mark.asyncio
