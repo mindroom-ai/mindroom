@@ -712,6 +712,10 @@ class ResponseRunner:
                             signal_queued_message=signal_queued_message and not request.allows_no_report,
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
+                            source_event_ids=(
+                                *request.sources.logical_source_event_ids,
+                                *request.sources.discovery_event_ids,
+                            ),
                             # The journal sorts discovery aliases; only the prompt sources retain route order.
                             visible_event_ids=(
                                 request.prompt_source_event_ids or None
@@ -1500,7 +1504,26 @@ class ResponseRunner:
             return Unclaimed(UnclaimedReason.REVOKED)
         if request.on_lifecycle_lock_acquired is not None:
             request.on_lifecycle_lock_acquired()
-        prepared = await self._prepare_locked_source(request)
+        # Refresh stale history once without giving up the dispatch decision or prior stop.
+        try:
+            prepared = await self._prepare_locked_source(request)
+        except RevisionSnapshotChangedError:
+            refreshed = await self.locked.refresh_model_history(
+                request,
+                include_cross_room_forks=not request.can_refresh_route,
+            )
+            # An edited source needs a fresh dispatch decision, not terminal settlement.
+            revisions = request.source_event_revisions or {}
+            if any(
+                message.event_id in request.sources.logical_source_event_ids
+                and (message.edited_timestamp or 0, message.latest_event_id)
+                > revisions.get(message.event_id, (0, message.event_id))
+                for message in refreshed.thread_history
+            ):
+                raise
+            if not await self.locked.request_remains_authorized(refreshed, reply_entity_names=reply_entity_names):
+                return Unclaimed(UnclaimedReason.REVOKED)
+            prepared = await self._prepare_locked_source(refreshed)
         if not isinstance(prepared, ResponseRequest):
             assert not isinstance(prepared, _TerminalClaimedSource)
             return prepared

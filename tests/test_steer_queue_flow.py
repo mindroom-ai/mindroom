@@ -20,62 +20,98 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.config.access import ResponderAccessConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.mid_turn import MidTurnConfig
 from mindroom.config.models import ModelConfig
-from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY
+from mindroom.config.participation import ParticipationConfig
+from mindroom.constants import MID_TURN_MODE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
+from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import (
+    EventClass,
+    EventKind,
+    InboundEvent,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
+from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.thread_history_result import thread_history_result
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
-from mindroom.matrix_content_keys import REASONING_CONTENT_KEY, STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import (
+    REASONING_CONTENT_KEY,
+    ROUTE_EVENT_TYPE,
+    STREAM_STATUS_KEY,
+)
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
+from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_envelope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
-from mindroom.turn_record import SourceDisposition, TurnRecord
+from mindroom.turn_record import RevisionSnapshotChangedError, SourceDisposition, TurnRecord
+from mindroom.turn_store import TurnStore
+from mindroom.turns.ingress import TurnIngress
 from mindroom.usage.storage import run_usage_snapshot
+from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.identity_helpers import persist_entity_accounts
+from tests.journal_helpers import admit_dispatch_event
 from tests.response_runner_helpers import _envelope, _plain_request, _target
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.streaming_metadata_helpers import ai_run
 from tests.support.approvals import handle_card_response_for_test
-from tests.support.common import SETTLE_TIMEOUT_SECONDS
-from tests.support.turn_deps import unwrap_extracted_collaborator
-from tests.support.turn_inputs import make_ingress_facts, message_origin
+from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
+from tests.support.delivery import parsed_route
+from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
+from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.test_media_delivery import image_bytes
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
     _SOURCE,
+    _dispatch_room_message,
     _new_bot,
     _require_echo_approval,
     _respond_auto_approved,
+    _streams_then_blocks,
     _team_reply,
     _team_scope,
     _trace_events,
     _Turn,
     _turn,
 )
+from tests.test_response_redaction_recovery import _redaction
 from tests.turn_dispatch_helpers import dispatch_test_turn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.coalescing.batch import CoalescingKey
     from mindroom.event_journal.goals import Goal
+    from mindroom.history.types import HistoryScope
+    from mindroom.hooks.context import AfterResponseContext
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
+    from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+    from mindroom.matrix.thread_history_result import ThreadHistoryResult
+    from mindroom.message_target import MessageTarget
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.response_sources import SourceFate
+    from mindroom.turn_store import SourcePreparation
     from mindroom.turns.facts import IngressFacts
     from tests.fakes.scripted_model import ScriptStep
 
@@ -246,7 +282,7 @@ async def _respond_person_approved(turn: _Turn, request: ResponseRequest) -> Non
         await shutdown_approval_runtime()
 
 
-def _room(sender: str) -> nio.MatrixRoom:
+def _room(sender: str = _REQUESTER) -> nio.MatrixRoom:
     room = nio.MatrixRoom(_ROOM, _AGENT_ID)
     room.add_member(_REQUESTER, "User", None)
     room.add_member(_AGENT_ID, "General", None)
@@ -363,6 +399,1051 @@ async def _reply(turn: _Turn, source_event_id: str) -> rl.Reply:
 
 def _contents(request: ModelRequest) -> list[str]:
     return [str(message.content) for message in request.messages]
+
+
+@pytest.mark.parametrize("sender", [_REQUESTER, "@other:localhost"], ids=["requester", "bystander"])
+@pytest.mark.usefixtures("tools")
+async def test_keyless_message_during_a_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sender: str,
+) -> None:
+    """A keyless message steers only its writer's reply; unjudged small talk never gets a waiting badge."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": []}, judge=True)
+    room = _room()
+    if sender != _REQUESTER:
+        room.add_member(sender, "Other", None)
+    turn.bot.client.rooms[_ROOM] = room
+    requester_sent = sender == _REQUESTER
+
+    async def arrive() -> None:
+        body = _STEER_TEXT if requester_sent else "Lunch, anyone?"
+        await _dispatch_room_message(turn, _STEER, 2, {"msgtype": "m.text", "body": body}, sender=sender)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        [pending] = queue.pending_message_snapshot()
+        assert pending.event_id == _STEER
+        assert pending.requester_id == sender
+        if not requester_sent:
+            assert queue.pending_mid_turn_snapshot() == ()
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        old_reply = await _reply(turn, _SOURCE)
+        final = _last_edit(turn, old_reply.event_id)
+        assert _completed_run_metadata(final).get("ended_for") == ("steer" if requester_sent else None)
+        await drain_coalescing(turn.bot)
+
+    if requester_sent:
+        assert _answered_sources(turn) == [_SOURCE, _STEER]
+        assert len(model.requests) == 2
+        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
+        await _assert_settled(turn, _STEER)
+    else:
+        assert QUEUED_MESSAGE_NOTICE_TEXT not in _contents(model.requests[1])
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("ordering", ["late-route", "early-route", "late-original"])
+async def test_duplicate_route_or_original_does_not_stop_its_own_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+) -> None:
+    """A route and its original can both arrive, but must not stop the one reply that answers them."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    steward, thread = "@mindroom_writer:localhost", "$thread"
+    room = _room(steward)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    turn.bot.config.agents["writer"].rooms = [_ROOM]
+    threaded = {"msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": thread}}
+    request = _first_request(thread_id=thread)
+    history = thread_history_result(
+        [
+            make_visible_message(sender=_REQUESTER, body="Start here", event_id=thread),
+            *request.thread_history,
+            make_visible_message(sender=_AGENT_ID, body="First reply", thread_id=thread),
+            make_visible_message(sender=_REQUESTER, body=_STEER_TEXT, event_id=_STEER, thread_id=thread),
+        ],
+        is_full_history=True,
+    )
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", AsyncMock(return_value=history))
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", AsyncMock(return_value=history))
+    pending_before_lock: list[str] = []
+    pending_during_reply: list[tuple[int, int, int]] = []
+
+    async def original() -> None:
+        await _dispatch_room_message(turn, _STEER, 2, threaded | {"body": _STEER_TEXT})
+
+    async def route() -> None:
+        await admit_dispatch_event(
+            turn.bot._journal_dispatcher,
+            room,
+            parsed_route(
+                {
+                    "body": _STEER_TEXT,
+                    ROUTE_EVENT_TYPE: {"entity": _AGENT_ID, "event_ids": [_STEER], "thread_id": thread},
+                    ORIGINAL_SENDER_KEY: _REQUESTER,
+                    SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                    MID_TURN_MODE_KEY: "steer",
+                },
+                sender=steward,
+                origin_server_ts=3,
+            ),
+            EventKind.ROUTE,
+            EventClass.ACTIONABLE,
+        )
+        await turn.bot._journal_dispatcher.drain_once()
+
+    async def while_first_replies() -> None:
+        await original()
+        if ordering == "early-route":
+            await route()
+            queue = turn.runner.lifecycle_coordinator._conversation_for(request.response_envelope.target)
+            pending_before_lock.extend(message.event_id for message in queue.pending_message_snapshot())
+
+    async def while_follow_up_replies() -> None:
+        if ordering == "late-route":
+            await route()
+        elif ordering == "late-original":
+            await original()
+        queue = turn.runner.lifecycle_coordinator._conversation_for(request.response_envelope.target)
+        pending_during_reply.append(
+            (queue.pending_human_messages, len(queue.interrupting_snapshot()), len(queue.pending_mid_turn_snapshot())),
+        )
+
+    delivered = "Here is the follow-up answer."
+    model = turn.models["default"]
+    model.turns.append([Await(while_follow_up_replies), *answer(delivered)])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        if ordering == "late-original":
+            await route()
+        else:
+            model.turns.insert(0, [*_FIRST_BATCH[:-1], Await(while_first_replies), _FIRST_BATCH[-1]])
+            await turn.runner.generate_response(request)
+        await drain_coalescing(turn.bot)
+
+    owner = "$route" if ordering == "late-original" else _STEER
+    assert (await _reply(turn, owner)).state is rl.ReplyState.COMPLETED
+    assert [
+        body
+        for body, status in zip(turn.homeserver.bodies, turn.homeserver.statuses, strict=True)
+        if body == delivered and status == "completed"
+    ] == [delivered]
+    assert (len(model.requests), len(turn.models["judge"].requests)) == (1 if ordering == "late-original" else 2, 0)
+    assert pending_during_reply == [(0, 0, 0)]
+    if ordering == "early-route":
+        assert pending_before_lock == [_STEER, "$route"]
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize(
+    ("case", "steers"),
+    [
+        ("team-owned-by-other", False),
+        ("self-mention", True),
+        ("image", False),
+        ("captioned-image", True),
+        ("edit", False),
+    ],
+)
+async def test_steer_requires_the_running_responder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    *,
+    steers: bool,
+) -> None:
+    """Use real waiting notices and let the current tool batch finish before checking how the reply ended."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    room = _room()
+    # The team owner is chosen by sorted Matrix ID, not the order of the mentions.
+    other_name = "alpha" if case == "team-owned-by-other" else "research"
+    other = f"@mindroom_{other_name}:localhost"
+    turn.bot.config.agents[other_name] = AgentConfig(display_name="Other", rooms=[_ROOM])
+    persist_entity_accounts(turn.bot.config, turn.bot.runtime_paths)
+    if case != "image":
+        room.add_member(other, "Research", None)
+    room.members_synced = True
+    turn.bot.client.rooms[_ROOM] = room
+
+    async def arrive() -> None:
+        content: dict[str, object] = {"msgtype": "m.text", "body": _STEER_TEXT}
+        if case in {"edit", "self-mention"}:
+            content["m.mentions"] = {"user_ids": [_AGENT_ID]}
+        if case == "team-owned-by-other":
+            content["m.mentions"] = {"user_ids": [_AGENT_ID, other]}
+        if case == "image":
+            await _dispatch_room_message(
+                turn,
+                "$image",
+                2,
+                {"msgtype": "m.image", "body": "photo.png", "url": "mxc://localhost/photo"},
+                kind=EventKind.MEDIA,
+            )
+            # A caption to someone else may arrive while the upload is still waiting.
+            room.add_member(other, "Research", None)
+            content["m.mentions"] = {"user_ids": [other]}
+        if case == "captioned-image":
+            content |= {"msgtype": "m.image", "filename": "photo.png", "url": "mxc://localhost/photo"}
+            await _dispatch_room_message(turn, _STEER, 3, content, kind=EventKind.MEDIA)
+            return
+        await _dispatch_room_message(turn, _STEER, 3, content)
+        if case == "edit":
+            await _dispatch_room_message(
+                turn,
+                "$edit",
+                4,
+                {
+                    "msgtype": "m.text",
+                    "body": "* research, " + _STEER_TEXT,
+                    "m.new_content": content | {"m.mentions": {"user_ids": [other]}},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": _STEER},
+                },
+            )
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Done."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        old_reply = await _reply(turn, _SOURCE)
+        final = _last_edit(turn, old_reply.event_id)
+        await drain_coalescing(turn.bot)
+
+    assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+
+
+def _thread_observers(helper: _Turn) -> tuple[_Turn, _Turn]:
+    """Add a steward and a second eligible agent to the same runtime without replacing their ingress."""
+    config, runtime = helper.bot.config, helper.bot.orchestrator
+    for name in ("general", "writer"):
+        config.agents[name].rooms = [_ROOM]
+        config.agents[name].thread_mode = "thread"
+
+    def observer(name: str) -> _Turn:
+        user = AgentMatrixUser(
+            agent_name=name,
+            password=TEST_PASSWORD,
+            display_name=name.title(),
+            user_id=f"@mindroom_{name}:localhost",
+        )
+        bot = make_test_agent_bot(user, rooms=[_ROOM], orchestrator=runtime)
+        bot.client = make_matrix_client_mock(user_id=user.user_id)
+        install_runtime_journal_support(bot)
+        return replace(helper, bot=bot)
+
+    return observer(ROUTER_AGENT_NAME), observer("writer")
+
+
+async def _projected_thread_messages(
+    resolver: ConversationResolver,
+    room_id: str,
+    thread_id: str,
+) -> Sequence[ResolvedVisibleMessage]:
+    """Use the real journal's projected history as the homeserver's thread history."""
+    store = resolver.deps.conversation_reader.store
+    page = await store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
+    return projected_visible_messages(page)
+
+
+def _published_routes(steward: _Turn) -> list[dict[str, Any]]:
+    return [
+        call.kwargs["content"]
+        for call in steward.bot.client.room_send.await_args_list
+        if call.kwargs["message_type"] == ROUTE_EVENT_TYPE
+    ]
+
+
+async def _deliver_routes(
+    routes: Sequence[dict[str, Any]],
+    steward: _Turn,
+    general: _Turn,
+    writer: _Turn,
+    *,
+    timestamp: int,
+) -> None:
+    """Hand the steward's actual Matrix writes to the chosen recipient's event intake."""
+    for index, content in enumerate(routes):
+        recipient = general if content[ROUTE_EVENT_TYPE]["entity"] == _AGENT_ID else writer
+        dispatcher = recipient.bot._journal_dispatcher
+        room = recipient.bot.client.rooms[_ROOM]
+        event = parsed_route(
+            content,
+            sender=steward.bot.matrix_id.full_id,
+            event_id=f"$route{index}",
+            origin_server_ts=timestamp + index,
+        )
+        await admit_dispatch_event(dispatcher, room, event, EventKind.ROUTE, EventClass.ACTIONABLE)
+        await dispatcher.drain_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "adaptive",
+        "mentions",
+        "placeholder",
+        "context",
+        "deleted",
+        "retargeted",
+        "relay",
+        "edit-before-read",
+        "edit-after-claim",
+    ],
+)
+async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 - scripted journal and reply interleaving
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """An admitted history redaction must not leave the follow-up ownerless or revive a changed source."""
+    helper = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": []}, seed_source=False)
+    router, writer = _thread_observers(helper)
+    redaction_race = case not in {"adaptive", "mentions"}
+    keeps_mention = case in {"edit-before-read", "edit-after-claim"}
+    if case == "adaptive":
+        helper.bot.config.agents["general"].participation = ParticipationConfig(debounce_seconds=1)
+    if case == "mentions":
+        helper.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
+    thread, context_id = "$thread", "$context"
+    threaded: dict[str, object] = {"msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": thread}}
+    old_context = "Omit this old context."
+    bob = "@bob:localhost"
+    for observer in (helper, router, writer):
+        room = _room(_RELAY_SENDER)
+        room.add_member(bob, "Bob", None)
+        room.members_synced = True
+        observer.bot.client.rooms[_ROOM] = room
+        await _dispatch_room_message(
+            observer,
+            thread,
+            1,
+            {"msgtype": "m.text", "body": "Earlier context."},
+            sender=bob if case == "adaptive" else _REQUESTER,
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+    if case == "context":
+        await _dispatch_room_message(
+            helper,
+            context_id,
+            2,
+            threaded | {"body": old_context},
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+
+    edited_source_read = False
+    errors: list[str] = []
+
+    async def edit_follow_up(mention: str) -> None:
+        edited = {"msgtype": "m.text", "body": _STEER_TEXT, "m.mentions": {"user_ids": [mention]}}
+        relation = {"rel_type": "m.replace", "event_id": _STEER}
+        await _dispatch_room_message(helper, "$edit", 6, edited | {"m.new_content": edited, "m.relates_to": relation})
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        nonlocal edited_source_read
+        page = await resolver.deps.conversation_reader.store.read_conversation(
+            room_id=room_id,
+            thread_id=thread_id,
+            limit=20,
+        )
+        messages = projected_visible_messages(page)
+        edited_source_read |= any(message.latest_event_id == "$edit" for message in messages)
+        return thread_history_result(messages, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    claim_reply = helper.runner._claim_reply_span
+
+    async def edit_after_claim(
+        request: ResponseRequest,
+        *,
+        history_scope: HistoryScope,
+    ) -> ResponseRequest | SourceFate:
+        claimed = await claim_reply(request, history_scope=history_scope)
+        if request.sources.logical_source_event_ids == (_STEER,):
+            assert (await _reply(helper, _STEER)).event_id is None
+            await edit_follow_up(_AGENT_ID)
+        return claimed
+
+    if case == "edit-after-claim":
+        monkeypatch.setattr(helper.runner, "_claim_reply_span", edit_after_claim)
+    prepare = TurnStore.prepare_pending_response_source
+    dispatch = helper.bot._journal_dispatcher
+    room = helper.bot.client.rooms[_ROOM]
+
+    async def redact(event_id: str) -> None:
+        event = _redaction(event_id)
+        event.event_id = event.source["event_id"] = f"$redaction-{event_id[1:]}"
+        await admit_dispatch_event(dispatch, room, event, EventKind.REDACTION, EventClass.ACTIONABLE)
+
+    async def admit_redaction_after_snapshot(
+        store: TurnStore,
+        *,
+        target: MessageTarget,
+        source_event_ids: tuple[str, ...],
+        thread_history: Sequence[ResolvedVisibleMessage] = (),
+    ) -> SourcePreparation:
+        first_check = source_event_ids == (_STEER,) and not errors
+        if first_check:
+            first = await _reply(helper, _SOURCE)
+            assert first.state is rl.ReplyState.GONE
+            assert first.event_id in [call.args[1] for call in helper.bot.client.room_redact.await_args_list]
+            removed = context_id if case == "context" else first.event_id
+            assert removed is not None
+            assert removed in {message.event_id for message in thread_history}
+            await redact(removed)
+        try:
+            return await prepare(store, target=target, source_event_ids=source_event_ids, thread_history=thread_history)
+        except RevisionSnapshotChangedError as exc:
+            errors.append(str(exc))
+            if first_check and case == "deleted":
+                await redact(_STEER)
+            if first_check and case in {"retargeted", "edit-before-read"}:
+                await edit_follow_up(_AGENT_ID if keeps_mention else _RELAY_SENDER)
+            raise
+
+    if redaction_race:
+        monkeypatch.setattr(TurnStore, "prepare_pending_response_source", admit_redaction_after_snapshot)
+
+    async def arrive() -> None:
+        first = await _reply(helper, _SOURCE)
+        assert first.event_id is not None
+        [placeholder] = helper.homeserver.writes
+        follow_up = threaded | {"body": _STEER_TEXT}
+        if keeps_mention:
+            follow_up |= {"m.mentions": {"user_ids": [_AGENT_ID]}, "body": "Also prnit the date"}
+        for observer in (router, writer, helper):
+            if redaction_race and (observer is not helper or case != "context"):
+                await _dispatch_room_message(
+                    observer,
+                    first.event_id,
+                    4,
+                    placeholder,
+                    sender=_AGENT_ID,
+                    event_class=EventClass.CONTEXT_ONLY,
+                )
+            await _dispatch_room_message(observer, _STEER, 5, follow_up)
+            if observer is not helper:
+                await drain_coalescing(observer.bot)
+        await asyncio.Future[None]()
+
+    async def relay() -> None:
+        if case == "relay":
+            await admit_dispatch_event(
+                dispatch,
+                room,
+                parsed_route(
+                    {
+                        "body": _STEER_TEXT,
+                        ROUTE_EVENT_TYPE: {"entity": _AGENT_ID, "event_ids": [_STEER], "thread_id": thread},
+                        ORIGINAL_SENDER_KEY: _REQUESTER,
+                        SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
+                        MID_TURN_MODE_KEY: "steer",
+                    },
+                    sender=router.bot.matrix_id.full_id,
+                    origin_server_ts=6,
+                ),
+                EventKind.ROUTE,
+                EventClass.ACTIONABLE,
+            )
+            await dispatch.drain_once()
+
+    model = helper.models["default"]
+    delivered = "Follow-up answer."
+    model.turns.extend([[Await(arrive)], [Await(relay), *answer(delivered)]])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(
+            helper,
+            _SOURCE,
+            3,
+            threaded | {"body": "General, please answer", "m.mentions": {"user_ids": [_AGENT_ID]}},
+        )
+        await drain_coalescing(helper.bot)
+        await dispatch.drain_once()
+        if retry := dispatch._worker._room_retries.get(_ROOM):
+            await retry.task
+            await dispatch.drain_once()
+        await drain_coalescing(helper.bot)
+
+    assert (await _reply(helper, _SOURCE)).state is rl.ReplyState.GONE
+    assert errors == (["Conversation revision changed before locked response preparation"] if redaction_race else [])
+    assert edited_source_read is (keeps_mention or case == "retargeted")
+    for observer in (router, writer):
+        assert not await observer.bot.journal_principal().is_pending(_STEER)
+        assert await observer.bot.journal_principal().replies.for_sources((_STEER,)) is None
+        observer.bot.client.room_send.assert_not_awaited()
+    if case in {"deleted", "retargeted"}:
+        assert not await helper.bot.journal_principal().is_pending(_STEER)
+        assert await helper.bot.journal_principal().replies.for_sources((_STEER,)) is None
+        assert len(model.requests) == 1
+        return
+    assert (await _reply(helper, _STEER)).state is rl.ReplyState.COMPLETED
+    await _assert_settled(helper, _STEER)
+    assert len(model.requests) == 2
+    if not keeps_mention:
+        assert any(_STEER_CONTINUATION_LINE in text for text in _contents(model.requests[-1]))
+    if case == "context":
+        assert all(old_context not in text for text in _contents(model.requests[-1]))
+    if case == "relay":
+        assert not await helper.bot.journal_principal().is_pending("$route")
+    assert helper.homeserver.statuses.count("completed") == 1
+    assert helper.homeserver.bodies[-1] == delivered
+
+
+@pytest.mark.usefixtures("tools")
+async def test_untranscribed_audio_stays_auto_when_the_steward_relays_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A route's address to its chosen responder cannot turn unknown audio into direct Steer."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": [answer(_WAIT)]}, judge=True)
+    router, _writer = _thread_observers(turn)
+    turn.bot.orchestrator.steward = ROUTER_AGENT_NAME
+    for name in ("general", "writer"):
+        turn.bot.config.agents[name].thread_mode = "room"
+    room = _room(_RELAY_SENDER)
+    room.add_member(router.bot.matrix_id.full_id, "Router", None)
+    room.members_synced = True
+    for observer in (turn, router):
+        observer.bot.client.rooms[_ROOM] = room
+    monkeypatch.setattr("mindroom.voice.handler._download_audio", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "mindroom.router.relay.suggest_responder_for_message",
+        AsyncMock(return_value=ResponderSelection("general")),
+    )
+    sent_modes: list[object] = []
+
+    async def arrive() -> None:
+        audio = {"msgtype": "m.audio", "body": "note.ogg", "url": "mxc://localhost/audio", MID_TURN_MODE_KEY: "steer"}
+        await _dispatch_room_message(turn, "$audio", 2, audio, kind=EventKind.MEDIA)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+            while not queue.pending_message_snapshot():  # noqa: ASYNC110 - voice readiness has its own task
+                await asyncio.sleep(0.001)
+        [original] = queue.pending_message_snapshot()
+        assert original.mode is MidTurnMode.AUTO
+        await _dispatch_room_message(router, "$audio", 2, audio, kind=EventKind.MEDIA)
+        await drain_coalescing(router.bot)
+        [content] = [
+            call.kwargs["content"]
+            for call in router.bot.client.room_send.await_args_list
+            if call.kwargs["message_type"] == ROUTE_EVENT_TYPE
+        ]
+        sent_modes.append(content[MID_TURN_MODE_KEY])
+        dispatch = turn.bot._journal_dispatcher
+        await admit_dispatch_event(
+            dispatch,
+            room,
+            parsed_route(content, sender=router.bot.matrix_id.full_id, origin_server_ts=3),
+            EventKind.ROUTE,
+            EventClass.ACTIONABLE,
+        )
+        await dispatch.drain_once()
+
+    model = turn.models["default"]
+    model.turns.extend(
+        [[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Audio follow-up.")],
+    )
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        await drain_coalescing(turn.bot)
+    final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+    assert (sent_modes, _completed_run_metadata(final).get("ended_for")) == (["auto"], None)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "thread",
+        "mixed",
+        "mixed-auto",
+        "redacted",
+        "self",
+        "other-steward",
+        "late",
+        "retarget",
+        "posts",
+        "multi-human",
+        "mentions",
+        "unreadable",
+        "unjoined",
+        "probe",
+        "restart",
+    ],
+)
+async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Drive the original and the steward's response through event intake, not through fabricated plans."""
+    models = {"default": [], "writer-model": []}
+    seed = case != "probe"
+    general = await _turn(tmp_path, monkeypatch, streaming=True, tools=[_TOOL], scripts=models, seed_source=seed)
+    router, writer = _thread_observers(general)
+    steward = {"self": general, "other-steward": writer}.get(case, router)
+    general.bot.orchestrator.steward = steward.bot.agent_name
+    writer_id = writer.bot.matrix_id.full_id
+    writer.bot.config.agents["writer"].model = "writer-model"
+    await writer.bot._reply_runtime.start()
+    if case in {"mixed", "mixed-auto", "redacted"}:
+        monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    thread = None if case == "mentions" else "$thread"
+    if thread is None:
+        for name in ("general", "writer"):
+            general.bot.config.agents[name].thread_mode = "room"
+        general.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
+    text = {"msgtype": "m.text", "body": _STEER_TEXT, MID_TURN_MODE_KEY: "steer"}
+    if thread is not None:
+        text["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread}
+    if case == "unjoined":
+        general.bot.config.agents["research"] = AgentConfig(display_name="Research", rooms=[_ROOM])
+        persist_entity_accounts(general.bot.config, general.bot.runtime_paths)
+        text["m.mentions"] = {"user_ids": ["@mindroom_research:localhost"]}
+    observers = (general, writer, router) if steward is router else (general, writer)
+    for observer in observers:
+        room = _room()
+        room.add_member(writer_id, "Writer", None)
+        if steward is router:
+            room.add_member(router.bot.matrix_id.full_id, "Router", None)
+        room.members_synced = True
+        observer.bot.client.rooms[_ROOM] = room
+
+    request = _first_request(thread_id=thread)
+    history = [
+        make_visible_message(sender=_AGENT_ID, body="First fact", thread_id=thread),
+        make_visible_message(sender=writer_id, body="Earlier fact", thread_id=thread),
+        *request.thread_history,
+    ]
+    if case == "multi-human":
+        history.append(make_visible_message(sender="@another:localhost", body="Another question", thread_id=thread))
+
+    async def read_history(*_args: object, **_kwargs: object) -> ThreadHistoryResult:
+        return thread_history_result(history, is_full_history=case != "unreadable")
+
+    monkeypatch.setattr(ConversationResolver, "fetch_thread_history", read_history)
+    monkeypatch.setattr(ConversationResolver, "_dispatch_thread_snapshot", read_history)
+    judge = AsyncMock(return_value=ResponderSelection("writer"))
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", judge)
+
+    async def receive(observer: _Turn) -> None:
+        if case == "mixed-auto":
+            earlier = text | {MID_TURN_MODE_KEY: "auto", "body": "Earlier detail."}
+            await _dispatch_room_message(observer, "$queued", 4, earlier)
+            await _dispatch_room_message(observer, _STEER, 5, {k: v for k, v in text.items() if k != MID_TURN_MODE_KEY})
+            return
+        await _dispatch_room_message(observer, _STEER, 4, text)
+        if case in {"mixed", "redacted"}:
+            await _dispatch_room_message(
+                observer,
+                "$queued",
+                5,
+                text | {MID_TURN_MODE_KEY: "queue", "body": "Queued detail."},
+            )
+
+    async def arrive() -> None:  # noqa: C901 - one journal interleaving per case
+        for observer in observers:
+            if case == "retarget":
+                addressed = text | {"m.mentions": {"user_ids": [writer_id]}}
+                edit = addressed | {
+                    "m.new_content": addressed,
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": _STEER},
+                }
+                dispatcher = observer.bot._journal_dispatcher
+                room = observer.bot.client.rooms[_ROOM]
+                for event_id, content in [(_STEER, text), ("$retarget", edit)]:
+                    event = nio.RoomMessageText.from_dict(
+                        {
+                            "event_id": event_id,
+                            "sender": _REQUESTER,
+                            "origin_server_ts": 4 if event_id == _STEER else 6,
+                            "content": content,
+                        },
+                    )
+                    await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+                await dispatcher.drain_once()
+            elif case != "late" or observer is not steward:
+                await receive(observer)
+        if case == "redacted":
+            for observer in observers:
+                dispatcher = observer.bot._journal_dispatcher
+                room = observer.bot.client.rooms[_ROOM]
+                event = _redaction("$queued")
+                await admit_dispatch_event(dispatcher, room, event, EventKind.REDACTION, EventClass.ACTIONABLE)
+                await dispatcher.drain_once()
+        if case == "posts":
+            history.extend(
+                [
+                    make_visible_message(sender=_REQUESTER, body=_STEER_TEXT, event_id=_STEER, thread_id=thread),
+                    make_visible_message(sender=writer_id, body="A new fact", thread_id=thread),
+                ],
+            )
+        if steward is not general and case != "late":
+            await drain_coalescing(steward.bot)
+            if case == "redacted":
+                dispatcher = steward.bot._journal_dispatcher
+                await dispatcher.drain_once()
+                if retry := dispatcher._worker._room_retries.get(_ROOM):
+                    await retry.task
+                    await dispatcher.drain_once()
+                await drain_coalescing(steward.bot)
+
+    probe_delivery: asyncio.Task[None] | None = None
+
+    async def arrive_before_output() -> None:
+        nonlocal probe_delivery
+        probe_delivery = asyncio.create_task(arrive())
+        await asyncio.shield(probe_delivery)
+
+    model, writer_model = general.models["default"], general.models["writer-model"]
+    running = asyncio.Event()
+    model.turns.extend(
+        [
+            [Await(arrive_before_output), *_FIRST_BATCH]
+            if case == "probe"
+            else [*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]],
+            _streams_then_blocks("Partial steer answer", running) if case == "restart" else answer("General answers."),
+        ],
+    )
+    writer_model.turns.append(answer("Writer answers."))
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        if case == "probe":
+            initial = text | {"body": "General, start.", "m.mentions": {"user_ids": [_AGENT_ID]}}
+            await _dispatch_room_message(general, _SOURCE, 3, initial)
+        else:
+            await general.runner.generate_response(request)
+        await drain_coalescing(general.bot)
+        if probe_delivery is not None:
+            await probe_delivery
+        if case == "late":
+            await receive(steward)
+            await drain_coalescing(steward.bot)
+        routes = _published_routes(steward)
+        await _deliver_routes(routes, steward, general, writer, timestamp=7)
+        if case == "restart":
+            await running.wait()
+            partial = await _reply(general, "$route0")
+            await general.runner.inbox.finish_process_shutdown(timeout_seconds=4)
+            recovered = await _restart(general, monkeypatch, tmp_path, answer("Recovered steer answer."))
+            recovered.bot.config.agents["general"].thread_mode = "thread"
+            recovered.bot.orchestrator.steward = ROUTER_AGENT_NAME
+            recovered.bot.client.rooms[_ROOM] = general.bot.client.rooms[_ROOM]
+            await recovered.bot._take_over_replies()
+            await recovered.bot._journal_dispatcher.drain_once()
+            await drain_coalescing(recovered.bot)
+            completed = await _reply(recovered, "$route0")
+            assert (completed.reply_id, completed.state) == (partial.reply_id, rl.ReplyState.COMPLETED)
+            assert (len(model.requests), len(recovered.models["default"].requests), len(writer_model.requests)) == (
+                2,
+                1,
+                0,
+            )
+            return
+        for observer in observers:
+            dispatcher = observer.bot._journal_dispatcher
+            if retry := dispatcher._worker._room_retries.get(_ROOM):
+                await retry.task
+                await dispatcher.drain_once()
+            await drain_coalescing(observer.bot)
+
+    sources = [(_STEER,)] + [(f"$route{i}",) for i in range(len(routes))]
+    replies = [
+        (observer.bot.agent_name, reply.reply_id)
+        for observer in observers
+        for ids in sources
+        if (reply := await observer.bot.journal_principal().replies.for_sources(ids))
+        and reply.state is rl.ReplyState.COMPLETED
+    ]
+    if case == "retarget":
+        # The ordinary rules on main also leave this unaddressed original and late edit unanswered.
+        assert (replies, len(model.requests), len(writer_model.requests), routes) == ([], 2, 0, [])
+        return
+    if case == "probe":
+        assert (await _reply(general, _SOURCE)).state is rl.ReplyState.GONE
+        assert (len(dict.fromkeys(replies)), len(routes), len(model.requests) + len(writer_model.requests)) == (1, 1, 2)
+        return
+    if case != "unjoined":
+        assert (
+            _completed_run_metadata(_last_edit(general, (await _reply(general, _SOURCE)).event_id))["ended_for"]
+            == "steer"
+        )
+    expected = "writer" if case in {"late", "unjoined"} else "general"
+    assert [name for name, _ in dict.fromkeys(replies)] == [expected]
+    assert (len(model.requests), len(writer_model.requests)) == (
+        1 + (expected == "general" or case == "unjoined"),
+        expected == "writer",
+    )
+    assert judge.await_count == (case in {"late", "unjoined"})
+    if case in {"mixed", "redacted", "mixed-auto"}:
+        expected_sources = {"mixed": [_STEER, "$queued"], "redacted": [_STEER], "mixed-auto": ["$queued", _STEER]}
+        assert [route[ROUTE_EVENT_TYPE]["event_ids"] for route in routes] == [expected_sources[case]]
+        assert routes[0][MID_TURN_MODE_KEY] == "steer"
+
+
+@pytest.mark.usefixtures("tools", "enforce_turn_authorization")
+@pytest.mark.parametrize("explicit_steer", [False, True], ids=["keyless", "steer"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "adaptive-plain-writer",
+        "adaptive-writer-declines",
+        "adaptive-writer-joins",
+        "adaptive-no-participant",
+        "denied-dm-team",
+        "denied-thread-route",
+        "denied-empty-thread",
+        "numbered-answer",
+        "numbered-caption",
+        "numbered-edit",
+        "numbered-answer-solo-before-output",
+        "numbered-answer-solo-after-output",
+        "numbered-caption-solo-before-output",
+        "numbered-caption-solo-after-output",
+        "unreadable-after-stop",
+        "multi-human-after-stop",
+        "steward-first",
+        "steward-after-stop",
+    ],
+)
+async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR0915 - scripted intake interleavings
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    *,
+    explicit_steer: bool,
+) -> None:
+    """Stop a real reply and count who completes the follow-up, including any steward relay."""
+    case, _, solo_timing = case.partition("-solo-")
+    dm = case == "denied-dm-team"
+    adaptive = case.startswith("adaptive-")
+    writer_judges = case in {"adaptive-writer-declines", "adaptive-writer-joins"}
+    numbered = case.startswith("numbered-")
+    caption = case == "numbered-caption"
+    edited = case == "numbered-edit"
+    after_output = edited or solo_timing == "after-output"
+    multi_human = adaptive or (numbered and not solo_timing) or case == "multi-human-after-stop"
+    general = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        tools=[_TOOL],
+        scripts={"default": [], "writer-model": []},
+    )
+    router, writer = _thread_observers(general)
+    writer.bot.client.room_send = AsyncMock(side_effect=general.homeserver.room_send)
+    await writer.bot._reply_runtime.start()
+    primary = writer if dm else general
+    steward = general if dm else router
+    observers = (router, writer, general)
+    general.bot.orchestrator.steward = steward.bot.agent_name
+    config = general.bot.config
+    for name in ("general", "writer"):
+        agent = config.agents[name]
+        agent.access = ResponderAccessConfig(users=[_REQUESTER])
+        if (adaptive and name == "general") or (writer_judges and name == "writer"):
+            agent.participation = ParticipationConfig(debounce_seconds=0, judgment="disabled")
+        if dm:
+            agent.thread_mode = "room"
+    if case.startswith("denied-"):
+        config.router.access = ResponderAccessConfig(users=["@owner:localhost"], current_room_members=False)
+    if dm:
+        monkeypatch.setattr("mindroom.turn_policy.is_dm_room", AsyncMock(return_value=True))
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        messages = await _projected_thread_messages(resolver, room_id, thread_id)
+        return thread_history_result(messages, is_full_history=case != "unreadable-after-stop")
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    judge = AsyncMock(return_value=ResponderSelection("writer"))
+    monkeypatch.setattr("mindroom.router.relay.judge_thread_responder", judge)
+    monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", judge)
+    thread = "$thread"
+    text: dict[str, object] = {"msgtype": "m.text"}
+    if not dm:
+        text["m.relates_to"] = {"rel_type": "m.thread", "event_id": thread}
+    bob = "@bob:localhost"
+    context: list[tuple[str, str, dict[str, object]]] = []
+    if not dm:
+        context.append((thread, bob if multi_human else _REQUESTER, {"msgtype": "m.text", "body": "Help me choose."}))
+        if not adaptive and case != "denied-empty-thread":
+            context.append(("$earlier-general", _AGENT_ID, text | {"body": "Earlier General fact."}))
+        if numbered:
+            context.append(("$request", _REQUESTER, text | {"body": "What are the options?"}))
+            prompt = InteractivePrompt(
+                "writer",
+                "Which option?",
+                {"1": "Proceed with copper"},
+                {"1": "Copper"},
+                "$request",
+            )
+            question = text | {"body": prompt.question_text} | interactive_prompt_content(prompt)
+            context.append(("$question", _RELAY_SENDER, question))
+        elif case not in {"adaptive-no-participant", "denied-empty-thread"}:
+            context.append(("$earlier-writer", _RELAY_SENDER, text | {"body": "Earlier Writer fact."}))
+    for observer in observers:
+        room = _room(_RELAY_SENDER)
+        room.add_member(router.bot.matrix_id.full_id, "Router", None)
+        if multi_human:
+            room.add_member(bob, "Bob", None)
+        room.members_synced = True
+        observer.bot.client.rooms[_ROOM] = room
+        for timestamp, (event_id, sender, content) in enumerate(context, start=1):
+            await _dispatch_room_message(
+                observer,
+                event_id,
+                timestamp,
+                content,
+                sender=sender,
+                event_class=EventClass.CONTEXT_ONLY,
+            )
+
+    if case in {"unreadable-after-stop", "multi-human-after-stop", "denied-empty-thread"}:
+        original_delay = TurnIngress._adaptive_text_debounce_seconds
+
+        async def delayed_after_reservation(
+            ingress: TurnIngress,
+            event: PreparedIngress,
+            room: nio.MatrixRoom,
+            *,
+            facts: IngressFacts,
+            key: CoalescingKey,
+        ) -> float:
+            # Let the stop finish before the source joins a coalescing lane, so there is no active follow-up marker.
+            if event.event_id == _STEER and ingress.deps.response_runner is primary.runner:
+                await primary.runner.lifecycle_coordinator.wait_for_thread_idle(_ROOM, thread)
+            return await original_delay(ingress, event, room, facts=facts, key=key)
+
+        monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", delayed_after_reservation)
+    follow_up = text | {"body": "1." if edited else "1" if numbered else _STEER_TEXT}
+    if caption:
+        follow_up |= {"msgtype": "m.image", "filename": "photo.png", "url": "mxc://localhost/photo"}
+        general.bot.client.download = AsyncMock(
+            return_value=nio.DownloadResponse(body=image_bytes(), content_type="image/png", filename="photo.png"),
+        )
+    if explicit_steer:
+        follow_up[MID_TURN_MODE_KEY] = "steer"
+
+    async def receive(observer: _Turn) -> None:
+        kind = EventKind.MEDIA if caption else EventKind.MESSAGE
+        await _dispatch_room_message(observer, _STEER, 5, follow_up, kind=kind)
+
+    async def deliver() -> None:
+        if case == "steward-first":
+            assert (await primary.reply()).state is rl.ReplyState.ACTIVE
+            await receive(steward)
+            # Finish the steward's plan before General has seen the event or registered a stop.
+            await drain_coalescing(steward.bot)
+        for observer in observers:
+            if observer is primary or (observer is steward and case in {"steward-first", "steward-after-stop"}):
+                continue
+            await receive(observer)
+        await receive(primary)
+        if edited:
+            queue = general.runner.lifecycle_coordinator._conversation_for(_target(thread_id=thread))
+            [queued] = queue.pending_message_snapshot()
+            assert (queued.event_id, queued.text) == (_STEER, "1.")
+            change = text | {"body": "1"}
+            edit = change | {
+                "body": "* 1",
+                "m.new_content": change,
+                "m.relates_to": {"rel_type": "m.replace", "event_id": _STEER},
+            }
+            for observer in observers:
+                await _dispatch_room_message(observer, "$edit", 6, edit)
+
+    delivery: asyncio.Task[None] | None = None
+
+    async def arrive_before_output() -> None:
+        nonlocal delivery
+        delivery = asyncio.create_task(deliver())
+        await asyncio.shield(delivery)
+        await asyncio.Future[None]()
+
+    general_model, writer_model = general.models["default"], general.models["writer-model"]
+    first_model = writer_model if dm else general_model
+    first_model.turns.append(
+        [*_FIRST_BATCH[:-1], Await(deliver), _FIRST_BATCH[-1]] if after_output else [Await(arrive_before_output)],
+    )
+    if writer_judges:
+        action = "respond" if case == "adaptive-writer-joins" else "stay_silent"
+        writer_model.turns.append(answer(f'{{"action":"{action}","reason":"My judgment."}}'))
+    general_model.turns.extend([answer("General answers."), answer("Team consensus.")])
+    writer_model.turns.extend([answer("Writer answers."), answer("Writer contributes to the team.")])
+    initial = text | {"body": "Please start.", "m.mentions": {"user_ids": [primary.bot.matrix_id.full_id]}}
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        for observer in observers:
+            if observer is not primary:
+                await _dispatch_room_message(observer, _SOURCE, 4, initial)
+                await drain_coalescing(observer.bot)
+        await _dispatch_room_message(primary, _SOURCE, 4, initial)
+        await drain_coalescing(primary.bot)
+        if after_output:
+            original = await primary.reply()
+            final = _last_edit(primary, original.event_id)
+            assert _completed_run_metadata(final)["ended_for"] == "steer"
+            assert "Looking." in final["body"]
+        else:
+            assert delivery is not None
+            await delivery
+            assert (await primary.reply()).state is rl.ReplyState.GONE
+        if case == "steward-after-stop":
+            await receive(steward)
+        await drain_coalescing(steward.bot)
+        routes = _published_routes(steward)
+        await _deliver_routes(routes, steward, general, writer, timestamp=6)
+        for observer in observers:
+            dispatcher = observer.bot._journal_dispatcher
+            await drain_coalescing(observer.bot)
+            if retry := dispatcher._worker._room_retries.get(_ROOM):
+                await retry.task
+                await dispatcher.drain_once()
+                await drain_coalescing(observer.bot)
+
+    replies = set()
+    sources = [_STEER, *(f"$route{i}" for i in range(len(routes)))]
+    for observer in observers:
+        principal = observer.bot.journal_principal()
+        for source_id in sources:
+            if reply := await principal.replies.for_sources((source_id,)):
+                assert reply.terminal
+                if reply.state is rl.ReplyState.COMPLETED:
+                    replies.add((observer.bot.agent_name, reply.reply_id))
+    expected = {
+        "adaptive-writer-joins": ["general", "writer"],
+        "numbered-answer": ["general", "writer"],
+        "steward-after-stop": ["writer"],
+    }.get(case, ["general"])
+    assert sorted(name for name, _ in replies) == expected
+    if adaptive:
+        assert len(writer_model.requests) == writer_judges + (case == "adaptive-writer-joins")
+    assert [route[ROUTE_EVENT_TYPE]["entity"] for route in routes] == {
+        "steward-first": [_AGENT_ID],
+        "steward-after-stop": [_RELAY_SENDER],
+    }.get(case, [])
+    assert judge.await_count == (case == "steward-after-stop")
+    if case == "numbered-answer":
+        assert any("Proceed with copper" in body for body in _contents(writer_model.requests[-1]))
+    if caption:
+        general.bot.client.download.assert_awaited()
+    if edited:
+        assert any("<![CDATA[1\n\n" in body for body in _contents(general_model.requests[-1]))
+    if dm:
+        assert any("Team Response" in body for body in general.homeserver.bodies)
 
 
 @pytest.mark.parametrize("post_tool", [False, True], ids=["first request", "after tool"])
@@ -590,6 +1671,37 @@ async def test_steer_finishes_old_reply_and_followup_replays_its_tools(
     assert "ended_for" not in _completed_run_metadata(_last_edit(turn, new_reply.event_id))
     await _assert_settled(turn, _SOURCE)
     await _assert_settled(turn, _STEER)
+
+
+async def test_removing_mention_after_steer_stops_reply_keeps_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: type[_Tools],
+) -> None:
+    """An edit after delivery removes the live address, not the reason the follow-up must carry on."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [_FIRST_BATCH, answer("Carried on.")]})
+    notices = _queue_while_tool_runs(turn, tools, mode=MidTurnMode.STEER)
+    edited = "Also print the time"
+    edits: list[str] = []
+
+    @hook("message:after_response")
+    async def remove_mention(ctx: AfterResponseContext) -> None:
+        if ctx.result.envelope.source_event_id == _SOURCE:
+            [notice] = notices
+            target = _target(reply_to_event_id=_STEER)
+            notice.update(replace(_envelope(target, source_event_id=_STEER), body=edited), mentions_nobody=True)
+            edits.append(edited)
+
+    turn.activate_plugin("edit-steer", [remove_mention])
+    await turn.runner.generate_response(_first_request())
+    first = await _reply(turn, _SOURCE)
+    assert _completed_run_metadata(_last_edit(turn, first.event_id))["ended_for"] == "steer"
+    assert edits == [edited]
+    [notice] = notices
+    await _dispatch(turn, notice, body=edited)
+    _, follow_up = turn.models["default"].requests
+    assert any(edited in text for text in _contents(follow_up))
+    assert any(_STEER_CONTINUATION_LINE in text for text in _contents(follow_up))
 
 
 async def test_team_leader_steer_ends_its_run_and_the_team_followup_replays_it(
@@ -1155,7 +2267,7 @@ async def test_steer_carries_a_persistent_goal_into_the_next_invocation(
 )
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["placeholder", "tool-trace"])
 @pytest.mark.usefixtures("tools")
-async def test_only_fresh_requester_steer_continues_goal_before_question_is_shown(
+async def test_requester_steer_continues_goal_before_question_is_shown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1192,9 +2304,13 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
     model = turn.models["default"]
     model.turns.extend(
         [
-            calls(tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True)),
+            calls(
+                tool_call("wait_goal", "ask", reason="Need deployment details", requester_only=True),
+                # Progress text is no question: it must not leave the goal waiting for another message.
+                content="Looking into it. " if show_tool_calls and not fresh else "",
+            ),
             [StreamProgress(), ModelSelected(SYNTHETIC, "default", Capabilities()), Await(stall)],
-            *([calls(tool_call("complete_goal", "done", status="achieved"))] if fresh else []),
+            calls(tool_call("complete_goal", "done", status="achieved")),
             answer("Checked deployment and printed the date."),
         ],
     )
@@ -1212,18 +2328,18 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
         assert old_reply.event_id in [call.args[1] for call in turn.bot.client.room_redact.await_args_list]
     assert not await goals.has_requester_reply_after_wait(waiting, (_SOURCE,))
     assert await goals.has_requester_reply_after_wait(waiting, (_STEER,)) is fresh
-    if fresh:
-        assert await goals.get(first.room_id, first.thread_id) == waiting
+    handed_off = await goals.get(first.room_id, first.thread_id)
+    assert handed_off is not None
+    # A message from before the wait cannot answer it, so the goal goes back to work instead of pausing.
+    assert (handed_off == waiting) is fresh
+    assert handed_off.status == ("waiting" if fresh else "active")
     await _dispatch(turn, notice, sender=sender)
 
     goal = await goals.get(first.room_id, first.thread_id)
     assert goal is not None
     assert goal.goal_id == waiting.goal_id
-    if not fresh:
-        assert (goal.status, goal.reason, goal.bound_reply_id) == ("paused", "turn_error", old_reply.reply_id)
-    else:
-        assert (goal.status, goal.outcome, goal.auto_wake_count) == ("completed", "achieved", 0)
-        assert goal.bound_reply_id == (await _reply(turn, _STEER)).reply_id
+    assert (goal.status, goal.outcome, goal.auto_wake_count) == ("completed", "achieved", 0)
+    assert goal.bound_reply_id == (await _reply(turn, _STEER)).reply_id
 
 
 @pytest.mark.parametrize(
@@ -1237,7 +2353,7 @@ async def test_only_fresh_requester_steer_continues_goal_before_question_is_show
     ],
 )
 @pytest.mark.usefixtures("tools")
-async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requester(
+async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_its_requester(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -1271,7 +2387,7 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     echo = calls(tool_call("echo", "echo", text="Still checking"))
     model = turn.models["default"]
     model.turns.extend([wait, [Await(queue), *echo]] if fresh else [[Await(queue), *wait]])
-    handoff = fresh and sender in {_REQUESTER, _BRIDGE_REQUESTER}
+    handoff = sender in {_REQUESTER, _BRIDGE_REQUESTER}
     if handoff:
         model.turns.append(calls(tool_call("complete_goal", "done", status="achieved")))
     model.turns.append(answer("Checked deployment and printed the date."))
@@ -1292,8 +2408,12 @@ async def test_auto_cutoff_only_hands_off_an_unanswered_wait_to_a_fresh_requeste
     assert len(turn.models["judge"].requests) == 1
     goal = await goals.get(first.room_id, first.thread_id)
     assert goal is not None
-    assert goal.bound_reply_id == old_reply.reply_id
-    assert goal.waiting_for_requester is handoff
+    status = ("waiting" if fresh else "active") if handoff else "paused"
+    assert (goal.status, goal.waiting_for_requester, goal.bound_reply_id) == (
+        status,
+        handoff and fresh,
+        old_reply.reply_id,
+    )
     await _dispatch(turn, notice, mode=MidTurnMode.AUTO, sender=sender)
     if relay_during_judgment:
         await _dispatch(turn, relay_notices[0], mode=MidTurnMode.AUTO, event_id=_RELAY_EVENT, sender=_RELAY_SENDER)

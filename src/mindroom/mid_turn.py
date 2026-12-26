@@ -24,7 +24,7 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.events import body_with_tool_tags
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
@@ -65,7 +65,7 @@ MID_TURN_QUESTION = JudgmentQuestion(
 
 
 class MidTurnMode(StrEnum):
-    """What a person asks a message sent while an agent replies to do; a client that sends none gets Auto."""
+    """What a message sent while an agent replies asks the reply to do."""
 
     STEER = "steer"
     QUEUE = "queue"
@@ -90,27 +90,20 @@ def _verdict_outcome(verdict: bool | None) -> MidTurnOutcome:
     return MidTurnOutcome.PAUSE
 
 
-def mid_turn_mode(content: Mapping[str, object] | None) -> MidTurnMode:
-    """Read the mode a message's content names; missing, malformed, and unknown values are Auto."""
-    # Event content comes from any client, so neither it nor the value is trusted to have the expected type.
-    if not isinstance(content, Mapping):
-        return MidTurnMode.AUTO
-    value = content.get(MID_TURN_MODE_KEY)
-    if not isinstance(value, str):
-        return MidTurnMode.AUTO
+def mid_turn_mode(content: object, default: MidTurnMode) -> MidTurnMode:
+    """Read this message's explicit mode or use its own default."""
     try:
-        return MidTurnMode(value)
+        return MidTurnMode(content.get(MID_TURN_MODE_KEY)) if isinstance(content, Mapping) else default
     except ValueError:
-        return MidTurnMode.AUTO
+        return default
 
 
-def coalesced_mid_turn_mode(modes: Sequence[MidTurnMode]) -> MidTurnMode:
-    """Combine the modes of one coalesced batch: any Steer steers, all Queue queues, else Auto."""
-    if MidTurnMode.STEER in modes:
+def coalesced_mid_turn_mode(modes: Iterable[MidTurnMode]) -> MidTurnMode:
+    """Combine resolved modes: any Steer steers, all Queue queues, else Auto."""
+    resolved = set(modes)
+    if MidTurnMode.STEER in resolved:
         return MidTurnMode.STEER
-    if modes and all(mode is MidTurnMode.QUEUE for mode in modes):
-        return MidTurnMode.QUEUE
-    return MidTurnMode.AUTO
+    return MidTurnMode.QUEUE if resolved == {MidTurnMode.QUEUE} else MidTurnMode.AUTO
 
 
 def _is_plain_text(text: str | None) -> TypeGuard[str]:

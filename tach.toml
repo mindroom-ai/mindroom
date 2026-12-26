@@ -12345,7 +12345,6 @@ depends_on = [
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
     "mindroom.matrix.provenance",
-    "mindroom.mid_turn",
     "mindroom.turns.queued_notice",
     "mindroom.coalescing.batch",
     "mindroom.coalescing.ingress_lanes",
@@ -12375,7 +12374,6 @@ depends_on = [
     "mindroom.matrix.message_content",
     "mindroom.matrix.thread_membership",
     "mindroom.matrix.transport_progress",
-    "mindroom.mid_turn",
     "mindroom.model_selection",
     "mindroom.turn_record",
     "mindroom.turns.queued_notice",
@@ -17841,8 +17839,7 @@ visibility = [
     "mindroom.response_lifecycle",
     "mindroom.router.relay",
     "mindroom.turn_policy",
-    "mindroom.turns.ingress",
-    "mindroom.voice.ingress",
+    "mindroom.turns.facts",
     "mindroom.coalescing.batch",
 ]
 
@@ -23100,7 +23097,7 @@ depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.turns.facts"
-depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
+depends_on = ["mindroom.commands.parsing", "mindroom.constants", "mindroom.dispatch_source", "mindroom.matrix.media", "mindroom.mid_turn", "mindroom.turn_origin", "mindroom.turn_record", "mindroom.turn_restrictions"]
 
 [[modules]]
 path = "mindroom.usage.stats_storage"

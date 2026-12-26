@@ -182,6 +182,12 @@ class TurnPolicy:
     def _is_unmentioned(context: MessageContext) -> bool:
         return not (context.am_i_mentioned or context.mentioned_agents or context.has_non_agent_mentions)
 
+    def _unaddressed_stop(self, dispatch: PreparedDispatch) -> bool:
+        """A stop can fill a gap in reply policy, never override an explicitly addressed turn."""
+        context, disposition = dispatch.context, dispatch.source_disposition
+        addressed = not self._is_unmentioned(context) or bool(context.unjoined_mentioned_agents)
+        return dispatch.stopped_reply and not addressed and (disposition is None or disposition.fixed_reply is None)
+
     def _is_multi_human_thread(
         self,
         context: MessageContext,
@@ -786,6 +792,11 @@ class TurnPolicy:
             dispatch,
             has_active_response_for_target=has_active_response_for_target,
         ):
+            requester = dispatch.requester_user_id
+            if self._unaddressed_stop(dispatch) and self.can_reply_to_sender_in_room(requester, room.room_id):
+                candidates = await self.responder_candidates_for_room(room, requester)
+                if self.deps.matrix_id in candidates:
+                    return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
             if dispatch.context.planning_thread_history_unavailable:
                 # As the routing skip does, say when an unread thread, not the message, decided it.
                 self.deps.logger.info("Skipping response: reply mode needs a mention; thread history unavailable")
@@ -886,13 +897,15 @@ class TurnPolicy:
         source: dict[str, Any],
         target: MessageTarget,
         envelope: MessageEnvelope,
+        *,
+        steering: bool = False,
     ) -> bool:
         """Return whether this agent is sure not to answer this arriving message, before any thread is read.
 
         It is not this agent's when it mentions only other agents or people, or when a `mentions` room leaves it to
         nobody: it mentions no one and is outside any thread, so no agent took part in it and it is no follow-up.
-        Ingress asks this so such a message neither asks this agent's running response to wrap up nor shows that it
-        waits for this agent's approval. Nor does a message of someone this agent may not answer, which it only routes.
+        Ingress skips that room-mode check for a Steer from this reply's requester, but still checks authorization
+        and whom the message addresses.
         """
         if not self.can_reply_to_sender_in_room(envelope.requester_id, target.room_id):
             return True
@@ -905,13 +918,12 @@ class TurnPolicy:
             trust_skip_mentions=envelope.origin.sender_entity_name is not None,
         )
         if (
-            not analysis.mentioned_agents
+            not steering
+            and not analysis.mentioned_agents
             and target.source_thread_id is None
             and self._reply_mode_requires_mention(target.room_id, envelope, mentions_an_agent=False)
         ):
             return True
-        if analysis.am_i_mentioned:
-            return False
         explicit_members = self._explicit_team_mentions(
             mentioned_agents=analysis.mentioned_agents,
             mention_groups=(analysis.raw_mentioned_agents,),
@@ -920,7 +932,8 @@ class TurnPolicy:
         )
         if explicit_members is not None:
             return not self._surfaces_requested_team(room, envelope, explicit_members)
-        return bool(analysis.mentioned_agents or analysis.has_non_agent_mentions)
+        mentions_agent = analysis.raw_mentioned_agents if steering else analysis.mentioned_agents
+        return not analysis.am_i_mentioned and bool(mentions_agent or analysis.has_non_agent_mentions)
 
     def _surfaces_requested_team(
         self,
@@ -1035,9 +1048,9 @@ class TurnPolicy:
                 return ResponseAction(kind="individual" if owner == self.deps.matrix_id else "skip")
         if participation is None:
             return None
-        if (
-            not self._is_participating_thread_agent(dispatch.context, room_id=dispatch.target.room_id)
-            or self.deps.matrix_id not in available_responders
+        if self.deps.matrix_id not in available_responders or (
+            not self._unaddressed_stop(dispatch)
+            and not self._is_participating_thread_agent(dispatch.context, room_id=dispatch.target.room_id)
         ):
             return ResponseAction(kind="skip")
         # The agent stopped its running response for this message, so it answers it and carries on.
@@ -1079,14 +1092,14 @@ class TurnPolicy:
             availability,
         )
         if context.planning_thread_history_unavailable and self._is_unmentioned(context) and explicit_members is None:
-            should_continue_active_thread = (
-                agent_is_responder_candidate
-                and self._should_queue_follow_up_in_active_response_thread(
+            should_continue_active_thread = agent_is_responder_candidate and (
+                self._should_queue_follow_up_in_active_response_thread(
                     context=context,
                     target=dispatch.target,
                     source_envelope=dispatch.envelope,
                     has_active_response_for_target=has_active_response_for_target,
                 )
+                or self._unaddressed_stop(dispatch)
             )
             single_visible_self = (
                 len(available_responders_in_room) == 1 and available_responders_in_room[0] == agent_matrix_id
@@ -1154,13 +1167,27 @@ class TurnPolicy:
             command_event_ids=context.command_event_ids,
         )
         if not agent_response_decision.should_respond and agent_is_responder_candidate:
-            if (
-                agent_response_decision.skip_reason != "multiple_agents_in_thread"
+            reason = agent_response_decision.skip_reason
+            active_follow_up = (
+                reason != "multiple_agents_in_thread"
                 and self._should_queue_follow_up_in_active_response_thread(
                     context=context,
                     target=dispatch.target,
                     source_envelope=dispatch.envelope,
                     has_active_response_for_target=has_active_response_for_target,
+                )
+            )
+            if active_follow_up or (
+                self._unaddressed_stop(dispatch)
+                and (
+                    reason == "multiple_non_agent_users_in_thread"
+                    or (
+                        reason in ("multiple_agents_in_thread", "not_single_responder")
+                        and (
+                            not self._routing_admits(requester_user_id, room.room_id, observed_room=room)
+                            or await self._is_interactive_text_answer(dispatch, available_responders_in_room)
+                        )
+                    )
                 )
             ):
                 return ResponseAction(kind="individual")

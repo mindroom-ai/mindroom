@@ -262,6 +262,9 @@ class _RecordingConversations:
     notice_requests: list[str] = field(default_factory=list)
     continued_replies: dict[str, ResponseLifecycleKey | None] = field(default_factory=dict, init=False)
 
+    def is_requester_steer(self, envelope: MessageEnvelope, mode: MidTurnMode) -> bool:  # noqa: ARG002
+        return False
+
     def has_active_response_for_target(self, target: MessageTarget) -> bool:  # noqa: ARG002
         return False
 
@@ -560,8 +563,8 @@ class _SpyTurnPolicy:
     async def aims_command_at_me(self, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         return await self.inner.aims_command_at_me(*args, **kwargs)
 
-    def not_for_this_agent(self, *args: Any) -> bool:  # noqa: ANN401
-        return self.inner.not_for_this_agent(*args)
+    def not_for_this_agent(self, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+        return self.inner.not_for_this_agent(*args, **kwargs)
 
     def effective_response_action(self, action: ResponseAction) -> ResponseAction:
         return self.inner.effective_response_action(action)
@@ -6432,6 +6435,7 @@ async def test_a_routed_room_level_silent_wake_preserves_origin_without_replying
     assert request.silent_schedule == {**task, "trigger_event_id": event.event_id}
     assert request.allows_no_report is True
     assert request.reply_to_event_id is None
+    assert request.mid_turn_mode is MidTurnMode.AUTO
     envelope = request.response_envelope
     assert envelope.source_kind == source_kind
     assert envelope.origin.silent
@@ -9173,6 +9177,7 @@ async def test_hook_text_that_looks_like_a_command_is_conversation(
 
     assert [batch.handled_turn.source_event_ids for batch in harness.gate_batches] == [(event.event_id,)]
     assert harness.gate_batches[0].command is None
+    assert harness.gate_batches[0].mid_turn_mode is MidTurnMode.AUTO
     execute_if_owned.assert_not_awaited()
 
 
@@ -10434,7 +10439,7 @@ async def test_route_carries_the_prepared_batch_mid_turn_mode(
     monkeypatch: pytest.MonkeyPatch,
     mode: MidTurnMode,
 ) -> None:
-    """A remote responder sees the batch's merged Queue/Steer mode, not just its last message's mode."""
+    """A remote responder sees the batch's merged mode, including explicit Auto."""
     config = _two_agent_config(tmp_path)
     room = _room_with_members(config, ROUTER_AGENT_NAME, "general", "research")
     steward = _build_harness(config, tmp_path / "steward", agent_name=ROUTER_AGENT_NAME)
@@ -10454,10 +10459,9 @@ async def test_route_carries_the_prepared_batch_mid_turn_mode(
     await steward.dispatcher.handle_prepared_turn(turn)
     [content] = steward.gateway.routes
     assert content[content_keys.ROUTE_EVENT_TYPE]["event_ids"] == [first.event_id, last.event_id]
-    expected_marker = mode.value if mode is not MidTurnMode.AUTO else None
-    assert content.get(constants.MID_TURN_MODE_KEY) == expected_marker
+    assert content[constants.MID_TURN_MODE_KEY] == mode.value
     route = _route_as_delivered(config, content, steward=ROUTER_AGENT_NAME)
-    assert route.source["content"].get(constants.MID_TURN_MODE_KEY) == expected_marker
+    assert route.source["content"][constants.MID_TURN_MODE_KEY] == mode.value
 
     responder = _build_harness(config, tmp_path / "responder")
     await responder.deliver(room, route)
@@ -10774,11 +10778,11 @@ def test_carried_media_content_preserves_mid_turn_mode() -> None:
     [
         ("steer", MidTurnMode.STEER, False),
         ("queue", MidTurnMode.QUEUE, False),
-        ("steer", MidTurnMode.STEER, True),
+        ("auto", MidTurnMode.AUTO, True),
     ],
-    ids=["voice-steer", "voice-queue", "voice-steer-checkpoint-replay"],
+    ids=["voice-steer", "voice-queue", "voice-auto-checkpoint-replay"],
 )
-async def test_voice_ingress_honors_mid_turn_steer_and_queue(
+async def test_voice_ingress_preserves_mid_turn_mode(
     config: Config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -10808,14 +10812,12 @@ async def test_voice_ingress_honors_mid_turn_steer_and_queue(
         **carried_media_content(event),
     }
     if replayed_checkpoint:
-        # Even a checkpoint saved before this fix still honors mode from event.source at voice ingress.
-        checkpoint_content = {k: v for k, v in rebuilt_content.items() if k != constants.MID_TURN_MODE_KEY}
         await harness.turn_store.record_prepared_voice(
             _ROOM_ID,
             event.event_id,
             PreparedVoiceSource.from_content(
                 rebuilt_content["body"],
-                checkpoint_content,
+                rebuilt_content,
                 thread_id=_THREAD_ROOT,
                 coalescing_thread_id=_THREAD_ROOT,
             ),
@@ -10856,15 +10858,16 @@ async def test_voice_ingress_honors_mid_turn_steer_and_queue(
     assert pending.mode is expected_mode
     if expected_mode is MidTurnMode.STEER:
         assert [m.event_id for m in observed["steers"]] == [event.event_id]
-        assert [m.event_id for m in observed["interrupting"]] == [event.event_id]
-        assert observed["queued"] == ()
     else:
         assert observed["steers"] == ()
+    if expected_mode is MidTurnMode.QUEUE:
         assert observed["interrupting"] == ()
         assert [m.event_id for m in observed["queued"]] == [event.event_id]
+    else:
+        assert [m.event_id for m in observed["interrupting"]] == [event.event_id]
+        assert observed["queued"] == ()
     [request] = harness.runner.requests
-    if not replayed_checkpoint:
-        assert request.mid_turn_mode is expected_mode
+    assert request.mid_turn_mode is expected_mode
 
 
 @pytest.mark.asyncio

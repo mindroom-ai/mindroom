@@ -183,7 +183,7 @@ async def test_steward_writer_context_survives_journal_normalization(  # noqa: C
     monkeypatch.setattr("mindroom.router.relay.suggest_responder_for_message", AsyncMock(return_value=selection))
     event = _router_readiness_event("$source")
     extra: dict[str, object] = {}
-    expected: dict[str, object] = {}
+    expected: dict[str, object] = {constants.MID_TURN_MODE_KEY: "auto"}
     media = []
     mode = MidTurnMode.AUTO
     body = event.body

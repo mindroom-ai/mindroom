@@ -251,17 +251,17 @@ async def _first_of(task: asyncio.Task[bool], event: asyncio.Event) -> None:
 @dataclass(slots=True)
 class _WaitingEntry:
     message: QueuedMessage
+    source_ids: tuple[str, ...]
     signaling: bool = True
     followed_response: bool = False  # Waiting for preparation alone does not count.
     stopped_reply: bool = False  # Judge verdict on this text, not the composer's Steer.
-    retained_stop: bool = False  # Earlier signaling cycles affect the follow-up, not the live steering badge.
+    previously_stopped_reply: bool = False  # Direct Steer or a stop carried from an earlier signaling cycle.
     admitted_for_active_requester: bool = False
-    explicit_steer: bool = False  # Latched even if an edit clears the badge's requester admission.
     hidden: bool = False
 
     @property
     def has_stopped_reply(self) -> bool:
-        return self.stopped_reply or self.explicit_steer or self.retained_stop
+        return self.stopped_reply or self.previously_stopped_reply
 
 
 @dataclass
@@ -281,6 +281,7 @@ class _Conversation:
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
     _idle_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_requester_id: str | None = None
+    active_source_ids: frozenset[str] = frozenset()
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
     calls: ReplyToolCalls = field(init=False)
@@ -294,19 +295,26 @@ class _Conversation:
         if self.has_pending_human_messages():
             self._notify_changed()
 
+    def _already_answering(self, entry: _WaitingEntry) -> bool:
+        """A handoff is news only if it carries a source this reply does not already answer."""
+        return self.active_source_ids.issuperset(entry.source_ids)
+
     def _signaling_messages(self) -> Iterator[QueuedMessage]:
-        return (entry.message for entry in self._waiting_entries.values() if entry.signaling)
+        return (entry.message for entry in self._waiting_entries.values() if self._signals(entry))
+
+    def _signals(self, entry: _WaitingEntry) -> bool:
+        return entry.signaling and not self._already_answering(entry)
 
     def pending_message_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot queued text in admission order without consuming any event."""
         return tuple(self._signaling_messages())
 
     def pending_mid_turn_snapshot(self) -> tuple[dict[str, str], ...]:
-        """Return pending indicators in admission order, excluding ordinary Auto remarks between people."""
+        """Return pending indicators in admission order, excluding ambient remarks between people."""
         gate = self.mid_turn_gate
         entries: dict[str, str] = {}
         for entry in self._waiting_entries.values():
-            if entry.hidden:
+            if entry.hidden or self._already_answering(entry):
                 continue
             message = entry.message
             steering = entry.signaling and (
@@ -355,14 +363,14 @@ class _Conversation:
 
     def _remember_requester_message(self, entry: _WaitingEntry) -> None:
         requester = self.active_requester_id
-        if entry.signaling and requester is not None and entry.message.requester_id == requester:
+        if requester is not None and entry.message.requester_id == requester and self._signals(entry):
             entry.admitted_for_active_requester = True
-            entry.explicit_steer = entry.message.mode is MidTurnMode.STEER
+            entry.previously_stopped_reply |= entry.message.mode is MidTurnMode.STEER
 
     @property
     def pending_human_messages(self) -> int:
         """Return the number of distinct queued human events."""
-        return sum(entry.signaling for entry in self._waiting_entries.values())
+        return sum(1 for _ in self._signaling_messages())
 
     def has_response_work(self) -> bool:
         return bool(self._active_response_turns or self.preparing_replays)
@@ -406,11 +414,12 @@ class _Conversation:
         mentions_nobody: bool = False,
         mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
+        is_route: bool = False,
         rearm_held: bool = False,
         requester_reply_candidate: bool = False,
     ) -> bool:
         entry = self._waiting_entries.get(source_event_id)
-        if entry is not None and (entry.signaling or not rearm_held):
+        if entry is not None and (entry.signaling or entry.hidden or not rearm_held):
             return False
         message = QueuedMessage(
             event_id=source_event_id,
@@ -425,8 +434,10 @@ class _Conversation:
         # Re-arming keeps the admission slot and any earlier stop, but starts a fresh live judgment.
         entry = self._waiting_entries[source_event_id] = _WaitingEntry(
             message,
+            # An edit displays under its original message but its revision is new work.
+            (visible_event_ids if is_route else None) or (source_event_id,),
             followed_response=entry is not None and entry.followed_response,
-            retained_stop=entry is not None and entry.has_stopped_reply,
+            previously_stopped_reply=entry is not None and entry.has_stopped_reply,
         )
         self._remember_requester_message(entry)
         self._notify_changed()
@@ -446,6 +457,7 @@ class _Conversation:
         # A verdict covered the text the judge read, not the edit; the mode chosen for the message still stands.
         entry.stopped_reply = entry.hidden = False
         if entry.signaling:
+            self._remember_requester_message(entry)
             self._notify_changed()
 
     def mark_stopped_reply(self, judged: tuple[QueuedMessage, ...]) -> None:
@@ -690,6 +702,25 @@ class ResponseLifecycleCoordinator:
             or conversation.pins > 0
         )
 
+    def is_answering_requester(self, key: ResponseLifecycleKey, requester_id: str) -> bool:
+        """Tell whether this conversation has a running reply for this requester."""
+        state = self._conversations.get(key)
+        return state is not None and state.active_requester_id == requester_id
+
+    def is_requester_steer(self, envelope: MessageEnvelope, mode: MidTurnMode) -> bool:
+        """Identify a Steer that may bypass the admission-time mention requirement."""
+        key = envelope.target.lifecycle_key
+        return mode is MidTurnMode.STEER and self.is_answering_requester(key, envelope.requester_id)
+
+    def has_waiting_stop(self, room_id: str, sources: set[str]) -> bool:
+        """Find a visible waiting stop for any of this turn's sources."""
+        return any(
+            (entry := state._waiting_entries.get(source)) is not None and entry.has_stopped_reply and not entry.hidden
+            for key, state in self._conversations.items()
+            if key.room_id == room_id
+            for source in sources
+        )
+
     def note_edited_source(self, source_event_id: str) -> None:
         """Count a continued reply's source as news again once its sender edits it."""
         self.continued_replies.pop(source_event_id, None)
@@ -851,6 +882,7 @@ class ResponseLifecycleCoordinator:
             mentions_nobody=mentions_nobody,
             mode=mode,
             visible_event_ids=visible_event_ids,
+            is_route=response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF,
             requester_reply_candidate=_requester_reply_candidate(response_envelope, visible_event_ids),
         ):
             return None
@@ -876,6 +908,7 @@ class ResponseLifecycleCoordinator:
             requester_id=response_envelope.requester_id,
             mode=mid_turn_mode,
             visible_event_ids=visible_event_ids,
+            is_route=response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF,
             rearm_held=True,
             requester_reply_candidate=_requester_reply_candidate(response_envelope, visible_event_ids),
         ):
@@ -948,6 +981,7 @@ class ResponseLifecycleCoordinator:
         notices: Sequence[QueuedHumanNoticeReservation] = (),
         mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
         visible_event_ids: tuple[str, ...] | None = None,
+        source_event_ids: tuple[str, ...] = (),
         notify_response_finished: bool = True,
         on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
         on_lock_reserved: Callable[[], None] | None = None,
@@ -988,6 +1022,7 @@ class ResponseLifecycleCoordinator:
             for notice in notices:
                 notice.release()
             reservation._consume_notice()
+            conversation.active_source_ids = frozenset(source_event_ids or (response_envelope.source_event_id,))
             conversation.bind_active_requester(response_envelope.origin.active_human_requester_id)
             with (
                 # A newer human message also releases the reply's tool waits; other queued turns wait for it.
@@ -1000,6 +1035,7 @@ class ResponseLifecycleCoordinator:
                 finally:
                     conversation.mid_turn_gate = None
                     # Waiting messages keep their marks when they hand off to a follow-up.
+                    conversation.active_source_ids = frozenset()
                     conversation.bind_active_requester(None)
         finally:
             for notice in notices:

@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 from pydantic import ValidationError
@@ -85,7 +85,7 @@ from tests.tool_job_helpers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from mindroom.config.models import ModelConfig
@@ -338,19 +338,20 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
     assert len(old.requests) == len(new.requests) == 1
 
 
+@pytest.mark.parametrize("default", [MidTurnMode.AUTO, MidTurnMode.STEER])
 @pytest.mark.parametrize(
-    ("content", "mode"),
+    ("content", "explicit"),
     [
-        pytest.param(None, MidTurnMode.AUTO, id="no-content"),
-        pytest.param("steer", MidTurnMode.AUTO, id="content-not-a-mapping"),
-        pytest.param({"body": "hi"}, MidTurnMode.AUTO, id="missing"),
-        pytest.param({MID_TURN_MODE_KEY: "STEER"}, MidTurnMode.AUTO, id="uppercase"),
-        pytest.param({MID_TURN_MODE_KEY: " steer"}, MidTurnMode.AUTO, id="padded"),
-        pytest.param({MID_TURN_MODE_KEY: "later"}, MidTurnMode.AUTO, id="unknown"),
-        pytest.param({MID_TURN_MODE_KEY: 1}, MidTurnMode.AUTO, id="integer"),
-        pytest.param({MID_TURN_MODE_KEY: ["steer"]}, MidTurnMode.AUTO, id="list"),
-        pytest.param({MID_TURN_MODE_KEY: {"mode": "steer"}}, MidTurnMode.AUTO, id="dict"),
-        pytest.param({MID_TURN_MODE_KEY: None}, MidTurnMode.AUTO, id="null"),
+        pytest.param(None, None, id="no-content"),
+        pytest.param("steer", None, id="content-not-a-mapping"),
+        pytest.param({"body": "hi"}, None, id="missing"),
+        pytest.param({MID_TURN_MODE_KEY: "STEER"}, None, id="uppercase"),
+        pytest.param({MID_TURN_MODE_KEY: " steer"}, None, id="padded"),
+        pytest.param({MID_TURN_MODE_KEY: "later"}, None, id="unknown"),
+        pytest.param({MID_TURN_MODE_KEY: 1}, None, id="integer"),
+        pytest.param({MID_TURN_MODE_KEY: ["steer"]}, None, id="list"),
+        pytest.param({MID_TURN_MODE_KEY: {"mode": "steer"}}, None, id="dict"),
+        pytest.param({MID_TURN_MODE_KEY: None}, None, id="null"),
         pytest.param({MID_TURN_MODE_KEY: "steer"}, MidTurnMode.STEER, id="steer"),
         pytest.param({MID_TURN_MODE_KEY: "queue"}, MidTurnMode.QUEUE, id="queue"),
         pytest.param({MID_TURN_MODE_KEY: "auto"}, MidTurnMode.AUTO, id="auto"),
@@ -358,13 +359,12 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
 )
 def test_mid_turn_mode_reads_known_values_and_rejects_malformed_content(
     content: object,
-    mode: MidTurnMode,
+    explicit: MidTurnMode | None,
+    default: MidTurnMode,
 ) -> None:
-    """Only an exact known value picks a mode; anything else a client sends is Auto."""
-    assert MID_TURN_MODE_KEY == "io.mindroom.mid_turn"
-    # A client can send any JSON, so the reader gets content its type does not promise.
-    assert mid_turn_mode(cast("Mapping[str, object] | None", content)) is mode
-    # The queued entry defaults to Auto, so a mode-less admission keeps today's behavior.
+    """Only an exact known value overrides the ingress default."""
+    assert mid_turn_mode(content, default) is (explicit or default)
+    # Internal callers that do not go through Matrix ingress still default to Auto.
     assert QueuedMessage("$event", "hi").mode is MidTurnMode.AUTO
 
 
@@ -2189,6 +2189,8 @@ def test_job_follow_up_binds_human_requester_on_gate_without_interactive_prompt_
     ("modes", "expected"),
     [
         ((), MidTurnMode.AUTO),
+        ((MidTurnMode.AUTO, MidTurnMode.AUTO), MidTurnMode.AUTO),
+        ((MidTurnMode.STEER, MidTurnMode.STEER), MidTurnMode.STEER),
         ((MidTurnMode.QUEUE,), MidTurnMode.QUEUE),
         ((MidTurnMode.QUEUE, MidTurnMode.QUEUE), MidTurnMode.QUEUE),
         ((MidTurnMode.QUEUE, MidTurnMode.AUTO), MidTurnMode.AUTO),
@@ -2200,7 +2202,7 @@ def test_coalesced_mid_turn_mode_combines_batch_modes(
     modes: tuple[MidTurnMode, ...],
     expected: MidTurnMode,
 ) -> None:
-    """Any Steer steers; all Queue queues; any other mix falls back to Auto."""
+    """Combine each message's mode the same way whether it was explicit or defaulted."""
     assert coalesced_mid_turn_mode(modes) is expected
 
 

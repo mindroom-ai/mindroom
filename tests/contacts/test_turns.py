@@ -76,6 +76,7 @@ from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.mid_turn import MidTurnMode
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.reply_turn.enrichment import absent_mentioned_entities_items
@@ -92,7 +93,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch, TurnPolicy, Tur
 from mindroom.voice import handler as voice_handler
 from tests.bot_helpers import _hook_plugin, dispatch_reaction_durably, make_test_agent_bot, unique_room_send_responses
 from tests.contacts.test_tools import _setup as setup_without_contacts
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
@@ -876,6 +877,66 @@ async def _run(bot: AgentBot, room_id: str, *, request: ResponseRequest | None =
     ):
         await bot._response_runner.generate_response(request or _request(room_id))
     return turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_keyless_follow_ups_in_a_contact_room_default_to_auto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither the person a contact reply answers nor the owner it runs as implicitly steers it."""
+    config, paths = _setup(tmp_path)
+    _contact(paths, _record(requester=DAVE_PERSON))
+    bot = _bot(config, paths)
+    assert bot.client is not None
+    room = nio.MatrixRoom(CONTACT_ROOM, bot.matrix_id.full_id)
+    for user_id in (DAVE, CO_OWNER, bot.matrix_id.full_id):
+        room.add_member(user_id, user_id, None)
+    bot.client.rooms[CONTACT_ROOM] = room
+
+    def message(sender: str, event_id: str, timestamp: int) -> nio.RoomMessageText:
+        return nio.RoomMessageText.from_dict(
+            {
+                "type": "m.room.message",
+                "room_id": CONTACT_ROOM,
+                "sender": sender,
+                "event_id": event_id,
+                "origin_server_ts": timestamp,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "Are you free on Friday?",
+                    "m.relates_to": {"rel_type": "m.thread", "event_id": THREAD_ID},
+                },
+            },
+        )
+
+    request = _request(CONTACT_ROOM)
+    origin = bot._ingress_validator.classify(message(DAVE, EVENT_ID, 1), room_id=CONTACT_ROOM).origin
+    assert (origin.requester_id, origin.speaker_id) == (CO_OWNER, DAVE)
+    envelope = replace(request.response_envelope, origin=origin)
+    modes: list[tuple[str, MidTurnMode]] = []
+    steers: list[str] = []
+
+    async def arrive() -> None:
+        dispatcher = bot._journal_dispatcher
+        for i, sender in enumerate((DAVE, CO_OWNER), 2):
+            event = message(sender, f"$event-{i}", i)
+            await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+            await dispatcher.drain_once()
+        conversation = bot._response_runner.lifecycle_coordinator._conversation_for(envelope.target)
+        modes.extend((item.event_id, item.mode) for item in conversation.pending_message_snapshot())
+        steers.extend(item.event_id for item in conversation.requester_steer_snapshot())
+
+    batch = calls(tool_call("calculate", "call-1", action="add", a=1, b=2))
+    model = ScriptedModel([[*batch[:-1], Await(arrive), batch[-1]], answer("Done."), answer("Next."), answer("Next.")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _run(bot, CONTACT_ROOM, request=replace(request, response_envelope=envelope))
+        await drain_coalescing(bot)
+
+    assert modes == [("$event-2", MidTurnMode.AUTO), ("$event-3", MidTurnMode.AUTO)]
+    assert steers == []
 
 
 @pytest.mark.asyncio

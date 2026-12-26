@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.commands.parsing import CommandType, command_input, command_parser, parse_goal_text
-from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import ROUTER_AGENT_NAME, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_source import (
     EDIT_SOURCE_KIND,
     IMAGE_SOURCE_KIND,
@@ -16,12 +16,15 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     is_visible_router_voice_echo_content,
 )
+from mindroom.matrix.media import extract_media_caption
+from mindroom.mid_turn import MidTurnMode, mid_turn_mode
 from mindroom.turn_origin import TurnIntent, TurnOrigin, classify_turn_origin
 from mindroom.turn_record import SourceDisposition
 from mindroom.turn_restrictions import TurnRestrictions
 
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
+    from mindroom.dispatch_handoff import PreparedIngress
     from mindroom.tool_system.plugins import ConfigPlugins
 
 __all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
@@ -78,6 +81,7 @@ class IngressFacts:
     contact_refused: bool = False
     # The contact room assigned its local owner as requester, not an authenticated managed reply delegating to them.
     contact_owner_substituted: bool = False
+    in_contact_room: bool = False
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
@@ -158,6 +162,17 @@ class IngressFacts:
             and self.source_kind == TRUSTED_INTERNAL_RELAY_SOURCE_KIND
             and (self.original_sender is not None)
         )
+
+    def mid_turn_mode(self, event: PreparedIngress) -> MidTurnMode:
+        """Resolve the sent mode without letting a relay's address promote a textless upload to Steer."""
+        default = MidTurnMode.STEER if not self.in_contact_room and self.origin._human_authored else MidTurnMode.AUTO
+        content = event.source.get("content")
+        mode = mid_turn_mode(content, default)
+        if event.payload_trusted and isinstance(content, dict) and content.get(VOICE_RAW_AUDIO_FALLBACK_KEY) is True:
+            return MidTurnMode.AUTO if mode is MidTurnMode.STEER else mode
+        if mode is MidTurnMode.STEER and (media := event.raw_event) is not None and not self.mention_names:
+            return mode if extract_media_caption(media, default="").strip() else MidTurnMode.AUTO
+        return mode
 
     @property
     def origin(self) -> TurnOrigin:

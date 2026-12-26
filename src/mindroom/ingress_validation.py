@@ -250,6 +250,7 @@ class IngressValidator:
             aimed_at_owner=mentions_owner_alone(content, self.deps.runtime.config, self.deps.runtime_paths),
             contact_refused=contact is not None and contact.requester_id is None,
             contact_owner_substituted=contact_owner_substituted,
+            in_contact_room=contact is not None,
             restrictions=restrictions,
             command_plugins=(
                 config_plugins(self.deps.runtime.config, self.deps.runtime_paths)

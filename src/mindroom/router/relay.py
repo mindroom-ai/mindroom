@@ -313,14 +313,12 @@ def _router_handoff_extra_content(
         PER_FIRE_THREAD_ROOT_KEY,
         AUTOMATION_ORIGIN_KEY,
         HOOK_SOURCE_KEY,
-        MID_TURN_MODE_KEY,
         SILENT_SCHEDULE_CLEARTEXT_KEY,
         SILENT_SCHEDULE_RUN_CONTENT_KEY,
         SUPPRESS_PUSH_KEY,
     ):
         routed_extra_content.pop(key, None)
-    if mid_turn_mode is not MidTurnMode.AUTO:
-        routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
+    routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
     inherited_original_sender = routed_extra_content.get(ORIGINAL_SENDER_KEY)
     inherited_original_sender = inherited_original_sender if isinstance(inherited_original_sender, str) else None
     handoff_original_sender = original_sender_for_router_relay(
@@ -418,6 +416,7 @@ async def execute_router_relay(  # noqa: PLR0911
     handled_turn: TurnRecord | None = None,
     prompt_is_structured: bool = False,
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO,
+    has_unjoined_mentions: bool = False,
 ) -> ResponseAction | None:
     """Route as the room's steward, returning a response action only when the steward answers locally."""
     source_turn = handled_turn or TurnRecord.create([event.event_id])
@@ -427,7 +426,18 @@ async def execute_router_relay(  # noqa: PLR0911
         return replayed if replayed is not False else None
 
     responder_pool = await deps.turn_policy.responder_candidates_for_room(room, requester_user_id)
-    selection = await _select_responder(
+    current_source_ids = {*source_turn.source_event_ids, event.event_id}
+    fixed_reply = disposition is not None and disposition.fixed_reply is not None
+    prefer_steered = mid_turn_mode is MidTurnMode.STEER and not (fixed_reply or has_unjoined_mentions)
+    bots = deps.runtime.orchestrator.agent_bots.items() if prefer_steered else ()
+    steered = [
+        name
+        for name, bot in bots
+        if bot.matrix_id in responder_pool
+        and bot.matches_steer(room.room_id, thread_id, requester_user_id, current_source_ids)
+    ]
+    selection = ResponderSelection(steered[0]) if len(steered) == 1 else None
+    selection = selection or await _select_responder(
         deps,
         room,
         event,
@@ -436,9 +446,9 @@ async def execute_router_relay(  # noqa: PLR0911
         thread_id,
         message,
         requester_user_id,
-        fixed_reply=disposition is not None and disposition.fixed_reply is not None,
+        fixed_reply=fixed_reply,
         command_event_ids=command_event_ids,
-        current_source_ids={*source_turn.source_event_ids, event.event_id},
+        current_source_ids=current_source_ids,
         requires_model_history_refresh=requires_model_history_refresh,
     )
     selected_team = _selected_team(deps, selection.team_members, responder_pool) if selection.team_members else None
