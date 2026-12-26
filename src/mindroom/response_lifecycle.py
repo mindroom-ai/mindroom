@@ -922,10 +922,17 @@ class ResponseLifecycleCoordinator:
             return None
         return response_envelope.source_event_id
 
-    async def run_locked[T](self, target: MessageTarget, runtime: BotRuntimeView, op: Callable[[], Awaitable[T]]) -> T:
+    async def run_locked[T](
+        self,
+        target: MessageTarget,
+        runtime: BotRuntimeView,
+        op: Callable[[], Awaitable[T]],
+        *,
+        may_preempt_idle: Callable[[], bool] | None = None,
+    ) -> T:
         """Run work that is no reply under one conversation's lock, in turn with its replies, through a reply's claim.
 
-        It begins no response turn, and it waits out a pending approval without holding
+        It can preempt long idle work, begins no response turn, and waits out a pending approval without holding
         admission. ``op`` starts only while ``runtime`` accepts work, checked under the lock; only an approval that
         appears while this waits for the lock makes it wait and admit again.
         """
@@ -939,6 +946,13 @@ class ResponseLifecycleCoordinator:
                     if not await runtime.wait_for_admission_or_shutdown(self._approval_released.wait()):
                         raise ResponseAdmissionRefusedError
                 async with runtime.admission_fence():
+                    if (
+                        conversation.preempt_idle is not None
+                        and runtime.phase is RunPhase.ACCEPTING
+                        and may_preempt_idle is not None
+                        and may_preempt_idle()
+                    ):
+                        conversation.preempt_idle()
                     await claim.wait_until_acquired()
                     paused = key in self._approval_holds.values()
                     if not paused and runtime.phase is RunPhase.ACCEPTING:

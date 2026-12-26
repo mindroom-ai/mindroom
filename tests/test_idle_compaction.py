@@ -23,6 +23,7 @@ from mindroom.active_runs import ActiveRunPublisher
 from mindroom.ai_policy import AIPolicyError
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content
 from mindroom.bot import AgentBot
+from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
@@ -71,7 +72,7 @@ from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE, PromptCachePolicy
-from mindroom.llm.provider import Capabilities, ModelRequest, TokenCounter
+from mindroom.llm.provider import Capabilities, ModelRequest, ModelSelected, TokenCounter, TurnCompleted
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
@@ -88,7 +89,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import build_model_provider
-from mindroom.response_admission import ResponseAdmissionGate
+from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import (
@@ -140,8 +141,10 @@ from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Coroutine, Iterator
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
+    from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.database import ResolvedStoreDatabase
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
@@ -198,6 +201,13 @@ class _Bot:
 
     async def wait_for_admission_or_shutdown(self, _ready: object = None) -> bool:
         return self.accepting_work
+
+    @property
+    def phase(self) -> RunPhase:
+        return RunPhase.ACCEPTING
+
+    def admission_fence(self) -> AbstractAsyncContextManager[None]:
+        return admitted_response_decision(self.response_admission_gate, self.wait_for_admission_or_shutdown)
 
     def journal_principal(self) -> PrincipalStore:
         return self.principal
@@ -305,11 +315,18 @@ class _Environment:
                 runs=[*earlier, run],
             ),
         )
-        with store.transaction(write=True) as connection:
-            connection.execute(
-                f"UPDATE {quote_identifier(store.names.sessions)} SET updated_at = ? WHERE session_id = ?",  # noqa: S608
-                (_T0, target.session_id),
-            )
+        with store.transaction(write=True, session_id=target.session_id) as connection:
+            if isinstance(connection, PostgresSession):
+                connection.execute(
+                    f"UPDATE {connection.table(store.names.sessions)} SET updated_at = ? "  # noqa: S608
+                    "WHERE session_id = ? AND store_id = ?",
+                    (_T0, target.session_id, connection.store_id),
+                )
+            else:
+                connection.execute(
+                    f"UPDATE {quote_identifier(store.names.sessions)} SET updated_at = ? WHERE session_id = ?",  # noqa: S608
+                    (_T0, target.session_id),
+                )
         if frame:
             if wrong_frame:
                 request = ModelRequest(messages=(Message(role="system", content="Foreign prefix"), *request.messages))
@@ -700,6 +717,20 @@ def _script_idle_budget_summary(case: _Environment, *, check_requester: bool) ->
     case.model.turns[:] = [[Await(check_execution_identity), *steps] if check_requester else steps]
 
 
+def _configure_conversation_database(case: _Environment, conversation_database: ResolvedStoreDatabase) -> None:
+    if conversation_database.backend == "postgres":
+        assert conversation_database.database_url is not None
+        case.paths = case.bot.paths = case.service.runtime_paths = replace(
+            case.paths,
+            process_env={"TEST_DATABASE_URL": conversation_database.database_url},
+        )
+        case.config.session_storage = StoreDatabaseConfig(
+            backend="postgres",
+            database_url_env="TEST_DATABASE_URL",
+            postgres_schema=conversation_database.postgres_schema,
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case_kind",
@@ -713,17 +744,7 @@ async def test_idle_worker_compacts_a_frame_from_reply_preparation(
 ) -> None:
     """A fixed reply requeues the stored answer's frame, but no store is probed when no budget can make it eligible."""
     case = idle_compaction_env
-    if conversation_database.backend == "postgres":
-        assert conversation_database.database_url is not None
-        case.paths = case.bot.paths = case.service.runtime_paths = replace(
-            case.paths,
-            process_env={"TEST_DATABASE_URL": conversation_database.database_url},
-        )
-        case.config.session_storage = StoreDatabaseConfig(
-            backend="postgres",
-            database_url_env="TEST_DATABASE_URL",
-            postgres_schema=conversation_database.postgres_schema,
-        )
+    _configure_conversation_database(case, conversation_database)
     scope = HistoryScope("agent", "agent")
     identity = None
     if case_kind == "team":
@@ -2170,14 +2191,19 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("latest_kind", ["large_schedule", "large_alias", "ordinary", "after_fold", "wider_raw_cap"])
-async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(
+@pytest.mark.parametrize(
+    "latest_kind",
+    ["large_schedule", "large_alias", "ordinary", "after_fold", "wider_raw_cap", "fallback"],
+)
+async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: PLR0915 - compare replay across the idle fold
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
+    conversation_database: ResolvedStoreDatabase,
     latest_kind: str,
 ) -> None:
     """A later turn cannot erase another schedule's replay constraint, even after a fold."""
     case = idle_compaction_env
+    _configure_conversation_database(case, conversation_database)
     store = _seed_cold(case, monkeypatch, older_runs=0)
     small_cap = 3 if latest_kind == "wider_raw_cap" else 2
     small_id = case.config.models["schedule"].id if latest_kind in ("large_alias", "after_fold") else "small-model"
@@ -2219,6 +2245,9 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(
 
     for i in range(3):
         assert store.save_run(session, _run(f"debt-{i}", at=_T0 + 12 + i), record_usage=False) == "written"
+    if latest_kind == "fallback":
+        # A large earlier backlog, but a recent raw tail that both aliases accept.
+        assert store.save_run(session, _run("recent", "Short tick", at=_T0 + 15), record_usage=False) == "written"
     latest = _run("last-tick", "Latest short question", at=_T0 + 15)
     assert latest.metadata is not None
     if latest_kind != "ordinary":
@@ -2231,6 +2260,8 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(
         larger = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
         latest.metadata.update(build_prepared_history_metadata_content(larger.prepared_history))
         latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
+        if latest_kind == "fallback":
+            await _answer_capped_tick_on_fallback(larger, latest, schedule_model, small_model)
     assert store.save_run(session, latest, record_usage=False) == "written"
     before = await _prepare_capped_tick(case, small_model, "small", small_cap)
     decision = before.prepared_history.compaction_decision
@@ -2251,6 +2282,63 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(
         summary if small_cap == 3 else previous_summary
     )
     assert [message.content for message in after.history] == [message.content for message in before.history]
+
+
+async def _answer_capped_tick_on_fallback(
+    prepared: PreparedExecutionContext,
+    run: RunRecord,
+    primary: ScriptedModel,
+    small: ScriptedModel,
+) -> None:
+    async def reject() -> None:
+        msg = "Synthetic quota rejection"
+        raise ProviderError(msg, provider="synthetic", code=QUOTA_EXHAUSTED)
+
+    primary.turns[:] = [[Await(reject)]]
+    small.turns[:] = [summary_steps("Short scheduled answer.")]
+    async for event in fallback_stream(
+        primary,
+        ModelRequest(messages=tuple(prepared.run_input())),
+        model_name=prepared.runtime_model_name,
+        chain=[ChainModel("small", 2_100, lambda: small, "small-scheduled-tick")],
+        cooldown_key="large-scheduled-tick",
+    ):
+        if isinstance(event, ModelSelected):
+            run.model, run.model_provider, run.model_name = event.identity.id, event.identity.provider, event.model_name
+        elif isinstance(event, TurnCompleted):
+            run.messages[-1] = event.message
+    assert len(primary.requests) == len(small.requests) == 1
+    assert run.model_name == "small"
+
+
+@pytest.mark.asyncio
+async def test_cold_idle_does_not_charge_a_schedules_static_prompt_to_the_ordinary_alias(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An alias with a larger window does not set the ordinary route's headroom, even on the same provider model."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    settings.threshold_tokens = None
+    settings.threshold_percent = 0.4
+    case.config.models["schedule"] = case.config.models["default"].model_copy(update={"context_window": 64_000})
+    schedule_model = ScriptedModel([], identity=case.model.identity)
+    prepared = await _prepare_capped_tick(case, schedule_model, "schedule", 2, prompt="Check the files. " * 5_000)
+    session = _stored(store)
+    latest = session.runs[-1]
+    latest.model = case.model.identity.id
+    assert latest.metadata is not None
+    latest.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
+    assert store.save_interrupted_record(session, latest) == "written"
+
+    case.note()
+    case.now += 60
+    await case.due()
+
+    assert len(case.xml.requests) == 1
+    assert _stored(store).summary is not None
 
 
 @pytest.mark.asyncio
@@ -2360,8 +2448,8 @@ async def test_idle_respects_request_and_foreground_timeouts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["reply", "reload", "stop"])
-async def test_long_idle_yields_without_publishing_stale_history(  # noqa: PLR0915 - exercise worker and foreground together
+@pytest.mark.parametrize("boundary", ["reply", "reload", "stop", "manual", "after_chunk"])
+async def test_long_idle_yields_without_publishing_stale_history(  # noqa: C901, PLR0915 - exercise worker and foreground together
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     boundary: str,
@@ -2381,7 +2469,11 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: PLR09
             await return_late.wait()
         returned.set()
 
+    first_chunk = "First durable recap." if boundary == "after_chunk" else None
     case.xml.turns[:] = [[Await(held_provider), *summary_steps("Late recap must never be stored.")]]
+    if first_chunk is not None:
+        case.config.models["summary"].context_window = 8_000
+        case.xml.turns.insert(0, summary_steps(first_chunk))
     case.note()
     case.now += 204
     await case.service.sync(case.config)
@@ -2442,7 +2534,22 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: PLR09
                 assert not gate.close_if_idle()
                 case.config = _config(enabled=False)
                 await case.service.sync(case.config)
+            elif boundary == "manual":
+
+                async def manual() -> None:
+                    assert _stored(store).summary is None
+
+                await case.bot.lifecycle.run_locked(
+                    _TARGET,
+                    cast("BotRuntimeView", case.bot),
+                    manual,
+                    may_preempt_idle=lambda: True,
+                )
             else:
+                if first_chunk is not None:
+                    committed = _stored(store).summary
+                    assert committed is not None
+                    assert committed.text == first_chunk
                 await case.service.stop()
             await cancelled.wait()
             assert gate.close_if_idle()
@@ -2454,5 +2561,10 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: PLR09
         return_late.set()
         await case.service.stop()
     saved = _stored(store)
-    assert saved.summary is None
-    assert read_scope_state(saved).pending_idle_compaction is None
+    assert (saved.summary.text if saved.summary is not None else None) == first_chunk
+    pending = read_scope_state(saved).pending_idle_compaction
+    if first_chunk is not None:
+        assert pending is not None
+        assert pending.summary_row_id == latest_summary_row_id(store, saved)
+    else:
+        assert pending is None

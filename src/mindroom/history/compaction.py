@@ -349,7 +349,8 @@ async def compact_scope_history(
             scope=scope,
             transcript=compacted_transcript,
             hook_run_count=compacted_run_count,
-            complete=None if failed else complete,
+            # A failed foreground fold must not complete its lifecycle, but an idle marker describes durable work.
+            complete=None if failed and kind != "idle" else complete,
             kind=kind,
             workspace_root=resolved_workspace,
         )
@@ -516,7 +517,7 @@ async def _summarize_next_chunk(
 
 
 class _ReportCompaction(Protocol):
-    """Report stored chunks, notifying only hooks if another chunk failed."""
+    """Report stored chunks, distinguishing a prefix committed before a failure."""
 
     async def __call__(
         self,

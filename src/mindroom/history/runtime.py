@@ -82,7 +82,7 @@ from mindroom.history.warm_frames import lookup_fork_frame, remember_fork_frame,
 from mindroom.llm.prompt_cache import PromptCacheState, PromptCacheStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import timed
 
@@ -885,16 +885,28 @@ def _manual_summary_cap(runs: Sequence[AnyRunRecord], limit: int, identity: Mode
     return min(limit // 2, history_budget_for_runs(runs, limit, identity))
 
 
-def history_budget_for_runs(runs: Sequence[AnyRunRecord], limit: int, identity: ModelIdentity) -> int:
-    """Return the replay limit less the last known static prompt size for this model."""
+def history_budget_for_runs(
+    runs: Sequence[AnyRunRecord],
+    limit: int,
+    identity: ModelIdentity,
+    *,
+    uncapped_model_name: str | None = None,
+) -> int:
+    """Subtract the last static prompt size for this model, or the ordinary prepared route when specified."""
     for run in reversed(runs):
-        if (run.model, run.model_provider) != (identity.id, identity.provider):
-            continue
-        match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
+        metadata = run.metadata or {}
+        match metadata.get(AI_RUN_METADATA_KEY):
             case {
                 "prepared_context": {"tokens": int(total)},
-                "compaction": {"replay_plan": {"estimated_tokens": int(history)}},
+                "compaction": {"replay_plan": {"estimated_tokens": int(history)}} as compaction,
             } if type(total) is int and type(history) is int and 0 <= history <= total:
+                if uncapped_model_name is None:
+                    if (run.model, run.model_provider) != (identity.id, identity.provider):
+                        continue
+                elif SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY in metadata or (
+                    compaction.get("prepared_model", run.model_name) != uncapped_model_name
+                ):
+                    continue
                 return max(0, limit - (total - history))
     return max(0, limit)
 

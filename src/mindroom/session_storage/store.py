@@ -882,12 +882,12 @@ class ConversationStore:
         self,
         session_id: str,
         scope: HistoryScope,
-    ) -> list[tuple[str | None, str | None, str | None, dict[str, Any]]]:
-        """Read visible capped runs' model alias, provider, ID and metadata in log order, including folded runs."""
+    ) -> list[tuple[str | None, dict[str, Any]]]:
+        """Read capped runs' aliases and metadata in log order, including folded runs but not cleared history."""
         with self._read_connection() as connection:
             field = "CAST({} AS json)->>'{}'" if isinstance(connection, PostgresSession) else "json_extract({}, '$.{}')"
             cap = field.format("run.metadata", SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY)
-            model = ", ".join(field.format("run.record", key) for key in ("model_name", "model_provider", "model"))
+            model = field.format("run.record", "model_name")
             summaries = relation(connection, self.names.log_summaries)
             rows = connection.execute(
                 f"SELECT {model}, run.metadata FROM {relation(connection, self.names.log_runs)} AS run "  # noqa: S608
@@ -896,11 +896,7 @@ class ConversationStore:
                 f"AND {_after_latest_summary_sql('run', summaries, barrier_only=True)} ORDER BY run.seq",
                 (session_id, scope.key, scope.kind),
             )
-            return [
-                (alias, provider, model_id, metadata)
-                for alias, provider, model_id, raw in rows
-                if (metadata := decoded_mapping(raw)) is not None
-            ]
+            return [(alias, metadata) for alias, raw in rows if (metadata := decoded_mapping(raw)) is not None]
 
     def log_end(self) -> int:
         """Return the last place the database's log handed out, or 0 before its first run; later saves place after it."""

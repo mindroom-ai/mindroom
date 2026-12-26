@@ -177,15 +177,19 @@ def _capped_schedule_bounds(
     recorded = (
         storage.capped_run_metadata(session.session_id, owner_scope(session))
         if session.summary is not None
-        else [(run.model_name, run.model_provider, run.model, run.metadata or {}) for run in runs]
+        else [(run.model_name, run.metadata or {}) for run in runs]
     )
-    budgets: dict[tuple[int, str | None, str | None, str | None], int | None] = {}
-    for alias, provider, model, metadata in recorded:
+    budgets: dict[tuple[int, str | None], dict[tuple[int, int], int]] = {}
+    for answering_alias, metadata in recorded:
         if not (cap := _scheduled_history_limit(metadata)):
             continue
-        route = (cap, alias, provider, model)
-        budgets.setdefault(route, None)
-        match metadata.get(AI_RUN_METADATA_KEY):
+        diagnostics = metadata.get(AI_RUN_METADATA_KEY)
+        alias = answering_alias
+        match diagnostics:
+            case {"compaction": {"prepared_model": str(prepared_model)}}:
+                alias = prepared_model
+        windows = budgets.setdefault((cap, alias), {})
+        match diagnostics:
             case {
                 "prepared_context": {"tokens": int(total)},
                 "compaction": {
@@ -194,13 +198,13 @@ def _capped_schedule_bounds(
                     "replay_plan": {"mode": "configured" | "limited", "estimated_tokens": int(history)},
                 },
             } if 0 <= history <= total:
-                # Latest usable sizing for this route. Replace its old summary and tail, not its static prompt.
-                budgets[route] = min(trigger, input_limit) - (total - history)
+                # Keep the latest sizing per effective window. Replace its summary and tail, not the static prompt.
+                windows[trigger, input_limit] = min(trigger, input_limit) - (total - history)
     tails = {cap: _scheduled_tail_bound(session, history_settings, cap) for cap in {route[0] for route in budgets}}
     headroom = min(
         (
-            budget - tail if budget is not None and (tail := tails[cap]) is not None else 0
-            for (cap, *_), budget in budgets.items()
+            min(windows.values(), default=0) - tail if (tail := tails[cap]) is not None else 0
+            for (cap, _), windows in budgets.items()
         ),
         default=None,
     )
@@ -593,7 +597,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         estimate,
         session=replace(session, runs=list(runs[-keep_recent_runs:]), summary=None),
     )
-    history_budget = history_budget_for_runs(runs, limit, model.identity)
+    history_budget = history_budget_for_runs(runs, limit, model.identity, uncapped_model_name=plan.active_model_name)
     cap = min(trigger - retained, limit // 2, history_budget - retained)
     if headroom is not None:
         cap = min(cap, headroom)

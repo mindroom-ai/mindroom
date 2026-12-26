@@ -158,6 +158,9 @@ def _prepared_history_payload(prepared_history: PreparedHistoryState) -> dict[st
         "outcome": prepared_history.compaction_reply_outcome,
         "reason": decision.reason,
     }
+    if prepared_history.resolved_inputs is not None:
+        # These estimates describe the prepared route, even if a different model answers.
+        compaction["prepared_model"] = prepared_history.resolved_inputs.execution_plan.active_model_name
     sizes = (
         ("request_tokens", decision.request_tokens),
         ("trigger_tokens", decision.trigger_tokens),

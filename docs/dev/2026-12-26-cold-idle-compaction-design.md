@@ -8,13 +8,15 @@ Let the operator pay that cost between replies without making healthy warm-cache
 - With `allow_cold`, wait for `idle_seconds` or 60 seconds of quiet when no useful cache deadline exists, then compare the full visible stored replay to the ordinary automatic trigger without borrowing usage from a capped turn.
 - A positive scheduled limit is not a scope limit: it can prompt maintenance, but it continues to cap raw history and replay the saved summary as before.
 - A prompt-only schedule does not initiate idle compaction, and capped schedules never lend their run-only model to maintenance.
-- Use the latest usable sizing evidence for each recorded route and positive raw cap, including routes whose turns were folded, because a first or unusually busy tick is not a permanent limit.
+- Use the latest usable sizing for each prepared route, effective budget, and positive raw cap, including turns whose payloads were folded, because a first or unusually busy tick is not a permanent limit.
+- The fallback that answered a turn did not size its first request, and a capped schedule's prompt does not set the ordinary route's budget even if both aliases point at the same upstream model.
 - Budget the replacement summary beside the current capped tail and the measured static prompt, without also charging for the summary and tail from the measured request.
 - Keep the largest required raw suffix and skip publication if the recorded consumers do not leave enough provable headroom.
 - This is a guard for observed replay shapes, not a prediction of future schedule prompts or configuration changes.
 - Charge the stored answer's requester and use the currently authorized conversation route and configured summary route, using no alternate route after a failed warm request.
 - Fresh summaries do not warm the reply prefix; the next ordinary reply can incur a cache miss where it starts using the summary.
-- Long work yields to replies and replacement before the provider deadline, but a storage write already accepted may finish under the existing guard and release the conversation lock with its committed progress intact.
+- Long work yields to replies, authorized manual compaction, and replacement before the provider deadline, but a storage write already accepted may finish under the existing guard.
+- An interrupted idle pass still marks the last chunk it actually committed if that summary remains current; foreground failures still report as failures.
 - Reuse the queue rather than sweep at startup or block the scheduled reply, and keep long work out of the short warm worker's slot.
 - Publish no new chat notice; reuse the existing completion marker for the next visible reply.
 

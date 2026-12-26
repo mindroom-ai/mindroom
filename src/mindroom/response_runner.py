@@ -1028,7 +1028,12 @@ class ResponseRunner:
         target = MessageTarget.resolve(event.room_id, event.thread_id, origin)
         try:
             fold = partial(self._fold_compaction, target, requester, origin, event.event_id)
-            notice = await self.lifecycle_coordinator.run_locked(target, self.deps.runtime, fold)
+            notice = await self.lifecycle_coordinator.run_locked(
+                target,
+                self.deps.runtime,
+                fold,
+                may_preempt_idle=partial(self._compaction_requester_authorized, requester, target.room_id),
+            )
         except ResponseAdmissionRefusedError:
             raise  # Replacement must replay the pending source.
         except Exception as error:
@@ -1061,18 +1066,22 @@ class ResponseRunner:
         epoch = await store.active_membership_epoch(room)
         return epoch if owner == row_owner == (room, epoch) else None
 
+    def _compaction_requester_authorized(self, requester: str, room: str) -> bool:
+        return requester_remains_authorized(
+            requester,
+            room,
+            owner_entity_name=self.deps.agent_name,
+            config=self.deps.runtime.config,
+            runtime_paths=self.deps.runtime_paths,
+            membership_index=self.deps.runtime.agent_reply_memberships,
+        )
+
     async def _fold_compaction(self, target: MessageTarget, requester: str, origin: str, source: str) -> str | None:  # noqa: PLR0911
         runtime = self.deps.runtime
         config, paths = runtime.config, self.deps.runtime_paths
         store, room, thread = self.deps.replies.store, target.room_id, target.resolved_thread_id
-        if not requester_remains_authorized(
-            requester,
-            room,
-            owner_entity_name=self.deps.agent_name,
-            config=config,
-            runtime_paths=paths,
-            membership_index=runtime.agent_reply_memberships,
-        ):
+        # Authorization can change while a queued compaction waits for ownership.
+        if not self._compaction_requester_authorized(requester, room):
             return None
         scope = self.deps.state_writer.history_scope()
         identity = self.deps.tool_runtime.build_execution_identity(target=target, user_id=requester)
