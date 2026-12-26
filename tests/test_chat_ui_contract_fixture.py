@@ -13,6 +13,7 @@ import pytest
 
 from mindroom.custom_tools import chat_ui
 from mindroom.custom_tools.chat_ui import ChatUITools
+from mindroom.custom_tools.ui_destinations import validate_ui_destination
 from tests.chat_ui_contract_fixture import build_chat_ui_contract, serialize_chat_ui_contract
 
 if TYPE_CHECKING:
@@ -140,10 +141,9 @@ async def test_legacy_members_notice_does_not_use_the_catalog_label(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A new discovery label must not change the fixture used by older Chat checkouts."""
-    validate = chat_ui.validate_ui_destination
 
     def with_relabelled_members(destination: str, params: dict[str, str] | None = None) -> ValidatedDestination:
-        result = validate(destination, params)
+        result = validate_ui_destination(destination, params)
         return replace(result, title="Room members") if destination == "room/panel/members" else result
 
     monkeypatch.setattr(chat_ui, "validate_ui_destination", with_relabelled_members)
