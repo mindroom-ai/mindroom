@@ -44,8 +44,6 @@ class _ImageBudget:
 
 
 _MIB = 1024 * 1024
-# Budget 8 + 12 viewed pictures against Claude's 20-image limit when one exceeds 2000 px.
-# Attached images and other tool images count against Claude's limit too, but not this viewed-picture budget.
 _HISTORY_VIEWED_IMAGE_BUDGET = _ImageBudget(8, 10 * _MIB, 4, 5 * _MIB)
 _IN_TURN_VIEWED_IMAGE_BUDGET = _ImageBudget(12, 15 * _MIB, 4, 10 * _MIB)
 
@@ -81,15 +79,15 @@ def _retained_replay_images(messages: Sequence[Message]) -> set[tuple[int, int]]
     for message_index, message in enumerate(messages):
         tool_media = is_media_follow_up(message)
         for image_index, image in enumerate(message.images or ()):
+            if not image.content:
+                continue
             if _is_viewed_image(image):
-                if not image.content:
-                    continue
                 entries, budget = viewed, _HISTORY_VIEWED_IMAGE_BUDGET
             elif tool_media:
                 entries, budget = transient, _TRANSIENT_IMAGE_BUDGET
             else:
                 continue
-            entries.append((message_index, image_index, len(image.content or b""), True))
+            entries.append((message_index, image_index, len(image.content), True))
             if dropped := _select_images_to_drop(entries, budget):
                 entries[:] = [entry for entry in entries if entry[:2] not in dropped]
     return {
@@ -100,7 +98,8 @@ def _retained_replay_images(messages: Sequence[Message]) -> set[tuple[int, int]]
 def project_history_media_for_replay(messages: Sequence[Message]) -> list[Message]:
     """Replay batch-pruned tool images with omission notices, without changing stored runs.
 
-    Audio items let the provider render the same omission note as in the turn. Other attachments replay as text.
+    Only images with embedded bytes replay. Audio items let the provider render the same omission note as in the turn.
+    Other attachments replay as text.
     """
     retained = _retained_replay_images(messages)
     projected: list[Message] = []

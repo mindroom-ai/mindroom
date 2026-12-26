@@ -504,8 +504,13 @@ def test_history_screenshots_drop_in_batches_without_resurrecting_older_images()
     assert all(not message.images for message in pruned[1:29])
     assert pruned[29:] == [replace(message, from_history=True) for message in stored[29:31]]
 
-    runs.append(_agent_run("next", messages=stored[31:]))
-    assert _replay(runs) == [*pruned, replace(stored[31], from_history=True)]
+    external = _media_follow_up(Image(url="https://example.com/image.png"), Image(filepath="/unavailable/image.png"))
+    runs.append(_agent_run("next", messages=[stored[31], external]))
+    assert _replay(runs) == [
+        *pruned,
+        replace(stored[31], from_history=True),
+        replace(external, from_history=True, images=None, content=PRUNED_MEDIA_FOLLOW_UP_TEXT),
+    ]
     assert all(message.images for message in stored)
 
 
