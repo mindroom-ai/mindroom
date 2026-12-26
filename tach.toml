@@ -5432,7 +5432,9 @@ depends_on = [
 path = "mindroom.custom_tools.matrix_user_authority"
 depends_on = [
     "mindroom.contacts.turns",
+    "mindroom.contacts.store",
     "mindroom.entity_resolution",
+    "mindroom.matrix_identifiers",
     "mindroom.tool_system.runtime_context",
     "mindroom.requester_identity",
     "mindroom.tool_system.context_scope",

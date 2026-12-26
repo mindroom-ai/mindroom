@@ -351,7 +351,12 @@ def owner_runtime_paths(tmp_path: Path, **env: str) -> RuntimePaths:
     return resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "mindroom_data",
-        process_env={"MATRIX_HOMESERVER": "https://matrix.example.com", "MINDROOM_NAMESPACE": "", **env},
+        process_env={
+            "MATRIX_HOMESERVER": "https://matrix.example.com",
+            "MATRIX_SERVER_NAME": "example.com",
+            "MINDROOM_NAMESPACE": "",
+            **env,
+        },
     )
 
 
