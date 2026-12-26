@@ -77,6 +77,7 @@ _EXTERNAL_WRITES = frozenset(
         "notion_write",
         "open_panel",
         "open_settings",
+        "open_ui",
         "outlook_calendar_write",
         "outlook_mail_create_draft",
         "outlook_mail_manage",

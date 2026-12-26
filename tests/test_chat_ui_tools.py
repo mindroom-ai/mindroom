@@ -67,6 +67,8 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
 
     assert metadata.requires_room_context
     assert metadata.function_names == (
+        "find_ui",
+        "open_ui",
         "open_settings",
         "open_panel",
         "show_canvas",
@@ -77,13 +79,13 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
         ("enable_canvas_libraries", False),
         ("enable_canvas_remote_assets", False),
     ]
-    assert sorted(ChatUITools().functions) == ["open_panel", "open_settings"]
+    assert sorted(ChatUITools().functions) == ["find_ui", "open_panel", "open_settings", "open_ui"]
     assert {"show_canvas", "read_canvas_state"} <= set(ChatUITools(enable_show_canvas=True).functions)
     assert isinstance(
         get_tool_by_name("chat_ui", context.runtime_paths, worker_target=None, tools=builtin_tool_registry()),
         ChatUITools,
     )
-    assert tuple(inspect.signature(ChatUITools.open_settings).parameters) == ("self", "section")
+    assert tuple(inspect.signature(ChatUITools.open_settings).parameters) == ("self", "section", "setting")
     assert tuple(inspect.signature(ChatUITools.open_panel).parameters) == ("self", "panel")
     assert tuple(inspect.signature(ChatUITools.show_canvas).parameters) == (
         "self",
@@ -104,7 +106,7 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
     assert tuple(inspect.signature(ChatUITools.read_canvas_state).parameters) == ("self", "canvas_event_id")
     assert inspect.signature(ChatUITools.open_panel).parameters["panel"].default == "members"
     function = toolkit_offers(ChatUITools(), "open_panel")
-    assert function.parameters["properties"]["panel"]["enum"] == ["members", "computer"]
+    assert function.parameters["properties"]["panel"]["type"] == "string"
     libraries = toolkit_offers(ChatUITools(enable_show_canvas=True), "show_canvas").parameters["properties"][
         "libraries"
     ]
@@ -155,7 +157,8 @@ def test_show_canvas_schema_documents_state_lifecycle_and_update_inputs() -> Non
     assert "still needs html or path, cannot reopen unchanged" in props["canvas_event_id"]["description"]
 
 
-def test_excluding_a_function_an_option_left_off_is_a_no_op(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_excluding_legacy_settings_does_not_offer_a_bypass(tmp_path: Path) -> None:
     """``show_canvas`` is declared but off by default, so excluding it keeps the toolkit and its other functions."""
     context = _context(tmp_path)
 
@@ -167,7 +170,15 @@ def test_excluding_a_function_an_option_left_off_is_a_no_op(tmp_path: Path) -> N
         tools=builtin_tool_registry(),
     )
 
-    assert toolkit_function_names(toolkit) == ("open_panel",)
+    assert toolkit_function_names(toolkit) == ("find_ui", "open_ui", "open_panel")
+    assert isinstance(toolkit, ChatUITools)
+    with tool_runtime_context(context):
+        for destination in ("settings", "settings/notifications", "settings/general"):
+            result = json.loads(await toolkit.open_ui(destination))
+            assert result["status"] == "error"
+            assert "open_settings" in result["message"]
+        context.client.room_send.assert_not_awaited()
+        assert json.loads(await toolkit.open_ui("page/usage"))["status"] == "ok"
 
 
 @pytest.mark.asyncio
@@ -280,7 +291,7 @@ async def test_room_level_request_uses_null_thread_without_relation(tmp_path: Pa
     context = _context(tmp_path, thread_id=None, reply_to_event_id=None)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_panel(panel=panel))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().open_panel(panel=panel))
 
     assert result["status"] == "ok"
     content = _sent_content(context)
@@ -364,7 +375,7 @@ async def test_open_settings_emits_each_supported_section(tmp_path: Path, sectio
     context = _context(tmp_path)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_settings(section=section))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().open_settings(section=section))
 
     content = _sent_content(context)
     assert content["io.mindroom.ui_action"] == {
@@ -399,8 +410,8 @@ async def test_invalid_action_argument_is_rejected_without_sending(
     context = _context(tmp_path)
     function = toolkit_offers(ChatUITools(), function_name)
 
-    with tool_runtime_context(context), pytest.raises(ValidationError, match=next(iter(arguments))):
-        await function.entrypoint(**arguments)
+    with tool_runtime_context(context):
+        assert json.loads(await function.entrypoint(**arguments))["status"] == "error"
 
     context.client.room_send.assert_not_awaited()
 
@@ -1608,7 +1619,7 @@ async def test_canvas_page_rejects_invalid_width_before_send_or_upload(tmp_path:
     _serve_upload(context)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, width=width))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, width=width))
 
     assert result == {
         "tool": "chat_ui",
@@ -1628,7 +1639,7 @@ async def test_canvas_page_rejects_unknown_libraries_before_send_or_upload(tmp_p
     _serve_upload(context)
 
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, libraries=libraries))  # type: ignore[arg-type]
+        result = json.loads(await ChatUITools().show_canvas(title="Plans", html="x" * 26_000, libraries=libraries))
 
     assert result["status"] == "error"
     assert result["message"] == "Canvas libraries must be a list of: chartjs, d3, mermaid, katex."
@@ -2049,3 +2060,101 @@ async def test_a_copy_buried_under_other_references_is_not_reported_as_nothing_s
 
     assert result["status"] == "error"
     assert "not among the newest references" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Path) -> None:
+    """The agent can copy a link into an ordinary reply instead of sending an active notice."""
+    context = _context(tmp_path)
+    with tool_runtime_context(context):
+        result = json.loads(await ChatUITools().find_ui("members", kind="room_panel", limit=1))
+    assert result["status"] == "ok"
+    (match,) = result["results"]
+    assert match["markdown"] == (
+        f"[{match['title']}](mindroom://ui/room/panel/members?room=%21room%3Aexample.org&thread=%24root)"
+    )
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("destination", "params", "wire_fields"),
+    [
+        ("settings/notifications", None, {"action": "open_settings", "section": "notifications"}),
+        ("room/panel/members", {"room": ROOM_ID, "thread": THREAD_ID}, {"action": "open_panel", "panel": "members"}),
+        (
+            "settings/appearance",
+            {"setting": "messageSpacing"},
+            {
+                "action": "open_destination",
+                "destination": "settings/appearance",
+                "params": {"setting": "messageSpacing"},
+            },
+        ),
+        (
+            "room/panel/plugin/acme/inspector",
+            {"room": ROOM_ID, "thread": THREAD_ID},
+            {"action": "open_destination", "destination": "room/panel/plugin/acme/inspector"},
+        ),
+    ],
+)
+async def test_open_ui_emits_only_the_validated_destination(
+    tmp_path: Path,
+    destination: str,
+    params: dict[str, str] | None,
+    wire_fields: dict[str, object],
+) -> None:
+    """Both new and legacy-compatible opens are one ordinary, requester-bound notice."""
+    context = _context(tmp_path)
+    with tool_runtime_context(context):
+        result = json.loads(await ChatUITools().open_ui(destination, params))
+    assert result["status"] == "ok"
+    assert result["event_id"] == "$ui-action"
+    content = _sent_content(context)
+    assert content["msgtype"] == "m.notice"
+    assert "in MindRoom Chat" in content["body"]
+    assert content["io.mindroom.ui_action"] == {
+        "version": 1,
+        "requester_id": REQUESTER_ID,
+        "agent_user_id": context.client.user_id,
+        "room_id": ROOM_ID,
+        "thread_id": THREAD_ID,
+        **wire_fields,
+    }
+
+
+@pytest.mark.asyncio
+async def test_open_ui_cannot_redirect_the_notice_room_thread_or_computer(tmp_path: Path) -> None:
+    """A valid destination does not allow the model to replace any trusted routing field."""
+    context = replace(_context(tmp_path), correlation_id="$turn")
+    toolkit = ChatUITools()
+    with tool_runtime_context(context):
+        for params in ({"room": "!elsewhere:example.org"}, {"thread": "$other"}, {"agent": "@other:example.org"}):
+            assert json.loads(await toolkit.open_ui("room/panel/computer", params))["status"] == "error"
+        context.client.room_send.assert_not_awaited()
+        await toolkit.open_ui("room/panel/computer", {"agent": context.client.user_id})
+        await toolkit.open_panel("computer")
+    context.client.room_send.assert_awaited_once()
+    assert _sent_content(context)["io.mindroom.ui_action"] == _show_computer_metadata(context, THREAD_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_name", ["include_tools", "exclude_tools"])
+async def test_configured_panel_filters_cannot_be_bypassed(tmp_path: Path, filter_name: str) -> None:
+    """Explicit panel exclusions cover plugins, but an include-only legacy tool does not restore open_ui."""
+    context = _context(tmp_path)
+    toolkit = get_tool_by_name(
+        "chat_ui",
+        context.runtime_paths,
+        tool_config_overrides={filter_name: ["open_panel"]},
+        worker_target=None,
+        tools=builtin_tool_registry(),
+    )
+    assert isinstance(toolkit, ChatUITools)
+    if filter_name == "include_tools":
+        assert toolkit_function_names(toolkit) == ("open_panel",)
+        return
+    with tool_runtime_context(context):
+        for destination in ("room/panel/members", "room/panel/computer", "room/panel/plugin/acme/inspector"):
+            assert json.loads(await toolkit.open_ui(destination))["status"] == "error"
+    context.client.room_send.assert_not_awaited()

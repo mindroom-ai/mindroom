@@ -263,7 +263,7 @@ class ToolMetadata:
     # that names none and runs code counts as changing them through every function.
     workspace_writers: tuple[str, ...] = ()
     # The toolkit's functions, by name, whose calls another function's approval rules judge too.
-    approval_aliases: Mapping[str, ApprovalAlias] = field(default_factory=dict)
+    approval_aliases: Mapping[str, ApprovalAlias | tuple[ApprovalAlias, ...]] = field(default_factory=dict)
     # The toolkit's action-dispatched functions whose timed approval grants bind to (tool_name, action).
     action_scoped_grants: tuple[str, ...] = ()
     # Retired function names mapped to their replacement function name, for fail-closed approval rule validation.

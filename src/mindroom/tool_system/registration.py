@@ -51,7 +51,7 @@ def register_tool_with_metadata(
     helper_text: str | None = None,
     function_names: tuple[str, ...] = (),
     workspace_writers: tuple[str, ...] = (),
-    approval_aliases: Mapping[str, ApprovalAlias] | None = None,
+    approval_aliases: Mapping[str, ApprovalAlias | tuple[ApprovalAlias, ...]] | None = None,
     action_scoped_grants: Sequence[str] = (),
     retired_functions: Mapping[str, str] | None = None,
     function_action_toggles: Mapping[str, tuple[str, ...]] | None = None,

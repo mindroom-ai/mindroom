@@ -6,7 +6,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import get_args, get_type_hints
 
 import pytest
 
@@ -24,6 +23,17 @@ def _assert_page_preview(case: dict[str, object]) -> None:
     assert "replacement" not in case
 
 
+def _assert_destination_notice(case: dict[str, object]) -> None:
+    if "/open_ui/" not in case["id"]:
+        return
+    content = case["event"]["content"]
+    metadata = content["io.mindroom.ui_action"]
+    assert content["msgtype"] == "m.notice"
+    assert content["body"]
+    assert metadata["action"] == "open_destination"
+    assert metadata["destination"] == case["id"].split("/", 2)[2]
+
+
 @pytest.mark.asyncio
 async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path: Path) -> None:
     """Dropping an action, Settings destination, or scope must break the exported contract."""
@@ -33,8 +43,25 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
         f"{scope}/{case}"
         for scope in ("thread", "room")
         for case in (
-            *(f"open_settings/{section}" for section in get_args(get_type_hints(ChatUITools.open_settings)["section"])),
-            *(f"open_panel/{panel}" for panel in get_args(get_type_hints(ChatUITools.open_panel)["panel"])),
+            "open_settings/general",
+            "open_settings/account",
+            "open_settings/notifications",
+            "open_settings/devices",
+            "open_settings/emojis-stickers",
+            "open_settings/developer",
+            "open_settings/about",
+            "open_settings/privacy",
+            "open_panel/members",
+            "open_panel/computer",
+            "open_ui/settings/notifications",
+            "open_ui/settings/appearance",
+            "open_ui/connections/models",
+            "open_ui/connections/agents",
+            "open_ui/page/usage",
+            "open_ui/room/settings/mindroom",
+            "open_ui/room/dialog/triggers",
+            "open_ui/room/panel/plugin/example-plugin/inspector",
+            "open_ui/page/plugin/example-plugin/reports",
             "show_canvas",
             "show_canvas/update",
             "show_canvas/document",
@@ -52,6 +79,7 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
     assert all(case["event"]["sender"] == "@mindroom_researcher:localhost" for case in cases)
 
     for case in cases:
+        _assert_destination_notice(case)
         content = case["event"]["content"]
         metadata = content["io.mindroom.ui_action"]
         if case["id"].startswith("thread/"):

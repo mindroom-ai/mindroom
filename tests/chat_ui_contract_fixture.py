@@ -7,10 +7,10 @@ import asyncio
 import json
 import sys
 from contextlib import redirect_stdout
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, get_args, get_type_hints
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
@@ -124,18 +124,29 @@ class _ContractCase:
     case_id: str
     scope: str
     action: str
-    argument: str | None = None
+    argument: str = ""
+    params: dict[str, str] | None = None
 
 
 def _contract_cases() -> tuple[_ContractCase, ...]:
+    sections = ("general", "account", "notifications", "devices", "emojis-stickers", "developer", "about", "privacy")
+    destinations = (
+        ("settings/notifications", {"setting": "notificationSound"}),
+        ("settings/appearance", {"setting": "messageSpacing"}),
+        ("connections/models", None),
+        ("connections/agents", {"agent": "researcher"}),
+        ("page/usage", None),
+        ("room/settings/mindroom", {"setting": "model"}),
+        ("room/dialog/triggers", None),
+        ("room/panel/plugin/example-plugin/inspector", None),
+        ("page/plugin/example-plugin/reports", None),
+    )
     actions = (
+        *(_ContractCase(f"open_settings/{section}", "", "open_settings", section) for section in sections),
+        *(_ContractCase(f"open_panel/{panel}", "", "open_panel", panel) for panel in ("members", "computer")),
         *(
-            _ContractCase(f"open_settings/{section}", "", "open_settings", section)
-            for section in get_args(get_type_hints(ChatUITools.open_settings)["section"])
-        ),
-        *(
-            _ContractCase(f"open_panel/{panel}", "", "open_panel", panel)
-            for panel in get_args(get_type_hints(ChatUITools.open_panel)["panel"])
+            _ContractCase(f"open_ui/{destination}", "", "open_ui", destination, params)
+            for destination, params in destinations
         ),
         _ContractCase("show_canvas", "", "show_canvas"),
         _ContractCase("show_canvas/update", "", "show_canvas", "update"),
@@ -144,8 +155,8 @@ def _contract_cases() -> tuple[_ContractCase, ...]:
         _ContractCase("show_canvas/inline", "", "show_canvas", "inline"),
         _ContractCase("show_canvas/page", "", "show_canvas", "page"),
     )
-    # read_canvas_state only reads, so it sends no UI action for Chat to handle.
-    registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"read_canvas_state"}
+    # Discovery and state reads send no UI actions for Chat to handle.
+    registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"find_ui", "read_canvas_state"}
     exported_actions = {case.action for case in actions}
     if registered_actions != exported_actions:
         msg = (
@@ -153,16 +164,14 @@ def _contract_cases() -> tuple[_ContractCase, ...]:
             f"registered={sorted(registered_actions)}, exported={sorted(exported_actions)}"
         )
         raise RuntimeError(msg)
-    return tuple(
-        _ContractCase(case.case_id, scope, case.action, case.argument)
-        for scope in ("thread", "room")
-        for case in actions
-    )
+    return tuple(replace(case, scope=scope) for scope in ("thread", "room") for case in actions)
 
 
 async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
     if case.action == "open_settings":
-        return await tool.open_settings(section=case.argument)  # type: ignore[arg-type]
+        return await tool.open_settings(section=case.argument)
+    if case.action == "open_ui":
+        return await tool.open_ui(case.argument, case.params)
     if case.action == "show_canvas":
         html = CONTRACT_CANVAS_DOCUMENT_HTML if case.argument == "document" else CONTRACT_CANVAS_HTML
         return await tool.show_canvas(
@@ -174,7 +183,7 @@ async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
             width=1440 if case.argument == "page" else None,
             libraries=["chartjs", "katex"] if case.argument == "page" else None,
         )
-    return await tool.open_panel(panel=case.argument)  # type: ignore[arg-type]
+    return await tool.open_panel(panel=case.argument)
 
 
 def _contract_event(context: ToolRuntimeContext, event_id: str) -> dict[str, object]:

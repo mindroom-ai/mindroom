@@ -48,6 +48,7 @@ class ToolkitFinishing:
     offered: frozenset[str] | None = None
     output_files: ToolOutputFilePolicy | None = None
     to_worker: WorkerStandIns | None = None
+    excluded: frozenset[str] = frozenset()
 
 
 def configure_toolkit_functions[T: Toolkit](
@@ -56,17 +57,20 @@ def configure_toolkit_functions[T: Toolkit](
     offered: Collection[str] | None = None,
     output_files: ToolOutputFilePolicy | None = None,
     to_worker: WorkerStandIns | None = None,
+    excluded: Collection[str] = (),
 ) -> T:
     """Record how whoever built ``toolkit`` offers its functions; every adaptation of the toolkit applies it.
 
     ``offered`` names the functions an agent is offered, None every one, as ``get_tool_by_name``'s function filters
     leave them. With ``output_files``, each function takes ``mindroom_output_path`` too, and ``to_worker``, given
     a function's name and finished entrypoint, returns its stand-in that sends its calls to a worker.
+    ``excluded`` retains explicit denies for toolkits that also offer the same actions through other functions.
     """
     toolkit.function_finishing = ToolkitFinishing(
-        None if offered is None else frozenset(offered),
-        output_files,
-        to_worker,
+        offered=None if offered is None else frozenset(offered),
+        output_files=output_files,
+        to_worker=to_worker,
+        excluded=frozenset(excluded),
     )
     return toolkit
 

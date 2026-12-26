@@ -226,10 +226,16 @@ def effective_tool_approval_policy(
     )
 
 
+def _iter_approval_aliases(alias: ApprovalAlias | tuple[ApprovalAlias, ...] | None) -> tuple[ApprovalAlias, ...]:
+    if alias is None:
+        return ()
+    return alias if isinstance(alias, tuple) else (alias,)
+
+
 def tool_may_require_approval(
     config: Config,
     tool_name: str,
-    alias: ApprovalAlias | None = None,
+    alias: ApprovalAlias | tuple[ApprovalAlias, ...] | None = None,
     *,
     agent_name: str | None = None,
     fixed_arguments: Mapping[str, Any] | None = None,
@@ -244,7 +250,9 @@ def tool_may_require_approval(
         approved_egress_enabled=config.approved_egress_enabled,
         agent_name=agent_name,
     )
-    return may_ask(tool_name, fixed_arguments=fixed_arguments)[0] or (alias is not None and may_ask(alias.judged_as)[0])
+    return may_ask(tool_name, fixed_arguments=fixed_arguments)[0] or any(
+        may_ask(item.judged_as)[0] for item in _iter_approval_aliases(alias)
+    )
 
 
 def toolkit_approval_alias(
@@ -252,7 +260,7 @@ def toolkit_approval_alias(
     tools: ToolRegistry,
     toolkit: str | None,
     function_name: str,
-) -> ApprovalAlias | None:
+) -> ApprovalAlias | tuple[ApprovalAlias, ...] | None:
     """Return the approval alias that the tool ``toolkit`` names declares for its function ``function_name``.
 
     ``toolkit`` is the registered tool the function comes from, or the authored toolkit a call names, whose preset or
@@ -278,7 +286,7 @@ def approval_policy_names(
     if registered_toolkit == "scheduler" and function_name == "run_scheduled_call":
         return ()
     alias = toolkit_approval_alias(config, tools, registered_toolkit, function_name)
-    return (function_name, alias.judged_as) if alias is not None else (function_name,)
+    return tuple(dict.fromkeys((function_name, *(item.judged_as for item in _iter_approval_aliases(alias)))))
 
 
 def resolve_tool_approval_approver(
@@ -325,7 +333,7 @@ async def evaluate_tool_approval(
     tool_name: str,
     arguments: dict[str, Any],
     agent_name: str,
-    alias: ApprovalAlias | None,
+    alias: ApprovalAlias | tuple[ApprovalAlias, ...] | None,
     *,
     default_timeout_seconds: float | None = None,
     requester_id: str | None = None,
@@ -370,32 +378,33 @@ async def evaluate_tool_approval(
             toolkit_name=toolkit_name,
         ),
     )
-    if requires_approval or alias is None:
-        return requires_approval, timeout_seconds
-    judged_may_ask, judged_timeout_seconds = policy.rules_may_ask(
-        config.tool_approval,
-        alias.judged_as,
-        approved_egress_enabled=config.approved_egress_enabled,
-        agent_name=agent_name,
-        default_timeout_seconds=default_timeout,
-    )
-    if not judged_may_ask:
-        return False, timeout_seconds
-    judged_calls = await _judged_calls(alias, tool_name, arguments)
-    if judged_calls is None:
-        return True, judged_timeout_seconds
-    for judged_arguments in judged_calls:
-        # An alias projects another function's policy, not a witnessed call to an MCP catalog entry.
-        judged = await _evaluate_rules(
-            config,
-            runtime_paths,
-            alias.judged_as,
-            dict(judged_arguments),
-            agent_name,
-            default_timeout=default_timeout,
+    if requires_approval:
+        return True, timeout_seconds
+    for item in _iter_approval_aliases(alias):
+        judged_may_ask, judged_timeout = policy.rules_may_ask(
+            config.tool_approval,
+            item.judged_as,
+            approved_egress_enabled=config.approved_egress_enabled,
+            agent_name=agent_name,
+            default_timeout_seconds=default_timeout,
         )
-        if judged[0]:
-            return judged
+        if not judged_may_ask:
+            continue
+        judged_calls = await _judged_calls(item, tool_name, arguments)
+        if judged_calls is None:
+            return True, judged_timeout
+        for judged_arguments in judged_calls:
+            # A projection does not establish that a call belongs to a registered MCP catalog entry.
+            judged = await _evaluate_rules(
+                config,
+                runtime_paths,
+                item.judged_as,
+                dict(judged_arguments),
+                agent_name,
+                default_timeout=default_timeout,
+            )
+            if judged[0]:
+                return judged
     return False, timeout_seconds
 
 

@@ -15,6 +15,7 @@ import pytest
 from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import (
     ToolApprovalScriptError,
+    approval_policy_names,
     evaluate_tool_approval,
     tool_may_require_approval,
     toolkit_approval_alias,
@@ -685,3 +686,57 @@ async def test_alias_judged_as_rules_respect_agent_name(tmp_path: Path) -> None:
         "guarded",
         alias,
     ) == (True, 2 * 86400)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "required"),
+    [
+        ({"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}, True),
+        ({"destination": "room/panel/computer"}, True),
+        ({"destination": "room/panel/members"}, False),
+        ({"destination": "connections/models"}, False),
+        ({"destination": "settings"}, True),
+        ({"destination": "room/panel/computer", "params": {"unknown": "invalid"}}, True),
+        ({"params": {}}, True),
+    ],
+)
+async def test_open_ui_uses_both_legacy_approval_policies(
+    tmp_path: Path,
+    arguments: dict[str, object],
+    required: bool,
+) -> None:
+    """Canonical names and setting focus cannot skip argument-specific approvals on older actions."""
+    config, paths = _config(
+        tmp_path,
+        {"match": "open_settings", "arguments": {"section": "general"}, "action": "require_approval"},
+        {"match": "open_panel", "arguments": {"panel": "computer"}, "action": "require_approval"},
+    )
+    registry = builtin_tool_registry()
+    alias = toolkit_approval_alias(config, registry, "chat_ui", "open_ui")
+    assert tool_may_require_approval(config, "open_ui", alias)
+    assert set(approval_policy_names(config, registry, "chat_ui", "open_ui")) == {
+        "open_ui",
+        "open_settings",
+        "open_panel",
+    }
+    assert (await evaluate_tool_approval(config, paths, "open_ui", arguments, "code", alias))[0] is required
+
+
+@pytest.mark.asyncio
+async def test_settings_canonical_section_cannot_skip_legacy_section_approval(tmp_path: Path) -> None:
+    """Extending the legacy wrapper to canonical page names retains rules on its previous alias."""
+    config, paths = _config(
+        tmp_path,
+        {"match": "open_settings", "arguments": {"section": "general"}, "action": "require_approval"},
+    )
+    alias = toolkit_approval_alias(config, builtin_tool_registry(), "chat_ui", "open_settings")
+    required, _timeout = await evaluate_tool_approval(
+        config,
+        paths,
+        "open_settings",
+        {"section": "appearance"},
+        "code",
+        alias,
+    )
+    assert required
