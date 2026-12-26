@@ -1854,6 +1854,106 @@ async def test_restart_keeps_reply_ownership_when_a_withdrawn_edit_restores_a_co
     await _assert_settled(recovered, _SOURCE)
 
 
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("restored", ["/model default", "/goal write the report"], ids=["command", "goal"])
+async def test_batched_message_stays_conversation_when_its_replay_returns_late(  # noqa: PLR0915 - one restart flow
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restored: str,
+) -> None:
+    """One failed read lets the rest of a shown batch replay first; the restored text still starts nothing."""
+    root, first, second, latest = "$thread", "$first", "$second", "$latest-edit"
+    running = asyncio.Event()
+    scripts = {"default": [[_blocks(running)]]}
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts, seed_source=False)
+    room = _room()
+    context = raw(root, "Context", ts=1, sender=_REQUESTER)
+    questions = [
+        raw(first, "First question", ts=2, sender=_REQUESTER, thread_id=root),
+        raw(second, "Second question", ts=3, sender=_REQUESTER, thread_id=root),
+    ]
+    edits = [
+        raw("$command-edit", restored, ts=4, sender=_REQUESTER, replaces=second),
+        raw(latest, "Withdrawn question", ts=5, sender=_REQUESTER, replaces=second),
+    ]
+    for content in [q["content"] for q in questions] + [e["content"]["m.new_content"] for e in edits]:
+        content["m.mentions"] = {"user_ids": [_AGENT_ID]}
+    # The homeserver after the withdrawal: only the earlier edit is left.
+    events = {event["event_id"]: event for event in (context, *questions)}
+    server = FakeClient(events=events, relations={second: edits[:1]})
+
+    def connect(connected: _Turn) -> None:
+        client = connected.bot.client
+        client.rooms[_ROOM] = room
+        connected.bot.config.agents["general"].thread_mode = "thread"
+        monkeypatch.setattr(client, "room_get_event", server.room_get_event)
+        monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        reader = resolver.deps.conversation_reader
+        page = await reader.store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
+        await reader.hydrator.resolve_refreshes(page.refresh_pending)
+        messages = await _projected_thread_messages(resolver, room_id, thread_id)
+        return thread_history_result(messages, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    connect(turn)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(turn, root, 1, context["content"], event_class=EventClass.CONTEXT_ONLY)
+        for event in (*questions, *edits):
+            await _dispatch_room_message(turn, event["event_id"], event["origin_server_ts"], event["content"])
+        draining = asyncio.create_task(turn.bot._coalescing_gate.drain_all())
+        await running.wait()
+        batch = await turn.bot._turn_store.get_turn_record(second)
+        assert batch is not None
+        assert batch.source_event_ids == (first, second)
+        interrupted = await _reply(turn, second)
+        assert interrupted.event_id is not None
+        dispatcher = turn.bot._journal_dispatcher
+        await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
+        await turn.runner.inbox.finish_process_shutdown(timeout_seconds=4)
+        await draining
+
+        recovered = await _restart(turn, monkeypatch, tmp_path, answer("Recovered answer."))
+        recovered.models["default"].turns.extend([answer("Later answer.")] * 3)
+        bot, journal = recovered.bot, recovered.bot.journal_principal()
+        connect(recovered)
+        await bot._take_over_replies()
+        dispatcher = bot._journal_dispatcher
+        dispatcher._worker.deferral_scan_seconds = 0.01
+        server.hidden_events[second] = "M_UNKNOWN"
+        await dispatcher.drain_once()
+        server.hidden_events.clear()
+        await drain_coalescing(bot)
+        assert [await journal.is_pending(source) for source in (first, second)] == [False, True]
+        dispatcher.start()
+        try:
+            while await journal.is_pending(second):
+                await asyncio.sleep(0.01)
+                await drain_coalescing(bot)
+        finally:
+            await dispatcher.stop()
+
+    assert await journal.goals.get(_ROOM, root) is None
+    for source in (first, second):
+        record = await bot._turn_store.get_turn_record(source)
+        assert record is not None
+        assert record.completed
+        assert not record.command_execution_started
+        assert (await _reply(recovered, source)).state is rl.ReplyState.COMPLETED
+        assert not bot._turn_store.has_live_turn_claim(source)
+    assert (await _reply(recovered, first)).event_id == interrupted.event_id
+    prompts = ["\n".join(_contents(request)) for request in recovered.models["default"].requests]
+    assert any(restored in prompt for prompt in prompts)
+    assert not any("Withdrawn question" in prompt for prompt in prompts)
+
+
 @pytest.mark.parametrize("prolonged", [False, True])
 async def test_transient_queued_edit_recovery_does_not_block_job_cancel(  # noqa: C901, PLR0915 - run two controls through one worker
     tmp_path: Path,

@@ -1081,6 +1081,10 @@ class ReplyStore(PrincipalRows):
         """Return the newest reply answering any of these sources."""
         return await self._read(reply_messages.for_sources, event_ids)
 
+    async def claimed_as_conversation(self, event_id: str, *, require_effect: bool) -> bool:
+        """Check past claims on this message, optionally requiring output or a tool even for a batch."""
+        return await self._read(reply_spans.claimed_as_conversation, event_id, require_effect=require_effect)
+
     async def span(self, span_id: str) -> Span | None:
         """Return one span."""
         return await self._read(reply_spans.load, span_id)

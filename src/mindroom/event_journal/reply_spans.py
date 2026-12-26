@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
 
 __all__ = [
+    "claimed_as_conversation",
     "for_reply",
     "latest_for_delivery",
     "load",
@@ -123,6 +124,48 @@ def for_reply(transaction: Transaction, principal_id: str, reply_id: str) -> tup
         (principal_id, reply_id),
     )
     return tuple(_span(transaction, principal_id, row) for row in rows)
+
+
+def claimed_as_conversation(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+    *,
+    require_effect: bool,
+) -> bool:
+    """Check whether a reply claimed this message in a batch, wrote or started a tool while answering it.
+
+    Unlike settlement, this follows logical membership even after a sibling continues the reply alone.
+    The next claim's base ends this span's writes: the sibling's later output must not count here.
+    """
+    row = transaction.fetchone(
+        """
+        SELECT 1 FROM reply_span_sources AS source
+        JOIN reply_spans AS span ON span.principal_id = source.principal_id AND span.span_id = source.span_id
+        JOIN reply_messages AS reply ON reply.principal_id = span.principal_id AND reply.reply_id = span.reply_id
+        WHERE source.principal_id = ? AND source.event_id = ? AND source.role = 'logical'
+          AND (
+            (? = 0 AND EXISTS (
+                SELECT 1 FROM reply_span_sources AS sibling
+                WHERE sibling.principal_id = span.principal_id AND sibling.span_id = span.span_id
+                  AND sibling.role = 'logical' AND sibling.ordinal <> source.ordinal
+            ))
+            OR EXISTS (
+                SELECT 1 FROM reply_tool_calls AS tool
+                WHERE tool.principal_id = span.principal_id AND tool.span_id = span.span_id
+            )
+            OR span.base_sequence < COALESCE((
+                SELECT later.base_sequence FROM reply_spans AS later
+                WHERE later.principal_id = span.principal_id AND later.reply_id = span.reply_id
+                  AND (later.claimed_at_ns, later.span_id) > (span.claimed_at_ns, span.span_id)
+                ORDER BY later.claimed_at_ns, later.span_id LIMIT 1
+            ), reply.reply_sequence)
+          )
+        LIMIT 1
+        """,
+        (principal_id, event_id, int(require_effect)),
+    )
+    return row is not None
 
 
 def newest_reply_id_for_sources(transaction: Transaction, principal_id: str, event_ids: tuple[str, ...]) -> str | None:

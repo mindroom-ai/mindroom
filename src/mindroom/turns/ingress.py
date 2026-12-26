@@ -447,31 +447,18 @@ class TurnIngress:
             or (goal is not None and turn_dispatch_recovery_active())
         ):
             return facts
-        recorded = await self.deps.turn_store.get_turn_record(event.event_id)
-        if recorded is None:
-            return facts
-        # A batch made each of its messages conversation, except a goal.
-        if not ((goal is None and recorded.is_coalesced) or await self._reply_took_effect(event)):
-            return facts
-        _, selected_edit_id = (recorded.source_event_revisions or {}).get(event.event_id, (0, None))
-        keeps_goal = (
-            goal is not None
-            and (recorded.source_dispositions or {}).get(event.event_id) is goal
-            and queued_edit_id(event.source.get("content")) == selected_edit_id
-        )
-        return replace(facts, suppress_command=not keeps_goal, suppress_replacement=keeps_goal)
-
-    async def _reply_took_effect(self, event: PreparedIngress) -> bool:
-        """Return whether a model reply to this message wrote anything or started a tool, in any of its spans.
-
-        Such a reply keeps its message. A claim alone does not: it precedes the last check of the selected edit.
-        """
+        # A sibling can already have reshaped the unfinished turn. Only a reply claim pins the batch.
+        # A goal, unlike a command, is itself conversation and can still start until the reply takes effect.
         replies = self.deps.interactive_questions.replies
-        reply = await replies.for_sources((event.event_id,))
-        if reply is None or reply.reply_sequence > 0:
-            return reply is not None
-        spans = await replies.spans(reply.reply_id)
-        return bool(await replies.tool_calls(tuple(span.span_id for span in spans)))
+        if not await replies.claimed_as_conversation(event.event_id, require_effect=goal is not None):
+            return facts
+        if goal is not None:
+            recorded = await self.deps.turn_store.get_turn_record(event.event_id)
+            if recorded is not None and (recorded.source_dispositions or {}).get(event.event_id) is goal:
+                _, selected_edit_id = (recorded.source_event_revisions or {}).get(event.event_id, (0, None))
+                if queued_edit_id(event.source.get("content")) == selected_edit_id:
+                    return replace(facts, suppress_replacement=True)
+        return replace(facts, suppress_command=True)
 
     def _mentioned_entity_final_reply(
         self,
