@@ -259,8 +259,10 @@ def _account_lookups(
     configured_providers: dict[tuple[str, str], str] = {}
     for account in accounts:
         for usage_key in account.usage_keys:
-            owners_by_key[usage_key].add(account.id)
             configured_providers.setdefault(usage_key, account.provider)
+            # Retained Claude Code usage records no profile; even a sole current alias may have switched logins.
+            if account.provider != "claude_code":
+                owners_by_key[usage_key].add(account.id)
     # An upstream model key can be shared by current aliases or retained personal attempts.
     for model in config.models.values():
         if is_user_scoped_codex_model(model):

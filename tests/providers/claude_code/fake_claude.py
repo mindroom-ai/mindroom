@@ -392,7 +392,7 @@ class FakeClaude:
             self.log("exit")
             sys.exit(0)
 
-    def run(self) -> None:
+    def run(self, profile: str | None) -> None:
         system_prompt = ""
         modes: list[int] = []
         if "--system-prompt-file" in self.args:
@@ -417,7 +417,7 @@ class FakeClaude:
             args=self.args,
             tool_timeout=timeout,
             env_names=sorted(os.environ),
-            config_dir=os.environ.get("CLAUDE_CONFIG_DIR"),
+            config_dir=profile,
             **started,
         )
         while (message := self.queued.pop(0) if self.queued else self.read()) is not None:
@@ -434,9 +434,12 @@ def main() -> None:
     log = Path(sys.argv[2])
     started = log.read_text().count('"event": "spawn"') if log.exists() else 0
     processes = scenario["processes"]
+    profiles = scenario.get("profiles", {})
     profile = os.environ.get("CLAUDE_CONFIG_DIR")
-    process = scenario.get("profiles", {}).get(profile, processes[min(started, len(processes) - 1)])
-    FakeClaude(process, log, sys.argv[3:]).run()
+    if profile not in profiles:
+        profile = None  # Never record a path that was not supplied by the test scenario.
+    process = profiles.get(profile, processes[min(started, len(processes) - 1)])
+    FakeClaude(process, log, sys.argv[3:]).run(profile)
 
 
 if __name__ == "__main__":

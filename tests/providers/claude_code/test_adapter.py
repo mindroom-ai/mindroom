@@ -1109,6 +1109,7 @@ async def test_inherited_claude_settings_are_removed_only_from_the_child(
     child_names = set(spawn["env_names"])
     assert child_names.isdisjoint(inherited | launcher_names | {late_name})
     assert child_names.issuperset(kept)
+    assert spawn["config_dir"] is None  # Do not write an unscripted inherited path to the fake CLI log.
     assert spawn["trusted_env"] == {
         "DISABLE_AUTO_COMPACT": "1",
         "CLAUDE_CODE_ENTRYPOINT": "sdk-py",

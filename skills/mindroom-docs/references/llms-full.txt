@@ -2750,7 +2750,8 @@ models:
 
 Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
 Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
-Usage shows each profile's subscription windows separately, but seven-day tokens and costs shared by the same provider and model ID across accounts are not attributed to either account.
+Usage shows each profile's subscription windows separately.
+Seven-day Claude Code token and cost totals appear as unattributed because usage history does not record which profile was used.
 
 ## Models with GitHub Copilot
 
