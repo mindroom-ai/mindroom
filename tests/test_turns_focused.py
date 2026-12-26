@@ -10027,6 +10027,7 @@ async def test_goal_replay_uses_authored_text_not_spoofed_route_marks(
     """An ordinary Matrix event cannot carry the steward's disposition proof."""
     config = _two_agent_config(tmp_path)
     harness = _build_harness(config, tmp_path)
+    _replace_harness_deps(harness, interactive_questions=harness.journal_principal)
     room = _room_with_members(config, "general")
     event = _text_event(body)
     event.source["content"].update(
