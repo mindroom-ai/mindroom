@@ -8,6 +8,7 @@ once the reply ends. Both replies answer in one room conversation, so one stored
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock
@@ -40,6 +41,7 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.conversation_reads import projected_visible_messages
+from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
@@ -911,40 +913,87 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         ("never", "Latest question"),
         ("queued", "Original question"),
         ("snapshot", "Original question"),
+        ("mentions", "Original question"),
+        ("sidecar", "Original question"),
+        ("presence", "Original question"),
+        ("title", "Original question"),
         ("claimed", "Original question"),
         ("earlier", "Earlier revision"),
         ("deleted", None),
     ],
 )
-async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: PLR0915 - script journal intake and model start
+async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, PLR0915 - script journal intake and model start
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     withdraw_at: str,
     expected: str | None,
 ) -> None:
     """Replay a withdrawn edit using the surviving source, never a second reply."""
-    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Done.")]}, seed_source=False)
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=withdraw_at != "presence",
+        scripts={"default": [answer("Done.")]},
+        seed_source=False,
+    )
     room = _room()
     client = turn.bot.client
     client.rooms[_ROOM] = room
     turn.bot.config.agents["general"].thread_mode = "thread"
     dispatch = turn.bot._journal_dispatcher
-    root, latest, earlier = "$thread", "$latest", "$earlier"
+    root, latest, earlier = (None if withdraw_at == "title" else "$thread"), "$latest", "$earlier"
     original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
     mentions = {"user_ids": [_AGENT_ID]}
     original["content"]["m.mentions"] = mentions
     edit = raw(latest, "Latest question", ts=4, sender=_REQUESTER, replaces=_SOURCE)
-    edit["content"]["m.new_content"]["m.mentions"] = mentions
+    if withdraw_at == "mentions":
+        turn.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
+        edit["content"]["m.new_content"]["m.mentions"] = {"user_ids": []}
+    else:
+        edit["content"]["m.new_content"]["m.mentions"] = mentions
     previous = raw(earlier, "Earlier revision", ts=3, sender=_REQUESTER, replaces=_SOURCE)
     previous["content"]["m.new_content"]["m.mentions"] = mentions
     # The server deliberately does not bundle m.replace in the original event.
     server = FakeClient(events={_SOURCE: original}, relations={_SOURCE: [previous] if withdraw_at == "earlier" else []})
+    original_kind = EventKind.MESSAGE
+    if withdraw_at == "sidecar":
+        original_kind = EventKind.MEDIA
+        mxc = "mxc://localhost/long-text"
+        server.sidecars[mxc] = json.dumps(original["content"])
+        original["content"].update(
+            msgtype="m.file",
+            body="Preview",
+            url=mxc,
+            info={"mimetype": "application/json"},
+        )
+        original["content"]["io.mindroom.long_text"] = {"version": 2, "encoding": "matrix_event_content_json"}
+        monkeypatch.setattr(client, "send", server.send)
     monkeypatch.setattr(client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
     monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
 
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
+
+    if withdraw_at in {"presence", "title"}:
+
+        async def withdraw_during_streaming_decision(
+            client: nio.AsyncClient,
+            room_id: str,
+            requester_user_id: str | None,
+            *,
+            enable_streaming: bool,
+        ) -> bool:
+            monkeypatch.setattr("mindroom.response_runner.should_use_streaming", should_use_streaming)
+            await withdraw(latest)
+            return await should_use_streaming(client, room_id, requester_user_id, enable_streaming=enable_streaming)
+
+        monkeypatch.setattr("mindroom.response_runner.should_use_streaming", withdraw_during_streaming_decision)
+
+    prompt_summary = AsyncMock()
+    if withdraw_at == "title":
+        turn.bot.config.defaults.thread_summary_first_threshold = 1
+        monkeypatch.setattr("mindroom.turns.dispatch.maybe_generate_prompt_summary", prompt_summary)
 
     selected_reads = 0
 
@@ -963,25 +1012,26 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: PLR0915
         messages = projected_visible_messages(page)
         if any(msg.latest_event_id == latest for msg in messages):
             selected_reads += 1
-            if (withdraw_at, selected_reads) in {("snapshot", 1), ("claimed", 2)}:
+            if (withdraw_at, selected_reads) in {("snapshot", 1), ("mentions", 1), ("claimed", 2)}:
                 await withdraw(latest)
         return thread_history_result(messages, is_full_history=True)
 
     monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await _dispatch_room_message(
-            turn,
-            root,
-            1,
-            {"msgtype": "m.text", "body": "Context"},
-            event_class=EventClass.CONTEXT_ONLY,
-        )
-        await _dispatch_room_message(turn, _SOURCE, 2, original["content"])
+        if root is not None:
+            await _dispatch_room_message(
+                turn,
+                root,
+                1,
+                {"msgtype": "m.text", "body": "Context"},
+                event_class=EventClass.CONTEXT_ONLY,
+            )
+        await _dispatch_room_message(turn, _SOURCE, 2, original["content"], kind=original_kind)
         assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
         if withdraw_at == "earlier":
             await _dispatch_room_message(turn, earlier, 3, previous["content"])
         await _dispatch_room_message(turn, latest, 4, edit["content"])
-        if withdraw_at in {"queued", "earlier", "deleted"}:
+        if withdraw_at in {"queued", "earlier", "deleted", "sidecar"}:
             await withdraw(_SOURCE if withdraw_at == "deleted" else latest)
         await drain_coalescing(turn.bot)
         await dispatch.drain_once()
@@ -990,6 +1040,9 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: PLR0915
             await dispatch.drain_once()
         await drain_coalescing(turn.bot)
 
+    if withdraw_at == "title":
+        assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
+        assert [call.kwargs["prompt"] for call in prompt_summary.await_args_list] == [expected]
     requests = turn.models["default"].requests
     assert len(requests) == (0 if expected is None else 1)
     assert not await turn.bot.journal_principal().is_pending(_SOURCE)

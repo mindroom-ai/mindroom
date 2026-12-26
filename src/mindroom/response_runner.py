@@ -2773,6 +2773,15 @@ class ResponseRunner:
         progress.note_delivery_started()
         return await self.deps.delivery_gateway.deliver_final(request)
 
+    async def _require_current_queued_prompt(self, request: ResponseRequest) -> None:
+        """Stop a frozen direct prompt from reaching generation after its edit or source is withdrawn."""
+        if request.queued_edit_ids and await self.deps.replies.store.deleted_event_ids(
+            request.room_id,
+            (*request.queued_edit_ids, *request.sources.logical_source_event_ids),
+        ):
+            msg = "Queued prompt revision changed before generation"
+            raise RevisionSnapshotChangedError(msg)
+
     async def _deliver_streamed(
         self,
         turn: _LockedTurn,
@@ -2799,6 +2808,7 @@ class ResponseRunner:
                 participation=participation,
                 active_runs=self.active_runs,
             ):
+                await self._require_current_queued_prompt(request)
                 completion = await self.deps.delivery_gateway.deliver_stream(
                     StreamingDeliveryRequest(
                         target=runtime.tool_context.target,
@@ -2912,6 +2922,7 @@ class ResponseRunner:
                 contact_receipt=lambda: self._send_contact_receipt(request),
                 active_runs=self.active_runs,
             ):
+                await self._require_current_queued_prompt(request)
                 with tool_runtime_context(runtime.tool_context):
                     response_text = await collect()
             _raise_if_process_shutdown()

@@ -650,7 +650,7 @@ class TurnDispatcher:
                 timing_scope_context.reset(timing_scope_token)
 
     async def _retry_withdrawn_edits(self, turn: PreparedTurn) -> bool:
-        """Reclassify surviving content through journal ingress before planning from stale mentions."""
+        """Replay surviving content rather than planning or acting on withdrawn text and mentions."""
         selected = _queued_edit_ids(turn)
         room_id = turn.room.room_id
         if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
@@ -706,9 +706,11 @@ class TurnDispatcher:
         else:
             # A single-event turn has no coalescing wrapper or reply enrichment;
             # voice normalization has already replaced the audio filename with text.
-            prompt = turn.event.body
-            if turn.payload.voice_transcript:
-                prompt = prompt.removeprefix(VOICE_PREFIX)
+            prompt = turn.event.body.removeprefix(VOICE_PREFIX) if turn.payload.voice_transcript else turn.event.body
+        # Provisional titles already exclude edited prompts in the thread's history. Don't submit their frozen
+        # text as an unedited prompt if a withdrawal restores the original while the title task is reading.
+        if prompt is not None and _queued_edit_ids(turn):
+            return
         create_background_task(
             maybe_generate_prompt_summary(
                 self._client(),
@@ -961,6 +963,9 @@ class TurnDispatcher:
         take_claim: Callable[[], TurnClaim],
         detach_notices: Callable[[], None],
     ) -> None:
+        # An ignore or a relay never reaches the response runner's locked revision check.
+        if await self._retry_withdrawn_edits(prepared.turn):
+            return
         room = prepared.turn.room
         visible_responses = self.deps.visible_responses
         if plan.kind == "ignore":
@@ -1616,6 +1621,7 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
                 source_event_revisions=source_event_revisions,
+                queued_edit_ids=queued_edit_ids,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,

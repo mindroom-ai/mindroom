@@ -761,7 +761,12 @@ class TurnIngress:
         if revision[1] not in deleted:
             return event
         hydrator = self.deps.resolver.deps.conversation_reader.hydrator
-        surviving = await hydrator.read_surviving_revision(event.room_id, event.event_id, previous_edit_id=revision[1])
+        surviving = await hydrator.read_surviving_revision(
+            event.room_id,
+            event.event_id,
+            previous_edit_id=revision[1],
+            keep_original_preview=True,
+        )
         if surviving is None:
             return None
         deleted = await self.deps.turn_store.redacted_event_ids(event.room_id, (event.event_id, surviving.event_id))

@@ -1513,8 +1513,12 @@ class ConversationHydrator:
         event_id: str,
         *,
         previous_edit_id: str,
+        keep_original_preview: bool = False,
     ) -> ResolvedRevision | None:
-        """Resolve a message and its direct edits, returning None only if no visible message survives."""
+        """Resolve a message and its direct edits, returning None only if no visible message survives.
+
+        Journal replay can keep the original's wire preview so ingress sees the admitted event kind.
+        """
         client = self._client()
         original = await client.room_get_event(room_id, event_id)
         if (
@@ -1536,7 +1540,9 @@ class ConversationHydrator:
             edit_event_type=projected.event_type,
         )
         revision = _reduce_current_revision(projected, relations.events)
-        content = await self._resolved_content(revision.event_id, revision.sender, revision.content)
+        content = revision.content
+        if not keep_original_preview or revision.event_id != event_id:
+            content = await self._resolved_content(revision.event_id, revision.sender, content)
         hidden = unreadable.newest_hidden_revision
         if (hidden is not None and is_newer_revision(hidden, (revision.origin_server_ts, revision.event_id))) or (
             relations.ceiling_reached and revision.event_id == event_id and previous_edit_id != event_id
