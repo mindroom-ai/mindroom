@@ -200,25 +200,20 @@ describe('LandingPage', () => {
     }
   })
 
-  it('gives every reason its room painting and a docs link, in floor order', () => {
+  it('links every reason to its docs section', () => {
     render(<LandingPage />)
 
-    const why = within(document.getElementById('why') as HTMLElement)
-    const rooms = why.getAllByRole('article')
-    expect(rooms).toHaveLength(6)
-    const destinations = rooms.map((room) => {
-      const painting = room.querySelector('img')
-      expect(painting).toHaveAttribute('alt', '')
-      expect(painting).toHaveAttribute('loading', 'lazy')
-      return [painting?.getAttribute('src'), within(room).getByRole('link').getAttribute('href')]
-    })
-    expect(destinations).toEqual([
-      ['/house/attic.avif', 'https://docs.mindroom.chat/#they-remember-and-keep-improving'],
-      ['/house/workshop.avif', 'https://docs.mindroom.chat/#agents-that-know-you-and-your-work'],
-      ['/house/hall.avif', 'https://docs.mindroom.chat/#works-where-you-already-are'],
-      ['/house/living-room.avif', 'https://docs.mindroom.chat/#a-chat-app-built-for-agents'],
-      ['/house/front-door.avif', 'https://docs.mindroom.chat/#safe-to-give-real-access'],
-      ['/house/bedroom.avif', 'https://docs.mindroom.chat/#private-where-it-matters'],
+    const reasons = within(within(document.getElementById('why') as HTMLElement).getByRole('list')).getAllByRole('listitem')
+    expect(reasons.map((reason) => {
+      const link = within(reason).getByRole('link')
+      return [link.textContent, link.getAttribute('href')]
+    })).toEqual([
+      ['Memory that keeps improving', 'https://docs.mindroom.chat/#they-remember-and-keep-improving'],
+      ['Connected to your tools and documents', 'https://docs.mindroom.chat/#agents-that-know-you-and-your-work'],
+      ['Works where you already are', 'https://docs.mindroom.chat/#works-where-you-already-are'],
+      ['A chat app built for agents', 'https://docs.mindroom.chat/#a-chat-app-built-for-agents'],
+      ['Safe to give real access', 'https://docs.mindroom.chat/#safe-to-give-real-access'],
+      ['Private where it matters', 'https://docs.mindroom.chat/#private-where-it-matters'],
     ])
   })
 
