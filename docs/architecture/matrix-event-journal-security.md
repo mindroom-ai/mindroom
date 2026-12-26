@@ -21,7 +21,7 @@ A redaction one login observes is applied to the projection, pending journal row
   A waiting message its sender edited holds the edited text instead of the original, and no archive of earlier edits.
   Redacting that edit removes its text from the row under every login of the agent, in the transaction that admits the redaction, and an edit written after its redaction is stored without its text.
   The row then keeps only the message's envelope, relation, send choices, and the ID of the withdrawn edit, so a replay must read the surviving text from Matrix again.
-  A command that already started is the exception: its row keeps the withdrawn text until it settles, so a replay finishes from the command's checkpoint instead of reading as a different message.
+  If a command already started, replay uses the turn's checkpoint to deliver the saved result or report an uncertain outcome without needing the withdrawn text.
   A reaction rerun stores the target event ID and optional model alias, not a copy of the original prompt.
   Settlement blanks it and keeps the row as proof the event already had its one turn, and context-only events are admitted settled without a payload.
   Unreadable history keeps only a settled envelope identity without its ciphertext, so a later decryption can add conversation context but never make the event actionable.

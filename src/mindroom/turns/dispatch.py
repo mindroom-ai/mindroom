@@ -594,24 +594,40 @@ class TurnDispatcher:
             await self._plan_response(replace(turn, claims=(claim,)), owner)
             return True
 
-    async def _check_queued_revisions(self, turn: PreparedTurn) -> bool:
-        """Require a current snapshot; a checkpoint may only resume delivery, without another hook."""
-        selected = _queued_edit_ids(turn)
-        room_id = turn.room.room_id
-        if not selected:
-            return True
-        sources = turn.handled_turn.source_event_revisions or {}
-        withdrawn = await self.deps.turn_store.redacted_event_ids(room_id, (*sources, *selected))
-        if not withdrawn:
-            return True
-        if (
-            turn.command is not None
-            and turn.event.event_id not in withdrawn
-            and await self.deps.turn_policy.command_checkpoint_is_local(room_id, turn.event.event_id)
-        ):
+    async def resume_command(self, turn: PreparedTurn) -> bool:
+        """Finish a command that already started here, under the claim and authorization ``dispatch_turn`` requires.
+
+        Its checkpoint stands in for its text, which a withdrawal may have removed: no hook, election or command runs.
+        Every started command saved its owner first, so one saved for nobody or another bot settles unanswered.
+        """
+        requester_id = turn.facts.run_requester_id
+        claim = await self.deps.turn_store.merge_claims(turn.claims, turn.handled_turn)
+        if claim is None:
             return False
-        msg = "Queued revision withdrawn before dispatch"
-        raise _ReplanQueuedTurnError(msg)
+        try:
+            async with self.deps.ingress.admitted_reply_decision(
+                requester_id,
+                turn.room.room_id,
+                unanswered=turn.handled_turn.source_event_ids,
+                or_desktop_disconnect=self._desktop_disconnect_admission(turn),
+            ) as allowed:
+                if not allowed:
+                    return True
+                if await self.deps.turn_policy.saved_command_is_mine(turn.room, requester_id, turn.event.event_id):
+                    await self.deps.command_executor.resume(turn.event.event_id)
+                else:
+                    await self.deps.visible_responses.settle_source_events_ignored(turn.handled_turn)
+        finally:
+            claim.release()
+        return True
+
+    async def _check_queued_revisions(self, turn: PreparedTurn) -> None:
+        """Require a current snapshot of the queued edits this turn answers."""
+        selected = _queued_edit_ids(turn)
+        sources = turn.handled_turn.source_event_revisions or {}
+        if selected and await self.deps.turn_store.redacted_event_ids(turn.room.room_id, (*sources, *selected)):
+            msg = "Queued revision withdrawn before dispatch"
+            raise _ReplanQueuedTurnError(msg)
 
     async def _refresh_turn(self, turn: PreparedTurn, error: RevisionSnapshotChangedError) -> PreparedTurn | None:
         """Rebuild this same group, never surrendering a source to individual intake."""
@@ -1376,8 +1392,7 @@ class TurnDispatcher:
         ) as allowed:
             if not allowed:
                 return True
-            if not await self._check_queued_revisions(turn):
-                return False
+            await self._check_queued_revisions(turn)
             # Routing and revoking a Desktop pairing grant neither chat access nor access to its hooks.
             suppressed = self.deps.turn_policy.can_reply_to_sender_in_room(
                 envelope.requester_id,
@@ -1393,9 +1408,10 @@ class TurnDispatcher:
             hooks_start,
             suppressed=suppressed,
         )
-        # The hook's verdict only covers the revision it saw before yielding.
-        if not suppressed or not await self._check_queued_revisions(turn):
+        if not suppressed:
             return False
+        # The hook's verdict only covers the revision it saw before yielding.
+        await self._check_queued_revisions(turn)
         await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
         return True
 

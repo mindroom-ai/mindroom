@@ -560,6 +560,9 @@ class _SpyTurnPolicy:
     async def has_command_claim(self, room_id: str, event_id: str) -> bool:
         return await self.inner.has_command_claim(room_id, event_id)
 
+    async def command_checkpoint_is_local(self, room_id: str, event_id: str) -> bool | None:
+        return await self.inner.command_checkpoint_is_local(room_id, event_id)
+
     async def aims_command_at_me(self, *args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         return await self.inner.aims_command_at_me(*args, **kwargs)
 

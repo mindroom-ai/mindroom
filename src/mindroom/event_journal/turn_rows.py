@@ -537,28 +537,18 @@ def get_turn_record(transaction: Transaction, agent_name: str, event_id: str) ->
     return None if turn is None else _record(transaction, agent_name, turn.turn_key)
 
 
-def command_checkpoint_agents(
-    transaction: Transaction,
-    room_id: str,
-    event_id: str,
-    agent_name: str | None = None,
-) -> frozenset[str]:
-    """Return agents that started this command or committed its answer; a scrub needs only a local start.
+def command_checkpoint_agents(transaction: Transaction, room_id: str, event_id: str) -> frozenset[str]:
+    """Return agents that started this command or committed its answer.
 
     A read-only command records no start, but its answer's FINAL is bound to the turn as the outbox takes it, which
     a refused or merely elected command never reaches. Only commands bind one: AI answers and routes do not.
     """
-    proof = (
-        "(t.command_execution_started OR t.final_delivery_id IS NOT NULL)"
-        if agent_name is None
-        else "t.command_execution_started AND s.agent_name = ?"
-    )
     rows = transaction.fetchall(
-        f"""
+        """
         SELECT s.agent_name FROM turn_sources s JOIN turns t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
-        WHERE t.room_id = ? AND s.event_id = ? AND {proof}
-        """,  # noqa: S608 - fixed clause
-        (room_id, event_id) if agent_name is None else (room_id, event_id, agent_name),
+        WHERE t.room_id = ? AND s.event_id = ? AND (t.command_execution_started OR t.final_delivery_id IS NOT NULL)
+        """,
+        (room_id, event_id),
     )
     return frozenset(str(row["agent_name"]) for row in rows)
 

@@ -653,13 +653,17 @@ class TurnPolicy:
                     candidates if self._routing_admits(requester_user_id, room.room_id, observed_room=room) else []
                 )
         owner = self._select_response_owner(aimed_at)
-        journal = self.deps.runtime.orchestrator.event_journal_store()
-        if owner is None:
-            saved = await journal.room_event_owner(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE) or ""
-        else:
+        if owner is not None:
+            journal = self.deps.runtime.orchestrator.event_journal_store()
             claim = owner.full_id + (_UNTARGETED if is_untargeted else "")
-            saved = await journal.claim_room_event(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE, claim)
-        if saved.removesuffix(_UNTARGETED) != me.full_id or me not in (owner, *candidates):
+            await journal.claim_room_event(room.room_id, source_event_id, COMMAND_CLAIM_PURPOSE, claim)
+        return me in (owner, *candidates) and await self.saved_command_is_mine(room, requester_user_id, source_event_id)
+
+    async def saved_command_is_mine(self, room: nio.MatrixRoom, requester_user_id: str, event_id: str) -> bool:
+        """Return whether this bot is a command's saved owner, gated by `router.access` now if it addressed MindRoom."""
+        journal = self.deps.runtime.orchestrator.event_journal_store()
+        saved = await journal.room_event_owner(room.room_id, event_id, COMMAND_CLAIM_PURPOSE) or ""
+        if saved.removesuffix(_UNTARGETED) != self.deps.matrix_id.full_id:
             return False
         return not saved.endswith(_UNTARGETED) or self._routing_admits(
             requester_user_id,

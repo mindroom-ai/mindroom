@@ -122,6 +122,28 @@ class CommandTurnExecutor:
                 has_turn_restrictions=has_turn_restrictions,
             )
 
+    async def resume(self, source_event_id: str) -> None:
+        """Deliver what a started command's stored turn holds, without its text, its type or another execution.
+
+        One that only committed its answer is left to the outbox, which owns that delivery.
+        """
+        stored = await self.deps.turn_store.get_turn_record(source_event_id)
+        assert stored is not None, "a command records its turn before it starts"
+        assert stored.requester_id is not None
+        assert stored.conversation_target is not None
+        target = stored.conversation_target
+        command_turn, recovered_response_event_id = await self.deps.visible_responses.prepare_visible_delivery_turn(
+            stored,
+            requester_id=stored.requester_id,
+            target=target,
+        )
+        if command_turn is not None:
+            await self._deliver_checkpointed_result(
+                command_turn,
+                target=target,
+                recovered_response_event_id=recovered_response_event_id,
+            )
+
     async def _execute(
         self,
         room: nio.MatrixRoom,
@@ -157,18 +179,16 @@ class CommandTurnExecutor:
             command_type=command.type,
             command_turn=command_turn,
             response_event_id=recovered_response_event_id,
+        ) or await self._deliver_checkpointed_result(
+            command_turn,
+            target=target,
+            recovered_response_event_id=recovered_response_event_id,
         ):
             return
         config = self.deps.runtime.config
         plugins = plugins if plugins is not None else config_plugins(config, self.deps.runtime_paths)
-        command_turn = await self._resume_or_start(
-            command_turn,
-            has_side_effects=command_has_side_effects(command, plugins.commands),
-            target=target,
-            recovered_response_event_id=recovered_response_event_id,
-        )
-        if command_turn is None:
-            return
+        if command_has_side_effects(command, plugins.commands):
+            command_turn = await self._persist_checkpoint(command_turn)
         active_command_turn = command_turn
 
         async def send_response(response_text: str) -> str | None:
@@ -291,13 +311,21 @@ class CommandTurnExecutor:
         command_turn: TurnRecord,
         *,
         target: MessageTarget,
-        response_text: str,
         recovered_response_event_id: str | None,
-    ) -> None:
+    ) -> bool:
+        """Deliver a started command's saved result, or that its outcome is uncertain; return whether it had started."""
+        if not command_turn.command_execution_started:
+            return False
+        if command_turn.command_result_text is None:
+            command_turn = await self._persist_checkpoint(
+                command_turn,
+                command_result_text=_UNCERTAIN_COMMAND_RESULT,
+            )
+        assert command_turn.command_result_text is not None
         response_event_id = await self.deps.visible_responses.deliver_recoverable_text(
             command_turn,
             target=target,
-            response_text=response_text,
+            response_text=command_turn.command_result_text,
             # The same turn as the live send above, deliberately. A resumed
             # command reaches the room through whichever of the two paths runs
             # first, so both must key the same outbox row: whichever loses the
@@ -309,31 +337,7 @@ class CommandTurnExecutor:
         await self.deps.turn_store.record_responded_turn(
             canonicalize_turn_record(command_turn, response_event_id=response_event_id),
         )
-
-    async def _resume_or_start(
-        self,
-        command_turn: TurnRecord,
-        *,
-        has_side_effects: bool,
-        target: MessageTarget,
-        recovered_response_event_id: str | None,
-    ) -> TurnRecord | None:
-        if command_turn.command_execution_started and command_turn.command_result_text is None:
-            command_turn = await self._persist_checkpoint(
-                command_turn,
-                command_result_text=_UNCERTAIN_COMMAND_RESULT,
-            )
-        if command_turn.command_result_text is not None:
-            await self._deliver_checkpointed_result(
-                command_turn,
-                target=target,
-                response_text=command_turn.command_result_text,
-                recovered_response_event_id=recovered_response_event_id,
-            )
-            return None
-        if has_side_effects:
-            return await self._persist_checkpoint(command_turn)
-        return command_turn
+        return True
 
     async def execute_if_owned(
         self,

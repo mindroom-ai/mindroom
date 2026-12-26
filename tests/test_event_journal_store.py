@@ -1311,14 +1311,14 @@ class TestRedaction:
 
     @pytest.mark.parametrize("order", ["edit-first", "redaction-first"])
     @pytest.mark.parametrize("owner", ["agent", "other"])
-    async def test_a_started_command_keeps_its_withdrawn_text_until_it_settles(
+    async def test_a_started_command_scrubs_its_withdrawn_text(
         self,
         journal_store: EventJournalStore,
         alice: PrincipalStore,
         order: str,
         owner: str,
     ) -> None:
-        """A replay must still read as the command that started, or its checkpoint is never finished."""
+        """The command checkpoint survives withdrawal, not the command text."""
         await admit(alice, "$waiting", content=text("Original text"))
         edit = {**text("!help"), ROUTE_REVISION_KEY: [2_000, "$edit"]}
         turn = await journal_store.backend.write(
@@ -1335,8 +1335,6 @@ class TestRedaction:
         await journal_store.backend.write(
             lambda tx: turn_rows.record_command_started(tx, owner, turn_key=turn_key),
         )
-        local = owner == "agent"
-        assert await journal_store.command_checkpoint_is_local("agent", ROOM, "$waiting") is local
         if order == "redaction-first":
             await admit(alice, "$redaction", redacts="$edit", kind=EventKind.REDACTION, ts=3_000)
         stored = await alice.revise_pending("$waiting", edit)
@@ -1347,7 +1345,8 @@ class TestRedaction:
             await admit(alice, "$redaction", redacts="$edit", kind=EventKind.REDACTION, ts=3_000)
 
         [waiting] = [event for event in await alice.pending() if event.kind is EventKind.MESSAGE]
-        assert waiting.source["content"] == (edit if local else {**edit, "body": ""})
+        assert waiting.source["content"] == {**edit, "body": ""}
+        assert await journal_store.command_checkpoint_is_local("agent", ROOM, "$waiting") is (owner == "agent")
 
         await alice.settle("$waiting")
         settled = await alice.load_event("$waiting")

@@ -385,7 +385,12 @@ class TurnIngress:
     ) -> TurnDispatchOutcome:
         """Run one admitted text as the command it is, or queue it."""
         command_text = dispatch_prompt_for_event(prepared_event)
-        is_command = command_for(facts, command_text) is not None
+        edited, local = queued_edit_id(prepared_event.source.get("content")) is not None, None
+        if edited:
+            local = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
+        # A command that started here finishes from its checkpoint, even when a withdrawal left no text to parse.
+        resume = local is True
+        is_command = resume or command_for(facts, command_text) is not None
         if (
             not is_command
             and turn_dispatch_recovery_active()
@@ -394,18 +399,16 @@ class TurnIngress:
         ):
             facts = replace(facts, recovering_command=True)
             is_command = command_for(facts, command_text) is not None
-        if is_command and queued_edit_id(prepared_event.source.get("content")) is not None:
-            local = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
+        if is_command and edited and not resume:
             if local is False:
                 return TurnDispatchOutcome.INTENTIONALLY_IGNORED
-            if local is None:
-                # A message edited to a command inside a batch was conversation there, and replays as that.
-                recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
-                # So does one whose model reply was already written.
-                if (recorded is not None and recorded.is_coalesced) or await self._reply_written(prepared_event):
-                    facts = replace(facts, suppress_command=True)
-                # The queue still runs it as a command, and can wait for a withdrawn edit without holding up the room.
-                is_command = False
+            # A message edited to a command inside a batch was conversation there, and replays as that.
+            recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
+            # So does one whose model reply was already written.
+            if (recorded is not None and recorded.is_coalesced) or await self._reply_written(prepared_event):
+                facts = replace(facts, suppress_command=True)
+            # The queue still runs it as a command, and can wait for a withdrawn edit without holding up the room.
+            is_command = False
         elif (
             not is_command
             and turn_dispatch_recovery_active()
@@ -426,6 +429,7 @@ class TurnIngress:
                 facts=facts,
                 coalescing_thread_id=coalescing_thread_id,
                 ticket=ticket,
+                resume=resume,
             )
         await self._enqueue_prepared_ingress(
             room,
@@ -821,8 +825,9 @@ class TurnIngress:
         facts: IngressFacts,
         coalescing_thread_id: str | None,
         ticket: IngressTicket,
+        resume: bool = False,
     ) -> TurnDispatchOutcome:
-        """Dispatch one command as a control input without entering the coalescing gate, under its ingress claim."""
+        """Dispatch or resume one command as a control input without entering the gate, under its ingress claim."""
         # A command an entity wrote for a human runs with that human's authority, as its conversation would;
         # handle_command refuses the commands only the human may send.
         pending_event = PendingEvent(
@@ -836,7 +841,8 @@ class TurnIngress:
             [pending_event],
             queues_other_run=partial(self.deps.coalescing_gate.queues_other_run, key),
         )
-        if await self.deps.dispatcher.dispatch_turn(replace(turn, claims=(ticket.take_claim(),))):
+        dispatch = self.deps.dispatcher.resume_command if resume else self.deps.dispatcher.dispatch_turn
+        if await dispatch(replace(turn, claims=(ticket.take_claim(),))):
             return TurnDispatchOutcome.INTENTIONALLY_IGNORED
         # Its claim was refused as a fresh claim of this turn would be now, so the callback ends as that refusal does:
         # a retry would only reach the same refusal.

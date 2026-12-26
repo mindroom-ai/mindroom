@@ -1513,9 +1513,7 @@ def _write_revision(
     """Change only the payload, never the admitted kind against which redelivery is matched."""
     source = dict(event.source)
     source.pop("unsigned", None)  # A bundled edit can outlive its selection and even its redaction.
-    # Replay must still recognize a started command to finish from its checkpoint.
-    agent = agent_of_principal(principal_id)
-    if withdrawn and not turn_rows.command_checkpoint_agents(transaction, event.room_id, event.event_id, agent):
+    if withdrawn:
         content = edited_source_content(
             content,
             {"msgtype": "m.text", "body": "", ROUTE_REVISION_KEY: content[ROUTE_REVISION_KEY]},

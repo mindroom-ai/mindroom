@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
+from mindroom import command_turn_executor
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
@@ -24,6 +25,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.coalescing.batch import active_follow_up_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.coalescing.gate import CoalescingGate
+from mindroom.commands.handler import handle_command
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.judgment import LLMJudgmentConfig
@@ -1547,8 +1549,20 @@ async def test_withdrawn_queued_edit_leaves_the_running_judge(  # noqa: C901, PL
     assert any(_STEER_CONTINUATION_LINE in text for text in follow_up) is ended_early
 
 
-@pytest.mark.parametrize("case", ["withdrawn-after-start", "earlier-command", "cold-singleton"])
-async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - same checkpoint and delivery failure in all cases
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "before-start",
+        "withdrawn-after-start",
+        "uncertain",
+        "earlier-command",
+        "cold-singleton",
+        "revoked-untargeted",
+        "revoked-direct",
+    ],
+)
+async def test_queued_command_recovers_checkpointed_result(  # noqa: C901, PLR0912, PLR0915 - interleaved command and retry
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
@@ -1565,19 +1579,37 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - s
     client = turn.bot.client
     client.rooms[_ROOM] = room
     dispatcher = turn.bot._journal_dispatcher
+    turn.bot.config.agents["general"].access = ResponderAccessConfig(users=[_REQUESTER])
     latest = "$model-edit"
     original = raw(_SOURCE, "Original question", ts=1, sender=_REQUESTER)
     edit = raw(latest, "/model default", ts=2, sender=_REQUESTER, replaces=_SOURCE)
+    revoke_routing = case.startswith("revoked-")
+    if case == "revoked-direct":
+        edit["content"]["m.new_content"]["m.mentions"] = {"user_ids": [_AGENT_ID]}
     server = FakeClient(events={_SOURCE: original}, relations={_SOURCE: [edit]} if case == "earlier-command" else {})
     monkeypatch.setattr(client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
     monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
 
-    executor = turn.bot._command_turn_executor
+    executor = unwrap_extracted_collaborator(turn.bot._command_turn_executor)
     visible = type(executor.deps.visible_responses)
     deliver = visible.deliver_recoverable_text
     checkpointed: list[str] = []
     journal = turn.bot.journal_principal()
+    handle = AsyncMock(wraps=handle_command)
+    monkeypatch.setattr(command_turn_executor, "handle_command", handle)
+
+    if case in {"before-start", "uncertain"}:
+        execute = executor.execute
+
+        async def withdraw_before_start(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+            monkeypatch.setattr(executor, "execute", execute)
+            assert await executor.deps.turn_policy.has_command_claim(_ROOM, _SOURCE)
+            assert await executor.deps.turn_policy.command_checkpoint_is_local(_ROOM, _SOURCE) is None
+            await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
+            await execute(*args, **kwargs)
+
+        monkeypatch.setattr(executor, "execute", withdraw_before_start)
 
     async def lose_first_delivery(_self: object, command_turn: TurnRecord, **_kwargs: object) -> str:
         assert await executor.deps.turn_policy.has_command_claim(_ROOM, _SOURCE)
@@ -1593,12 +1625,15 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - s
         assert content[ROUTE_REVISION_KEY] == [2, latest]
         checkpointed.append(persisted.command_result_text)
         monkeypatch.setattr(visible, "deliver_recoverable_text", deliver)
-        if case == "withdrawn-after-start":
+        if case == "withdrawn-after-start" or revoke_routing:
             await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
         msg = "Simulated command result delivery failure"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(visible, "deliver_recoverable_text", lose_first_delivery)
+    if case == "uncertain":
+        handle.side_effect = RuntimeError("Interrupted after start, before recording a result")
+    else:
+        monkeypatch.setattr(visible, "deliver_recoverable_text", lose_first_delivery)
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         if case == "cold-singleton":
             # Restart has only the pending receipt, not the old gate or a command checkpoint.
@@ -1635,15 +1670,42 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - s
                     EventClass.ACTIONABLE,
                 )
             await drain_coalescing(turn.bot)
+            if case != "earlier-command":
+                receipt = await journal.load_event(_SOURCE)
+                assert receipt is not None
+                content = receipt.source["content"]
+                assert isinstance(content, dict)
+                assert content["body"] == ""
+                assert await journal.is_pending(_SOURCE)
+        if revoke_routing:
+            # Only the saved claim distinguishes these two scrubbed receipts.
+            store = turn.bot.orchestrator.event_journal_store()
+            owner = await store.room_event_owner(_ROOM, _SOURCE, COMMAND_CLAIM_PURPOSE)
+            assert owner == (_AGENT_ID if case == "revoked-direct" else f"{_AGENT_ID} untargeted")
+            turn.bot.config.router.access = ResponderAccessConfig(
+                users=["@owner:localhost"],
+                current_room_members=False,
+            )
+            assert executor.deps.turn_policy.can_reply_to_sender_in_room(_REQUESTER, _ROOM)
         await dispatcher.drain_once()
         if retry := dispatcher._worker._room_retries.get(_ROOM):
             await retry.task
             await dispatcher.drain_once()
         await drain_coalescing(turn.bot)
 
-    [result] = checkpointed
+    handle.assert_awaited_once()
     assert not turn.models["default"].requests
-    assert turn.homeserver.bodies.count(result) == 1
+    if case == "revoked-untargeted":
+        assert len(checkpointed) == 1
+        assert not turn.homeserver.bodies
+        assert not await journal.is_pending(_SOURCE)
+        assert not turn.bot._turn_store.has_live_turn_claim(_SOURCE)
+        return
+    [result] = turn.homeserver.bodies
+    if case == "uncertain":
+        assert "outcome is uncertain" in result
+    else:
+        assert checkpointed == [result]
     await _assert_settled(turn, _SOURCE)
 
 
