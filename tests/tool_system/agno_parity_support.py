@@ -116,6 +116,7 @@ DUMMY_CREDENTIALS: dict[str, dict[str, object]] = {
     "tavily": {"api_key": _KEY},
     # The client rejects bot tokens without a colon.
     "telegram": {"token": "0:golden-dummy", "chat_id": _KEY},
+    "tinyfish": {"api_key": _KEY},
     "todoist": {"api_token": _KEY},
     "webex": {"access_token": _KEY},
     "whatsapp": {"access_token": _KEY, "phone_number_id": _KEY},

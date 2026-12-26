@@ -1051,6 +1051,7 @@ _HOSTED_URL_FETCH_TOOLS = (
     "serper",
     "spider",
     "tavily",
+    "tinyfish",
 )
 
 

@@ -160,6 +160,7 @@ from mindroom.tools.thread_resolution import thread_resolution_tools
 from mindroom.tools.thread_snooze import thread_snooze_tools
 from mindroom.tools.thread_summary import register_thread_summary_tools
 from mindroom.tools.thread_tags import thread_tags_tools
+from mindroom.tools.tinyfish import tinyfish_tools
 from mindroom.tools.todo import todo_tools
 from mindroom.tools.todoist import todoist_tools
 from mindroom.tools.trafilatura import trafilatura_tools

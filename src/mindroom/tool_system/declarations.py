@@ -50,6 +50,7 @@ _BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
         "exa",
         "jina",
         "firecrawl",
+        "tinyfish",
     },
 )
 
