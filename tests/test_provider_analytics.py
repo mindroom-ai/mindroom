@@ -62,7 +62,7 @@ def test_analytics_attribute_precomputed_costs_without_repricing_report_buckets(
     assert _usage_sources_signature(config) != before
 
 
-@pytest.mark.parametrize("change", ["remove-alias", "repoint-alias", "use-default-profile"])
+@pytest.mark.parametrize("change", ["remove-alias", "repoint-alias", "ambient-and-explicit"])
 def test_claude_history_stays_unattributed_after_profile_changes(tmp_path: Path, change: str) -> None:
     """The sole current profile cannot lay claim to rows that do not identify their original profile."""
     primary = ModelConfig(provider="claude_code", id="claude-invented", extra_kwargs={"config_dir": "/profiles/one"})
@@ -71,9 +71,9 @@ def test_claude_history_stays_unattributed_after_profile_changes(tmp_path: Path,
     current = {
         "remove-alias": primary,
         "repoint-alias": primary.model_copy(update={"extra_kwargs": {"config_dir": "/profiles/three"}}),
-        "use-default-profile": primary.model_copy(update={"extra_kwargs": {}}),
+        "ambient-and-explicit": primary.model_copy(update={"extra_kwargs": {}}),
     }[change]
-    after = Config(models={"default": current})
+    after = Config(models={"default": current, **({"backup": backup} if change == "ambient-and-explicit" else {})})
     now = datetime(2026, 12, 10, tzinfo=UTC)
     identity = model_identity(primary)
     totals = TokenCounts(input_tokens=100_000, total_tokens=100_000)
@@ -268,8 +268,8 @@ async def test_removed_personal_codex_still_prevents_shared_account_attribution(
         report = await provider_limits._ensure_usage_refresh(config, paths, key, 0, provider_limits._CACHE_EPOCH[0])
         days, _ = report
         assert [day.totals.total_tokens for day in days] == [60_000, 60_000]
-        assert days[0].personal_codex_keys == {("OpenAI Codex", "mixed")}
-        assert not days[1].personal_codex_keys
+        assert days[0].ambiguous_account_keys == {("OpenAI Codex", "mixed")}
+        assert not days[1].ambiguous_account_keys
         for day in days:
             assert set(day.to_dict()) == {"date", "totals", "run_count", "model_breakdown"}
             assert scope not in repr(day.to_dict())

@@ -65,6 +65,7 @@ class RequestLog:
     debug: DebugConfig
     storage_root: Path
     codex_usage_scope: str | None = None
+    claude_explicit_profile: bool = False
 
 
 def _attribution(context: Mapping[str, Any]) -> dict[str, Any]:
@@ -404,6 +405,7 @@ class _RequestAttempt:
             cost_unknown=cost_unknown,
             request_tokens=self.request_tokens,
             codex_usage_scope=log.codex_usage_scope,
+            claude_explicit_profile=log.claude_explicit_profile,
         )
 
     async def finish(

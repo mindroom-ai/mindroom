@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from mindroom.budgets.pricing import model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
+from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 
 if TYPE_CHECKING:
@@ -257,11 +258,15 @@ def _account_lookups(
 ) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], str]]:
     owners_by_key: dict[tuple[str, str], set[str]] = defaultdict(set)
     configured_providers: dict[tuple[str, str], str] = {}
+    # With explicit profiles configured, a sole current alias is not evidence of past ownership.
+    has_explicit_claude = any(
+        provider_route(model.provider) == "claude_code" and "config_dir" in (model.extra_kwargs or {})
+        for model in config.models.values()
+    )
     for account in accounts:
         for usage_key in account.usage_keys:
             configured_providers.setdefault(usage_key, account.provider)
-            # Retained Claude Code usage records no profile; even a sole current alias may have switched logins.
-            if account.provider != "claude_code":
+            if not (has_explicit_claude and usage_key[0] == ROUTE_PROVIDERS["claude_code"]):
                 owners_by_key[usage_key].add(account.id)
     # An upstream model key can be shared by current aliases or retained personal attempts.
     for model in config.models.values():
@@ -270,7 +275,7 @@ def _account_lookups(
             owners_by_key.pop((identity.provider, identity.id), None)
     for day in daily_breakdown:
         if day.date in valid_days:
-            for key in day.personal_codex_keys:
+            for key in day.ambiguous_account_keys:
                 owners_by_key.pop(key, None)
     return owners_by_key, configured_providers
 

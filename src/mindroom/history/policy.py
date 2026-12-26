@@ -15,16 +15,19 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
 )
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget, configured_profile
+from mindroom.providers.names import provider_route
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
-    from mindroom.config.models import CompactionConfig
+    from mindroom.config.models import CompactionConfig, ModelConfig
 
 __all__ = [
     "classify_compaction_decision",
     "describe_compaction_unavailability",
     "fork_input_limit_tokens",
     "resolve_history_preparation_inputs",
+    "same_compaction_connection",
     "static_compaction_fallbacks",
 ]
 
@@ -209,7 +212,7 @@ def describe_compaction_unavailability(plan: ResolvedHistoryExecutionPlan) -> st
     """Return a short description for one unavailable text-compaction reason."""
     reason = plan.unavailable_reason
     if reason == "active_connection_changed":
-        return "the live model's Codex connection differs from the active turn's connection"
+        return "the live model's connection differs from the active turn's connection"
     if reason == "no_context_window":
         if plan.explicit_compaction_model:
             return "no context_window is configured on the selected compaction model"
@@ -257,13 +260,31 @@ def _resolve_summary_input_budget(
 
 def _same_compaction_connection(config: Config, primary: str, active_config: Config, active: str) -> bool:
     """Compare the intended summary slot to the retained turn's slot, not to its possibly reloaded alias."""
-    summary = config.models.get(primary)
-    bound = active_config.models.get(active) or config.models.get(active)
+    primary_alias = config.effective_model_reference(primary)[0]
+    active_alias = active_config.effective_model_reference(active)[0]
+    return same_compaction_connection(
+        config.models.get(primary_alias),
+        active_config.models.get(active_alias) or config.models.get(active_alias),
+    )
+
+
+def same_compaction_connection(summary: ModelConfig | None, active: ModelConfig | None) -> bool:
+    """Allow implicit compaction routing only within the selected subscription connection."""
     summary_slot = summary.codex_connection if summary is not None else None
-    active_slot = bound.codex_connection if bound is not None else None
+    active_slot = active.codex_connection if active is not None else None
     summary_guarded = summary is not None and summary.requires_included_usage
-    active_guarded = bound is not None and bound.requires_included_usage
-    return summary_slot == active_slot and summary_guarded == active_guarded
+    active_guarded = active is not None and active.requires_included_usage
+    if summary_slot != active_slot or summary_guarded != active_guarded:
+        return False
+    claude = [
+        model for model in (summary, active) if model is not None and provider_route(model.provider) == "claude_code"
+    ]
+    if any(configured_profile(model.extra_kwargs) is not None for model in claude):
+        return len(claude) == 2 and (
+            ClaudeCodeTarget.resolve(claude[0].extra_kwargs).scope_key
+            == ClaudeCodeTarget.resolve(claude[1].extra_kwargs).scope_key
+        )
+    return True
 
 
 def static_compaction_fallbacks(

@@ -582,6 +582,10 @@ def _build_single_provider(
         debug=config.debug,
         storage_root=runtime_paths.storage_root,
         codex_usage_scope=user_codex_usage_scope(codex_owner, model_config.codex_connection) if codex_owner else None,
+        claude_explicit_profile=(
+            provider_route(model_config.provider) == "claude_code"
+            and configured_profile(model_config.extra_kwargs) is not None
+        ),
     )
 
     # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.

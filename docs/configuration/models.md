@@ -595,7 +595,8 @@ models:
 Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
 Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
 Usage shows each profile's subscription windows separately.
-Seven-day Claude Code token and cost totals appear as unattributed because usage history does not record which profile was used.
+With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
+If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
 
 ## Models with GitHub Copilot
 

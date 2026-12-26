@@ -5924,6 +5924,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summarizer"
 depends_on = [
+    "mindroom.history.policy",
     "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.history.replay",
@@ -6051,7 +6052,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.policy"
-depends_on = ["mindroom.history.types"]
+depends_on = ["mindroom.history.types", "mindroom.providers.claude_code", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.history.native"
@@ -17668,6 +17669,7 @@ visibility = ["mindroom.usage.provider_limits"]
 path = "mindroom.usage.provider_analytics"
 depends_on = [
     "mindroom.providers.identity",
+    "mindroom.providers.names",
     "mindroom.providers.openai",
     "mindroom.model_usage",
     "mindroom.budgets.pricing",

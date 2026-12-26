@@ -9,19 +9,33 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config, ConfigRuntimeValidationError
+from mindroom.config.models import CompactionConfig, ModelPricing
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.summarizer import load_summarizer, summarize_runs
+from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.provider import ModelRequest, complete
-from mindroom.llm.usage import TokenCounts
+from mindroom.llm.provider import ModelRequest, ProviderCallSink, complete
+from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import build_model_provider
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.types import ConversationSession
+from mindroom.usage.provider_accounts import discover_accounts
+from mindroom.usage.provider_analytics import attribute_7d_usage
 from mindroom.usage.provider_limits import get_provider_usage_snapshot
+from mindroom.usage.provider_usage_scan import scan_provider_usage
 from mindroom.usage.stats import UsageDailyBreakdownRow, UsageModelBreakdownRow
 from tests.providers.claude_code.support import CONVERSATION, fake_cli, text_turn, user
+from tests.support.sessions import persist_runs
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from mindroom.llm.usage import ProviderCall
 
 
 @pytest.mark.asyncio
@@ -88,6 +102,130 @@ async def test_unavailable_profile_only_uses_a_backup_if_authored(tmp_path: Path
     assert turn.message.meta.fallback_model == "backup"
     assert cli.events("spawn")[-1]["config_dir"] == str(backup)
     assert len(cli.events("user")) == (3 if failure == "expired" else 1)
+
+
+@pytest.mark.parametrize("authored", [False, True])
+@pytest.mark.parametrize("reloaded", [False, True])
+@pytest.mark.asyncio
+async def test_compaction_only_switches_profiles_with_an_authored_fallback(
+    tmp_path: Path,
+    *,
+    authored: bool,
+    reloaded: bool,
+) -> None:
+    primary, backup = tmp_path / "summary", tmp_path / "reply"
+    primary.mkdir()
+    backup.mkdir()
+    cli = fake_cli(
+        tmp_path,
+        profiles={
+            str(primary): {"account": {"tokenSource": "none"}},
+            str(backup): {"turns": [text_turn("Backup summary.")]},
+        },
+    )
+    summary = cli.model(config_dir=str(primary)).model_copy(
+        update={
+            "context_window": 48_000,
+            "fallbacks": ["reply"] if authored else [],
+        },
+    )
+    reply = cli.model(config_dir=str(backup)).model_copy(update={"context_window": 48_000})
+    config = Config(
+        agents={"agent": AgentConfig(display_name="Agent")},
+        models={"default": reply, "summary": summary, "reply": reply},
+    )
+    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
+    retained = config.model_copy(deep=True)
+    if reloaded:
+        config.models["reply"] = summary.model_copy(update={"fallbacks": []})
+    settings = config.resolve_scope("agent").history_settings
+    plan = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=settings,
+        active_model_name="reply",
+        active_config=retained,
+    ).execution_plan
+    assert not plan.can_summarize_on_active_connection
+    assert [candidate.model_name for candidate in plan.compaction_fallbacks] == (["reply"] if authored else [])
+    if reloaded:
+        # An explicitly authored candidate uses the live alias if it no longer matches the retained provider.
+        assert all(not candidate.use_bound_active_route for candidate in plan.compaction_fallbacks)
+        return
+    summarizer = load_summarizer(
+        plan,
+        settings,
+        config=config,
+        runtime_paths=cli.runtime_paths,
+        session_id="session",
+        scope=HistoryScope(kind="agent", scope_id="agent"),
+        on_usage=None,
+    )
+    runs = [RunRecord(run_id="run", status=RunStatus.completed, messages=[user("Summarize this.")])]
+    if authored:
+        assert await summarize_runs(summarizer, None, runs) == ("Backup summary.", "reply")
+    else:
+        with pytest.raises(AuthenticationFailed, match="not signed in"):
+            await summarize_runs(summarizer, None, runs)
+    assert [row["config_dir"] for row in cli.events("spawn")] == (
+        [str(primary), str(backup)] if authored else [str(primary)]
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["ambient", "explicit-then-ambient"])
+@pytest.mark.asyncio
+async def test_retained_usage_does_not_credit_a_removed_claude_profile(
+    tmp_path: Path,
+    *,
+    explicit: bool,
+) -> None:
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Hello.")]})
+    default = cli.model().model_copy(update={"pricing": ModelPricing(input=100, output=100)})
+    model = default.model_copy(update={"extra_kwargs": {**(default.extra_kwargs or {}), "config_dir": str(profile)}})
+    config = Config(
+        agents={"agent": AgentConfig(display_name="Agent")},
+        models={"default": model if explicit else default},
+    )
+    paths = cli.runtime_paths
+    calls: list[ProviderCall] = []
+    request = ModelRequest(messages=[user("Hi")], provider_call_sink=ProviderCallSink(record=calls.append))
+    await complete(build_model_provider(config, paths), request)
+    (call,) = calls
+    assert call.tokens is not None
+    assert call.to_dict().get("claude_explicit_profile") is (True if explicit else None)
+    assert str(profile) not in str(call.to_dict())
+    now = datetime.now(UTC)
+    config.models["default"] = default
+    persist_runs(
+        create_session_storage("agent", config, paths, None),
+        ConversationSession(kind="agent", session_id="retained", owner_id="agent"),
+        RunRecord(
+            run_id="run",
+            status=RunStatus.completed,
+            created_at=int(now.timestamp()),
+            model=call.model_id,
+            model_provider=call.provider,
+            metrics=RunMetrics(tokens=call.tokens),
+            provider_calls=calls,
+        ),
+    )
+    report = await scan_provider_usage(config=config, runtime_paths=paths, since=0)
+    attribution = attribute_7d_usage(discover_accounts(config, paths), report, config, now)
+    (daily,) = attribution.daily_7d
+    (rollup,) = attribution.top_models_7d
+    total = call.tokens.total_tokens
+    if explicit:
+        assert not attribution.tokens_by_account
+        assert attribution.unattributed_tokens_7d == daily.unattributed_tokens == total
+        assert attribution.unattributed_cost_usd_7d == daily.unattributed_cost_usd == 0.0008
+        assert rollup.account_id is None
+    else:
+        assert attribution.tokens_by_account == daily.by_account == {"claude_code:default": total}
+        assert attribution.cost_by_account == daily.cost_by_account == {"claude_code:default": 0.0008}
+        assert attribution.mix_by_account["claude_code:default"].input_tokens == 3
+        assert attribution.unattributed_tokens_7d == 0
+        assert rollup.account_id == "claude_code:default"
 
 
 @pytest.mark.asyncio

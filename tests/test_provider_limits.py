@@ -976,6 +976,7 @@ for line in sys.stdin:
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-must-be-scrubbed")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "oauth-must-be-scrubbed")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "ambient-profile"))
     _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
 
     config = Config(
@@ -1049,7 +1050,7 @@ time.sleep(60)
     )
     monkeypatch.setattr(provider_probes, "_CLAUDE_PROBE_TIMEOUT_SECONDS", 0.25)
     limit_store.record_claude_rate_limit(
-        str(hung_cli.resolve()),
+        ClaudeCodeTarget.resolve({"cli_path": str(hung_cli)}).scope_key,
         rate_limit_type="five_hour",
         utilization=0.55,
         resets_at=1795472640,
