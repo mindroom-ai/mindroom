@@ -15,7 +15,13 @@ from dotenv.parser import parse_stream
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["env_path_for_config", "format_env_assignment", "upsert_env_values", "write_private_env_text"]
+__all__ = [
+    "env_assignments",
+    "env_path_for_config",
+    "format_env_assignment",
+    "upsert_env_values",
+    "write_private_env_text",
+]
 
 # str.splitlines, which reads the file back for the next upsert, breaks lines at each of these characters.
 _LINE_BREAK_CHARACTERS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
@@ -25,6 +31,17 @@ def env_path_for_config(config_path: str | Path) -> Path:
     """Return the `.env` path next to the active config file."""
     resolved_config_path = Path(config_path).expanduser().resolve()
     return resolved_config_path.parent / ".env"
+
+
+def env_assignments(env_path: Path, key: str) -> str:
+    """Keep existing dotenv assignments verbatim, including quotes or variable references."""
+    try:
+        content = env_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return ""
+    return "\n".join(
+        binding.original.string.rstrip("\n") for binding in parse_stream(io.StringIO(content)) if binding.key == key
+    )
 
 
 def write_private_env_text(env_path: Path, content: str) -> None:

@@ -24,7 +24,7 @@ from rich.syntax import Syntax
 from mindroom import constants
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.cli.agent_docs import ensure_config_agent_docs
-from mindroom.cli.env_file import upsert_env_values, write_private_env_text
+from mindroom.cli.env_file import env_assignments, format_env_assignment, upsert_env_values, write_private_env_text
 from mindroom.cli.help_format import PanelOrderedGroup, examples
 from mindroom.cli.interactive import confirm, secret, section, select, terminal_is_interactive, text
 from mindroom.cli.setup_matrix import (
@@ -75,6 +75,7 @@ from mindroom.runtime_env_policy import (
     AWS_ENV_BY_KEY,
     AZURE_OPENAI_ENV_BY_KEY,
     CONTROL_STATE_PATH_ENV,
+    CREDENTIALS_ENCRYPTION_KEY_ENV,
     ENV_TEMPLATE_PLACEHOLDERS,
     VERTEXAI_CLAUDE_ENV_BY_KEY,
     is_unset_env_value,
@@ -256,7 +257,7 @@ def _ensure_mind_workspace(workspace_path: Path, *, config_path: Path, force: bo
 
 
 def _write_env_file(
-    env_path: Path,
+    runtime_paths: constants.RuntimePaths,
     matrix_selection: StarterMatrixSelection,
     selected_preset: _ProviderPreset,
     *,
@@ -269,14 +270,24 @@ def _write_env_file(
     ollama_host: str | None = None,
 ) -> bool:
     """Create or update .env and return whether the file changed."""
+    env_path = runtime_paths.env_path
     if not env_path.exists() or replace_existing:
         existed = env_path.exists()
+        saved_key = env_assignments(env_path, CREDENTIALS_ENCRYPTION_KEY_ENV)
+        # A reference to another old .env entry may no longer resolve after the rewrite.
+        if "${" in saved_key and (resolved_key := runtime_paths.env_file_values.get(CREDENTIALS_ENCRYPTION_KEY_ENV)):
+            saved_key = format_env_assignment(CREDENTIALS_ENCRYPTION_KEY_ENV, resolved_key)
         content = _env_template(
             matrix_selection,
             selected_preset,
             storage_root,
             provider_api_key,
             generate_dashboard_key=generate_dashboard_key,
+            credential_key_assignment=saved_key
+            or format_env_assignment(
+                CREDENTIALS_ENCRYPTION_KEY_ENV,
+                runtime_paths.env_value(CREDENTIALS_ENCRYPTION_KEY_ENV) or secrets.token_urlsafe(32),
+            ),
             model_selection=model_selection,
             ollama_host=ollama_host,
         )
@@ -861,7 +872,7 @@ def _write_starter_setup(
         owner_runtime=owner_runtime,
     )
     env_changed = _write_env_file(
-        runtime_paths.env_path,
+        runtime_paths,
         matrix_selection,
         selected_preset,
         storage_root=storage_root,
@@ -1472,17 +1483,6 @@ def _full_template(
 models:
 {models_block}{commented_model_options_block}
 
-mcp_servers:
-  # Reads and sends Matrix messages as the account you log in with.
-  # Log in once with: uvx matrix-mcp auth sso <homeserver URL>
-  # See https://matrix-mcp.mindroom.chat/
-  matrix_mcp:
-    transport: stdio
-    command: uvx
-    args:
-      - matrix-mcp
-      - serve
-
 agents:
   mind:
     display_name: Mind
@@ -1560,7 +1560,7 @@ agents:
         defer: true
       - name: report_publishing
         defer: true
-      - name: mcp_matrix_mcp
+      - name: matrix_user
         defer: true
     delegate_to:
       - mind
@@ -1636,7 +1636,7 @@ tool_approval:
       action: require_approval
     - match: manage_team
       action: require_approval
-    # Ask before acting as the user on Matrix when the optional matrix_user toolkit is enabled.
+    # Ask before acting as the user on Matrix.
     - match: matrix_user_write
       action: require_approval
     # Ask before publishing a workspace report or static site to a public link.
@@ -1668,6 +1668,7 @@ def _env_template(
     provider_api_key: str | None = None,
     *,
     generate_dashboard_key: bool,
+    credential_key_assignment: str,
     model_selection: StarterModelSelection | None = None,
     ollama_host: str | None = None,
 ) -> str:
@@ -1696,6 +1697,9 @@ def _env_template(
 # Set it empty (MINDROOM_API_KEY=) to allow open access; `mindroom run` listens on
 # every interface by default, so do that only with `--api-host 127.0.0.1`.
 {api_key_line}
+
+# Key for stored credentials; back it up and do not change it.
+{credential_key_assignment}
 
 # OpenAI-compatible API authentication (separate from dashboard auth)
 # OPENAI_COMPAT_API_KEYS=sk-my-secret-key

@@ -22,6 +22,7 @@ import pytest
 import structlog
 import typer
 import yaml
+from dotenv import dotenv_values
 from google.auth.exceptions import DefaultCredentialsError
 from google.oauth2.credentials import Credentials as GoogleCredentials
 from typer.testing import CliRunner
@@ -30,6 +31,7 @@ import mindroom.cli.connect as cli_connect
 import mindroom.constants as constants_module
 import mindroom.workspaces as workspaces_module
 from mindroom.agents import ensure_default_agent_workspaces
+from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.cli import config as config_cli
 from mindroom.cli import setup_detection
 from mindroom.cli.agent_docs import ensure_config_agent_docs
@@ -50,7 +52,7 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import OWNER_MATRIX_USER_ID_ENV, OWNER_MATRIX_USER_ID_PLACEHOLDER, resolve_runtime_paths
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.credentials.manager import get_runtime_shared_credentials_manager
+from mindroom.credentials.manager import decode_credentials_encryption_key, get_runtime_shared_credentials_manager
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.event_journal.opening import EventJournalBindingError
 from mindroom.logging_config import configure_default_logging, uses_default_logging
@@ -722,7 +724,7 @@ class TestConfigInit:
             {"name": "script", "defer": True},
             {"name": "workflow", "defer": True},
             {"name": "report_publishing", "defer": True},
-            {"name": "mcp_matrix_mcp", "defer": True},
+            {"name": "matrix_user", "defer": True},
         ]
         # Mind's shell runs in MindRoom's process until a worker is set up, so the starter allows it there.
         assert config["defaults"]["worker_tools"] == []
@@ -730,7 +732,7 @@ class TestConfigInit:
         assert mind["delegate_to"] == ["mind"]
         assert mind["skill_learning"] == {"enabled": True}
         assert mind["automations"] == ["prompt_curation", "dreaming"]
-        assert config["mcp_servers"]["matrix_mcp"]["args"] == ["matrix-mcp", "serve"]
+        assert "mcp_servers" not in config
         assert config["tool_approval"]["rules"] == [
             {"match": "thread_resolution", "arguments": {"action": "resolve"}, "action": "require_approval"},
             {"match": "manage_config", "action": "require_approval"},
@@ -1671,6 +1673,68 @@ class TestConfigInit:
         assert backend_match.group(1)
         # VITE_API_KEY should NOT be in the template (the dashboard signs in through its login page)
         assert "VITE_API_KEY" not in content
+
+    @pytest.mark.asyncio
+    async def test_generated_matrix_user_approval(self, tmp_path: Path) -> None:
+        """Validate the emitted config and check the runtime approval policy for every Matrix action."""
+        target = tmp_path / "config.yaml"
+        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openai"])
+        assert result.exit_code == 0, result.output
+        config = load_config_yaml(target)
+        paths = constants_module.resolve_runtime_paths(config_path=target)
+        assert any(tool.name == "matrix_user" and tool.defer for tool in config.agents["mind"].tools)
+        for tool, actions, expected in (
+            ("matrix_user_write", "send react edit redact join leave invite create_room mark_read", True),
+            ("matrix_user_read", "rooms messages search room people download", False),
+        ):
+            for action in actions.split():
+                required, _ = await evaluate_tool_approval(
+                    config,
+                    paths,
+                    tool,
+                    {"action": action},
+                    "mind",
+                    None,
+                    toolkit_name="matrix_user",
+                )
+                assert required is expected, (tool, action)
+
+    @pytest.mark.parametrize("existing", [None, "'${EXISTING_KEY}'", "", "not-a-valid-key"])
+    def test_init_does_not_rotate_credentials_key(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        existing: str | None,
+    ) -> None:
+        """First init generates a real key, and force keeps even blank, interpolated or currently invalid keys."""
+        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
+        monkeypatch.delenv(name, raising=False)
+        target = tmp_path / "config.yaml"
+        env_path = tmp_path / ".env"
+        args = ["config", "init", "--path", str(target), "--provider", "openai"]
+        if existing is not None:
+            env_path.write_text(f"export {name}={existing}\n", encoding="utf-8")
+        else:
+            generated = runner.invoke(app, args)
+            assert generated.exit_code == 0, generated.output
+            key = dotenv_values(env_path).get(name)
+            assert key is not None
+            assert len(decode_credentials_encryption_key(key)) == 32
+            existing = key
+        before = dotenv_values(env_path, interpolate=False)[name]
+        result = runner.invoke(app, [*args, "--force"])
+        assert result.exit_code == 0, result.output
+        assert dotenv_values(env_path, interpolate=False)[name] == before
+
+    def test_init_force_keeps_the_value_of_a_referenced_credentials_key(self, tmp_path: Path) -> None:
+        """Replacing .env cannot discard a variable the existing encryption key refers to."""
+        target = tmp_path / "config.yaml"
+        env_path = tmp_path / ".env"
+        key = "aW52ZW50ZWQta2V5LWZvci1hLXRlc3QtMzItYnl0ZXM="
+        env_path.write_text(f"OLD_KEY={key}\nMINDROOM_CREDENTIALS_ENCRYPTION_KEY=${{OLD_KEY}}\n", encoding="utf-8")
+        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openai", "--force"])
+        assert result.exit_code == 0, result.output
+        assert dotenv_values(env_path)["MINDROOM_CREDENTIALS_ENCRYPTION_KEY"] == key
 
     def test_init_force_overwrites_existing_env(self, tmp_path: Path) -> None:
         """Config init --force should overwrite an existing .env file."""
