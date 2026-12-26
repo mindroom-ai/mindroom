@@ -73,7 +73,7 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 | `replay_window_tokens` | int, >= 1 | `null` | Cap replayed history and compaction planning below the model's real `context_window` without lowering the provider request limit. The smaller of the two applies; when the model window is unknown, this value alone sets the replay window |
 | `reserve_tokens` | int, >= 0 | `16384` | Headroom kept free for the current prompt, tool definitions, and output; set it at least to the model's maximum output tokens, including any thinking budget |
 | `model` | string | `null` | Model config name used to write summaries; `null` uses the active model. Must define its own `context_window` |
-| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider timeouts and the 60-second idle ceiling still apply |
+| `timeout_seconds` | float, > 0 | `600` | Maximum seconds for each summary request; shorter provider and idle timeouts still apply |
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
@@ -166,20 +166,29 @@ The `Compaction summary chunk` events and the `compaction_*` fields of `Dispatch
 ### Idle compaction
 
 After a reply, MindRoom can summarize a large Matrix conversation in the background by reusing the reply's warm prompt cache on the same model.
-By default (`idle_seconds: null`), MindRoom schedules idle compaction just before expiry only on routes with a fixed cache TTL, such as Anthropic's 5-minute or 1-hour caches or Ollama with its default or a positive `keep_alive`.
-If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
-Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
-Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
-Idle compaction intentionally skips a scope with an explicit summary model on a different [Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
-It has no cold-summary fallback.
-On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
-Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
-It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
+With `idle_seconds: null`, it schedules warm compaction just before expiry on routes with a fixed cache TTL, such as Anthropic or Ollama with its default or a positive `keep_alive`.
+That is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
+Routes with elastic caches, such as Gemini, OpenAI, and Codex, need an explicit `idle_seconds` to try warm compaction, even with `prompt_cache_retention: "24h"`.
+On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, warm compaction saves a native checkpoint instead of writing a text summary.
+Warm compaction does not use a summary model on a different [Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+
+Set `defaults.compaction.idle.allow_cold: true` to pay for a fresh text summary when no usable warm prefix is available (boolean, default `false`).
+Cold compaction uses the scope's authorized summary model only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
+A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.
+A prompt-only schedule (`history_limit: 0`), a resolved thread, or an authored scope replay limit does not qualify.
+A fresh summary does not warm the conversation's cache, but it can spare the next ordinary reply from having to summarize the backlog.
+
+Set `idle_seconds` to a positive integer to choose the quiet interval; `null` uses the warm deadline when available, or 60 seconds when cold compaction is allowed.
+The warm threshold defaults to half the ordinary trigger; set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
+`idle.timeout_seconds` is a positive float (default `60`) that limits each idle request, while shorter `compaction.timeout_seconds` and provider timeouts still apply.
+For example, to give a slow Ollama or OpenAI-compatible summary route up to 1,800 seconds, set both compaction timeouts to `1800` and set `extra_kwargs.timeout: 1800` on that model if its transport would time out sooner.
+Direct Anthropic native compaction uses a 600-second transport timeout by default, which you can also override with `extra_kwargs.timeout` on that model.
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
-An agent or team can override `compaction.idle` with `enabled`, `idle_seconds`, `threshold_tokens`, or `threshold_percent`, or set it to `null` to opt out.
-Set `idle_seconds` to a positive whole number, such as `120` for an earlier attempt on an extended cache. An override that leaves too little time before expiry skips idle compaction.
-The default idle threshold is half the foreground trigger. Set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
+Agents and teams inherit these settings and can override individual fields or set `compaction.idle: null` to opt out.
+An agent or team can clear an inherited `allow_cold` or `timeout_seconds` with `null`, restoring `false` or `60` respectively.
+Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
+It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.
 
 ### Manual compaction
 

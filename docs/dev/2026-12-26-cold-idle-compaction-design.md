@@ -6,7 +6,7 @@ Let the operator pay that cost between replies without making healthy warm-cache
 - Reuse the reply-finished idle queue, warm fork and checkpoint paths, and the ordinary text summarizer and guarded chunk commits.
 - Keep the current warm deadline and threshold when a full warm prefix is usable.
 - With `allow_cold`, wait for `idle_seconds` or 60 seconds of quiet when no useful cache deadline exists, then compare the full visible stored replay to the ordinary automatic trigger without borrowing usage from a capped turn.
-- A positive scheduled limit is not a scope limit: it can prompt maintenance, but its request still gets only its recent raw messages, never the durable summary.
+- A positive scheduled limit is not a scope limit: it can prompt maintenance, but it continues to cap raw history and replay the saved summary as before.
 - A prompt-only schedule does not initiate idle compaction, and capped schedules never lend their run-only model to maintenance.
 - Charge the stored answer's requester and use the currently authorized conversation route and configured summary route, using no alternate route after a failed warm request.
 - Fresh summaries do not warm the reply prefix; the next ordinary reply can incur a cache miss where it starts using the summary.

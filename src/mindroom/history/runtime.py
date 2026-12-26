@@ -855,7 +855,7 @@ async def scope_fork_from_warm_frame(
     plan = inputs.execution_plan
     native_basis = None
     if fork_only:
-        # Idle compaction never uses the separately configured XML compaction model.
+        # Warm idle forks always keep the active connection.
         window = config.get_model_context_window(plan.active_model_name) or plan.replay_window_tokens
         plan = replace(plan, compaction_context_window=window)
         if template.native_compaction is not None:

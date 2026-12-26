@@ -136,6 +136,7 @@ from mindroom.run_metadata_keys import (
     AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.run_telemetry import TurnTelemetry
@@ -271,6 +272,8 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     """
     envelope = request.response_envelope
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
+    if request.scheduled_history_budget is not None:
+        recorded[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = request.scheduled_history_budget.limit
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
     if (automation_origin := envelope.origin.effective_automation_origin) is not None:

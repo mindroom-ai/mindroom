@@ -122,13 +122,16 @@ def _merge_idle_compaction(
     merged = defaults_idle.model_dump() if defaults_idle is not None else {}
     authored = idle.model_dump(exclude_unset=True)
     merged.update(authored)
+    for field in ("allow_cold", "timeout_seconds"):
+        if field in authored and authored[field] is None:
+            del merged[field]
     _clear_inherited_compaction_threshold(merged, authored)
     if "enabled" in idle.model_fields_set:
         merged["enabled"] = idle.enabled is True
     else:
-        merged["enabled"] = any(value is not None for value in authored.values()) or (
-            defaults_idle is not None and defaults_idle.enabled
-        )
+        merged["enabled"] = any(
+            authored.get(field) is not None for field in ("idle_seconds", "threshold_tokens", "threshold_percent")
+        ) or (defaults_idle is not None and defaults_idle.enabled)
     return merged
 
 

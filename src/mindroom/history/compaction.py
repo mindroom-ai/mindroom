@@ -245,19 +245,21 @@ async def compact_scope_history(
     fork: SummaryFork | None = None,
     kind: CompactionKind = "pre_reply",
     require_unmodified_tail: bool = False,
+    keep_recent_runs: int = 0,
 ) -> CompactionOutcome | None:
     """Compact the scope owning ``session`` by appending summary rows that fold its oldest runs, chunk by chunk.
 
     ``max_summary_tokens`` is the most history the reply can replay; no chunk whose summary exceeds it, as ``model``'s
     route sizes it, is stored. ``progress`` receives progress after each stored chunk that leaves runs to replay, and
-    ``complete`` receives the outcome after the last stored chunk. Idle compaction always requires a warm fork, and
-    propagates summary budget errors.
+    ``complete`` receives the outcome after the last stored chunk. Idle text compaction can leave a recent suffix
+    untouched; idle warm compaction folds a single fork only.
     """
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
     visible_runs = scope_visible_runs(session)
-    fork_only = kind == "idle"
-    if not visible_runs or (fork_only and fork is None):
+    fork_only = kind == "idle" and fork is not None
+    foldable_runs = visible_runs[: len(visible_runs) - keep_recent_runs]
+    if not foldable_runs:
         return None
     if kind == "idle":
         replay_cap = before_tokens - 1
@@ -356,7 +358,7 @@ async def compact_scope_history(
             storage=storage,
             persisted_session=session,
             summarizer=summarizer,
-            runs=visible_runs,
+            runs=foldable_runs,
             max_summary_tokens=max_summary_tokens,
             model=model,
             before_persist=before_persist,
@@ -448,6 +450,8 @@ async def commit_compaction(
         before_commit()
 
     async def commit_and_report() -> CompactionOutcome:
+        if before_commit is not None:
+            before_commit()
         appended, _ = await _execute_storage_write(
             storage,
             write,
@@ -557,6 +561,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
         is_terminal: bool,
     ) -> bool:
         nonlocal last_chunk, previous_summary, remaining
+        summarizer.check_request_allowed()
         appended, cancelled = await _execute_storage_write(
             storage,
             partial(

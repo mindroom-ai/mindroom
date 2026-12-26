@@ -25,6 +25,7 @@ __all__ = [
     "PRIOR_USAGE_BY_RUN_METADATA_KEY",
     "PRIOR_USAGE_RUN_METADATA_KEY",
     "RECEIVED_DELEGATIONS_KEY",
+    "SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY",
     "SILENT_SCHEDULE_DELIVERY_ENRICHMENT_KEY",
     "SUBAGENT_COST_RUN_METADATA_KEY",
     "SUBAGENT_RECEIPTS_RUN_METADATA_KEY",
@@ -42,6 +43,8 @@ HOOK_SOURCE_RUN_METADATA_KEY = "hook_source"
 AUTOMATION_ORIGIN_RUN_METADATA_KEY = "automation_origin"
 # Run metadata key holding the intent of the message that started the run, such as a background job follow-up.
 TURN_INTENT_RUN_METADATA_KEY = "turn_intent"
+# The authorized schedule raw replay limit when this turn used a configured cap.
+SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY = "scheduled_history_limit"
 OWNER_RUN_METADATA_KEY = "mindroom_owner_run"
 # Exact delivery and revision on which the goal proposal was offered.
 GOAL_START_INVOCATION_METADATA_KEY = "goal_start_invocation"

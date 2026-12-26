@@ -37,11 +37,12 @@ from mindroom.config.models import (
     ModelPricing,
 )
 from mindroom.config.participation import ParticipationConfig
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.execution_preparation import prepare_execution_context
 from mindroom.history import compaction as history_compaction
-from mindroom.history import idle_compaction, native_checkpoint
+from mindroom.history import idle_compaction, native_checkpoint, summary_call
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import (
@@ -88,7 +89,11 @@ from mindroom.providers.registry import build_model_provider
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_sources import Owned
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    MATRIX_EVENT_ID_METADATA_KEY,
+    SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.postgres_backend import PostgresSession
 from mindroom.session_storage.schema import quote_identifier
 from mindroom.session_storage.types import ConversationSession
@@ -96,6 +101,7 @@ from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
+from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent
 from mindroom.turns.facts import IngressFacts
 from mindroom.turns.interactive_selection import (
@@ -125,7 +131,7 @@ from tests.runtime_fixture_helpers import (
     test_runtime_paths,
 )
 from tests.support.sessions import seed_session
-from tests.support.turn_mocks import install_model_providers
+from tests.support.turn_mocks import install_model_providers, make_turn_context
 from tests.support.turn_preparation import prepare_history_for_run_for_test
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
@@ -266,31 +272,37 @@ class _Environment:
         wrong_frame: bool = False,
         text: str = _LARGE,
         report_usage: bool = True,
+        target: MessageTarget = _TARGET,
+        entity: str = "agent",
     ) -> ConversationStore:
-        run = _run("warm", text, at=_T0)
+        run = _run("warm", text, at=_T0, session=target.session_id)
+        run.agent_id = entity
         run.model, run.model_provider = self.model.identity.id, self.model.identity.provider
         reply = run.messages[-1]
         if report_usage:
             reply.metrics = usage(input_tokens=2500 if text == _LARGE else 20, output_tokens=10)
         request = ModelRequest(messages=tuple(run.messages[:1]))
         stamp_request_identity(reply, self.model, request)
-        scope = HistoryScope("agent", "agent")
+        scope = HistoryScope("agent", entity)
         store = create_scope_session_storage(
             scope=scope,
             config=self.config,
             runtime_paths=self.paths,
             execution_identity=None,
         )
-        seed_session(store, ConversationSession(session_id=_SESSION, kind="agent", owner_id="agent", runs=[run]))
+        seed_session(
+            store,
+            ConversationSession(session_id=target.session_id, kind="agent", owner_id=entity, runs=[run]),
+        )
         with store.transaction(write=True) as connection:
             connection.execute(
                 f"UPDATE {quote_identifier(store.names.sessions)} SET updated_at = ? WHERE session_id = ?",  # noqa: S608
-                (_T0, _SESSION),
+                (_T0, target.session_id),
             )
         if frame:
             if wrong_frame:
                 request = ModelRequest(messages=(Message(role="system", content="Foreign prefix"), *request.messages))
-            remember_fork_frame(warm_frame_key(store.path, scope, _SESSION), request)
+            remember_fork_frame(warm_frame_key(store.path, scope, target.session_id), request)
         return store
 
 
@@ -348,6 +360,8 @@ def warm_idle(
     case = idle_compaction_env
     if request.param == "text":
         return case, case.seed(), case.model, None
+    if request.param == "cold":
+        return case, _seed_cold(case, monkeypatch), case.xml, None
 
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED_CHECKPOINT], stop_reason="compaction")))
     model = route_provider("anthropic", tmp_path, wire, extra_kwargs={"extended_cache_time": False})
@@ -939,7 +953,7 @@ async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warm_idle", ["text"], indirect=True)
+@pytest.mark.parametrize("warm_idle", ["text", "cold"], indirect=True)
 async def test_text_idle_reports_when_stopped_during_the_summary_write(
     warm_idle: _WarmIdle,
     monkeypatch: pytest.MonkeyPatch,
@@ -1631,7 +1645,7 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warm_idle", ["text", "native"], indirect=True)
+@pytest.mark.parametrize("warm_idle", ["text", "native", "cold"], indirect=True)
 @pytest.mark.parametrize("reason", ["shutdown", "disabled"])
 async def test_idle_aborts_before_write_when_stopped_or_disabled_during_before_hook(
     warm_idle: _WarmIdle,
@@ -1740,8 +1754,10 @@ async def test_idle_timeout_cap_bounds_lock_hold_and_releases_resources(
 ) -> None:
     """Idle compaction caps provider timeout at <=60s and releases conversation lock + admission gate on timeout."""
     case, store, model, route = warm_idle
-    assert idle_compaction._IDLE_COMPACTION_MAX_TIMEOUT_SECONDS <= 60.0
-    monkeypatch.setattr(idle_compaction, "_IDLE_COMPACTION_MAX_TIMEOUT_SECONDS", 0.05)
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    assert settings.idle is not None
+    settings.idle.timeout_seconds = 0.05
 
     async def stalled_stream(_self: object, _request: ModelRequest) -> AsyncIterator[Any]:
         await asyncio.Future()
@@ -1887,3 +1903,306 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
     assert not case.model.requests
     assert not case.xml.requests
     assert [run.run_id for run in _stored(store).runs] == ["warm"]
+
+
+def _seed_cold(
+    case: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    limit: int = 2,
+    allow: bool = True,
+    older_runs: int = 3,
+) -> ConversationStore:
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    assert settings.idle is not None
+    settings.threshold_tokens = 5_000
+    settings.idle.allow_cold = allow
+    case.xml.turns[:] = [
+        summary_steps(summary_turn("Short durable recap.", usage=usage(input_tokens=6_000, output_tokens=10))),
+    ]
+    case.config.models["default"] = ModelConfig(provider="synthetic", id="ordinary-model", context_window=12_000)
+    case.config.models["schedule"] = ModelConfig(provider="synthetic", id="schedule-model", context_window=12_000)
+    # Even with the same upstream identity, the configured summary alias has its own transport.
+    summary_config = case.config.models["summary"]
+    summary_config.id = case.config.models["default"].id
+    summary_config.extra_kwargs = {"timeout": 120}
+    case.model.identity = case.xml.identity = model_identity(case.config.models["default"])
+    case.model.capabilities = Capabilities()
+    assert resolve_idle_prompt_cache_policy(case.config, "default") is None
+    store = case.seed(frame=False, text="Old unimportant detail")
+    monkeypatch.setattr("mindroom.session_storage.store.time", lambda: _T0)
+    session = _stored(store)
+    for i in range(older_runs):
+        store.save_run(session, _run(f"older-{i}", at=_T0 + i + 1), record_usage=False)
+    latest = _run("latest", "Latest scheduled question", at=_T0 + 10)
+    latest.model, latest.model_provider = "schedule-model", case.model.identity.provider
+    latest.messages[-1].content = "Latest scheduled answer"
+    latest.messages[-1].metrics = usage(input_tokens=22, output_tokens=5)
+    assert latest.metadata is not None
+    latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = limit
+    latest.metadata[AI_RUN_METADATA_KEY] = {"compaction": {"replay_plan": {"mode": "limited" if limit else "disabled"}}}
+    assert store.save_run(session, latest, record_usage=False) == "written"
+    return store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "allow", "older_runs", "compacts"),
+    [(2, True, 3, True), (0, True, 3, False), (2, False, 3, False), (2, True, 1, False)],
+)
+async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    limit: int,
+    allow: bool,
+    older_runs: int,
+    compacts: bool,
+) -> None:
+    """Cold compaction preserves the raw cap and the ordinary summary replay contract."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch, limit=limit, allow=allow, older_runs=older_runs)
+
+    async def capped_replay() -> tuple[list[str | list[dict[str, Any]] | None], str | None]:
+        prepared = await prepare_execution_context(
+            make_turn_context(
+                "agent",
+                reply_to_event_id="$tick",
+                scheduled_history_budget=ScheduledHistoryBudget(limit, "$tick"),
+            ),
+            scope_context=load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None),
+            model=case.model,
+            runtime_model=resolve_turn_model(
+                case.config,
+                case.paths,
+                ModelScope("agent", _ROOM, _THREAD, explicit="schedule"),
+                None,
+            ),
+            request_template=ModelRequest(messages=()),
+            system_messages=(),
+            history_settings=case.config.resolve_scope("agent").history_settings,
+            prompt="Scheduled check",
+            transient_context_messages=(),
+            response_sender_id=None,
+            config=case.config,
+            runtime_paths=case.paths,
+            timezone="UTC",
+            pruned_tool_output_version=1,
+        )
+        return [
+            msg.content for msg in prepared.history
+        ], prepared.summary.text if prepared.summary is not None else None
+
+    expected = ["Latest scheduled question", "Latest scheduled answer"] if limit else []
+    req = _plain_request(_TARGET, source_event_id="$tick")
+    envelope = replace(
+        req.response_envelope,
+        origin=replace(req.response_envelope.origin, intent=TurnIntent.SCHEDULED_FIRE),
+    )
+    case.bot.lifecycle.on_response_finished = partial(case.service.note_turn_finished, "agent")
+
+    async def scheduled_turn() -> Owned:
+        assert await capped_replay() == (expected, None)
+        return Owned()
+
+    await case.bot.lifecycle.run_locked_response(
+        target=_TARGET,
+        response_envelope=envelope,
+        pipeline_timing=None,
+        locked_operation=scheduled_turn,
+    )
+    _clear_fork_frames()
+    case.now += 59
+    await case.due()
+    assert not case.xml.requests
+    case.now += 1
+    await case.due()
+
+    saved = _stored(store)
+    assert (saved.summary is not None) is compacts
+    assert [run.run_id for run in saved.runs][-1:] == ["latest"]
+    assert await capped_replay() == (expected, saved.summary.text if saved.summary is not None else None)
+    assert not case.model.requests
+    assert len(case.xml.requests) == int(compacts)
+    if compacts:
+        assert saved.summary is not None
+        assert saved.summary.text == "Short durable recap."
+        assert read_scope_state(saved).pending_idle_compaction is not None
+        assert "Details about a fictional project" in str(case.xml.requests[0].messages[-1].content)
+        assert "Latest scheduled question" not in str(case.xml.requests[0].messages[-1].content)
+
+
+@pytest.mark.asyncio
+async def test_cold_idle_does_not_bypass_the_stored_requesters_budget(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A separately priced summary route cannot bypass the active route's budget decision."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    case.config.models["summary"].pricing = ModelPricing(input=1, output=1)
+    case.config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="default")
+    case.note()
+    case.now += 60
+    await case.due()
+    assert not case.xml.requests
+    assert not case.model.requests
+    assert _stored(store).summary is None
+
+
+def test_cold_idle_settings_inherit_and_can_be_cleared() -> None:
+    """Both scope types inherit idle knobs without changing the foreground deadline or enablement."""
+    config = _config(allow_cold=True, timeout_seconds=1800)
+    config.agents["off"] = AgentConfig(display_name="Off", role="Test", compaction={"idle": {"allow_cold": False}})
+    config.teams["team"] = TeamConfig(
+        display_name="Team",
+        role="Test",
+        agents=["agent"],
+        compaction={"idle": {"allow_cold": None, "timeout_seconds": None}},
+    )
+    for name, allow, seconds in (("agent", True, 1800), ("off", False, 1800), ("team", False, 60)):
+        history = config.resolve_scope(name).history_settings
+        assert history.idle_compaction_enabled
+        assert history.compaction_config.timeout_seconds == 600
+        idle = history.compaction_config.idle
+        assert idle is not None
+        assert (idle.allow_cold, idle.timeout_seconds) == (allow, seconds)
+    settings = config.defaults.compaction
+    assert settings is not None
+    assert settings.idle is not None
+    settings.idle.enabled = False
+    assert not config.resolve_scope("team").history_settings.idle_compaction_enabled
+    settings.enabled = False
+    assert not config.resolve_scope("agent").history_settings.idle_compaction_enabled
+    for schema in (IdleCompactionConfig, IdleCompactionOverrideConfig):
+        with pytest.raises(ValidationError, match="timeout_seconds"):
+            schema(timeout_seconds=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_idle", ["text", "native", "cold"], indirect=True)
+@pytest.mark.parametrize(("idle_seconds", "foreground_seconds"), [(1800, 1800), (25, 1800), (1800, 25)])
+async def test_idle_respects_request_and_foreground_timeouts(
+    warm_idle: _WarmIdle,
+    monkeypatch: pytest.MonkeyPatch,
+    idle_seconds: float,
+    foreground_seconds: float,
+) -> None:
+    """All three paths pass the selected deadline to the provider request owner."""
+    case, store, _, route = warm_idle
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    assert settings.idle is not None
+    settings.idle.timeout_seconds = idle_seconds
+    settings.timeout_seconds = foreground_seconds
+    request = AsyncMock(wraps=summary_call._request_compaction_turn)
+    monkeypatch.setattr(summary_call, "_request_compaction_turn", request)
+    case.note()
+    case.now += 204
+    await case.due()
+    assert request.await_count == 1
+    assert request.await_args is not None
+    assert request.await_args.kwargs["timeout_seconds"] == min(idle_seconds, foreground_seconds)
+    assert read_scope_state(_stored(store)).pending_idle_compaction is not None
+    assert (request.await_args.kwargs["request"].native_compaction is not None) is (route is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["reply", "reload", "stop"])
+async def test_long_idle_yields_without_publishing_stale_history(  # noqa: PLR0915 - exercise worker and foreground together
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    """Preemption releases admission and the lock while the provider could still return a late answer."""
+    case = idle_compaction_env
+    warm = case.config.models["default"].model_copy()
+    store = _seed_cold(case, monkeypatch)
+    entered, cancelled, return_late, returned = (asyncio.Event() for _ in range(4))
+
+    async def held_provider() -> None:
+        entered.set()
+        try:
+            await return_late.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await return_late.wait()
+        returned.set()
+
+    case.xml.turns[:] = [[Await(held_provider), *summary_steps("Late recap must never be stored.")]]
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+    gate = case.bot.response_admission_gate
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            if boundary == "reply":
+                # A separate ordinary warm conversation can finish while cold still holds this conversation.
+                case.config.models["warm"] = warm
+                case.config.agents["warm"] = AgentConfig(
+                    display_name="Warm",
+                    role="Test",
+                    model="warm",
+                    compaction={"idle": {"allow_cold": False}},
+                )
+                case.model.identity = model_identity(warm)
+                case.model.capabilities = Capabilities(prompt_cache=FIXED_5M_PROMPT_CACHE)
+                install_model_providers(monkeypatch, {"default": case.model, "warm": case.model, "summary": case.xml})
+                other = MessageTarget.resolve(_ROOM, "$other", None)
+                warm_store = case.seed(target=other, entity="warm")
+                ready = asyncio.Event()
+
+                @hook(EVENT_COMPACTION_AFTER)
+                async def warm_completed(_ctx: CompactionHookContext) -> None:
+                    ready.set()
+
+                case.bot.hooks = HookBindings(
+                    registry=HookRegistry.from_plugins([_plugin("warm-after", [warm_completed])]),
+                )
+                case.service.note_turn_finished("warm", other, _REQUESTER)
+                case.now += 2
+                await ready.wait()
+                assert _stored(warm_store, other.session_id).summary is not None
+                assert not cancelled.is_set()
+
+                async def observe_warm_completion() -> Owned:
+                    assert read_scope_state(_stored(warm_store, other.session_id)).pending_idle_compaction is not None
+                    return Owned()
+
+                await case.bot.lifecycle.run_locked_response(
+                    target=other,
+                    response_envelope=_plain_request(other).response_envelope,
+                    pipeline_timing=None,
+                    locked_operation=observe_warm_completion,
+                )
+
+                async def reply() -> Owned:
+                    assert _stored(store).summary is None
+                    return Owned()
+
+                await case.bot.lifecycle.run_locked_response(
+                    target=_TARGET,
+                    response_envelope=_plain_request(_TARGET).response_envelope,
+                    pipeline_timing=None,
+                    locked_operation=reply,
+                )
+            elif boundary == "reload":
+                assert not gate.close_if_idle()
+                case.config = _config(enabled=False)
+                await case.service.sync(case.config)
+            else:
+                await case.service.stop()
+            await cancelled.wait()
+            assert gate.close_if_idle()
+            assert not returned.is_set()
+            assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+            return_late.set()
+            await returned.wait()
+    finally:
+        return_late.set()
+        await case.service.stop()
+    saved = _stored(store)
+    assert saved.summary is None
+    assert read_scope_state(saved).pending_idle_compaction is None

@@ -5944,6 +5944,7 @@ visibility = [
     "mindroom.history.compaction",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.runtime",
+    "mindroom.orchestration.idle_compaction_runtime",
 ]
 
 [[modules]]
@@ -6632,6 +6633,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.orchestration.idle_compaction_runtime"
 depends_on = [
+    "mindroom.history.summarizer",
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.budgets.monitor",

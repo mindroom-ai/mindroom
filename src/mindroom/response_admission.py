@@ -65,6 +65,7 @@ class ResponseAdmissionGate:
 
     response_identities: set[ActiveResponseIdentity] = field(default_factory=set, init=False, repr=False)
     _in_flight_response_count: int = field(default=0, init=False)
+    _preemptible: set[Callable[[], None]] = field(default_factory=set, init=False, repr=False)
     _closed: bool = field(default=False, init=False)
     # Startup keeps admission closed until it publishes, across any replacement that applies meanwhile.
     startup_hold: bool = field(default=False, init=False)
@@ -84,20 +85,26 @@ class ResponseAdmissionGate:
         """Return whether admission is currently closed for a replacement."""
         return self._closed
 
-    def admit(self) -> bool:
+    def admit(self, *, preempt: Callable[[], None] | None = None) -> bool:
         """Reserve one response slot, or return False during replacement."""
         if self._closed:
             return False
         self._in_flight_response_count += 1
+        if preempt is not None:
+            self._preemptible.add(preempt)
         return True
 
-    def release(self) -> None:
+    def release(self, *, preempt: Callable[[], None] | None = None) -> None:
         """Release one previously admitted response slot."""
         assert self._in_flight_response_count > 0, "release() without a matching admit()"
         self._in_flight_response_count -= 1
+        if preempt is not None:
+            self._preemptible.remove(preempt)
 
     def close_if_idle(self) -> bool:
-        """Close admission when no response is in flight, so an apply can start."""
+        """Ask preemptible work to yield, then close admission once all slots are released."""
+        for preempt in self._preemptible:
+            preempt()
         if (self._closed and not self.startup_hold) or self._in_flight_response_count > 0:
             return False
         self._closed = True
@@ -106,6 +113,8 @@ class ResponseAdmissionGate:
 
     def close(self) -> None:
         """Close admission regardless of in-flight responses, for a forced apply."""
+        for preempt in self._preemptible:
+            preempt()
         self._closed = True
         self._open_event.clear()
 

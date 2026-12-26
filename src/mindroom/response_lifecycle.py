@@ -284,6 +284,7 @@ class _Conversation:
     active_source_ids: frozenset[str] = frozenset()
     # Work that is no reply and waits here without a begun turn; the record, and so its one lock, stays while any does.
     pins: int = 0
+    preempt_idle: Callable[[], None] | None = None
     calls: ReplyToolCalls = field(init=False)
 
     def __post_init__(self) -> None:
@@ -389,6 +390,8 @@ class _Conversation:
         return release
 
     def begin_response_turn(self) -> bool:
+        if self.preempt_idle is not None:
+            self.preempt_idle()
         existing_turn = self._active_response_turns > 0
         self._active_response_turns += 1
         self._idle_event.clear()
@@ -873,7 +876,11 @@ class ResponseLifecycleCoordinator:
         if not self._is_news(response_envelope):
             return None
         conversation = self._conversations.get(target.lifecycle_key)
-        if conversation is None or not conversation.has_response_work():
+        if conversation is None:
+            return None
+        if conversation.preempt_idle is not None:
+            conversation.preempt_idle()
+        if not conversation.has_response_work():
             return None
         if not conversation.add_waiting_human_message(
             response_envelope.source_event_id,
@@ -942,32 +949,42 @@ class ResponseLifecycleCoordinator:
                 raise ResponseAdmissionRefusedError
             await asyncio.sleep(0)  # Others run before this waits for the approval that appeared.
 
+    def preempt_idle_work(self) -> None:
+        """Cancel long idle operations before this runtime drains."""
+        for conversation in self._conversations.values():
+            if conversation.preempt_idle is not None:
+                conversation.preempt_idle()
+
     async def try_run_locked[T](
         self,
         target: MessageTarget,
         runtime: BotRuntimeView,
         op: Callable[[], Awaitable[T]],
+        *,
+        preempt: Callable[[], None] | None = None,
     ) -> tuple[bool, T | None]:
         """Run non-reply work under one conversation's lock only if idle and admitting now, without waiting."""
         key = target.lifecycle_key
         if (
             self.is_conversation_busy(key.room_id, key.thread_id)
             or not runtime.accepting_work
-            or not runtime.response_admission_gate.admit()
+            or not runtime.response_admission_gate.admit(preempt=preempt)
         ):
             return False, None
         conversation = self._conversation_for_key(key)
         conversation.pins += 1
+        conversation.preempt_idle = preempt
         try:
             async with conversation.lock:
                 if not runtime.accepting_work or key in self._approval_holds.values():
                     return False, None
                 return True, await op()
         finally:
+            conversation.preempt_idle = None
             conversation.pins -= 1
             if not self._conversation_in_use(conversation) and self._conversations.get(key) is conversation:
                 del self._conversations[key]
-            runtime.response_admission_gate.release()
+            runtime.response_admission_gate.release(preempt=preempt)
 
     async def run_locked_response(
         self,
