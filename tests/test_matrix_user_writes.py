@@ -774,10 +774,7 @@ async def test_nothing_is_sent_into_an_encrypted_room(
     result = await _write(config, paths, homeserver, room_id=ROOM, **arguments)
 
     assert result == error_result(arguments["action"], "The room is encrypted.") | {
-        "encrypted_rooms": (
-            "The Matrix device service is not running. "
-            "An administrator has to set this up first (matrix_user.encrypted_rooms in MindRoom's config)."
-        ),
+        "encrypted_rooms": "The Matrix device service is not running. An administrator has to set this up first.",
     }
     assert _changes(homeserver) == []
 

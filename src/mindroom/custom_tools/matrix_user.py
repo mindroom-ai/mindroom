@@ -129,7 +129,7 @@ class MatrixUserTools(Toolkit):
         status = devices.status(agent) if devices is not None else None
         reason = status.reason if status is not None else "The Matrix device service is not running."
         if status is None or not status.allowed:
-            return f"{reason} An administrator has to set this up first (matrix_user.encrypted_rooms in MindRoom's config)."
+            return f"{reason} An administrator has to set this up first."
         if status.state == "on" and get_tool_runtime_context() is None:
             return "Encrypted rooms work only in a chat with the agent, not through the MCP gateway."
         public_url = configured_public_url(self._runtime_paths)
@@ -141,7 +141,10 @@ class MatrixUserTools(Toolkit):
         if status.state == "error":
             return f"{reason} Your owner opens {where} and clicks Check again."
         if status.state == "on":
-            return f"On a device that can read the message, your owner opens {where} and clicks Add older messages."
+            return (
+                f"On a device that can read the message, your owner opens {where}, clicks Verify if it is shown, "
+                "and then Add older messages."
+            )
         return f"Encrypted rooms are off. To turn them on, your owner opens {where} and clicks Turn on next to Encrypted rooms."
 
     async def _as_owner(self, action: str, run: _Run) -> str:

@@ -597,8 +597,8 @@ async def test_encrypted_room_hint_reports_disabled_deployment(tmp_path: Path, s
         with owner_turn(config, paths):
             raw = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="Hello")
         assert json.loads(raw)["encrypted_rooms"] == (
-            "Encrypted rooms for matrix_user are disabled in this deployment. "
-            "An administrator has to set this up first (matrix_user.encrypted_rooms in MindRoom's config)."
+            "Encrypted rooms are off in this deployment: matrix_user.encrypted_rooms is not true in its config. "
+            "An administrator has to set this up first."
         )
     finally:
         await devices.close()
@@ -1130,7 +1130,7 @@ async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, serv
         assert result["status"] == "ok"
         assert result["encrypted_rooms"] == (
             "On a device that can read the message, your owner opens Connections → Agents & tools → your row "
-            "in MindRoom Chat and clicks Add older messages."
+            "in MindRoom Chat, clicks Verify if it is shown, and then Add older messages."
         )
         foreign = next(line for line in result["messages"] if "$foreign" in line)
         assert all(part in foreign for part in (_PEER, "2026-", "no key", "👍", "2 replies"))
