@@ -1711,13 +1711,14 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: C901, PLR09
 
 @pytest.mark.usefixtures("tools")
 @pytest.mark.parametrize(
-    ("restored", "first_text", "shown"),
+    ("restored", "first_text", "stage"),
     [
-        pytest.param("/model default", False, True, id="visible-reply"),
-        pytest.param("/model default", False, False, id="claimed-but-unshown"),
-        pytest.param("/goal write the report", False, True, id="goal-start"),
-        pytest.param("/goal resume", False, True, id="goal-resume"),
-        pytest.param("/goal write the report", True, True, id="goal-as-first-sent"),
+        pytest.param("/model default", False, "visible", id="visible-reply"),
+        pytest.param("/model default", False, "claimed", id="claimed-but-unshown"),
+        pytest.param("/model default", False, "tool", id="unshown-tool"),
+        pytest.param("/goal write the report", False, "visible", id="goal-start"),
+        pytest.param("/goal resume", False, "visible", id="goal-resume"),
+        pytest.param("/goal write the report", True, "visible", id="goal-as-first-sent"),
     ],
 )
 async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_command(  # noqa: PLR0915 - one restart flow
@@ -1725,14 +1726,17 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
     monkeypatch: pytest.MonkeyPatch,
     restored: str,
     first_text: bool,
-    shown: bool,
+    stage: str,
 ) -> None:
-    """A restored command or goal never takes over a visible model reply; a command still runs when none was shown."""
+    """A restored command or goal never takes over a reply that showed output or ran a tool."""
+    shown = stage == "visible"
+    ran_tool = stage == "tool"
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
         monkeypatch,
-        streaming=True,
+        streaming=not ran_tool,
+        tools=[_TOOL] if ran_tool else [],
         scripts={"default": [[_blocks(running)]]},
         seed_source=False,
     )
@@ -1753,7 +1757,10 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
         running.set()
         await asyncio.Event().wait()
 
-    if not shown:
+    if ran_tool:
+        turn.models["default"].turns.insert(0, _FIRST_BATCH)
+        monkeypatch.setattr(turn.runner, "_send_placeholder", AsyncMock(return_value=None))
+    elif not shown:
         monkeypatch.setattr(type(turn.runner), "_send_placeholder", stall_before_placeholder)
 
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
@@ -1772,10 +1779,15 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
         await running.wait()
         pending = await turn.bot._turn_store.get_turn_record(_SOURCE)
         assert pending is not None
-        # The turn's own record looks the same either way; only the reply's writes tell that it was shown.
+        # A claimed reply and one that ran a tool can both have no Matrix writes.
         assert (pending.history_scope is not None, pending.response_event_id) == (True, None)
         interrupted = await _reply(turn, _SOURCE)
         assert (interrupted.event_id is not None, interrupted.reply_sequence) == (shown, int(shown))
+        recorded = await turn.bot._reply_runtime.reply_tool_calls(interrupted.reply_id)
+        if ran_tool:
+            [call] = recorded
+            assert (call.type, call.tool_name) == ("tool_call_completed", "echo")
+            assert ("tool", "echoed hi") in [(m.role, m.content) for m in turn.models["default"].requests[1].messages]
         await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
         await turn.runner.inbox.finish_process_shutdown(timeout_seconds=4)
         await draining
@@ -1807,20 +1819,25 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
 
     assert await recovered.bot.journal_principal().goals.get(_ROOM, _SOURCE) is None
     requests = recovered.models["default"].requests
-    assert len(requests) == int(shown)
+    resume = shown or ran_tool
+    assert len(requests) == int(resume)
     record = await recovered.bot._turn_store.get_turn_record(_SOURCE)
     assert record is not None
-    assert record.command_execution_started is not shown
+    assert record.command_execution_started is not resume
     # One new event answers the source; every other write edits it.
     assert [t for c in turn.homeserver.writes if (t := reply_to_event_id_from_content(c))] == [_SOURCE]
-    if shown:
+    if resume:
         contents = "\n".join(_contents(requests[0]))
         assert restored in contents
         assert "Latest question" not in contents
         completed = await _reply(recovered, _SOURCE)
-        assert (completed.reply_id, completed.event_id) == (interrupted.reply_id, interrupted.event_id)
+        assert completed.reply_id == interrupted.reply_id
+        assert await recovered.bot._reply_runtime.reply_tool_calls(completed.reply_id) == recorded
         assert completed.state is rl.ReplyState.COMPLETED
-        final = _last_edit(turn, interrupted.event_id)
+        assert completed.event_id is not None
+        if shown:
+            assert completed.event_id == interrupted.event_id
+        final = _last_edit(turn, completed.event_id)
         assert final[STREAM_STATUS_KEY] == "completed"
         assert "Recovered answer." in turn.homeserver.bodies[-1]
     else:

@@ -385,7 +385,8 @@ class TurnIngress:
     ) -> TurnDispatchOutcome:
         """Run one admitted text as the command it is, or queue it."""
         command_text = dispatch_prompt_for_event(prepared_event)
-        edited, local = queued_edit_id(prepared_event.source.get("content")) is not None, None
+        edited = queued_edit_id(prepared_event.source.get("content")) is not None
+        local = None
         if edited:
             local = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
         # A command that started here finishes from its checkpoint, even when a withdrawal left no text to parse.
@@ -404,8 +405,8 @@ class TurnIngress:
                 return TurnDispatchOutcome.INTENTIONALLY_IGNORED
             # A message edited to a command inside a batch was conversation there, and replays as that.
             recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
-            # So does one whose model reply was already written.
-            if (recorded is not None and recorded.is_coalesced) or await self._reply_written(prepared_event):
+            # So does one whose model reply already took effect.
+            if (recorded is not None and recorded.is_coalesced) or await self._reply_took_effect(prepared_event):
                 facts = replace(facts, suppress_command=True)
             # The queue still runs it as a command, and can wait for a withdrawn edit without holding up the room.
             is_command = False
@@ -419,7 +420,7 @@ class TurnIngress:
             if (
                 recorded is not None
                 and (recorded.source_dispositions or {}).get(prepared_event.event_id) is not goal
-                and await self._reply_written(prepared_event)
+                and await self._reply_took_effect(prepared_event)
             ):
                 facts = replace(facts, suppress_command=True)
         if is_command:
@@ -441,10 +442,17 @@ class TurnIngress:
         )
         return TurnDispatchOutcome.DEFERRED
 
-    async def _reply_written(self, event: PreparedIngress) -> bool:
-        """Return whether a model reply to this message was written; its turn record names none until it ends."""
-        reply = await self.deps.interactive_questions.replies.for_sources((event.event_id,))
-        return reply is not None and reply.reply_sequence > 0
+    async def _reply_took_effect(self, event: PreparedIngress) -> bool:
+        """Return whether a model reply to this message wrote anything or started a tool, in any of its spans.
+
+        Such a reply keeps its message. A claim alone does not: it precedes the last check of the selected edit.
+        """
+        replies = self.deps.interactive_questions.replies
+        reply = await replies.for_sources((event.event_id,))
+        if reply is None or reply.reply_sequence > 0:
+            return reply is not None
+        spans = await replies.spans(reply.reply_id)
+        return bool(await replies.tool_calls(tuple(span.span_id for span in spans)))
 
     def _mentioned_entity_final_reply(
         self,
