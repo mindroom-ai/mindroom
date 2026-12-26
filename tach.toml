@@ -5972,6 +5972,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.history.idle_compaction"
 depends_on = [
+    "mindroom.history.native",
     "mindroom.history.native_checkpoint",
     "mindroom.run_metadata_keys",
     "mindroom.history.compaction",
@@ -6068,6 +6069,7 @@ depends_on = [
 visibility = [
     "mindroom.ai",
     "mindroom.approval.resume",
+    "mindroom.history.idle_compaction",
     "mindroom.history.request_size",
     "mindroom.history.runtime",
     "mindroom.teams",

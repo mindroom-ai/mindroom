@@ -409,7 +409,12 @@ def _tuples(value: object) -> object:
 def _scheduled_history_budget(value: object) -> ScheduledHistoryBudget | None:
     match value:
         case {"limit": int() as limit, "source_event_id": str() as event_id} if type(limit) is int and limit >= 0:
-            return ScheduledHistoryBudget(limit=limit, source_event_id=event_id)
+            task_id = value.get("task_id")
+            return ScheduledHistoryBudget(
+                limit=limit,
+                source_event_id=event_id,
+                task_id=task_id if isinstance(task_id, str) and task_id else None,
+            )
         case _:
             return None
 

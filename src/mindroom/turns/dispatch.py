@@ -355,7 +355,13 @@ def _scheduled_history_budget_for_dispatch(
     )
     if source_event_id is None:
         return None
-    return ScheduledHistoryBudget(limit=history_limit, source_event_id=source_event_id)
+    silent = content.get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+    task_id = silent.get("task_id") if isinstance(silent, dict) else content.get(SCHEDULED_TASK_ID_KEY)
+    return ScheduledHistoryBudget(
+        limit=history_limit,
+        source_event_id=source_event_id,
+        task_id=task_id if isinstance(task_id, str) and task_id else None,
+    )
 
 
 def _silent_run_source(
@@ -436,8 +442,10 @@ def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[
         extra_content[VOICE_TRANSCRIPT_KEY] = True
     if turn.media_events and ORIGINAL_SENDER_KEY not in extra_content:
         extra_content[ORIGINAL_SENDER_KEY] = turn.facts.run_requester_id
-    if prepared.dispatch.scheduled_history_budget is not None:
-        extra_content[SCHEDULED_HISTORY_LIMIT_KEY] = prepared.dispatch.scheduled_history_budget.limit
+    if (budget := prepared.dispatch.scheduled_history_budget) is not None:
+        extra_content[SCHEDULED_HISTORY_LIMIT_KEY] = budget.limit
+        if budget.task_id is not None:
+            extra_content[SCHEDULED_TASK_ID_KEY] = budget.task_id
     if prepared.dispatch.scheduled_model is not None:
         extra_content[SCHEDULED_MODEL_KEY] = prepared.dispatch.scheduled_model
     return message_attachment_ids, trusted_attachment_ids, extra_content

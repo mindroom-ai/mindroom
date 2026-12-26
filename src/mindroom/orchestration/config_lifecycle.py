@@ -549,27 +549,29 @@ class ConfigReloadLifecycle:
         """
         loop = asyncio.get_running_loop()
         drain_state = _ReplacementDrainState()
-        while request_is_current():
-            if self.response_admission_gate.close_if_idle():
-                if drain_state.waiting_for_idle:
-                    logger.info(
-                        "Active responses finished; applying replacement",
-                        operation=operation_name,
-                    )
+        gate = self.response_admission_gate
+        with gate.defer_idle_work():
+            while request_is_current():
+                if gate.close_if_idle():
+                    if drain_state.waiting_for_idle:
+                        logger.info(
+                            "Active responses finished; applying replacement",
+                            operation=operation_name,
+                        )
+                    break
+                if wait_for_idle and await self._should_defer_replacement_for_active_responses(
+                    drain_state=drain_state,
+                    active_response_count=gate.in_flight_response_count,
+                    loop=loop,
+                    operation_name=operation_name,
+                ):
+                    continue
+                gate.close()
                 break
-            if wait_for_idle and await self._should_defer_replacement_for_active_responses(
-                drain_state=drain_state,
-                active_response_count=self.response_admission_gate.in_flight_response_count,
-                loop=loop,
-                operation_name=operation_name,
-            ):
-                continue
-            self.response_admission_gate.close()
-            break
-        else:
-            return False
+            else:
+                return False
 
-        await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
+            await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
         return True
 
     async def _apply_queued_config_reload(self) -> None:

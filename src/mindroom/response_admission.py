@@ -35,12 +35,12 @@ interrupted and permanently leak a slot, wedging replacement admission.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from mindroom.response_activity import ActiveResponseIdentity
 
@@ -70,10 +70,32 @@ class ResponseAdmissionGate:
     # Startup keeps admission closed until it publishes, across any replacement that applies meanwhile.
     startup_hold: bool = field(default=False, init=False)
     _open_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    _replacement_drained: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Publish the initially open state to response waiters."""
         self._open_event.set()
+        self._replacement_drained.set()
+
+    @contextmanager
+    def defer_idle_work(self) -> Iterator[None]:
+        """Pause new idle work through a serialized replacement, even while foreground admission stays open."""
+        self._replacement_drained.clear()
+        try:
+            yield
+        finally:
+            self._replacement_drained.set()
+
+    @property
+    def can_start_idle_work(self) -> bool:
+        """Whether admission is open and no replacement is draining."""
+        return not self._closed and self._replacement_drained.is_set()
+
+    async def wait_for_idle_work(self) -> None:
+        """Wait for the replacement or startup hold to finish before the idle worker takes another candidate."""
+        while not self.can_start_idle_work:
+            await self._replacement_drained.wait()
+            await self._open_event.wait()
 
     @property
     def in_flight_response_count(self) -> int:

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from mindroom.history.compaction import compact_scope_history
+from mindroom.history.native import configure_native_history, with_native_history
 from mindroom.history.native_checkpoint import (
     compact_native_scope,
     native_prefix_overhead,
@@ -30,14 +31,18 @@ from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
 from mindroom.llm.prompt_cache import prompt_activity_window
-from mindroom.llm.provider import answering_identity
+from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import message_context_tokens
 from mindroom.native_compaction import native_checkpoint_id
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
-from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY
+from mindroom.run_metadata_keys import (
+    AI_RUN_METADATA_KEY,
+    SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
+    SCHEDULED_TASK_ID_RUN_METADATA_KEY,
+)
 from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
@@ -179,10 +184,12 @@ def _capped_schedule_bounds(
         if session.summary is not None
         else [(run.model_name, run.metadata or {}) for run in runs]
     )
-    budgets: dict[tuple[int, str | None], dict[tuple[int, int], int]] = {}
+    budgets: dict[tuple[int, str | None, str | None], dict[tuple[int, int], int]] = {}
     for answering_alias, metadata in recorded:
         if not (cap := _scheduled_history_limit(metadata)):
             continue
+        task = metadata.get(SCHEDULED_TASK_ID_RUN_METADATA_KEY)
+        task_id = task if isinstance(task, str) else None
         diagnostics = metadata.get(AI_RUN_METADATA_KEY)
         alias = answering_alias
         match diagnostics:
@@ -190,8 +197,8 @@ def _capped_schedule_bounds(
                 alias = prepared_model
         if answering_alias is not None and answering_alias != alias:
             # The answering fallback also replays the summary, but this run did not measure its budget.
-            budgets.setdefault((cap, answering_alias), {})
-        windows = budgets.setdefault((cap, alias), {})
+            budgets.setdefault((cap, answering_alias, task_id), {})
+        windows = budgets.setdefault((cap, alias, task_id), {})
         match diagnostics:
             case {
                 "prepared_context": {"tokens": int(total)},
@@ -207,7 +214,7 @@ def _capped_schedule_bounds(
     headroom = min(
         (
             min(windows.values(), default=0) - tail if (tail := tails[cap]) is not None else 0
-            for (cap, _), windows in budgets.items()
+            for (cap, *_), windows in budgets.items()
         ),
         default=None,
     )
@@ -580,8 +587,22 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     trigger, limit = plan.trigger_tokens, plan.limit_tokens
     if cold_summarizer is None or not plan.text_compaction_available or trigger is None or limit is None:
         return None
+    history_budget = history_budget_for_runs(runs, limit, model.identity, uncapped_model_name=plan.active_model_name)
     estimate = partial(estimate_prompt_visible_history_tokens, history_settings=inputs.history_settings, model=model)
-    before = await asyncio.to_thread(estimate, session=session)
+
+    def estimate_current_replay() -> int:
+        native = configure_native_history(
+            model,
+            plan=plan,
+            history_settings=inputs.history_settings,
+            session=session,
+            allowed=True,
+            runs=runs,
+            static_tokens=limit - history_budget,
+        )
+        return estimate(session=session, template=with_native_history(ModelRequest(messages=()), native))
+
+    before = await asyncio.to_thread(estimate_current_replay)
     if before <= trigger:
         return None
     scheduled_limit, headroom = await asyncio.to_thread(
@@ -600,7 +621,6 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         estimate,
         session=replace(session, runs=list(runs[-keep_recent_runs:]), summary=None),
     )
-    history_budget = history_budget_for_runs(runs, limit, model.identity, uncapped_model_name=plan.active_model_name)
     cap = min(trigger - retained, limit // 2, history_budget - retained)
     if headroom is not None:
         cap = min(cap, headroom)

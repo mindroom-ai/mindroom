@@ -137,6 +137,7 @@ from mindroom.run_metadata_keys import (
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
     SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
+    SCHEDULED_TASK_ID_RUN_METADATA_KEY,
     TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.run_telemetry import TurnTelemetry
@@ -272,8 +273,10 @@ def _turn_run_metadata(request: ResponseRequest) -> dict[str, Any]:
     """
     envelope = request.response_envelope
     recorded = {**(request.matrix_run_metadata or {}), TURN_INTENT_RUN_METADATA_KEY: envelope.origin.intent.value}
-    if request.scheduled_history_budget is not None:
-        recorded[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = request.scheduled_history_budget.limit
+    if (budget := request.scheduled_history_budget) is not None:
+        recorded[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = budget.limit
+        if budget.task_id is not None:
+            recorded[SCHEDULED_TASK_ID_RUN_METADATA_KEY] = budget.task_id
     if envelope.hook_source is not None:
         recorded[HOOK_SOURCE_RUN_METADATA_KEY] = envelope.hook_source
     if (automation_origin := envelope.origin.effective_automation_origin) is not None:
@@ -728,6 +731,7 @@ class ResponseRunner:
                             ),
                             # Contacts are excluded, and a hosted ad hoc team does not write the host's history.
                             notify_response_finished=request.contact is None
+                            and (request.scheduled_history_budget is None or request.scheduled_history_budget.limit > 0)
                             and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
                             on_lock_reserved=request.on_lifecycle_reserved,
                             on_lock_wait=self._lock_wait_indicator(request),

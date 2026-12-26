@@ -96,6 +96,7 @@ from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
     SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
+    SCHEDULED_TASK_ID_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.postgres_backend import PostgresSession
 from mindroom.session_storage.schema import quote_identifier
@@ -126,6 +127,7 @@ from tests.history_helpers import (
 )
 from tests.providers.anthropic_family_support import claude_message, native_settings, route_provider
 from tests.providers.golden_support import Wire
+from tests.providers.openai_family_support import responses_adapter
 from tests.reply_turn_helpers import runner_for
 from tests.response_runner_helpers import _plain_request
 from tests.runtime_fixture_helpers import (
@@ -134,6 +136,7 @@ from tests.runtime_fixture_helpers import (
     make_relation_lookup,
     test_runtime_paths,
 )
+from tests.support.config_reload import make_config_reload_lifecycle
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
 from tests.support.turn_preparation import prepare_history_for_run_for_test
@@ -267,6 +270,7 @@ class _Environment:
             lambda: self.config,
             lambda _: cast("AgentBot", self.bot),
             None,
+            self.bot.response_admission_gate,
             clock=lambda: self.now,
         )
 
@@ -2578,3 +2582,200 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: C901,
         assert pending.summary_row_id == latest_summary_row_id(store, saved)
     else:
         assert pending is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("folded", [False, True])
+async def test_cold_idle_keeps_both_task_budgets_on_the_same_alias(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    folded: bool,
+) -> None:
+    """A later short task cannot erase a longer task's sizing on the same alias and cap."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+    session = _stored(store)
+    for index, (task_id, prompt) in enumerate((("long", "Long task. " * 1_680), ("short", "Check"))):
+        tick = await _prepare_capped_tick(case, model, "schedule", 2, prompt=prompt)
+        run = _run(f"task-{index}", "Short input", at=_T0 + 11 + index)
+        run.model_name = "schedule"
+        assert run.metadata is not None
+        run.metadata.update(build_prepared_history_metadata_content(tick.prepared_history))
+        run.metadata.update({SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY: 2, SCHEDULED_TASK_ID_RUN_METADATA_KEY: task_id})
+        assert store.save_run(session, run, record_usage=False) == "written"
+        if folded and index == 0:
+            prefix = session.runs[:]
+            basis = read_chunk_basis(store, session, prefix, previous_summary=None)
+            assert basis is not None
+            assert append_compaction_chunk(
+                store,
+                session=session,
+                basis=basis,
+                included_run_ids=tuple(r.run_id for r in prefix),
+                summary="Prior recap",
+            )
+            for i in range(3):
+                assert store.save_run(session, _run(f"debt-later-{i}", at=_T0 + 12), record_usage=False) == "written"
+    case.xml.turns[:] = [summary_steps("Synthetic recap. " * 110)]
+    case.note()
+    case.now += 60
+    await case.due()
+    summary = _stored(store).summary
+    assert (summary.text if summary else None) == ("Prior recap" if folded else None)
+
+
+@pytest.mark.asyncio
+async def test_cold_idle_respects_the_active_responses_checkpoint(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A large canonical transcript isn't debt when ordinary replay uses a valid native checkpoint."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch, older_runs=0)
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    settings.model = None
+    model = responses_adapter(tmp_path, store=False)
+    case.config.models["default"] = ModelConfig(
+        provider="openai",
+        id=model.identity.id,
+        api="responses",
+        context_window=32_000,
+    )
+    install_model_providers(monkeypatch, {"default": model, "summary": case.xml})
+    session = _stored(store)
+    native = model.native_compaction_settings(threshold=5_000, history_generation="", allow_authored=True)
+    assert native is not None
+    native = replace(native, basis=replay_basis(None, session.runs))
+    run = _run("checkpoint", "Long transcript. " * 3_200, at=_T0 + 11)
+    run.model, run.model_provider = model.identity.id, model.identity.provider
+    record_native_checkpoint(
+        run.messages[-1],
+        [{"type": "compaction", "id": "cmp", "encrypted_content": "short-checkpoint"}],
+        native,
+    )
+    assert store.save_run(session, run, record_usage=False) == "written"
+    assert store.save_run(session, _run("follow-up", "Short follow-up", at=_T0 + 12), record_usage=False) == "written"
+    monkeypatch.setattr(idle_compaction_runtime, "load_summarizer", Mock(side_effect=AssertionError("No cold debt")))
+    case.note()
+    case.now += 60
+    with capture_logs() as logs:
+        await case.due()
+    assert not any(entry["event"] == "Idle compaction failed" for entry in logs)
+    assert _stored(store).summary is None
+
+
+@pytest.mark.asyncio
+async def test_failed_prompt_only_schedule_does_not_enqueue_cold_work(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed prompt-only turn must not enqueue work for the preceding visible reply."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    session = _stored(store)
+    assert (
+        store.save_run(session, _run("ordinary", "Short ordinary reply", at=_T0 + 11), record_usage=False) == "written"
+    )
+    runner, *_ = _make_runner(case)
+    case.bot.lifecycle.on_response_finished = partial(case.service.note_turn_finished, "agent")
+    request = _plain_request(_TARGET, source_event_id="$tick")
+    envelope = replace(
+        request.response_envelope,
+        origin=replace(request.response_envelope.origin, intent=TurnIntent.SCHEDULED_FIRE),
+    )
+    request = replace(request, response_envelope=envelope, scheduled_history_budget=ScheduledHistoryBudget(0, "$tick"))
+
+    async def fail() -> Owned:
+        msg = "Synthetic scheduled failure"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="Synthetic scheduled failure"):
+        await runner._run_locked_response_lifecycle(
+            request,
+            response_kind="ai",
+            locked_operation=fail,
+            install_mid_turn_judge=False,
+        )
+    case.now += 60
+    await case.due()
+    assert not case.xml.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain", [False, True])
+async def test_cold_idle_keeps_active_and_queued_candidates_on_reload(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    drain: bool,
+) -> None:
+    """The active attempt yields, but both quiet conversations are rechecked on the new config."""
+    case = idle_compaction_env
+    first = _seed_cold(case, monkeypatch)
+    other = MessageTarget.resolve(_ROOM, "$other", None)
+    second = first
+    seed_session(
+        second,
+        ConversationSession(
+            session_id=other.session_id,
+            kind="agent",
+            owner_id="agent",
+            runs=[_run(f"other-{i}", session=other.session_id) for i in range(3)],
+        ),
+    )
+    entered, finished = asyncio.Event(), asyncio.Event()
+
+    async def held() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    case.xml.turns[:] = [
+        [Await(held), *summary_steps("Canceled recap")],
+        summary_steps("First recap"),
+        summary_steps("Second recap"),
+    ]
+    afters: list[str] = []
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(ctx: CompactionHookContext) -> None:
+        afters.append(ctx.session_id)
+        if len(afters) == 2:
+            finished.set()
+
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("reload-after", [after])]))
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+
+    async def apply() -> None:
+        assert len(case.xml.requests) == 1, "Queued idle work must not start during the drain"
+        case.config = case.config.model_copy(deep=True)
+        await case.service.sync(case.config)
+
+    try:
+        async with asyncio.timeout(8):
+            await entered.wait()
+            case.note(other)
+            case.now += 204
+            if drain:
+                lifecycle = make_config_reload_lifecycle(
+                    case.paths,
+                    response_admission_gate=case.bot.response_admission_gate,
+                )
+                await lifecycle.apply_with_response_admission(
+                    apply,
+                    operation_name="test reload",
+                    request_is_current=lambda: True,
+                )
+            else:
+                await apply()
+            await finished.wait()
+    finally:
+        await case.service.stop()
+    assert set(afters) == {_SESSION, other.session_id}
+    assert _stored(first).summary is not None
+    assert _stored(second, other.session_id).summary is not None

@@ -581,6 +581,7 @@ class _MultiAgentOrchestrator:
             config_provider=lambda: self.config,
             bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
             budget_monitor=self._budgets,
+            admission=self.response_admission_gate,
         )
         self._listening = ListeningService(
             self.runtime_paths,

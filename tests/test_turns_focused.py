@@ -5525,7 +5525,11 @@ async def test_scheduled_fire_history_limit_reaches_response_request(
     room = _room_with_members(config, "general")
     event = _scheduled_fire_event(
         config,
-        extra_content={content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3, content_keys.SCHEDULED_MODEL_KEY: model},
+        extra_content={
+            content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 3,
+            content_keys.SCHEDULED_MODEL_KEY: model,
+            content_keys.SCHEDULED_TASK_ID_KEY: "poll",
+        },
     )
 
     await harness.deliver(room, event)
@@ -5535,6 +5539,7 @@ async def test_scheduled_fire_history_limit_reaches_response_request(
     assert request.scheduled_history_budget == ScheduledHistoryBudget(
         limit=3,
         source_event_id="$scheduled:localhost",
+        task_id="poll",
     )
     assert request.response_envelope.origin.intent is TurnIntent.SCHEDULED_FIRE
     assert request.scheduled_model == expected_model
@@ -5891,6 +5896,7 @@ async def test_scheduled_router_handoff_history_limit_reaches_response_request(
                 constants.SOURCE_KIND_KEY: TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
                 constants.ORIGINAL_SENDER_KEY: _SENDER,
                 content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 2,
+                content_keys.SCHEDULED_TASK_ID_KEY: "poll",
                 "com.mindroom.scheduled_model": "cheap",
                 "m.relates_to": {"m.in_reply_to": {"event_id": "$scheduled:localhost"}},
             },
@@ -5909,6 +5915,7 @@ async def test_scheduled_router_handoff_history_limit_reaches_response_request(
     assert request.scheduled_history_budget == ScheduledHistoryBudget(
         limit=2,
         source_event_id="$scheduled:localhost",
+        task_id="poll",
     )
     assert request.response_envelope.origin.intent is TurnIntent.ROUTER_HANDOFF
     assert request.scheduled_model == "cheap"
@@ -6379,12 +6386,20 @@ async def test_room_level_silent_schedule_trigger_never_replies_to_hidden_source
     config = _single_agent_config(tmp_path, "thread")
     harness = _build_harness(config, tmp_path)
     room = _room_with_members(config, "general")
-    event = _silent_schedule_event(config, extra_content={content_keys.SCHEDULED_MODEL_KEY: "cheap"})
+    event = _silent_schedule_event(
+        config,
+        extra_content={
+            content_keys.SCHEDULED_MODEL_KEY: "cheap",
+            content_keys.SCHEDULED_HISTORY_LIMIT_KEY: 2,
+            content_keys.SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "poll"},
+        },
+    )
 
     await harness.deliver(room, event)
 
     assert len(harness.runner.requests) == 1
     assert harness.runner.requests[0].scheduled_model == "cheap"
+    assert harness.runner.requests[0].scheduled_history_budget == ScheduledHistoryBudget(2, event.event_id, "poll")
     envelope = harness.runner.requests[0].response_envelope
     assert envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
     assert envelope.target.source_thread_id is None

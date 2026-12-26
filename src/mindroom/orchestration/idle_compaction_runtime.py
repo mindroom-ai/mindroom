@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import ResolvedHistorySettings
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.message_target import MessageTarget
+    from mindroom.response_admission import ResponseAdmissionGate
 
 __all__ = ["IdleCompactionService"]
 
@@ -129,6 +130,7 @@ class IdleCompactionService:
     config_provider: Callable[[], Config]
     bot_provider: Callable[[str], AgentBot | None]
     budget_monitor: BudgetMonitor | None
+    admission: ResponseAdmissionGate
     clock: Callable[[], float] = time.time
     _pending: dict[_CandidateKey, _PendingCandidate] = field(default_factory=dict, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
@@ -160,14 +162,14 @@ class IdleCompactionService:
 
     async def sync(self, config: Config) -> None:
         """Recheck queued scopes and deadlines under a newly published config."""
-        await self._stop_long_task()
         self._stopped = False
         now = self.clock()
         for key, candidate in self._pending.copy().items():
             if (history := _enabled_history(config, key.entity_name)) is None:
                 del self._pending[key]
             else:
-                self._pending[key] = replace(candidate, wake_at=now, work=_warm_work(history))
+                self._pending[key] = replace(candidate, wake_at=now, work=_warm_work(history), retried=False)
+        await self._stop_long_task()
         self._loop.start()
         self._wake.set()
 
@@ -190,6 +192,7 @@ class IdleCompactionService:
 
     async def _run(self) -> None:
         while True:
+            await self.admission.wait_for_idle_work()
             self._wake.clear()
             self._sleep_until = None
             due = min(
@@ -236,7 +239,8 @@ class IdleCompactionService:
             except Exception:
                 logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
             finally:
-                if self._pending.get(key) is candidate:
+                # Leave the entry for replacement to recheck, even when it interrupted this attempt.
+                if self._pending.get(key) is candidate and self.admission.can_start_idle_work:
                     del self._pending[key]
 
     async def _attempt(  # noqa: C901, PLR0911, PLR0912, PLR0915
@@ -508,6 +512,8 @@ class IdleCompactionService:
                     queue_cold()
                 return False
 
+            if not self.admission.can_start_idle_work:
+                return
             ran, should_retry = await bot.try_run_locked(
                 target,
                 locked_compact,
