@@ -28,6 +28,7 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
+    check_dispatch_policy,
     child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
@@ -500,7 +501,7 @@ def _node_delegation_arguments(
     return arguments, cap
 
 
-def _prepare_turn_child(
+async def _prepare_turn_child(
     context: ToolExecutionContext,
     run: WorkflowRun,
     node: WorkflowNode,
@@ -565,6 +566,24 @@ def _prepare_turn_child(
         raise ScriptRuntimeUnavailableError(str(exc)) from exc
     if isinstance(authorized, str):
         raise AgentNodeError(authorized)
+    denial = await check_dispatch_policy(
+        caller_name=caller,
+        agent_name=target.agent_name,
+        task=node.label,
+        config=authorized,
+        runtime_paths=paths,
+        execution_identity=owner,
+        depth=run.depth,
+        operation="continue" if previous is not None else "start",
+        grant="workflow",
+        requested_model=target.model,
+        subagent_id=previous.subagent_id if previous is not None else None,
+        session_id=previous.session_id if previous is not None else None,
+        persona=target.persona,
+        dedicated_worker=target.dedicated_worker,
+    )
+    if denial is not None:
+        raise AgentNodeError(denial)
     _validate_workflow_sandbox_turn(
         caller=caller,
         target=target,
@@ -615,7 +634,7 @@ async def register_fork(
     fork = replace(node, request=options | {"name": node.name})
     owner = parse_tool_execution_identity_payload(run.execution_identity)
     with entity_ai_policy_scope(context.current_config, run.agent_name), tool_execution_scope(context):
-        child, config, _, _ = _prepare_turn_child(
+        child, config, _, _ = await _prepare_turn_child(
             context,
             run,
             fork,
@@ -781,7 +800,7 @@ async def launch_child(  # noqa: C901, PLR0915 - one ordered dispatch and author
         runtime.node_scope(run, node),
         tool_execution_scope(context),
     ):
-        child, authorized, tool_name, call_args = _prepare_turn_child(
+        child, authorized, tool_name, call_args = await _prepare_turn_child(
             context,
             run,
             node,

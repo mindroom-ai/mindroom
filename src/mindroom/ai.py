@@ -40,6 +40,7 @@ from mindroom.delegation.execution import (
 )
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
 from mindroom.delegation.lifecycle import (
+    check_dispatch_policy,
     child_terminal_answer,
     child_tool_runtime_context,
     note_child_run_id,
@@ -1542,6 +1543,24 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     child_config = authorize() if paused is None else config
     if isinstance(child_config, str):
         return child_config
+    # The dispatch policy runs here too, so a child a restart resumes re-asks it against the live config.
+    denial = await check_dispatch_policy(
+        caller_name=child.caller_agent_name,
+        agent_name=child.child_agent_name,
+        task=prompt,
+        config=child_config,
+        runtime_paths=runtime_paths,
+        execution_identity=caller,
+        depth=child.depth - 1,
+        operation="continue",
+        requested_model=child.requested_model_name,
+        subagent_id=child.subagent_id,
+        session_id=child.session_id,
+        persona=child.persona,
+        dedicated_worker=child.dedicated_worker,
+    )
+    if denial is not None:
+        return denial
     knowledge = (
         None
         if child.worker_sandbox is not None

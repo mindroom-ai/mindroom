@@ -21,6 +21,7 @@ from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
+    check_dispatch_policy,
     child_tool_result,
     delegation_cost_limit,
     prepare_child_turn,
@@ -33,6 +34,7 @@ from mindroom.delegation.steering import (
     MAX_STEERING_CHARS,
     MAX_TOTAL_STEERS_PER_TURN,
     STEERING_UNAVAILABLE,
+    SteeringChannel,
     SteeringReceipt,
     find_owned_steering_channel,
 )
@@ -66,7 +68,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.forking import SubagentForkCut
     from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
-    from mindroom.delegation.steering import SteeringChannel
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
@@ -74,6 +75,30 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["DelegateTools"]
+
+
+def _steering_receipt(channel: SteeringChannel, outcome: object) -> str | None:
+    """Return what a queued steering note hands its caller, or why the mailbox would not take it.
+
+    None means the turn is closing, so the caller falls through to its finished-child path.
+    """
+    if isinstance(outcome, SteeringReceipt):
+        receipt = {"status": "queued", **asdict(outcome)}
+        if outcome.child_status == "awaiting_approval":
+            receipt["note"] = (
+                'Delivered when the child resumes after approval. Use job(action="cancel") to abort instead.'
+            )
+        return json.dumps(receipt)
+    if outcome == "full":
+        return (
+            f"Cannot steer: subagent {channel.subagent_id} already has {MAX_PENDING_STEERS} pending steering messages."
+        )
+    if outcome == "limit":
+        return (
+            f"Cannot steer: subagent {channel.subagent_id} reached the limit of "
+            f"{MAX_TOTAL_STEERS_PER_TURN} steering messages for this turn."
+        )
+    return None
 
 
 class DelegateTools(Toolkit, ManagedJobToolkit):
@@ -400,7 +425,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 f'Subagent ID prefix "{subagent_id}" matches several active subagents in this conversation: '
                 f"{', '.join(match)}. Pass the full ID."
             )
-        if match is not None and (receipt := self._enqueue_steering(match, message)) is not None:
+        if match is not None and (receipt := await self._enqueue_steering(match, message)) is not None:
             return receipt
         return await self._finished_steering(
             match.subagent_id if match else subagent_id,
@@ -408,7 +433,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             finishing=match is not None,
         )
 
-    def _enqueue_steering(self, channel: SteeringChannel, message: str) -> str | None:
+    async def _enqueue_steering(self, channel: SteeringChannel, message: str) -> str | None:
         """Recheck live permissions and return a receipt or refusal; None means the turn is closing."""
         auth = authorize_delegation(
             self._agent_name,
@@ -422,24 +447,23 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if isinstance(auth, str):
             return auth
+        denial = await check_dispatch_policy(
+            caller_name=self._agent_name,
+            agent_name=channel.child_agent_name,
+            task=message,
+            config=auth,
+            runtime_paths=self._runtime_paths,
+            execution_identity=self._execution_identity,
+            depth=self._delegation_depth,
+            operation="steer",
+            requested_model=channel.requested_model_name,
+            subagent_id=channel.subagent_id,
+        )
+        if denial is not None:
+            return denial
         if not delegation_storage_matches(auth, channel.storage_bindings):
             return "Subagent storage scope changed; cannot steer this subagent."
-        outcome = channel.enqueue(message)
-        if isinstance(outcome, SteeringReceipt):
-            receipt = {"status": "queued", **asdict(outcome)}
-            if outcome.child_status == "awaiting_approval":
-                receipt["note"] = (
-                    'Delivered when the child resumes after approval. Use job(action="cancel") to abort instead.'
-                )
-            return json.dumps(receipt)
-        if outcome == "full":
-            return f"Cannot steer: subagent {channel.subagent_id} already has {MAX_PENDING_STEERS} pending steering messages."
-        if outcome == "limit":
-            return (
-                f"Cannot steer: subagent {channel.subagent_id} reached the limit of "
-                f"{MAX_TOTAL_STEERS_PER_TURN} steering messages for this turn."
-            )
-        return None
+        return _steering_receipt(channel, channel.enqueue(message))
 
     async def _finished_steering(
         self,
@@ -572,6 +596,23 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if isinstance(config, str):
             return config
+        denial = await check_dispatch_policy(
+            caller_name=self._agent_name,
+            agent_name=target.agent_name,
+            task=target.task,
+            config=config,
+            runtime_paths=self._runtime_paths,
+            execution_identity=self._execution_identity,
+            depth=self._delegation_depth,
+            operation="continue" if target.previous_child is not None else "start",
+            requested_model=target.model,
+            subagent_id=target.previous_child.subagent_id if target.previous_child is not None else None,
+            session_id=target.previous_child.session_id if target.previous_child is not None else None,
+            persona=target.persona,
+            dedicated_worker=target.dedicated_worker,
+        )
+        if denial is not None:
+            return denial
         owner = self._caller_identity()
         effective_mode = target.previous_child.agent_mode if target.previous_child is not None else target.agent_mode
         minimal_refusal = minimal_mode_refusal(

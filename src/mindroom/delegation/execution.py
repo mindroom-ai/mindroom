@@ -19,9 +19,11 @@ from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     ChildJobTurn,
     DelegationPendingError,
+    check_dispatch_policy,
     child_run_context,
     child_tool_result,
     child_tool_runtime_context,
+    delegation_grant,
     finish_child_turn,
     live_delegation_config,
     original_prompt,
@@ -463,6 +465,45 @@ def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
         raise RuntimeError(msg)
 
 
+async def _reauthorize_resumed_child(
+    child: DelegationChild,
+    live_config: Config,
+    runtime_paths: RuntimePaths,
+    owner: ToolExecutionIdentity,
+) -> Config | str:
+    """Recheck a paused child's grant and ask the dispatch policy again, returning the live config or a refusal.
+
+    Resuming after an approval is new parent content going to the child, so it earns the policy the same say a fresh
+    delegation has, even though the child itself was already approved.
+    """
+    authorized = reauthorize_child(
+        child,
+        child.task,
+        config=live_config,
+        runtime_paths=runtime_paths,
+        execution_identity=owner,
+    )
+    if isinstance(authorized, str):
+        return authorized
+    denial = await check_dispatch_policy(
+        caller_name=child.caller_agent_name,
+        agent_name=child.child_agent_name,
+        task=child.task,
+        config=authorized,
+        runtime_paths=runtime_paths,
+        execution_identity=owner,
+        depth=child.depth - 1,
+        operation="continue",
+        grant=delegation_grant(child),
+        requested_model=child.requested_model_name,
+        subagent_id=child.subagent_id,
+        session_id=child.session_id,
+        persona=child.persona,
+        dedicated_worker=child.dedicated_worker,
+    )
+    return denial if denial is not None else authorized
+
+
 async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one job even when it pauses.
     child: DelegationChild,
     *,
@@ -589,13 +630,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 )
                 # Approval does not override a delegation grant or model policy changed since the child paused.
                 live_config = live_delegation_config(config)
-                authorized = reauthorize_child(
-                    child,
-                    child.task,
-                    config=live_config,
-                    runtime_paths=runtime_paths,
-                    execution_identity=owner,
-                )
+                authorized = await _reauthorize_resumed_child(child, live_config, runtime_paths, owner)
                 if isinstance(authorized, str):
                     await end_paused_turn()
                     await interrupt_child(

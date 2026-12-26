@@ -14,6 +14,7 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
+    check_dispatch_policy,
     delegation_grant,
     original_prompt,
     prepare_child_turn,
@@ -132,6 +133,23 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
     )
     if isinstance(authorized, str):
         return authorized
+    denial = await check_dispatch_policy(
+        caller_name=owner.agent_name,
+        agent_name=child.child_agent_name,
+        task=prompt,
+        config=authorized,
+        runtime_paths=runtime_paths,
+        execution_identity=owner,
+        depth=job.depth,
+        operation="continue",
+        requested_model=child.requested_model_name,
+        subagent_id=child.subagent_id,
+        session_id=child.session_id,
+        persona=child.persona,
+        dedicated_worker=child.dedicated_worker,
+    )
+    if denial is not None:
+        return denial
     carried_cost = await _continued_cost(job, child, run, config, runtime_paths, runtime)
     if paused is not None:
         follow_up = child

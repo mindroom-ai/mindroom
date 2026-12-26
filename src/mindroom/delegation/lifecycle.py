@@ -73,6 +73,7 @@ from mindroom.delegation.storage import (
 )
 from mindroom.delegation.workers import child_placement
 from mindroom.failure_text import failure_text
+from mindroom.hooks.context import DelegationDispatch
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -95,6 +96,7 @@ from mindroom.tool_system.progress import append_bounded_text, report_tool_progr
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 from mindroom.tool_system.tool_environment import shell_scratch_scope
+from mindroom.tool_system.tool_hooks import check_delegation_dispatch
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.turn import predecessor_run_ids, project_turn_usage, turn_metrics
@@ -148,6 +150,7 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
+    "check_dispatch_policy",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
@@ -189,6 +192,8 @@ __all__ = [
 logger = get_logger(__name__)
 
 type _DelegationGrant = Literal["delegate", "workflow"]
+# What a delegation call asks MindRoom to do with the child: run it, ask it again, or redirect its next step.
+type _DelegationOperation = Literal["start", "continue", "steer"]
 
 
 @dataclass
@@ -1592,6 +1597,67 @@ def authorize_delegation(  # noqa: PLR0911
         ),
     )
     return refusal if refusal is not None else active_config
+
+
+async def check_dispatch_policy(
+    *,
+    caller_name: str,
+    agent_name: str,
+    task: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+    depth: int,
+    operation: _DelegationOperation,
+    grant: _DelegationGrant = "delegate",
+    requested_model: str | None = None,
+    resolved_model: str | None = None,
+    subagent_id: str | None = None,
+    session_id: str | None = None,
+    persona: SubagentPersona | None = None,
+    dedicated_worker: bool = False,
+) -> str | None:
+    """Refuse one delegation the plugins' ``delegation:before_dispatch`` hooks deny, else return None.
+
+    Call this once ``authorize_delegation`` has returned the live config and before any child record, session, or job
+    exists, so a denial creates nothing. The facts come from what MindRoom resolved, not from the call's arguments,
+    and no plugin may change them: it can only refuse.
+    """
+    location = execution_identity if execution_identity is not None else get_tool_runtime_context()
+    denial = await check_delegation_dispatch(
+        execution_identity=execution_identity,
+        config=config,
+        runtime_paths=runtime_paths,
+        delegation=DelegationDispatch(
+            caller_agent_name=caller_name,
+            target_agent_name=agent_name,
+            operation=operation,
+            task=task,
+            requested_model=requested_model,
+            resolved_model=resolved_model,
+            room_id=location.room_id if location is not None else None,
+            thread_id=location.resolved_thread_id if location is not None else None,
+            requester_id=location.requester_id if location is not None else None,
+            session_id=session_id,
+            subagent_id=subagent_id,
+            grant=grant,
+            depth=depth,
+            has_persona_override=persona is not None,
+            has_tool_override=persona is not None and persona.tools is not None,
+            dedicated_worker=dedicated_worker,
+        ),
+    )
+    if denial is None:
+        return None
+    logger.info(
+        "Delegation policy denied a dispatch",
+        caller_agent_name=caller_name,
+        target_agent_name=agent_name,
+        operation=operation,
+        grant=grant,
+        depth=depth,
+    )
+    return denial
 
 
 def prepare_child_turn(
