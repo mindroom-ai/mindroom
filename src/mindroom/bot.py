@@ -10,6 +10,7 @@ from dataclasses import asdict
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import nio
 from nio import AuthenticatedToDeviceEvent
@@ -313,6 +314,7 @@ class AgentBot:
     _room_lifecycle: BotRoomLifecycle
     _decryption_diagnostics: DecryptionDiagnostics
     _local_membership_lock: asyncio.Lock
+    _server_state_locks: WeakValueDictionary[str, asyncio.Lock]
     _ingestion_admission_progress: asyncio.Event
     _active_runs: ActiveRunPublisher
 
@@ -362,6 +364,7 @@ class AgentBot:
         self._calls_full_reconcile_pending = False
         self._call_rooms_reconcile_pending = set()
         self._local_membership_lock = asyncio.Lock()
+        self._server_state_locks = WeakValueDictionary()
         self._ingestion_admission_progress = asyncio.Event()
 
         async def send_room_lifecycle_response(
@@ -1406,7 +1409,13 @@ class AgentBot:
         if self.client is not None:
             if self.agent_name != ROUTER_AGENT_NAME:
                 self._active_runs.schedule_startup_sweep((room_id,))
-            await publish_server_state(self.client, room_id, self._server_state_content(self.config))
+            await self._write_current_server_state(room_id)
+
+    async def _write_current_server_state(self, room_id: str) -> None:
+        lock = self._server_state_locks.setdefault(room_id, asyncio.Lock())
+        async with lock:
+            if (client := self.client) is not None:
+                await publish_server_state(client, room_id, lambda: self._server_state_content(self.config))
 
     def _server_state_content(self, config: Config) -> dict[str, object]:
         """Return the server state this entity publishes under ``config``."""
@@ -1422,13 +1431,14 @@ class AgentBot:
     async def refresh_server_state(self, previous_config: Config) -> None:
         """Publish the server state again in every joined room when a reload changed it, as a role edit does live.
 
-        The rooms write at once, so a homeserver that does not answer holds the reload for one publish timeout.
+        Rooms write concurrently, but each write waits for any in-flight publication in that room.
         """
         client = self.client
-        content = self._server_state_content(self.config)
-        if client is None or content == self._server_state_content(previous_config):
+        if client is None or self._server_state_content(self.config) == self._server_state_content(previous_config):
             return
-        await asyncio.gather(*(publish_server_state(client, room_id, content) for room_id in sorted(client.rooms)))
+        # A join may be writing before sync projects its room.
+        rooms = client.rooms.keys() | self._server_state_locks.keys()
+        await asyncio.gather(*(self._write_current_server_state(room_id) for room_id in sorted(rooms)))
 
     async def refresh_presence(self) -> None:
         """Set presence status with model information."""
