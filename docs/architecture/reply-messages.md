@@ -88,7 +88,11 @@ Edits:
 - An edit of a message that no longer waits in the coalescing queue, made before its reply recorded anything it may show, changes no reply, and the turn answers the original text; this includes a participation turn that has not sent anything yet, and a message still waiting for media or voice before it reaches the queue.
   Stopping a reply that shows nothing would post a cancel note where nothing showed, and its regeneration would answer without the participation decision; the message is still answered once.
 - Only a text message is edited in the coalescing queue: an edit of a queued media message's caption changes nothing, and the message is answered with its original caption.
-- An edit applied to a message still in the coalescing queue lives in memory, so a crash before the flush answers the original text.
+- The pending receipt keeps the selected edit across a restart, not a copy of every earlier revision.
+  If the sender withdraws that edit before handoff, the live queue and replay both read the surviving revision from Matrix.
+  An unavailable original gets no answer; a temporary read failure delays the turn rather than answering the withdrawn text.
+  If `message:received` already ran, its effects stand and the replacement text goes through the hook too, so a hook can still suppress it.
+  Withdrawing an edit does not undo a Stop or restart a command that already began.
 - A coalesced turn whose messages come from more than one requester, or carry a delegated speaker, never regenerates, because a regeneration replays every source under the editor's identity and would run messages the editor did not write as theirs.
 - An edit of an earlier message of the latest coalesced turn regenerates the whole turn, because the turn has one reply.
 - When two messages of one coalesced turn are edited before either regeneration claims the reply, only the newer edit regenerates, and the earlier message keeps its original text in that answer.

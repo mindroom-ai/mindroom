@@ -45,6 +45,7 @@ REDACTION = "$redaction"
 def _redaction_callback_bot(journal_store: EventJournalStore) -> AgentBot:
     """Return the minimal bot whose redaction callback these tests hand the journal dispatcher."""
     bot = object.__new__(AgentBot)
+    bot._turn_ingress = MagicMock()
     # No reply runs here, so a deletion ends none and nothing owes debt.
     bot._reply_runtime = ReplyRuntime(
         store=journal_store.principal("agent@alice"),

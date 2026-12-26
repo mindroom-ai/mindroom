@@ -21,6 +21,9 @@ from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.coalescing.batch import active_follow_up_coalescing_key
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.judgment import LLMJudgmentConfig
@@ -35,7 +38,7 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
 )
 from mindroom.conversation_resolver import ConversationResolver
-from mindroom.dispatch_handoff import PreparedIngress
+from mindroom.dispatch_handoff import PreparedIngress, prepare_media_ingress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.models import (
@@ -49,6 +52,7 @@ from mindroom.hooks.ingress import IngressHookRunner
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
+from mindroom.matrix.client_visible_messages import extract_visible_edit_body
 from mindroom.matrix.conversation_hydration import ConversationHydrator, ConversationReadError
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.journal_ingress import _event_class_for
@@ -87,7 +91,7 @@ from tests.support.approvals import handle_card_response_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, TEST_PASSWORD
 from tests.support.delivery import parsed_route
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
-from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, message_origin
+from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, make_pending_event, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_conversation_hydration import FakeClient, raw
 from tests.test_media_delivery import image_bytes
@@ -113,7 +117,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
-    from mindroom.coalescing.batch import CoalescingKey, PendingEvent
+    from mindroom.coalescing.batch import CoalescingKey, PendingEvent, PreparedTurn
     from mindroom.coalescing.gate import _GateEntry
     from mindroom.event_journal.goals import Goal
     from mindroom.history.types import HistoryScope
@@ -1234,7 +1238,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
         assert [call.kwargs["prompt"] for call in prompt_summary.await_args_list] == [expected]
 
 
-@pytest.mark.parametrize("withdraw_at", ["before-selection", "after-snapshot", "after-claim"])
+@pytest.mark.parametrize("withdraw_at", ["before-selection", "peer-command", "after-snapshot", "after-claim"])
 async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - controlled intake and snapshot timing
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1242,7 +1246,7 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
 ) -> None:
     """Live Queue keeps Alice ahead of Bob; late replay cannot run a batched edit as a command."""
     turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": []}, seed_source=False)
-    late = withdraw_at != "before-selection"
+    late = withdraw_at.startswith("after-")
     bob, root = "@bob:localhost", "$thread"
     room = _room(bob)
     room.members_synced = True
@@ -1252,9 +1256,13 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
     dispatcher = turn.bot._journal_dispatcher
     selected, peer, bob_follow_up = "$alice", "$alice-peer", "$bob"
     withdrawn = "$withdrawn"
+    edited, edited_body = (
+        (peer, "/goal status") if withdraw_at == "peer-command" else (selected, "Withdrawn Alice text")
+    )
     original = raw(selected, "Alice original", ts=3, sender=_REQUESTER, thread_id=root)
     original["content"][MID_TURN_MODE_KEY] = "queue"
-    server = FakeClient(events={selected: original})
+    peer_original = raw(peer, "Alice peer", ts=4, sender=_REQUESTER, thread_id=root)
+    server = FakeClient(events={selected: original, peer: peer_original})
     monkeypatch.setattr(client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
     executor = type(turn.bot._command_turn_executor)
@@ -1296,7 +1304,7 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
         if late:
             command_edit = raw("$command-edit", "/model default", ts=5, sender=_REQUESTER, replaces=peer)
             await _dispatch_room_message(turn, "$command-edit", 5, command_edit["content"])
-        edit = raw(withdrawn, "Withdrawn Alice text", ts=6, sender=_REQUESTER, replaces=selected)
+        edit = raw(withdrawn, edited_body, ts=6, sender=_REQUESTER, replaces=edited)
         await _dispatch_room_message(turn, withdrawn, 6, edit["content"])
         await _dispatch_room_message(
             turn,
@@ -1339,7 +1347,7 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
     assert all(
         any(body in prompt for prompt in prompts[1:]) for body in ("Alice original", alice_peer_body, "Bob follow-up")
     )
-    assert not any("Withdrawn Alice text" in prompt for prompt in prompts)
+    assert not any(edited_body in prompt for prompt in prompts)
     if not late:
         assert alice.reply_id == alice_peer.reply_id
         assert first.created_at_ns < alice.created_at_ns < bob_reply.created_at_ns
@@ -1349,6 +1357,142 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
         assert "Bob follow-up" in prompts[2]
     for source_id in (selected, peer, bob_follow_up):
         assert not await turn.bot.journal_principal().is_pending(source_id)
+
+
+@pytest.mark.parametrize(
+    ("first_for_another", "withdrawn_body", "shown_for_another", "original_for_another", "upload", "sender"),
+    [
+        pytest.param(None, "/goal status", None, None, False, _REQUESTER, id="command"),
+        pytest.param(None, "Deleted", True, None, False, _REQUESTER, id="for-another"),
+        pytest.param(None, "Deleted", True, None, True, _REQUESTER, id="for-another-after-upload"),
+        pytest.param(True, "", None, True, False, _REQUESTER, id="blank-originally-for-another"),
+        pytest.param(None, "Deleted", True, None, False, "@bob:localhost", id="other-sender"),
+    ],
+)
+async def test_withdrawn_edit_ends_no_follow_up_batch(
+    first_for_another: bool | None,
+    withdrawn_body: str,
+    shown_for_another: bool | None,
+    original_for_another: bool | None,
+    upload: bool,
+    sender: str,
+) -> None:
+    """The edit that ended a batch is checked before the batch is claimed; another sender's is left for their own."""
+    log: list[object] = []
+    idle = asyncio.Event()
+
+    async def wait_for_idle(_room_id: str, _thread_id: str | None) -> None:
+        await idle.wait()
+
+    async def refresh(view: PendingEvent) -> bool:
+        log.append(f"refresh {view.event.event_id}")
+        view.replace_queued_content(
+            "Second",
+            {"msgtype": "m.text", "body": "Second"},
+            for_another_participant=original_for_another,
+        )
+        return True
+
+    async def dispatch(turn: PreparedTurn) -> None:
+        log.append(turn.handled_turn.source_event_ids)
+
+    def text(event_id: str, body: str, sender: str, *, for_another: bool | None) -> PreparedIngress:
+        source = raw(event_id, body, sender=sender)
+        return PreparedIngress(sender, event_id, body, source, for_another_participant=for_another)
+
+    second = text("$second", withdrawn_body, sender, for_another=shown_for_another)
+    second.source["content"][ROUTE_REVISION_KEY] = [4, "$edit"]
+    events = [text("$first", "First", _REQUESTER, for_another=first_for_another), second]
+    if upload:
+        photo = raw("$photo", "photo.png", sender=_REQUESTER)
+        photo["content"] |= {"msgtype": "m.image", "filename": "photo.png", "url": "mxc://localhost/photo"}
+        image = nio.Event.parse_event(photo)
+        assert isinstance(image, nio.RoomMessageImage)
+        events.insert(1, prepare_media_ingress(image))
+    gate = CoalescingGate(
+        dispatch_turn=dispatch,
+        debounce_seconds=lambda: 0.0,
+        is_shutting_down=lambda: False,
+        wait_for_thread_response_idle=wait_for_idle,
+        refresh_queued_revision=refresh,
+    )
+    key = active_follow_up_coalescing_key(_ROOM, "$thread")
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        for event in events:
+            pending = make_pending_event(event, _room(), source_kind="message", active_follow_up=True)
+            await gate.admit(
+                key,
+                source_event_id=event.event_id,
+                ready_result=ReadyPendingEvent(pending_event=pending),
+            )
+        idle.set()
+        await gate.drain_all()
+
+    if sender == _REQUESTER:
+        assert log == ["refresh $second", tuple(event.event_id for event in events)]
+    else:
+        assert log == [("$first",), "refresh $second", ("$second",)]
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("case", ["auto", "auto-stopped", "auto-before-publication", "steer"])
+async def test_withdrawn_queued_edit_leaves_the_running_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """A deleted edit is not judged, keeps a Stop it caused, and leaves the requester's Steer steering."""
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
+    client, dispatcher, room = turn.bot.client, turn.bot._journal_dispatcher, _room()
+    client.rooms[_ROOM] = room
+    server = FakeClient(events={_STEER: raw(_STEER, _STEER_TEXT, ts=2, sender=_REQUESTER)})
+    monkeypatch.setattr(client, "room_get_event", server.room_get_event)
+    monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
+    steers, deleted = case == "steer", "Deleted text"
+
+    async def withdraw() -> None:
+        await admit_dispatch_event(dispatcher, room, _redaction("$edit"), EventKind.REDACTION, EventClass.ACTIONABLE)
+
+    async def withdraw_while_reading(*args: Any, **kwargs: Any) -> tuple[str | None, dict[str, Any] | None]:  # noqa: ANN401
+        await withdraw()
+        return await extract_visible_edit_body(*args, **kwargs)
+
+    if case == "auto-before-publication":
+        monkeypatch.setattr("mindroom.turns.ingress.extract_visible_edit_body", withdraw_while_reading)
+
+    async def arrive() -> None:
+        content = {"msgtype": "m.text", "body": _STEER_TEXT, MID_TURN_MODE_KEY: "steer" if steers else "auto"}
+        await _dispatch_room_message(turn, _STEER, 2, content)
+        queue = turn.runner.lifecycle_coordinator._conversation_for(_target())
+        assert [message.text for message in queue.pending_message_snapshot()] == [_STEER_TEXT]
+        edit = raw("$edit", deleted, ts=3, sender=_REQUESTER, replaces=_STEER)
+        await _dispatch_room_message(turn, "$edit", 3, edit["content"])
+        if case != "auto-before-publication":
+            assert [message.text for message in queue.pending_message_snapshot()] == [deleted]
+            if case == "auto-stopped":
+                queue.mark_stopped_reply(queue.pending_message_snapshot())
+            await withdraw()
+            await dispatcher.drain_once()
+        assert [message.text for message in queue.pending_message_snapshot()] == ([""] if steers else [])
+        queued = turn.bot._coalescing_gate.pending_text(_ROOM, _STEER, _REQUESTER)
+        assert queued is not None
+        notice = queued[1].notice
+        assert notice is not None
+        assert notice.stopped_reply is (case in {"auto-stopped", "steer"})
+
+    model = turn.models["default"]
+    model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await turn.runner.generate_response(_first_request())
+        final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
+        assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+        await drain_coalescing(turn.bot)
+
+    assert not turn.models["judge"].requests
+    assert _answered_sources(turn) == [_SOURCE, _STEER]
+    contents = [text for request in model.requests for text in _contents(request)]
+    assert not any(deleted in text for text in contents)
+    assert any(_STEER_TEXT in text for text in _contents(model.requests[-1]))
 
 
 @pytest.mark.parametrize("case", ["withdrawn-after-start", "earlier-command", "cold-singleton"])

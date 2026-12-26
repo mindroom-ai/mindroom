@@ -104,9 +104,9 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
 `scope` says how often a hook runs, from plugin API 1.33:
 
 - `"agent"`, the default for events other than `judgment:completed`, runs the hook each time an agent or team emits the event.
-  Every agent and team in a room emits `message:received` and `reaction:received` for the same Matrix event, so the hook runs once for each of them.
+  Each agent and team that receives the same Matrix event can emit `message:received` and `reaction:received` independently.
 - `"room"` runs the hook for one MindRoom account in the room only.
-  A `message:received` or `reaction:received` hook runs once per Matrix event, for the first agent or team that receives the event and may answer its sender, so the emitting entity (`ctx.envelope.agent_name` or `ctx.agent_name`, respectively) can be any of them.
+  For each Matrix event, only the first agent or team that receives it and may answer its sender runs the room’s `message:received` or `reaction:received` hooks, so the emitting entity (`ctx.envelope.agent_name` or `ctx.agent_name`, respectively) can be any of them.
   Any other event is emitted by the one agent or team it concerns, and the hook runs only when that is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
   In a room MindRoom created, that is MindRoom's own account, so a room-scoped `message:after_response` hook sees only that account's replies.
   Do not use this scope on `agent:started`, `agent:stopped`, or `bot:ready`, which belong to no single room.
@@ -116,6 +116,10 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   It waits for the bots' first sync, up to the startup sync timeout, and may run after `config:reloaded` if the config changes while bots are still syncing.
   Its `ctx.entity_name` and `ctx.entity_type` are both `"router"`.
   `agents` cannot be set with this scope.
+
+Scope selects which accounts run a hook, not whether a retry can run it again.
+For example, if someone withdraws a queued edit after `message:received` ran but before the agent starts answering, the hook can run again for the same source ID with the surviving text.
+A hook that sends a notification should deduplicate that side effect independently of its decision to suppress the new text.
 
 `@hook` raises `ValueError` for `scope="service"` on any other event, and for `agents` together with `scope="room"` or `scope="service"`.
 

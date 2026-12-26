@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from itertools import islice
+from itertools import islice, takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.cancellation import request_task_cancel
@@ -335,6 +335,23 @@ class CoalescingGate:
                     return key, pending_event
         return None
 
+    def queued_with_edit(self, room_id: str, edit_id: str) -> list[tuple[CoalescingKey, PendingEvent]]:
+        """Return the unclaimed messages whose queued text is this edit's, with their queues' keys."""
+        return [
+            (key, queued.pending_event)
+            for key, gate in self._gates.items()
+            for queued in gate.queue
+            if queued.pending_event.room.room_id == room_id and self._selected_edit_id(queued.pending_event) == edit_id
+        ]
+
+    @staticmethod
+    def _selected_edit_id(pending_event: PendingEvent) -> str | None:
+        """Return the edit whose text one view shows; a route resolves its own revisions at the responder."""
+        event = pending_event.event
+        if event.raw_event is not None or pending_event.facts.routed_event_ids:
+            return None
+        return queued_edit_id(event.source.get("content"))
+
     async def refresh_queued_revisions(self, events: Sequence[PendingEvent]) -> bool:
         """Replace withdrawn edits in these queued or claimed views; return whether any view changed.
 
@@ -356,9 +373,7 @@ class CoalescingGate:
         if (
             self._refresh_queued_revision is None
             or pending_event.retired
-            or event.raw_event is not None
-            or pending_event.facts.routed_event_ids
-            or queued_edit_id(event.source.get("content")) is None
+            or self._selected_edit_id(pending_event) is None
         ):
             return False
         started, delay = time.monotonic(), _REVISION_RETRY_SECONDS
@@ -430,17 +445,31 @@ class CoalescingGate:
         """Claim the turn at the front once each of its views holds a current revision; empty if the front changed.
 
         A revision can change which messages share the turn, so a turn is claimed only after a refresh left it as it was.
+        That includes the message right after the turn, which may stay out of it only for an edit since withdrawn.
         """
         kind = self._queued_kind(front)
         refreshed: list[tuple[PendingEvent, PreparedIngress]] | None = None
         while gate.queue and gate.queue[0] is front and self._queued_kind(front) is kind and (count := turn_length()):
             views = [queued.pending_event for queued in islice(gate.queue, count)]
+            if kind is QueueKind.NORMAL:
+                views += self._text_after_turn(gate.queue, count)
             current = [(view, view.event) for view in views]
             if current == refreshed and not any(view.revising.locked() for view in views):
                 return self._claim_front_events(gate, count)
             await self.refresh_queued_revisions(views)
             refreshed = current
         return []
+
+    @staticmethod
+    def _text_after_turn(queued: Sequence[_QueuedEvent], count: int) -> list[PendingEvent]:
+        """Return the front sender's next message after a turn and any uploads; no edit joins another sender's to it."""
+        identity = queued[0].pending_event.facts.run_identity
+        same_sender = takewhile(
+            lambda pending_event: pending_event.facts.run_identity == identity,
+            (item.pending_event for item in islice(queued, count, None)),
+        )
+        text = next((pending_event for pending_event in same_sender if pending_event.event.raw_event is None), None)
+        return [] if text is None else [text]
 
     def _queued_pending_events(self, key: CoalescingKey) -> tuple[PendingEvent, ...]:
         """Return the unclaimed events still queued under one coalescing key."""

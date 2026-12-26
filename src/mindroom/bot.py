@@ -2590,7 +2590,7 @@ class AgentBot:
         """
         return await self._turn_ingress.handle_text_event(room, event)
 
-    async def _on_redaction(self, room: nio.MatrixRoom, event: nio.RedactionEvent) -> None:  # noqa: ARG002
+    async def _on_redaction(self, room: nio.MatrixRoom, event: nio.RedactionEvent) -> None:
         """Run what the redaction's admission left for the bot.
 
         Admission recorded the redaction for the agent, removed its text, and
@@ -2598,7 +2598,9 @@ class AgentBot:
         transaction, so this owes only those replies' effects: their running
         spans stop and what they showed is redacted. Raising leaves the callback
         unaccepted and the source available for sync to redeliver.
+        A deleted edit of a waiting message first leaves the running reply's judge.
         """
+        self._turn_ingress.withdraw_queued_edit(room, event.redacts)
         self._replies_ended(await self._reply_runtime.deletions_ended())
 
     async def _on_reaction(self, room: nio.MatrixRoom, event: nio.ReactionEvent) -> TurnDispatchOutcome:

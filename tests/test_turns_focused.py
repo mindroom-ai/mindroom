@@ -9504,7 +9504,11 @@ async def test_edited_steer_behind_another_requester_keeps_its_followup_mark(con
         edited = "Use the long format"
         queued = gate.pending_text(_ROOM_ID, "$steer:localhost", _SENDER)
         assert queued is not None
-        queued[1].revise(edited, {"body": edited, "msgtype": "m.text"}, for_another_participant=False)
+        queued[1].replace_queued_content(
+            edited,
+            {"body": edited, "msgtype": "m.text"},
+            for_another_participant=False,
+        )
         notices["$steer:localhost"].update(
             request_envelope(room_id=_ROOM_ID, reply_to_event_id="$steer:localhost", prompt=edited, user_id=_SENDER),
             mentions_nobody=False,

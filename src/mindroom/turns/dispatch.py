@@ -422,7 +422,7 @@ class _PendingResponse:
     action: ResponseAction
     payload_inputs: DispatchPayloadInputs
     handled_turn: TurnRecord
-    fixed: bool
+    publish_voice: Callable[[], Awaitable[None]] | None
 
 
 class _ReplanQueuedTurnError(RevisionSnapshotChangedError):
@@ -1057,7 +1057,15 @@ class TurnDispatcher:
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
             return None
-        return _PendingResponse(prepared, response_action, payload_inputs, pending_turn.record, fixed)
+        routed = bool(prepared.turn.facts.routed_event_ids)
+        publish_voice = None
+        if payload_inputs.voice_transcript and (not fixed or routed) and response_action.kind != "reject":
+            publish_voice = partial(self._publish_voice_transcripts, prepared, pending_turn.record)
+            # Direct transcript failures belong to the gate, before the inbox takes the claim.
+            if not routed and response_action.participation is None:
+                await self._check_queued_revisions(prepared.turn)
+                await publish_voice()
+        return _PendingResponse(prepared, response_action, payload_inputs, pending_turn.record, publish_voice)
 
     async def _run_pending_response(
         self,
@@ -1080,24 +1088,15 @@ class TurnDispatcher:
 
     async def _run_response_attempt(self, response: _PendingResponse, handed_off: asyncio.Event) -> None:
         prepared, response_action = response.prepared, response.action
-        payload_inputs, handled_turn, fixed = response.payload_inputs, response.handled_turn, response.fixed
+        payload_inputs, handled_turn = response.payload_inputs, response.handled_turn
         turn = prepared.turn
         routed = bool(turn.facts.routed_event_ids)
-        publish_voice = (
-            partial(self._publish_voice_transcripts, prepared, handled_turn)
-            if payload_inputs.voice_transcript and (not fixed or routed) and response_action.kind != "reject"
-            else None
-        )
-        # Adaptive replies echo on approval. Routed replies without a gate wait for the locked revision:
-        # an edit can switch between a fixed reply and a model response.
-        ungated_voice = publish_voice if response_action.participation is None else None
-        if not routed and ungated_voice is not None:
-            await ungated_voice()
 
         async def on_model_response_selected() -> None:
+            # Adaptive replies echo on approval. Other routed replies wait for the locked revision.
             self._queue_prompt_summary(prepared, response_action)
-            if ungated_voice is not None:
-                await ungated_voice()
+            if response_action.participation is None and response.publish_voice is not None:
+                await response.publish_voice()
 
         # Room-scope roots share a batching lane, not necessarily a conversation.
         # Once queued on their thread lock, let other roots proceed. A lane for one
@@ -1126,7 +1125,7 @@ class TurnDispatcher:
             matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
             on_lifecycle_reserved=lifecycle_reserved if handoff_on_reservation or claim.replay_preparations else None,
             on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
-            on_participation_approved=publish_voice if response_action.participation is not None else None,
+            on_participation_approved=response.publish_voice if response_action.participation is not None else None,
             human_route=turn.facts.human_route,
             mention_names=turn.facts.mention_names,
             on_model_response_selected=on_model_response_selected

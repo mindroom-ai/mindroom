@@ -40,6 +40,7 @@ from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipP
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
+from mindroom.matrix.journal_ingress import _inbound_event
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
@@ -1631,6 +1632,12 @@ async def _general_answering_in_its_thread(
         await drain_coalescing(bot)
 
 
+async def _receive(bot: AgentBot, room: nio.MatrixRoom, event: nio.RoomMessageText) -> None:
+    """Admit a message or edit to general's journal, which stores a waiting message's edit, then hand it to ingress."""
+    await bot.journal_principal().admit(_inbound_event(ROOM_ID, event, EventKind.MESSAGE, EventClass.ACTIONABLE))
+    await bot._turn_ingress.handle_text_event(room, event)
+
+
 async def _queued(bot: AgentBot, event_id: str) -> None:
     """Wait until a message waits in general's queue for THREAD_ID."""
     keys = (requester_coalescing_key(ROOM_ID, THREAD_ID, SENDER), active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
@@ -1680,7 +1687,7 @@ async def test_editing_a_waiting_message_asks_again_whether_it_is_for_general(
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", *mentions))
+        await _receive(bot, room, _in_thread(paths, "$follow-up", "look at this", *mentions))
         await _queued(bot, "$follow-up")
         assert running.has_pending_human_messages() is (not mentions)
         assert await _shows_waiting(bot, "$follow-up") is (not mentions)
@@ -1693,7 +1700,7 @@ async def test_editing_a_waiting_message_asks_again_whether_it_is_for_general(
             },
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
         }
-        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* look at this", **edit))
+        await _receive(bot, room, _text_message(paths, "$edit", "* look at this", **edit))
         assert running.has_pending_human_messages() is ("general" in edited_mentions)
         assert await _shows_waiting(bot, "$follow-up")
 
@@ -1710,7 +1717,7 @@ async def test_edit_keeps_original_queued_mode_when_notice_is_renewed(tmp_path: 
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
         mentions = ("research",) if renewed else ()
         message = _in_thread(paths, "$follow-up", "look at this", *mentions, **{MID_TURN_MODE_KEY: "queue"})
-        await bot._turn_ingress.handle_text_event(room, message)
+        await _receive(bot, room, message)
         await _queued(bot, "$follow-up")
         if renewed:
             assert running.pending_message_snapshot() == ()
@@ -1731,7 +1738,7 @@ async def test_edit_keeps_original_queued_mode_when_notice_is_renewed(tmp_path: 
                 "m.new_content": new_content,
                 "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
             }
-            await bot._turn_ingress.handle_text_event(room, _text_message(paths, edit_id, "* look at this", **edit))
+            await _receive(bot, room, _text_message(paths, edit_id, "* look at this", **edit))
             (pending,) = [
                 pending
                 for key in keys
@@ -1761,8 +1768,8 @@ async def test_a_waiting_message_records_whether_it_mentions_anyone_and_an_edit_
     async with _general_answering_in_its_thread(tmp_path) as (bot, room, paths, running):
         running.mid_turn_gate = MidTurnGate(active_text="Do the task", evaluate=never_judged)
         running.mid_turn_gate.visible_response_text = "Step 1 done"
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$untagged", "look at this"))
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$tagged", "and this", "general"))
+        await _receive(bot, room, _in_thread(paths, "$untagged", "look at this"))
+        await _receive(bot, room, _in_thread(paths, "$tagged", "and this", "general"))
         await _queued(bot, "$untagged")
         await _queued(bot, "$tagged")
         assert {message.event_id: message.mentions_nobody for message in running.pending_message_snapshot()} == {
@@ -1779,7 +1786,7 @@ async def test_a_waiting_message_records_whether_it_mentions_anyone_and_an_edit_
             },
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$untagged"},
         }
-        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* look at this", **edit))
+        await _receive(bot, room, _text_message(paths, "$edit", "* look at this", **edit))
         assert [
             (message.event_id, message.text, message.mentions_nobody, message.visible_response)
             for message in running.pending_message_snapshot()
@@ -1799,7 +1806,7 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
     to end; asking it to wrap up would hand its unfinished work to the next requester's turn.
     """
     async with _general_answering_in_its_thread(tmp_path) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this"))
+        await _receive(bot, room, _in_thread(paths, "$follow-up", "look at this"))
         await _queued(bot, "$follow-up")
         keys = (
             requester_coalescing_key(ROOM_ID, THREAD_ID, SENDER),
@@ -1819,7 +1826,7 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
             "m.new_content": {"body": "look at this one", "msgtype": "m.text"},
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
         }
-        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* look at this one", **edit))
+        await _receive(bot, room, _text_message(paths, "$edit", "* look at this one", **edit))
         assert not running.has_pending_human_messages()
 
 
@@ -1829,13 +1836,13 @@ async def test_waiting_badges_follow_admission_order_across_hold_back_and_edits(
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
         running.add_waiting_human_message("$first-lock-waiter")
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$held", "look here", "general"))
+        await _receive(bot, room, _in_thread(paths, "$held", "look here", "general"))
         await _queued(bot, "$held")
         (held,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert held.notice is not None
         held.notice.disarm()
 
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$edited", "check this", "research"))
+        await _receive(bot, room, _in_thread(paths, "$edited", "check this", "research"))
         await _queued(bot, "$edited")
         running.add_waiting_human_message("$later-lock-waiter")
         edit = {
@@ -1846,7 +1853,7 @@ async def test_waiting_badges_follow_admission_order_across_hold_back_and_edits(
             },
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$edited"},
         }
-        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* check this", **edit))
+        await _receive(bot, room, _text_message(paths, "$edit", "* check this", **edit))
 
         target = MessageTarget.resolve(ROOM_ID, THREAD_ID, "$running")
         snapshot = bot._response_runner.lifecycle_coordinator.pending_mid_turn_callback(target)
@@ -1878,7 +1885,7 @@ async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp
             sender=_mention_id(paths, "research"),
             room_id=ROOM_ID,
         )
-        await bot._turn_ingress.handle_text_event(room, _route_as_message(route))
+        await _receive(bot, room, _route_as_message(route))
         await _queued(bot, "$route")
         assert [message.event_id for message in running.pending_message_snapshot()] == ["$route"]
 
@@ -1916,7 +1923,7 @@ async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rea
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
         running.bind_active_requester(SENDER)
         message = _in_thread(paths, "$follow-up", "look at this", "general", **{MID_TURN_MODE_KEY: "auto"})
-        await bot._turn_ingress.handle_text_event(room, message)
+        await _receive(bot, room, message)
         await _queued(bot, "$follow-up")
         (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         notice = pending.notice
@@ -1940,7 +1947,7 @@ async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rea
                 },
                 "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
             }
-            await bot._turn_ingress.handle_text_event(room, _text_message(paths, edit_id, "* look at this", **edit))
+            await _receive(bot, room, _text_message(paths, edit_id, "* look at this", **edit))
             assert snapshot() == (queued if assignee == "general" else ())
             if disarmed_by_split:
                 assert pending.notice is notice
@@ -1963,7 +1970,7 @@ async def test_an_edit_that_makes_a_message_wait_records_that_it_mentions_nobody
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "research"))
+        await _receive(bot, room, _in_thread(paths, "$follow-up", "look at this", "research"))
         await _queued(bot, "$follow-up")
         assert not running.has_pending_human_messages()
 
@@ -1971,7 +1978,7 @@ async def test_an_edit_that_makes_a_message_wait_records_that_it_mentions_nobody
             "m.new_content": {"body": "look at this", "msgtype": "m.text"},
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$follow-up"},
         }
-        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* look at this", **edit))
+        await _receive(bot, room, _text_message(paths, "$edit", "* look at this", **edit))
         assert [(message.event_id, message.mentions_nobody) for message in running.pending_message_snapshot()] == [
             ("$follow-up", True),
         ]
@@ -2050,7 +2057,7 @@ async def test_editing_a_waiting_answer_to_a_question_asks_for_no_wrap_up(tmp_pa
     """
     research = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, research=research) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$answer", "2", "research"))
+        await _receive(bot, room, _in_thread(paths, "$answer", "2", "research"))
         await _queued(bot, "$answer")
         keys = (
             requester_coalescing_key(ROOM_ID, THREAD_ID, SENDER),
@@ -2073,7 +2080,7 @@ async def test_editing_a_waiting_answer_to_a_question_asks_for_no_wrap_up(tmp_pa
             },
             "m.relates_to": {"rel_type": "m.replace", "event_id": "$answer"},
         }
-        await bot._turn_ingress.handle_text_event(room, _text_message(paths, "$edit", "* 3", **edit))
+        await _receive(bot, room, _text_message(paths, "$edit", "* 3", **edit))
         assert not running.has_pending_human_messages()
         assert pending.notice is None
 
@@ -2105,7 +2112,7 @@ async def test_a_team_of_private_agents_asks_its_busy_shared_owner_to_wrap_up(
     }
     agents["research"] = AgentConfig(display_name="Research", rooms=[ROOM_ID])
     async with _general_answering_in_its_thread(tmp_path, **agents) as (bot, room, paths, running):
-        await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", *mentions))
+        await _receive(bot, room, _in_thread(paths, "$follow-up", "look at this", *mentions))
         await _queued(bot, "$follow-up")
         assert running.has_pending_human_messages() is waits
         assert await _shows_waiting(bot, "$follow-up") is waits

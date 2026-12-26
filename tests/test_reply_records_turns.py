@@ -1845,6 +1845,33 @@ async def _coalesced_turn(bot: AgentBot) -> ResponseRequest:
     )
 
 
+async def test_queued_edit_withdrawn_during_preparation_leaves_no_visible_reply(tmp_path: Path) -> None:
+    """A replan can restore a command, whose recovery must not find a placeholder as its answer."""
+    bot = await _streaming_bot(tmp_path)
+    await _pending_turn(bot)
+    handed_off = asyncio.Event()
+    model = AsyncMock(return_value="Unreachable.")
+    # Pass admission and the claimed history refresh, then lose the selection during payload preparation.
+    request = replace(
+        _plain_request(_target()),
+        source_event_revisions={"$event": (2, "$edit")},
+        on_lifecycle_lock_acquired=handed_off.set,
+        prepare_source_turn=AsyncMock(
+            side_effect=[SourcePreparation(), SourcePreparation(), RevisionSnapshotChangedError("withdrawn")],
+        ),
+    )
+    with pytest.raises(RevisionSnapshotChangedError, match="withdrawn"):
+        await _answer(bot, request, model)
+
+    assert not handed_off.is_set()
+    model.assert_not_awaited()
+    bot.client.room_send.assert_not_awaited()
+    reply = await _reply(bot)
+    assert reply.event_id is None
+    assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.SUPERSEDED]
+    assert await bot.journal_principal().is_pending("$event")
+
+
 @pytest.mark.parametrize("interruption", ["superseded", "restart"])
 async def test_a_coalesced_turn_retried_message_by_message_answers_each(tmp_path: Path, interruption: str) -> None:
     """A retry that splits a coalesced turn continues its reply for the first message and answers the second anew."""

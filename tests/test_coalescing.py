@@ -186,7 +186,7 @@ def _edit_queued(
     queued = gate.pending_text(room_id, source_event_id, sender)
     if queued is None:
         return False
-    queued[1].revise(body, new_content, for_another_participant=for_another_participant)
+    queued[1].replace_queued_content(body, new_content, for_another_participant=for_another_participant)
     return True
 
 
@@ -4274,7 +4274,11 @@ async def test_an_unreadable_revision_stalls_only_what_must_keep_its_group(
                 waited_past_stall.set()
             msg = "Relations are unreadable"
             raise RuntimeError(msg)
-        view.revise("original", {"msgtype": "m.text", "body": "original"}, for_another_participant=None)
+        view.replace_queued_content(
+            "original",
+            {"msgtype": "m.text", "body": "original"},
+            for_another_participant=None,
+        )
         return True
 
     async def dispatch_batch(turn: PreparedTurn) -> None:

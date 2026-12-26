@@ -137,7 +137,13 @@ class PendingEvent:
     # Held while an edit is stored and shown here, so that no turn takes the text it replaces.
     revising: asyncio.Lock = field(default_factory=asyncio.Lock, compare=False, repr=False)
 
-    def revise(self, body: str, content: Mapping[str, object], *, for_another_participant: bool | None) -> None:
+    def replace_queued_content(
+        self,
+        body: str,
+        content: Mapping[str, object],
+        *,
+        for_another_participant: bool | None,
+    ) -> None:
         """Give this message another revision's text without moving it or changing how it was sent."""
         original = self.event.source.get("content", {})
         self.event = replace(

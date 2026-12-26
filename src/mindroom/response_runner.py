@@ -2189,27 +2189,36 @@ class ResponseRunner:
         )
         activate_run(participation)
         may_show_placeholder = request.contact is None and request.participation is None
-        new_placeholder_event_id = await self._send_placeholder(
-            request,
-            history_scope=history_scope,
-            execution_identity=execution_identity,
-            placeholder_message=(
-                None if not may_show_placeholder else AGENT_PLACEHOLDER if team is None else TEAM_PLACEHOLDER
-            ),
-        )
-        self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
+
+        async def show_placeholder() -> str | None:
+            event_id = await self._send_placeholder(
+                request,
+                history_scope=history_scope,
+                execution_identity=execution_identity,
+                placeholder_message=(
+                    None if not may_show_placeholder else AGENT_PLACEHOLDER if team is None else TEAM_PLACEHOLDER
+                ),
+            )
+            self.locked.start_stop_button(request, event_id or existing_event_id(request))
+            return event_id
+
+        # A queued edit can still revert to a command, whose recovery would mistake a placeholder for its answer.
+        early_placeholder = None if request.has_queued_edit else await show_placeholder()
 
         async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
+            new_placeholder_event_id = early_placeholder
             try:
                 prepared = await self._prepare_claimed_request(
                     request,
-                    placeholder_event_id=new_placeholder_event_id,
+                    placeholder_event_id=early_placeholder,
                     history_scope=history_scope,
                     execution_identity=execution_identity,
                     history_refreshed=refresh_revision and not request.requires_model_history_refresh,
                 )
                 if not isinstance(prepared, ResponseRequest):
                     return prepared
+                if request.has_queued_edit:
+                    new_placeholder_event_id = await show_placeholder()
                 if handle is not None:
                     prepared, notice = await admit_goal(
                         self.deps.replies.store.goals,
