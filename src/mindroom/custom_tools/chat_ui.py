@@ -526,7 +526,7 @@ class ChatUITools(Toolkit):
         if (
             resolved.destination == "room/panel/computer"
             and "agent" in values
-            and values["agent"] != context.client.user_id
+            and values["agent"] not in {context.agent_name, context.client.user_id}
         ):
             return "Only this agent's Computer panel can be opened."
         return values

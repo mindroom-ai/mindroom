@@ -2146,16 +2146,39 @@ async def test_open_ui_emits_only_the_validated_destination(
 @pytest.mark.asyncio
 async def test_open_ui_cannot_redirect_the_notice_room_thread_or_computer(tmp_path: Path) -> None:
     """A valid destination does not allow the model to replace any trusted routing field."""
-    context = replace(_context(tmp_path), correlation_id="$turn")
+    context = _context(tmp_path)
     toolkit = ChatUITools()
     with tool_runtime_context(context):
-        for params in ({"room": "!elsewhere:example.org"}, {"thread": "$other"}, {"agent": "@other:example.org"}):
-            assert json.loads(await toolkit.open_ui("room/panel/computer", params))["status"] == "error"
-        context.client.room_send.assert_not_awaited()
-        await toolkit.open_ui("room/panel/computer", {"agent": context.client.user_id})
+        for params, message in (
+            ({"room": "!elsewhere:example.org"}, "Destination must use the current room."),
+            ({"thread": "$other"}, "Destination must use the current thread."),
+            ({"agent": "@other:example.org"}, "Only this agent's Computer panel can be opened."),
+            ({"agent": "general"}, "Only this agent's Computer panel can be opened."),
+        ):
+            result = json.loads(await toolkit.open_ui("room/panel/computer", params))
+            assert result["status"] == "error"
+            assert result["message"] == message
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_ref", ["short_name", "matrix_id"])
+async def test_open_ui_sends_a_computer_notice_for_either_self_identifier(
+    tmp_path: Path,
+    agent_ref: Literal["short_name", "matrix_id"],
+) -> None:
+    """Both self identifiers send the same sender-bound notice on the first request."""
+    context = replace(_context(tmp_path), correlation_id="$turn")
+    agent = context.agent_name if agent_ref == "short_name" else context.client.user_id
+    toolkit = ChatUITools()
+    with tool_runtime_context(context):
+        result = json.loads(await toolkit.open_ui("room/panel/computer", {"agent": agent}))
+        assert result["status"] == "ok"
+        assert result["event_id"] == "$ui-action"
+        context.client.room_send.assert_awaited_once()
+        assert _sent_content(context)["io.mindroom.ui_action"] == _show_computer_metadata(context, THREAD_ID)
         await toolkit.open_panel("computer")
     context.client.room_send.assert_awaited_once()
-    assert _sent_content(context)["io.mindroom.ui_action"] == _show_computer_metadata(context, THREAD_ID)
 
 
 @pytest.mark.asyncio
