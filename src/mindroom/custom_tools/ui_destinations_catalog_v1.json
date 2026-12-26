@@ -1107,7 +1107,7 @@
     },
     {
       "aliases": [],
-      "auto_openable": true,
+      "auto_openable": false,
       "availability": {
         "platforms": [
           "web",
@@ -1380,9 +1380,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "developer_tools"
-        ]
+        "requires": []
       },
       "description": "",
       "id": "room/settings/developer-tools",
@@ -1542,9 +1540,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "",
       "id": "room/settings/mindroom",
@@ -1596,9 +1592,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "Extra instructions given to every agent answering in this room. Moderators can edit them; they grant agents no extra permissions. Everyone in the room can read them, and room state is not end-to-end encrypted, so do not put secrets here.",
       "fixed_params": {
@@ -1650,9 +1644,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "Default model for every agent, team, and router in this room. Thread overrides still take precedence.",
       "fixed_params": {
@@ -1703,9 +1695,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "Whether a new message must mention an agent or team to get an answer. Default follows MindRoom's configuration for this room. Even with Only when mentioned, agents can answer follow-ups in a thread they already replied in.",
       "fixed_params": {
@@ -1757,9 +1747,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "Whether agents reply in threads or in the main timeline for this room.",
       "fixed_params": {
@@ -1811,9 +1799,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "Extra rules for the titles MindRoom's AI gives this room's threads. They take precedence over the usual title rules.",
       "fixed_params": {
@@ -1866,9 +1852,7 @@
           "ios",
           "android"
         ],
-        "requires": [
-          "mindroom_room"
-        ]
+        "requires": []
       },
       "description": "Model that writes this room's automatic thread titles.",
       "fixed_params": {

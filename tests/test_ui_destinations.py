@@ -84,6 +84,13 @@ def test_fixed_setting_discovery_only_offers_its_value() -> None:
     assert setting["enum"] == ("model",)
 
 
+def test_exact_alias_outranks_substring_matches() -> None:
+    """A legacy destination ID still finds the canonical page before broader matches."""
+    (result,) = search_ui_destinations("settings/general", limit=1)["results"]
+    assert result["destination"] == "settings/appearance"
+    assert result["url"] == "mindroom://ui/settings/appearance"
+
+
 def test_settings_root_keeps_its_passive_discovery_link() -> None:
     """Only an active request replaces the Settings root with a definite section."""
     (result,) = search_ui_destinations("settings", kind="settings_root")["results"]

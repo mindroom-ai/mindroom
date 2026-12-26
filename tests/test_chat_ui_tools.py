@@ -2087,6 +2087,26 @@ async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_canvas_panel_is_discoverable_but_cannot_be_opened_by_open_ui(tmp_path: Path) -> None:
+    """The default toolkit offers a copyable link, not an alternate way to auto-open Canvas."""
+    context = _context(tmp_path)
+    toolkit = ChatUITools()
+    with tool_runtime_context(context):
+        found = json.loads(await toolkit.find_ui("room/panel/canvas", limit=1))
+        denied = json.loads(await toolkit.open_ui("room/panel/canvas"))
+    assert found["status"] == "ok"
+    (match,) = found["results"]
+    assert match["destination"] == "room/panel/canvas"
+    assert match["auto_openable"] is False
+    assert match["markdown"] == (
+        f"[{match['title']}](mindroom://ui/room/panel/canvas?room=%21room%3Aexample.org&thread=%24root)"
+    )
+    assert denied["status"] == "error"
+    assert "can only be opened with a link" in denied["message"]
+    context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("destination", "params", "wire_fields"),
     [

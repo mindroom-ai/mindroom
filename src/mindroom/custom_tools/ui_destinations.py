@@ -386,11 +386,11 @@ def _rank(declaration: _Declaration, query: str) -> int:
         return 1
     title = _words(declaration.title)
     key = _words(declaration.id)
-    if query in {title, key}:
+    aliases = declaration.aliases if isinstance(declaration, _DestinationEntry) else ()
+    if query in {title, key} or any(query == _words(alias) for alias in aliases):
         return 5
     if query in title or query in key:
         return 4
-    aliases = declaration.aliases if isinstance(declaration, _DestinationEntry) else ()
     synonyms = " ".join((*declaration.keywords, *aliases, declaration.kind))
     primary = f"{title} {key} {_words(synonyms)}"
     terms = query.split()
