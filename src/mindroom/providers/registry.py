@@ -29,7 +29,7 @@ from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
-from mindroom.providers.claude_code.settings import ClaudeCodeSettings
+from mindroom.providers.claude_code.settings import ClaudeCodeSettings, ClaudeCodeTarget, configured_profile
 from mindroom.providers.credentials import (
     api_key_env_reference,
     model_with_dashboard_key,
@@ -477,7 +477,7 @@ def _cooldown_key(
     runtime_paths: RuntimePaths,
     execution_identity: ToolExecutionIdentity | None = None,
 ) -> str:
-    """Return the route key, partitioned by Codex credential scope and allowance policy."""
+    """Return the route key, partitioned by subscription target and allowance policy where applicable."""
     base_name = split_model_reference(model_name)[0]
     model = config.models[base_name]
     key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
@@ -488,6 +488,8 @@ def _cooldown_key(
         key += user_codex_cooldown_scope(owner, model.codex_connection)
     elif uses_dashboard_shared_codex(model):
         key += SHARED_CODEX_COOLDOWN_SCOPE
+    elif provider_route(model.provider) == "claude_code":
+        key += f":{ClaudeCodeTarget.resolve(model.extra_kwargs).scope_key}"
     return key
 
 
@@ -646,3 +648,5 @@ def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -
     reject_unsupported_extra_kwargs(extra_kwargs, allowed, provider=model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
         check_extra_kwargs_values(extra_kwargs)
+    elif provider == "claude_code":
+        configured_profile(extra_kwargs)

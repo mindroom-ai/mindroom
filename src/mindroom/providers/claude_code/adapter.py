@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import Capabilities, ModelRequest, StreamEvent, TokenCounter
     from mindroom.providers.claude_code.session import LiveSession
-    from mindroom.providers.claude_code.settings import ClaudeCodeSettings
+    from mindroom.providers.claude_code.settings import ClaudeCodeSettings, ClaudeCodeTarget
     from mindroom.token_counting.requests import RequestParts
 
 __all__ = ["ClaudeCodeProvider"]
@@ -35,15 +35,15 @@ __all__ = ["ClaudeCodeProvider"]
 class ClaudeCodeProvider:
     """A Claude model that the user's signed-in Claude Code answers for.
 
-    ``cli_path`` is the configured executable or the one found on PATH, or None when there is neither. ``scope`` names
-    the conversation whose requests may continue one another's idle Claude Code process, or is None outside one.
+    ``scope`` names the conversation whose requests may continue one another's idle Claude Code process, or is None
+    outside one.
     """
 
     identity: ModelIdentity
     capabilities: Capabilities
     settings: ClaudeCodeSettings
     storage_root: Path
-    cli_path: str | None
+    target: ClaudeCodeTarget
     scope: str | None
     # Claude Code keeps no history MindRoom relies on.
     native_history_route: ClassVar[None] = None
@@ -93,12 +93,12 @@ class ClaudeCodeProvider:
     @property
     def _launch_options(self) -> dict[str, Any]:
         """What every Claude Code process of this model starts with."""
-        return {"model": self.identity.id, "cli_path": self.cli_path, "effort": self.settings.effort}
+        return {"model": self.identity.id, "effort": self.settings.effort}
 
     @property
     def _conversation(self) -> str:
         """Identify whose processes a request may continue or close: no request touches a process of another."""
-        return stable_serialize([self.scope, str(self.storage_root), self.cli_path])
+        return stable_serialize([self.scope, str(self.storage_root), self.target.scope_key])
 
     async def _continue(self, request: ModelRequest, tail: list[Message], session: LiveSession) -> bool:
         """Continue with the messages from the last answer on, if they match the parked process."""
@@ -136,6 +136,7 @@ class ClaudeCodeProvider:
             session = await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
+                target=self.target,
                 system=system,
                 tools=tools,
                 replaces=session,
@@ -208,6 +209,7 @@ class ClaudeCodeProvider:
             await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
+                target=self.target,
                 **self._launch_options,
             ),
         )

@@ -34,6 +34,7 @@ from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers import registry
 from mindroom.providers.claude_code.bridge import ToolBridge
 from mindroom.providers.claude_code.session import LiveSession
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.claude_code.turn import _Step
 from mindroom.providers.openai.adapter_common import SDKClients
 from mindroom.providers.openai.codex_auth import (
@@ -595,7 +596,7 @@ async def test_passive_hooks_codex_stream_and_claude_active_and_parked(tmp_path:
         process=SimpleNamespace(messages=queue),  # type: ignore[arg-type]
         bridge=ToolBridge(names={}),
         provider="Anthropic (Claude Code)",
-        cli_path="/fake/claude",
+        target=ClaudeCodeTarget(cli_path="/fake/claude", scope_key="/fake/claude"),
     )
     active_info = RateLimitInfo(
         status="allowed_warning",
@@ -1026,7 +1027,10 @@ for line in sys.stdin:
     Path({str(apikey_log)!r}).write_text(json.dumps(subtypes), encoding="utf-8")
 """,
     )
-    res_unsupported = await provider_probes.probe_claude_code(str(apikey_cli), FIXED_NOW)
+    res_unsupported = await provider_probes.probe_claude_code(
+        ClaudeCodeTarget.resolve({"cli_path": str(apikey_cli)}),
+        FIXED_NOW,
+    )
     assert res_unsupported.unavailable_reason == "unsupported"
     assert json.loads(apikey_log.read_text(encoding="utf-8")) == ["initialize"]
 
@@ -1370,7 +1374,7 @@ async def test_claude_get_usage_low_percent_display_name_null_limits_and_unrelat
     _mock_usage_scan(monkeypatch, lambda **_kw: _empty_daily_usage())
     mode = ["ok"]
 
-    async def _fake_claude(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
+    async def _fake_claude(_target: ClaudeCodeTarget, now: datetime) -> provider_probes.ProbeResult:
         if mode[0] == "ok":
             return provider_probes.ProbeResult(
                 windows=parsed,
@@ -1561,7 +1565,7 @@ async def test_snapshot_bounds_usage_scan_since_and_shields_single_flight_from_c
         seen_since.append(since if isinstance(since, float) else None)
         return _empty_daily_usage()
 
-    async def _slow_probe(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
+    async def _slow_probe(_target: ClaudeCodeTarget, now: datetime) -> provider_probes.ProbeResult:
         nonlocal probe_calls
         probe_calls += 1
         probe_started.set()
@@ -2008,7 +2012,7 @@ def _setup_async_usage_env(
 ) -> tuple[Config, Any, list[float], list[int]]:
     clock, probe_calls = [100.0], [0]
 
-    async def _fast_probe(_cli: str | None, now: datetime) -> provider_probes.ProbeResult:
+    async def _fast_probe(_target: ClaudeCodeTarget, now: datetime) -> provider_probes.ProbeResult:
         probe_calls[0] += 1
         window = build_window(window_id="five_hour", kind="session", label="5-hour window", used_percent=25.0)
         return provider_probes.ProbeResult(

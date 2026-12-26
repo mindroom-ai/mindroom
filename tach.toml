@@ -17651,6 +17651,7 @@ visibility = ["mindroom.usage.codex_quota", "mindroom.usage.provider_limits"]
 path = "mindroom.usage.provider_accounts"
 depends_on = [
     "mindroom.credentials.manager",
+    "mindroom.providers.claude_code",
     "mindroom.providers.openai",
     "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
@@ -17692,6 +17693,7 @@ depends_on = [
     "mindroom.model_defaults",
     "mindroom.credentials.manager",
     "mindroom.ai_policy",
+    "mindroom.providers.claude_code",
     "mindroom.providers.key_checks",
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",

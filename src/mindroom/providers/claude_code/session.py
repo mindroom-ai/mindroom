@@ -6,7 +6,6 @@ import asyncio
 import os
 import re
 import shlex
-import shutil
 import stat
 import sys
 import tempfile
@@ -45,9 +44,10 @@ if TYPE_CHECKING:
     from claude_agent_sdk import ClaudeSDKClient, RateLimitInfo
 
     from mindroom.llm.provider import ToolSpec
+    from mindroom.providers.claude_code.settings import ClaudeCodeTarget
     from mindroom.providers.session_prompt import Answer
 
-__all__ = ["NOT_SIGNED_IN", "SESSIONS", "LiveSession"]
+__all__ = ["SESSIONS", "LiveSession"]
 
 logger = get_logger(__name__)
 
@@ -80,8 +80,6 @@ _ISOLATION_ENV = {
 _SDK_PARENT_ENV = {"CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"}
 # How Claude Code names the plans of a Claude subscription; an account without one is "Claude API".
 _PLAN = re.compile(r"Claude (Pro|Team|Enterprise|(?:Max|Ultra)( \d+x)?)")
-_SIGN_IN_HINT = "Run `claude auth login` as the user that runs MindRoom."
-NOT_SIGNED_IN = f"Claude Code is not signed in. {_SIGN_IN_HINT}"
 _NOT_FOUND = (
     "Claude Code was not found. Install it (https://claude.com/claude-code), run `claude auth login` as the user "
     "that runs MindRoom, and set `extra_kwargs.cli_path` if `claude` is not on MindRoom's PATH."
@@ -101,7 +99,7 @@ class LiveSession(LiveProcess):
     process: ClaudeProcess
     bridge: ToolBridge
     provider: str
-    cli_path: str = "default"
+    target: ClaudeCodeTarget
     inventoried: bool = False
     counted: dict[str, int] = field(default_factory=dict)
     ledger: dict[str, int] = field(default_factory=dict)
@@ -118,7 +116,7 @@ class LiveSession(LiveProcess):
         utilization = 1.0 if info.utilization is None and info.status == "rejected" else info.utilization
         with suppress(Exception):
             record_claude_rate_limit(
-                self.cli_path,
+                self.target.scope_key,
                 rate_limit_type=info.rate_limit_type,
                 utilization=utilization,
                 resets_at=info.resets_at,
@@ -147,8 +145,8 @@ class LiveSession(LiveProcess):
         try:
             await self.process.client.query(user_message(blocks))
         except ClaudeSDKError as error:
-            msg = f"Claude Code stopped: {error}"
-            raise ProviderUnavailable(msg, provider=self.provider) from error
+            msg = f"Claude Code stopped: {self.target.redact(str(error))}"
+            raise ProviderUnavailable(msg, provider=self.provider) from (None if self.target.profile else error)
 
 
 def _ignored_refusal(message: UserMessage, bridge: ToolBridge) -> set[str] | None:
@@ -167,7 +165,7 @@ def _ignored_refusal(message: UserMessage, bridge: ToolBridge) -> set[str] | Non
     return ids if len(ids) == len(message.content) else None
 
 
-def _startup_error(info: dict[str, Any] | None, provider: str) -> AuthenticationFailed | None:
+def _startup_error(info: dict[str, Any] | None, provider: str, target: ClaudeCodeTarget) -> AuthenticationFailed | None:
     """Return why the Claude Code that answered with ``info`` at start-up must not get a prompt, or None.
 
     Only a binary that sends prompts verbatim, signed in to a plan of a Claude subscription and nothing else, passes.
@@ -179,31 +177,39 @@ def _startup_error(info: dict[str, Any] | None, provider: str) -> Authentication
     other = account.get("apiKeySource") or account.get("tokenSource")
     if match is None or tuple(map(int, match.groups())) < _MIN_VERSION:
         minimum = ".".join(map(str, _MIN_VERSION))
-        message = f"Claude Code {version} is too old; {minimum} or later is required. Run `claude update`."
+        message = (
+            f"Claude Code {target.redact(version)} is too old; {minimum} or later is required. Run `claude update`."
+        )
     elif other == "none":
-        message = NOT_SIGNED_IN
+        message = f"Claude Code is not signed in. {target.sign_in_hint}"
     elif other not in (None, "claude.ai"):
         message = (
-            f"Claude Code would use a credential from {other} instead of your Claude sign-in. Remove it and "
-            "run `claude auth login`, or use `provider: anthropic` to pay with a key."
+            f"Claude Code would use a credential from {target.redact(str(other))} instead of your Claude sign-in. "
+            "Remove it. "
+            f"{target.sign_in_hint} To pay with a key, use `provider: anthropic`."
         )
     elif account.get("apiProvider") != "firstParty" or not _PLAN.fullmatch(str(account.get("subscriptionType"))):
-        message = f"Claude Code is not signed in to a Claude subscription. {_SIGN_IN_HINT}"
+        message = f"Claude Code is not signed in to a Claude subscription. {target.sign_in_hint}"
     else:
         return None
     return AuthenticationFailed(message, provider=provider, status_code=401)
 
 
-async def _refuse_unless_ready(client: ClaudeSDKClient, bridge: ToolBridge, provider: str, cli: Path) -> None:
+async def _refuse_unless_ready(
+    client: ClaudeSDKClient,
+    bridge: ToolBridge,
+    provider: str,
+    target: ClaudeCodeTarget,
+) -> None:
     """Raise unless Claude Code may get a prompt: signed in to a subscription, with exactly the tools MindRoom offers.
 
     Its tool server connects a moment after it starts, so that is awaited.
     """
     info = await client.get_server_info()
     # The rest of what Claude Code says at start-up names the account, which is never logged.
-    version = (info or {}).get("claude_code_version")
-    logger.debug("claude_code_started", cli=str(cli), version=version)
-    if (refused := _startup_error(info, provider)) is not None:
+    version = str((info or {}).get("claude_code_version") or "unknown")
+    logger.debug("claude_code_started", cli=target.redact(target.cli_path or ""), version=target.redact(version))
+    if (refused := _startup_error(info, provider, target)) is not None:
         raise refused
     wanted = bridge.expected_inventory()
     while True:
@@ -221,25 +227,27 @@ async def _refuse_unless_ready(client: ClaudeSDKClient, bridge: ToolBridge, prov
         await asyncio.sleep(0.05)
 
 
-def _prepare(root: Path, system: str, provider: str, cli_path: str | None) -> tuple[Path, Path | None, Path, Path]:
-    """Resolve the CLI and prepare its private launcher, empty working directory, and optional prompt file."""
-    resolved = shutil.which(cli_path) if cli_path else None
-    if resolved is None or not (cli := Path(resolved).absolute()).is_file():
+def _prepare(root: Path, system: str, provider: str, target: ClaudeCodeTarget) -> tuple[Path, Path | None, Path]:
+    """Check the launch target and prepare its launcher, empty working directory, and optional prompt file."""
+    if target.cli_path is None or not Path(target.cli_path).is_file():
         raise AuthenticationFailed(_NOT_FOUND, provider=provider)
+    if not target.profile_available():
+        msg = f"The configured Claude Code profile directory is missing or unavailable. {target.sign_in_hint}"
+        raise AuthenticationFailed(msg, provider=provider, status_code=401)
     home = root / "claude_code"
     cwd = home / "cwd"
     for directory in (home, cwd):
         if directory.is_symlink():
-            msg = f"Claude Code runtime directory is a symlink: {directory}"
+            msg = f"Claude Code runtime directory is a symlink: {target.redact(str(directory))}"
             raise ProviderError(msg, provider=provider)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory.chmod(0o700)
     if any(cwd.iterdir()):
-        msg = f"Claude Code working directory is not empty: {cwd}"
+        msg = f"Claude Code working directory is not empty: {target.redact(str(cwd))}"
         raise ProviderError(msg, provider=provider)
     launcher = _prepare_launcher(home, provider)
     if not system:
-        return cwd, None, launcher, cli
+        return cwd, None, launcher
     # A system prompt is too long for a command line.
     descriptor, path = tempfile.mkstemp(dir=home)
     prompt = Path(path)
@@ -250,7 +258,7 @@ def _prepare(root: Path, system: str, provider: str, cli_path: str | None) -> tu
         with suppress(OSError):
             prompt.unlink(missing_ok=True)
         raise
-    return cwd, prompt, launcher, cli
+    return cwd, prompt, launcher
 
 
 @cache
@@ -279,6 +287,7 @@ def _prepare_launcher(home: Path, provider: str) -> Path:
 async def _launch(
     provider: str,
     storage_root: Path,
+    target: ClaudeCodeTarget,
     system: str,
     tools: Sequence[ToolSpec],
     options: dict[str, Any],
@@ -288,8 +297,8 @@ async def _launch(
     try:
         try:
             bridge = ToolBridge(names=tool_names(tools, provider))
-            cli_path = options.get("cli_path")
-            cwd, prompt, launcher, cli = await asyncio.to_thread(_prepare, storage_root, system, provider, cli_path)
+            cwd, prompt, launcher = await asyncio.to_thread(_prepare, storage_root, system, provider, target)
+            assert target.cli_path is not None
             keep = {"CLAUDE_CODE_ENTRYPOINT", *_ISOLATION_ENV}  # Fail safe if the SDK adds other prefixed settings.
             sdk_options = ClaudeAgentOptions(
                 **options,
@@ -304,11 +313,11 @@ async def _launch(
                 # Without it a user's ``@/path`` would make Claude Code read that file.
                 verbatim_prompts=True,
                 include_partial_messages=True,
-                env={**_ISOLATION_ENV, CLI_ENV: str(cli), KEEP_ENV: " ".join(sorted(keep))},
+                env={**_ISOLATION_ENV, **target.child_env, CLI_ENV: target.cli_path, KEEP_ENV: " ".join(sorted(keep))},
                 extra_args={"no-session-persistence": None},
                 max_buffer_size=_MAX_MESSAGE_BYTES,
                 client_app=f"mindroom/{__version__}",
-                stderr=lambda line: logger.debug("claude_code_stderr", line=line),
+                stderr=lambda line: logger.debug("claude_code_stderr", line=target.redact(line)),
             )
             sdk_options.cli_path = launcher
             if tools:
@@ -316,9 +325,9 @@ async def _launch(
                 sdk_options.mcp_servers = {SERVER_NAME: {"type": "sdk", "name": SERVER_NAME, "instance": server}}
                 sdk_options.allowed_tools = [f"{TOOL_PREFIX}*"]
             process = await ClaudeProcess.open(sdk_options, messages=bridge.messages)
-            session = LiveSession(process, bridge, provider, cli_path=str(cli))
+            session = LiveSession(process, bridge, provider, target)
             async with asyncio.timeout(_READY_SECONDS):
-                await _refuse_unless_ready(process.client, bridge, provider, cli)
+                await _refuse_unless_ready(process.client, bridge, provider, target)
         finally:
             # Claude Code read the prompt when it started.
             if prompt is not None:
@@ -327,11 +336,11 @@ async def _launch(
         if session is not None:
             await session.close()
         if isinstance(error, CLINotFoundError):
-            raise AuthenticationFailed(_NOT_FOUND, provider=provider) from error
+            raise AuthenticationFailed(_NOT_FOUND, provider=provider) from (None if target.profile else error)
         # The SDK raises a plain exception for a request about its state that Claude Code rejects.
         if isinstance(error, Exception) and not isinstance(error, ProviderError):
-            msg = f"Claude Code did not start: {error or type(error).__name__}"
-            raise ProviderUnavailable(msg, provider=provider) from error
+            msg = f"Claude Code did not start: {target.redact(str(error) or type(error).__name__)}"
+            raise ProviderUnavailable(msg, provider=provider) from (None if target.profile else error)
         raise
     return session
 
@@ -342,6 +351,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
         *,
         provider: str,
         storage_root: Path,
+        target: ClaudeCodeTarget,
         system: str = "",
         tools: Sequence[ToolSpec] = (),
         replaces: LiveSession | None = None,
@@ -353,7 +363,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
             raise AuthenticationFailed(msg, provider=provider)
         session = await self.open(
             provider,
-            partial(_launch, provider, storage_root, system, tools, options),
+            partial(_launch, provider, storage_root, target, system, tools, options),
             storage_root=storage_root,
             replaces=replaces,
         )
