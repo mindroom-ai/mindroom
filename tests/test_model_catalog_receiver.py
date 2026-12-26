@@ -205,7 +205,8 @@ async def test_catalog_acquires_the_shared_crypto_lock_once_for_members_and_once
 
     async with lock:  # Another operation owns the client's shared lock.
         answer = asyncio.create_task(callback(request()))
-        await membership_waiting.wait()
+        async with asyncio.timeout(5):
+            await membership_waiting.wait()
         assert acquisitions == []
     await answer
 
