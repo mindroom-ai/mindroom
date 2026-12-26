@@ -31902,8 +31902,9 @@ Always back up configuration and persistent storage before replacing the running
 
 Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
 Do not downgrade in place or allow automatic rollback: after an edit is withdrawn, a pending receipt can temporarily contain an empty body that older backends cannot reconstruct.
-To roll back, stop all writers, preserve the upgraded state separately and restore the pre-upgrade backup before starting the older backend.
-The backup does not include messages accepted after it was taken.
+To roll back, stop all writers, preserve the upgraded state separately and restore the pre-upgrade backup.
+The backup omits later messages and can mark work as pending even if a tool already completed it after the upgrade.
+Before starting the older backend, compare pending work with the preserved state and reconcile any external actions to avoid repeating them.
 
 ## Requester-only goal waits
 

@@ -1016,16 +1016,22 @@ def _record_queued_edit_hook_bodies(
     *,
     withdraw_at: str,
     edited_body: str,
+    withdraw_edit: Callable[[], Awaitable[None]],
 ) -> list[str]:
     bodies: list[str] = []
 
     async def check_revision(_self: IngressHookRunner, *, envelope: MessageEnvelope, **_kwargs: object) -> bool:
         bodies.append(envelope.body)
+        if withdraw_at == "during-suppression" and envelope.body == edited_body:
+            await withdraw_edit()
+            return True
         if withdraw_at == "claimed-suppressed":
             return envelope.body == "Original question"
         return withdraw_at == "snapshot" and envelope.body == edited_body
 
-    if withdraw_at in {"snapshot", "claimed-suppressed"} or withdraw_at.startswith("command-started-elsewhere"):
+    if withdraw_at in {"snapshot", "during-suppression", "claimed-suppressed"} or withdraw_at.startswith(
+        "command-started-elsewhere",
+    ):
         monkeypatch.setattr(IngressHookRunner, "emit_message_received_hooks", check_revision)
     return bodies
 
@@ -1037,6 +1043,7 @@ def _record_queued_edit_hook_bodies(
         ("queued", "Original question"),
         ("queued-db-error", "Original question"),
         ("snapshot", "Original question"),
+        ("during-suppression", "Original question"),
         ("command", "Original question"),
         ("command-started-elsewhere", None),
         ("command-started-elsewhere-then-text", None),
@@ -1134,7 +1141,12 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
 
-    hook_bodies = _record_queued_edit_hook_bodies(monkeypatch, withdraw_at=withdraw_at, edited_body=edited_body)
+    hook_bodies = _record_queued_edit_hook_bodies(
+        monkeypatch,
+        withdraw_at=withdraw_at,
+        edited_body=edited_body,
+        withdraw_edit=lambda: withdraw(latest),
+    )
     prompt_summary = AsyncMock()
     if root is None:
         turn.bot.config.defaults.thread_summary_first_threshold = 1
@@ -1212,6 +1224,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
 
     assert hook_bodies == {
         "snapshot": ["Original question"],
+        "during-suppression": [edited_body, "Original question"],
         "claimed-suppressed": [edited_body, "Original question"],
     }.get(withdraw_at, [])
     if withdraw_at == "queued-db-error":

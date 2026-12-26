@@ -1850,11 +1850,11 @@ class _CoalescingDrainCoordinator:
                 await self.gate._abandon_lane_slots(slots, self.context)
                 return
 
-    async def _await_active_drain_tasks(self) -> tuple[bool, bool]:
-        """Await active drains; return (abandoned, still_pending)."""
+    async def _await_active_drain_tasks(self) -> bool:
+        """Await active drains; return whether the budget ran out first, which abandons all remaining work."""
         tasks_to_await = self._active_drain_tasks()
         if not tasks_to_await:
-            return False, False
+            return False
         if not self.gate._is_bounded_drain(self.context):
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
             pending: set[asyncio.Task[None]] = set()
@@ -1866,13 +1866,9 @@ class _CoalescingDrainCoordinator:
             # A terminal root's done callback may still own its claimed admissions.
             await asyncio.sleep(0)
         if not pending:
-            return False, False
-        if not any(
-            gate.drain_task in pending and gate.phase is _GatePhase.IN_FLIGHT for gate in self.gate._owned_gates()
-        ):
-            return False, True
+            return False
         await self._abandon_gate_work_for_bounded_shutdown()
-        return True, False
+        return True
 
     async def _drain_once(self) -> bool:
         await self._drain_lanes()
@@ -1889,11 +1885,8 @@ class _CoalescingDrainCoordinator:
             self.gate._ensure_drain_task(key, gate)
             self.gate._wake(gate)
 
-        abandoned, active_pending = await self._await_active_drain_tasks()
-        if abandoned:
+        if await self._await_active_drain_tasks():
             return True
-        if active_pending:
-            return False
         return self.gate.lanes.all_settled() and not self._active_drain_tasks()
 
     def _clear_context(self) -> None:

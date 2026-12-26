@@ -3521,6 +3521,60 @@ async def test_bounded_shutdown_closes_metadata_for_abandoned_ready_work() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ready_timeout_seconds", [0.0, 0.01])
+async def test_bounded_drain_abandons_a_stalled_read_before_its_claim(ready_timeout_seconds: float) -> None:
+    """A queued message still waiting for its surviving text must not hold shutdown past its budget."""
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    reads: list[str] = []
+    batches: list[tuple[str, ...]] = []
+
+    async def stalled_read(_view: PendingEvent) -> bool:
+        read_started.set()
+        try:
+            await release_read.wait()
+        except asyncio.CancelledError:
+            reads.append("cancelled")
+            raise
+        return True
+
+    async def dispatch_batch(turn: PreparedTurn) -> None:
+        batches.append(turn.handled_turn.source_event_ids)
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        refresh_queued_revision=stalled_read,
+    )
+    event = _text_event("$edited:localhost", "withdrawn", 1_000_000)
+    event.source["content"][ROUTE_REVISION_KEY] = [1_000_001, "$edit:localhost"]
+    edited = _pending(event)
+    edited.claim = claim = live_turn_claim("$edited:localhost")
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    other_key = requester_coalescing_key("!room:localhost", "$other:localhost", "@user:localhost")
+    await _admit_ready(gate, key, edited)
+    try:
+        await asyncio.wait_for(read_started.wait(), timeout=1)
+        await _admit_ready(gate, other_key, _pending(_text_event("$ready:localhost", "ready", 1_000_002)))
+        assert not batches
+
+        result = await asyncio.wait_for(gate.drain_all(ready_timeout_seconds=ready_timeout_seconds), timeout=1)
+
+        assert not result.completed
+        assert result.dispatch_cancelled_count == 1
+        assert result.dropped_ready_count == 1
+        # The drain cancels the first read, and then the one its replacement task started.
+        assert reads == ["cancelled", "cancelled"]
+        assert batches == [("$ready:localhost",)]
+        assert not turn_claim_is_live(claim)
+        assert not gate.has_pending_source_event("$edited:localhost")
+    finally:
+        release_read.set()
+        await gate.drain_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ready_timeout_seconds", [None, 0.0, 0.1])
 async def test_drain_all_waits_for_cancelled_root_claim_cleanup(ready_timeout_seconds: float | None) -> None:
     """A root dispatch cancelled before starting releases its claim in its done callback."""

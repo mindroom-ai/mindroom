@@ -1393,7 +1393,8 @@ class TurnDispatcher:
             hooks_start,
             suppressed=suppressed,
         )
-        if not suppressed:
+        # The hook's verdict only covers the revision it saw before yielding.
+        if not suppressed or not await self._check_queued_revisions(turn):
             return False
         await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
         return True
