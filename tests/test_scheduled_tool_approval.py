@@ -3184,11 +3184,20 @@ async def test_replacement_arguments_run_only_under_an_any_arguments_approval(
 
 
 @pytest.mark.asyncio
-async def test_scheduled_any_arguments_cannot_add_a_setting_focus_to_a_plain_wrapper(
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        {"section": "notifications", "setting": "notificationSound"},
+        {"section": "server-accounts"},
+    ],
+    ids=["focused-tile", "new-section"],
+)
+async def test_scheduled_any_arguments_cannot_open_a_new_settings_target(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
+    replacement: dict[str, object],
 ) -> None:
-    """An existing scheduled plain Settings approval cannot be spent on a newly focused tile."""
+    """An existing scheduled Settings approval cannot be spent on a focused tile or new section."""
     journal = journal_database()
     manager = _manager(journal, tmp_path, [])
     binding = replace(
@@ -3207,11 +3216,7 @@ async def test_scheduled_any_arguments_cannot_add_a_setting_focus_to_a_plain_wra
         assert (await _decide(manager, "approved", scheduled_scope=ANY_ARGUMENTS)).consumed
         assert await _arm(manager) == "armed"
         agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
-        result = await _run(
-            manager,
-            agent,
-            arguments_json=canonical_arguments({"section": "notifications", "setting": "notificationSound"}),
-        )
+        result = await _run(manager, agent, arguments_json=canonical_arguments(replacement))
         assert "only the stored arguments" in _failed_answer(result)
         assert await _binding_column(journal, "consumed_at_ns") is None
     finally:

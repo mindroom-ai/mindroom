@@ -104,7 +104,7 @@ The `chat_ui` toolkit exposes two new functions while preserving existing tool n
 Tool restrictions and approval policies stay strictly equivalent so `open_ui` never bypasses existing controls:
 - `ToolkitFinishing` records explicit `exclude_tools` names so `open_ui` refuses any `settings` or `settings/*` destination when `open_settings` is excluded and refuses any `room/panel/*` destination (including plugin panels) when `open_panel` is excluded, while explicit `include_tools` allowlists continue to control which functions are offered.
 - `ToolMetadata.approval_aliases` accepts `ApprovalAlias | tuple[ApprovalAlias, ...]` (preserving the existing `ApprovalAlias` constructor and single-alias API), and `chat_ui` registers `open_ui` against both `open_settings` and `open_panel` approval judges so existing approval rules on `open_settings` or `open_panel` (including argument-specific rules) also gate equivalent `open_ui` calls and fail closed on missing or invalid `destination` arguments.
-- Approval cards for `open_ui` and focused `open_settings` cover only the specific call because timed grants or scheduled any-arguments approvals would also cover different destinations or tiles.
+- Approval cards for `open_ui` and for `open_settings` calls outside the original unfocused sections cover only the specific call, so existing timed grants and scheduled any-arguments approvals do not gain access to newer pages or tiles.
 - Approval scripts get the original inputs for legacy wrapper calls, including omitted arguments, and the established legacy section for new equivalent spellings; other spellings can add argument-specific requirements but cannot relax the primary decision.
 
 Sender and room binding stay strict on agent requests:

@@ -5432,7 +5432,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.ui_destinations"
 depends_on = ["mindroom.matrix.ui_destination_links"]
-visibility = ["mindroom.custom_tools.chat_ui", "mindroom.tools.chat_ui"]
+visibility = ["mindroom.custom_tools.chat_ui", "mindroom.tool_approval_grants", "mindroom.tools.chat_ui"]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_authority"
@@ -23095,6 +23095,7 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.tool_aliases",
     "mindroom.credentials.manager",
+    "mindroom.custom_tools.ui_destinations",
     "mindroom.mcp.config",
     "mindroom.reactive_triggers.authoring",
     "mindroom.tool_system.placement",

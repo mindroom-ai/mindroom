@@ -15,6 +15,7 @@ from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.models import TOOL_PRESETS, ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
+from mindroom.custom_tools.ui_destinations import validate_ui_destination
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
 from mindroom.tool_system.placement import primary_owns_tool_settings
@@ -338,10 +339,19 @@ def requires_exact_chat_navigation_approval(
     arguments: dict[str, object],
     toolkit_name: str | None,
 ) -> bool:
-    """Do not let a broad approval cover a different Chat destination or a newly focused Settings tile."""
-    return (tool_name == "open_ui" or (tool_name == "open_settings" and arguments.get("setting") is not None)) and (
-        toolkit_name is None or "chat_ui" in _candidate_toolkits(config, toolkit_name)
-    )
+    """Keep broad Chat navigation approvals within the original unfocused Settings pages."""
+    if tool_name not in {"open_ui", "open_settings"} or (
+        toolkit_name is not None and "chat_ui" not in _candidate_toolkits(config, toolkit_name)
+    ):
+        return False
+    section = arguments.get("section", "general")
+    if tool_name == "open_ui" or arguments.get("setting") is not None or not isinstance(section, str):
+        return True
+    try:
+        wire = validate_ui_destination(f"settings/{section}").wire
+    except ValueError:
+        return True
+    return wire is None or wire.legacy_action != "open_settings"
 
 
 def _grant_excluded(config: Config, tool_name: str, arguments: dict[str, object], toolkit_name: str | None) -> bool:

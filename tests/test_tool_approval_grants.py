@@ -668,16 +668,17 @@ async def test_republished_receipt_aliases_remain_terminal(
             {"section": "notifications"},
             {"section": "notifications", "setting": "notificationSound"},
         ),
+        ("open_settings", {"section": "notifications"}, {"section": "server-accounts"}),
     ],
 )
-async def test_chat_navigation_grants_do_not_cover_focused_settings(
+async def test_chat_navigation_grants_do_not_cover_new_settings_targets(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     tool_name: str,
     first_args: dict[str, object],
     next_args: dict[str, object],
 ) -> None:
-    """Both Chat navigation entry points require separate consent to focus a different tile."""
+    """Existing Settings grants cannot cover new pages or focused tiles."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     config = Config()
@@ -726,7 +727,7 @@ async def test_chat_navigation_grants_do_not_cover_focused_settings(
         assert "auto_approve_options" not in await card_content(store, second_card)
         assert await _call_row(journal, "second") == (None, None)
         if timed:
-            await card("plain", first_args, timed=True)
+            await card("plain", {"section": "general"}, timed=True)
             assert await _call_row(journal, "plain") == ("approved", "@human:test")
     finally:
         await manager.shutdown()
@@ -1566,7 +1567,17 @@ def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
         ("open_ui", {"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}, True),
         ("open_ui", {"destination": "invalid"}, True),
         ("open_settings", {"setting": "messageSpacing"}, True),
+        ("open_settings", {"section": "server-accounts"}, True),
+        ("open_settings", {"section": "invalid"}, True),
+        ("open_settings", {"section": None}, True),
+        ("open_settings", {"section": "appearance"}, False),
         ("open_settings", {"section": "general"}, False),
+        ("open_settings", {"section": "account"}, False),
+        ("open_settings", {"section": "notifications"}, False),
+        ("open_settings", {"section": "devices"}, False),
+        ("open_settings", {"section": "emojis-stickers"}, False),
+        ("open_settings", {"section": "developer"}, False),
+        ("open_settings", {"section": "about"}, False),
         ("open_settings", {"setting": None}, False),
     ],
 )
