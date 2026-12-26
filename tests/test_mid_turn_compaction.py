@@ -3420,6 +3420,50 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
     assert result["function_response"]["id"] == "one"
 
 
+@pytest.mark.parametrize(
+    ("window", "compaction", "tool", "thresholds"),
+    [
+        (200_000, CompactionConfig(), None, "160k tokens (the second number after `ctx`), and no later than 184k"),
+        (1_000_000, CompactionConfig(), False, "800k tokens (the second number after `ctx`), and no later than 984k"),
+        (200_000, CompactionConfig(), True, "160k tokens (the second number after `ctx`), and no later than 184k"),
+        (200_000, CompactionConfig(threshold_tokens=199_000), None, "184k tokens (the second number after `ctx`)"),
+        (200_000, CompactionConfig(enabled=False), False, None),
+        (None, CompactionConfig(), False, None),
+        (4_000, CompactionConfig(), None, None),
+    ],
+)
+async def test_reply_explains_automatic_compaction_only_when_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    window: int | None,
+    compaction: CompactionConfig,
+    tool: bool | None,
+    thresholds: str | None,
+) -> None:
+    """The first request describes the scope's real budget and only recommends reachable tools."""
+    config, paths = _make_config(tmp_path, context_window=window, defaults_compaction=compaction)
+    config.agents["test_agent"].tools = [] if tool is None else [ToolConfigEntry(name="compact_context", defer=tool)]
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    assert (await ai_response(make_turn_context("test_agent"), paths, config)).text == "Done."
+
+    [request] = model.requests
+    stable = request.messages[0].get_content_string()
+    _, paragraph = stable.split("never reply to them.", 1)
+    if thresholds is None:
+        assert "MindRoom compacts your context" not in paragraph
+    else:
+        expected = (
+            f"MindRoom compacts your context automatically once it passes {thresholds}: "
+            "earlier messages become a summary and you continue the same work. "
+            "A filling context is not a reason to stop, wrap up, hand work over or skip steps."
+        )
+        if tool is not None:
+            expected += " You can also compact sooner with `compact_context`, for example between phases of the work."
+        assert paragraph.split("\n\n")[1] == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("surface", "cache", "cache_label"),
