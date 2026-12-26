@@ -1715,6 +1715,7 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: C901, PLR09
     ("restored", "first_text", "stage"),
     [
         pytest.param("/model default", False, "visible", id="visible-reply"),
+        pytest.param("/model default", False, "visible-goal", id="visible-goal"),
         pytest.param("/model default", False, "claimed", id="claimed-but-unshown"),
         pytest.param("/model default", False, "tool", id="unshown-tool"),
         pytest.param("/goal write the report", False, "visible", id="goal-start"),
@@ -1731,7 +1732,7 @@ async def test_restart_keeps_reply_ownership_when_a_withdrawn_edit_restores_a_co
     withdraw_at: str,
 ) -> None:
     """A restored command or goal never takes over a reply that showed output or ran a tool."""
-    shown = stage == "visible"
+    shown = stage in {"visible", "visible-goal"}
     ran_tool = stage == "tool"
     running = asyncio.Event()
     turn = await _turn(
@@ -1749,7 +1750,8 @@ async def test_restart_keeps_reply_ownership_when_a_withdrawn_edit_restores_a_co
     latest = "$question-edit"
     original = raw(_SOURCE, restored if first_text else "Original question", ts=1, sender=_REQUESTER)
     command = raw("$command-edit", restored, ts=2, sender=_REQUESTER, replaces=_SOURCE)
-    question = raw(latest, "Latest question", ts=3, sender=_REQUESTER, replaces=_SOURCE)
+    withdrawn = "/goal compare the forecasts" if stage == "visible-goal" else "Latest question"
+    question = raw(latest, withdrawn, ts=3, sender=_REQUESTER, replaces=_SOURCE)
     server = FakeClient(events={_SOURCE: original}, relations={} if first_text else {_SOURCE: [command]})
     monkeypatch.setattr(turn.bot.client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(turn.bot.client, "room_get_event_relations", server.room_get_event_relations)
@@ -1836,7 +1838,7 @@ async def test_restart_keeps_reply_ownership_when_a_withdrawn_edit_restores_a_co
     if resume:
         contents = "\n".join(_contents(requests[0]))
         assert restored in contents
-        assert "Latest question" not in contents
+        assert withdrawn not in contents
         completed = await _reply(recovered, _SOURCE)
         assert completed.reply_id == interrupted.reply_id
         assert await recovered.bot._reply_runtime.reply_tool_calls(completed.reply_id) == recorded

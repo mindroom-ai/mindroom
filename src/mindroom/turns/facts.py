@@ -89,7 +89,13 @@ class IngressFacts:
     command_plugins: ConfigPlugins | None = field(default=None, compare=False, repr=False)
     recovering_command: bool = False
     suppress_command: bool = False
+    # Whether text that replaces this event's recorded goal in the queue is conversation: the goal's reply stands.
+    suppress_replacement: bool = False
     _mixed_authorship: bool = field(default=False, kw_only=True, repr=False)
+
+    def for_replacement(self) -> IngressFacts:
+        """Return these facts for other text of the same message."""
+        return replace(self, suppress_command=self.suppress_command or self.suppress_replacement)
 
     @property
     def routed_event_id(self) -> str | None:

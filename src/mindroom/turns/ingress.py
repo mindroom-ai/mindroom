@@ -392,8 +392,8 @@ class TurnIngress:
         # A command that started here finishes from its checkpoint, even when a withdrawal left no text to parse.
         resume = local is True
         # Any other replay settles who owns the message before its text counts: a withdrawal can still change that text.
-        if local is None and await self._stays_conversation(prepared_event, facts, command_text, edited=edited):
-            facts = replace(facts, suppress_command=True)
+        if local is None:
+            facts = await self._with_reply_ownership(prepared_event, facts, command_text, edited=edited)
         is_command = resume or command_for(facts, command_text) is not None
         if (
             not is_command
@@ -427,15 +427,18 @@ class TurnIngress:
         )
         return TurnDispatchOutcome.DEFERRED
 
-    async def _stays_conversation(
+    async def _with_reply_ownership(
         self,
         event: PreparedIngress,
         facts: IngressFacts,
         text: str,
         *,
         edited: bool,
-    ) -> bool:
-        """Return whether a replayed message already belongs to a conversation, whatever text it holds now or later."""
+    ) -> IngressFacts:
+        """Keep a replayed message conversation when it already belongs to one, whatever text it holds now or later.
+
+        The goal its turn recorded, at that exact revision, stays a goal until other text replaces it.
+        """
         goal = source_disposition_for(facts, text) if command_for(facts, text) is None else None
         # Only these can have such a turn, so a new ordinary message is not looked up.
         if not (
@@ -443,17 +446,20 @@ class TurnIngress:
             or event.event_id in self.deps.response_runner.lifecycle_coordinator.continued_replies
             or (goal is not None and turn_dispatch_recovery_active())
         ):
-            return False
+            return facts
         recorded = await self.deps.turn_store.get_turn_record(event.event_id)
         if recorded is None:
-            return False
-        if goal is None and recorded.is_coalesced:
-            # Inside a batch it was conversation.
-            return True
-        if goal is not None and (recorded.source_dispositions or {}).get(event.event_id) is goal:
-            # The turn started as this goal and keeps it.
-            return False
-        return await self._reply_took_effect(event)
+            return facts
+        # A batch made each of its messages conversation, except a goal.
+        if not ((goal is None and recorded.is_coalesced) or await self._reply_took_effect(event)):
+            return facts
+        _, selected_edit_id = (recorded.source_event_revisions or {}).get(event.event_id, (0, None))
+        keeps_goal = (
+            goal is not None
+            and (recorded.source_dispositions or {}).get(event.event_id) is goal
+            and queued_edit_id(event.source.get("content")) == selected_edit_id
+        )
+        return replace(facts, suppress_command=not keeps_goal, suppress_replacement=keeps_goal)
 
     async def _reply_took_effect(self, event: PreparedIngress) -> bool:
         """Return whether a model reply to this message wrote anything or started a tool, in any of its spans.
@@ -562,6 +568,7 @@ class TurnIngress:
             else:
                 # An edit already withdrawn is stored without its text, which the queue then replaces before dispatch.
                 pending_event.replace_queued_content("", stored_content, for_another_participant=None)
+                pending_event.facts = pending_event.facts.for_replacement()
                 self.withdraw_queued_edit(room, event.event_id)
         return True
 
@@ -589,7 +596,7 @@ class TurnIngress:
         # Keep admission-time provenance; only the command's mention facts follow the revision's content.
         facts = self.deps.ingress.classify(event, room_id=room.room_id)
         pending_event.facts = replace(
-            pending_event.facts,
+            pending_event.facts.for_replacement(),
             mention_names=facts.mention_names,
             aimed_at_owner=facts.aimed_at_owner,
         )
