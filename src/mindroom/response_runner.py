@@ -462,11 +462,10 @@ class _LockedTurn:
     execution_identity: ToolExecutionIdentity
     runtime: PreparedResponseRuntime
     run_id: str
-    # The entity's response stream for one generation, given the runtime the turn delivers with, the room's live
-    # replies, its compaction lifecycle, and what the turn writes back.
-    stream: Callable[
+    # Finish the entity's stream setup before the last check that its frozen prompt is still current.
+    prepare_stream: Callable[
         [PreparedResponseRuntime, set[str], CompactionLifecycle | None, TurnSinks],
-        AsyncIterator[StreamInputChunk],
+        Awaitable[AsyncIterator[StreamInputChunk]],
     ]
     post_response_deps: Callable[[], PostResponseEffectsDeps]
     replaces_text: bool = False
@@ -2413,7 +2412,7 @@ class ResponseRunner:
             ),
         )
 
-        def stream(
+        async def prepare_stream(
             _runtime: PreparedResponseRuntime,
             active_event_ids: set[str],
             compaction_lifecycle: CompactionLifecycle | None,
@@ -2463,7 +2462,7 @@ class ResponseRunner:
             runtime=runtime,
             run_id=run_id,
             replaces_text=True,
-            stream=stream,
+            prepare_stream=prepare_stream,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,
@@ -2692,8 +2691,12 @@ class ResponseRunner:
             ),
         )
 
-        def response_stream() -> AsyncIterator[StreamInputChunk]:
-            return turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
+        async def response_stream() -> AsyncIterator[StreamInputChunk]:
+            stream = await turn.prepare_stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
+            async with closing_async_stream(stream):
+                await self._require_current_queued_prompt(request)
+                async for chunk in stream:
+                    yield chunk
 
         def final_extra_content() -> dict[str, Any] | None:
             # A turn that published no run metadata still names the run the record holds.
@@ -2808,7 +2811,6 @@ class ResponseRunner:
                 participation=participation,
                 active_runs=self.active_runs,
             ):
-                await self._require_current_queued_prompt(request)
                 completion = await self.deps.delivery_gateway.deliver_stream(
                     StreamingDeliveryRequest(
                         target=runtime.tool_context.target,
@@ -2922,7 +2924,6 @@ class ResponseRunner:
                 contact_receipt=lambda: self._send_contact_receipt(request),
                 active_runs=self.active_runs,
             ):
-                await self._require_current_queued_prompt(request)
                 with tool_runtime_context(runtime.tool_context):
                     response_text = await collect()
             _raise_if_process_shutdown()
@@ -3202,12 +3203,26 @@ class ResponseRunner:
         )
         run_id = str(uuid5(NAMESPACE_URL, origin)) if selection is not None else str(uuid4())
 
-        async def stream(
+        async def prepare_stream(
             runtime: PreparedResponseRuntime,
             active_event_ids: set[str],
             compaction_lifecycle: CompactionLifecycle | None,
             sinks: TurnSinks,
         ) -> AsyncIterator[StreamInputChunk]:
+            if selection is not None:
+                return stream_workflow_reply(
+                    runtime,
+                    active_event_ids,
+                    compaction_lifecycle,
+                    sinks,
+                    request=normalized_request,
+                    origin=origin,
+                    run_id=run_id,
+                    selection=selection,
+                    history_scope=history_scope,
+                    matrix_metadata=_turn_run_metadata(request),
+                    storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
+                )
             pipeline_timing = normalized_request.pipeline_timing
             if pipeline_timing is not None:
                 pipeline_timing.mark("knowledge_access_start")
@@ -3234,10 +3249,7 @@ class ResponseRunner:
                 transient_enrichment_items=await with_room_tree(ctx.transient_enrichment_items, runtime.tool_context),
             )
             ctx = await self._with_room_activity(ctx)
-            response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
-            async with closing_async_stream(response_stream):
-                async for chunk in response_stream:
-                    yield chunk
+            return stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
 
         return _LockedTurn(
             request=request,
@@ -3246,18 +3258,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             runtime=runtime,
             run_id=run_id,
-            stream=stream
-            if selection is None
-            else partial(
-                stream_workflow_reply,
-                request=normalized_request,
-                origin=origin,
-                run_id=run_id,
-                selection=selection,
-                history_scope=history_scope,
-                matrix_metadata=_turn_run_metadata(request),
-                storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
-            ),
+            prepare_stream=prepare_stream,
             collect_only=selection is not None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,

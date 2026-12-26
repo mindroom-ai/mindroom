@@ -54,6 +54,7 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
+from mindroom.room_tree.note import with_room_tree
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -106,6 +107,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.goals import Goal
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import AfterResponseContext
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -114,6 +116,7 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_sources import SourceFate
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_store import SourcePreparation
     from mindroom.turns.facts import IngressFacts
     from tests.fakes.scripted_model import ScriptStep
@@ -913,9 +916,12 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         ("never", "Latest question"),
         ("queued", "Original question"),
         ("snapshot", "Original question"),
+        ("command", "Original question"),
         ("mentions", "Original question"),
         ("sidecar", "Original question"),
         ("presence", "Original question"),
+        ("room-tree-streamed", "Original question"),
+        ("room-tree-collected", "Original question"),
         ("title", "Original question"),
         ("claimed", "Original question"),
         ("earlier", "Earlier revision"),
@@ -932,7 +938,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     turn = await _turn(
         tmp_path,
         monkeypatch,
-        streaming=withdraw_at != "presence",
+        streaming=withdraw_at not in {"presence", "room-tree-collected"},
         scripts={"default": [answer("Done.")]},
         seed_source=False,
     )
@@ -945,12 +951,11 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
     mentions = {"user_ids": [_AGENT_ID]}
     original["content"]["m.mentions"] = mentions
-    edit = raw(latest, "Latest question", ts=4, sender=_REQUESTER, replaces=_SOURCE)
+    edited_body = "!help" if withdraw_at == "command" else "Latest question"
+    edit = raw(latest, edited_body, ts=4, sender=_REQUESTER, replaces=_SOURCE)
     if withdraw_at == "mentions":
         turn.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
-        edit["content"]["m.new_content"]["m.mentions"] = {"user_ids": []}
-    else:
-        edit["content"]["m.new_content"]["m.mentions"] = mentions
+    edit["content"]["m.new_content"]["m.mentions"] = {"user_ids": []} if withdraw_at == "mentions" else mentions
     previous = raw(earlier, "Earlier revision", ts=3, sender=_REQUESTER, replaces=_SOURCE)
     previous["content"]["m.new_content"]["m.mentions"] = mentions
     # The server deliberately does not bundle m.replace in the original event.
@@ -990,6 +995,18 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
 
         monkeypatch.setattr("mindroom.response_runner.should_use_streaming", withdraw_during_streaming_decision)
 
+    if withdraw_at.startswith("room-tree-"):
+
+        async def withdraw_during_room_tree(
+            items: Sequence[EnrichmentItem],
+            context: ToolRuntimeContext,
+        ) -> tuple[EnrichmentItem, ...]:
+            monkeypatch.setattr("mindroom.response_runner.with_room_tree", with_room_tree)
+            await withdraw(latest)
+            return await with_room_tree(items, context)
+
+        monkeypatch.setattr("mindroom.response_runner.with_room_tree", withdraw_during_room_tree)
+
     prompt_summary = AsyncMock()
     if withdraw_at == "title":
         turn.bot.config.defaults.thread_summary_first_threshold = 1
@@ -1012,7 +1029,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
         messages = projected_visible_messages(page)
         if any(msg.latest_event_id == latest for msg in messages):
             selected_reads += 1
-            if (withdraw_at, selected_reads) in {("snapshot", 1), ("mentions", 1), ("claimed", 2)}:
+            if (withdraw_at, selected_reads) in {("snapshot", 1), ("command", 1), ("mentions", 1), ("claimed", 2)}:
                 await withdraw(latest)
         return thread_history_result(messages, is_full_history=True)
 
@@ -1048,7 +1065,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     assert not await turn.bot.journal_principal().is_pending(_SOURCE)
     if expected is not None:
         contents = "\n".join(_contents(requests[0]))
-        bodies = ("Original question", "Earlier revision", "Latest question")
+        bodies = ("Original question", "Earlier revision", edited_body)
         assert {body for body in bodies if body in contents} == {expected}
         await _assert_settled(turn, _SOURCE)
     else:

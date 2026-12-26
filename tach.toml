@@ -11996,6 +11996,7 @@ visibility = ["mindroom.reply_presentation"]
 [[modules]]
 path = "mindroom.streaming"
 depends_on = [
+    "mindroom.turn_record",
     "mindroom.matrix.provenance",
     "mindroom.matrix.room_membership",
     "mindroom.ai_run_metadata",

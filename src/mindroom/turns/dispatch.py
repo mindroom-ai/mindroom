@@ -874,6 +874,9 @@ class TurnDispatcher:
         event = prepared.turn.event
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
+            # A command ends here without going through the plan's revision check.
+            if await self._retry_withdrawn_edits(prepared.turn):
+                return True
             facts = prepared.turn.facts
             command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
