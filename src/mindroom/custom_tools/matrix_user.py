@@ -14,6 +14,7 @@ from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contr
 from mindroom.custom_tools.matrix_user_authority import MatrixUserActor, MatrixUserRefused, matrix_user_actor
 from mindroom.custom_tools.matrix_user_reads import (
     REQUEST_FAILURES,
+    MatrixEncryptedError,
     download_file,
     read_messages,
     read_people,
@@ -27,6 +28,7 @@ from mindroom.custom_tools.matrix_user_reads import (
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
 from mindroom.matrix.owner_devices import get_owner_devices
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
+from mindroom.origins import configured_public_url
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, require_tool_runtime_context
@@ -37,6 +39,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.constants import RuntimePaths
+    from mindroom.matrix.owner_devices import OwnerDevices
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
     type _Run = Callable[[nio.AsyncClient, MatrixUserActor], Awaitable[dict[str, object]]]
@@ -121,6 +124,26 @@ class MatrixUserTools(Toolkit):
             raise MatrixUserRefused(_NOT_THIS_AGENT)
         return actor
 
+    def _encrypted_rooms_hint(self, devices: OwnerDevices | None, agent: str) -> str:
+        """Tell the owner what to do next, based on the device service's current state."""
+        status = devices.status(agent) if devices is not None else None
+        reason = status.reason if status is not None else "The Matrix device service is not running."
+        if status is None or not status.allowed:
+            return f"{reason} An administrator has to set up matrix_user.encrypted_rooms in MindRoom's config first."
+        if status.state == "on" and get_tool_runtime_context() is None:
+            return "Encrypted rooms work only in a chat with the agent, not through the MCP gateway."
+        public_url = configured_public_url(self._runtime_paths)
+        where = (
+            f"{public_url}/connections/#agent-{agent} in MindRoom Chat"
+            if public_url
+            else "Connections → Agents & tools in MindRoom Chat, expands you"
+        )
+        if status.state == "error":
+            return f"{reason} Your owner opens {where} and clicks Check again."
+        if status.state == "on":
+            return f"On a device that can read the message, your owner opens {where} and clicks Add older messages."
+        return f"Encrypted rooms are off. To turn them on, your owner opens {where} and clicks Turn on next to Encrypted rooms."
+
     async def _as_owner(self, action: str, run: _Run) -> str:
         """Return ``run``'s result, given the call's owner and a client that acts as them, created for it and closed after.
 
@@ -130,16 +153,26 @@ class MatrixUserTools(Toolkit):
             actor = self._actor()
         except MatrixUserRefused as refused:
             return self._payload("error", action=action, message=str(refused))
+        devices = get_owner_devices(self._runtime_paths)
+
+        async def with_hint(client: nio.AsyncClient, actor: MatrixUserActor) -> dict[str, object]:
+            fields = await run(client, actor)
+            if fields.pop("unreadable_messages", False):
+                fields["encrypted_rooms"] = self._encrypted_rooms_hint(devices, actor.agent_name)
+            return fields
+
         try:
-            devices = get_owner_devices(self._runtime_paths)
             # The gateway can still use the HTTP-only reads, but has no conversation to lend a device to.
             if devices is not None and get_tool_runtime_context() is not None:
                 async with devices.client(actor.agent_name, actor.person_user_id) as client:
                     if client is not None:
-                        return self._payload("ok", action=action, **await run(client, actor))
-            return await self._masquerade(action, run, actor)
+                        return self._payload("ok", action=action, **await with_hint(client, actor))
+            return await self._masquerade(action, with_hint, actor)
         except REQUEST_FAILURES as failed:
-            return self._payload("error", action=action, message=request_failure(failed))
+            fields: dict[str, object] = {"message": request_failure(failed)}
+            if isinstance(failed, MatrixEncryptedError):
+                fields["encrypted_rooms"] = self._encrypted_rooms_hint(devices, actor.agent_name)
+            return self._payload("error", action=action, **fields)
 
     async def _masquerade(self, action: str, run: _Run, actor: MatrixUserActor) -> str:
         """Use the HTTP-only client when the agent has no active owner device."""
@@ -243,6 +276,8 @@ class MatrixUserTools(Toolkit):
         limit: int | None = None,
     ) -> str:
         """Read Matrix as your owner: their own rooms and DMs, including those you are not in.
+
+        Your owner turns on Encrypted rooms in MindRoom Chat: Connections → Agents & tools → your row → Encrypted rooms.
 
         Actions (room_id: ID, #alias, or configured room name):
         - rooms: Their rooms, invitations and spaces with direct parents, unread first (limit: default 20).
