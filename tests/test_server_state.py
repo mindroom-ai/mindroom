@@ -185,6 +185,23 @@ async def test_publish_writes_only_what_the_room_does_not_hold(
 
 
 @pytest.mark.asyncio
+async def test_publish_uses_the_role_current_when_the_read_returns() -> None:
+    """A role edit during the room-state read is reflected in the first write."""
+    role = "Old role"
+    client = _client(_NOT_FOUND)
+
+    async def read(*_args: object) -> nio.RoomGetStateEventError:
+        nonlocal role
+        role = ROLE
+        return _NOT_FOUND
+
+    client.room_get_state_event.side_effect = read
+    await publish_server_state(client, ROOM, lambda: {"role": role})
+
+    client.room_put_state.assert_awaited_once_with(ROOM, MINDROOM_SERVER_EVENT_TYPE, {"role": ROLE}, state_key=AGENT)
+
+
+@pytest.mark.asyncio
 async def test_publish_failures_never_stop_room_setup(monkeypatch: pytest.MonkeyPatch) -> None:
     """A homeserver that refuses, fails, or never answers the write only leaves Chat without the address."""
     content = {"api_origin": "http://localhost:8765", "computer": False}
