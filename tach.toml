@@ -7479,6 +7479,11 @@ depends_on = ["mindroom.runtime_env_policy"]
 path = "mindroom.config.worker_projection"
 depends_on = ["mindroom.config.models"]
 
+# Per-entity model fences: read the authored config and the model table, never the runtime.
+[[modules]]
+path = "mindroom.config.model_policy"
+depends_on = ["mindroom.config.models"]
+
 # ARCH-B memory enforcement slice: keep public memory config types owned by config.
 [[modules]]
 path = "mindroom.config.memory"
@@ -7557,6 +7562,7 @@ depends_on = [
     "mindroom.config.legacy_access",
     "mindroom.config.legacy_fields",
     "mindroom.config.matrix",
+    "mindroom.config.model_policy",
     "mindroom.config.personal_agents",
     "mindroom.config.personal_rooms",
     "mindroom.config.plugin",
@@ -11824,6 +11830,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.room_settings",
     "mindroom.thread_models",
+    "mindroom.config.model_policy",
     "mindroom.config.resolution",
     "mindroom.budgets.monitor",
 ]

@@ -62,6 +62,7 @@ from mindroom.config.matrix import (
     ServerEmojiConfig,
 )
 from mindroom.config.memory import MemoryConfig
+from mindroom.config.model_policy import transitive_fallback_refusal
 from mindroom.config.models import (
     TOOL_PRESETS,
     BackgroundToolJobsConfig,
@@ -86,6 +87,7 @@ from mindroom.config.recall import RecallConfig
 from mindroom.config.resolution import (
     ResolvedAgent,
     ResolvedScope,
+    agent_model_references,
     agent_policy,
     agent_tool_facts,
     authored_tool_entries,
@@ -104,7 +106,7 @@ from mindroom.config.schema_hints import DashboardJsonSchema, dashboard_hint, re
 from mindroom.config.slack import SlackConfig, validate_slack_agents
 from mindroom.config.tailnet_ssh import TailnetSshConfig
 from mindroom.config.triggers import TriggersConfig
-from mindroom.config.validation import TimezoneName  # noqa: TC001
+from mindroom.config.validation import TimezoneName, validate_unique_entries
 from mindroom.config.voice import VoiceConfig
 from mindroom.config.yaml_includes import ConfigIncludeError, source_files_fingerprint
 from mindroom.constants import (
@@ -1867,6 +1869,48 @@ class Config(BaseModel):
     def _validate_cheap_model(self, agent_name: str, cheap_model: str) -> None:
         if issue := cold_cache_cheap_model_issue(self, agent_name, cheap_model):
             raise ValueError(issue)
+
+    def _validate_allowed_models_entries(self) -> None:
+        """Reject malformed ``allowed_models`` entries before any fence is read."""
+        for base, agent in (
+            *((f"agents.{name}", agent) for name, agent in self.agents.items()),
+            *((f"personal_agents.{name}.agent", template.agent) for name, template in self.personal_agents.items()),
+        ):
+            allowed = agent.allowed_models
+            if allowed is None:
+                continue
+            field = f"{base}.allowed_models"
+            if not allowed:
+                msg = f"{field} must not be empty; omit it to allow every configured model"
+                raise ValueError(msg)
+            for entry in allowed:
+                if entry not in self.models:
+                    raise ValueError(self._unknown_model_message(field, entry))
+                if "@" in entry:
+                    msg = f"{field}: {entry!r} must be a configured model alias without '@<level>'"
+                    raise ValueError(msg)
+            validate_unique_entries(allowed, field_name=field)
+
+    def _validate_allowed_models_references(self) -> None:
+        """Refuse a model reference a fenced agent may not run, and a fallback chain that leaves its fence."""
+        for name, agent in self.agents.items():
+            if agent.allowed_models is None:
+                continue
+            for label, reference in agent_model_references(self, name):
+                if split_model_reference(reference)[0] not in agent.allowed_models:
+                    msg = f"{label} ({reference!r}) is not in agents.{name}.allowed_models ({agent.allowed_models!r})"
+                    raise ValueError(msg)
+            for label, reference in agent_model_references(self, name):
+                if issue := transitive_fallback_refusal(self, name, reference):
+                    msg = f"{label}: {issue}"
+                    raise ValueError(msg)
+
+    @model_validator(mode="after")
+    def validate_allowed_models(self) -> Config:
+        """Validate each entity's ``allowed_models`` fence and every model reference it covers."""
+        self._validate_allowed_models_entries()
+        self._validate_allowed_models_references()
+        return self
 
     @model_validator(mode="after")
     def validate_knowledge_chunk_context_models(self) -> Config:

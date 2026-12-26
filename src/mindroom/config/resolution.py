@@ -43,6 +43,7 @@ __all__ = [
     "ResolvedScope",
     "agent_automations",
     "agent_knowledge_base_ids",
+    "agent_model_references",
     "agent_policy",
     "agent_tool_facts",
     "authored_tool_entries",
@@ -321,6 +322,30 @@ def cheap_model(config: Config, agent_name: str) -> str | None:
         return agent.cheap_model
     default = config.defaults.cheap_model
     return None if default == agent.model else default
+
+
+def agent_model_references(config: Config, agent_name: str) -> tuple[tuple[str, str], ...]:
+    """Return ``(field, model)`` for every model an agent's own turns and internal calls may name.
+
+    A cold-cache agent runs its effective cheap model, which may come from ``defaults``.
+    """
+    agent = config.agents[agent_name]
+    references: list[tuple[str, str]] = [(f"agents.{agent_name}.model", agent.model)]
+    if agent.cold_cache is not None and agent.cold_cache.enabled:
+        references.append((f"agents.{agent_name}.cheap_model", cheap_model(config, agent_name) or agent.model))
+    elif agent.cheap_model is not None:
+        references.append((f"agents.{agent_name}.cheap_model", agent.cheap_model))
+    if agent.default_subagent_model is not None:
+        references.append((f"agents.{agent_name}.default_subagent_model", agent.default_subagent_model))
+    if agent.listen is not None and agent.listen.model is not None:
+        references.append((f"agents.{agent_name}.listen.model", agent.listen.model))
+    learning = agent.skill_learning
+    for field, review_model in (("model", learning.model), ("triage_model", learning.triage_model)):
+        if review_model is not None:
+            references.append((f"agents.{agent_name}.skill_learning.{field}", review_model))
+    if agent.compaction is not None and agent.compaction.model is not None:
+        references.append((f"agents.{agent_name}.compaction.model", agent.compaction.model))
+    return tuple(references)
 
 
 def agent_policy(config: Config, agent_name: str) -> ResolvedAgentPolicy:

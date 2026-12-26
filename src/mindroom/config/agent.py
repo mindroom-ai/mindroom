@@ -406,6 +406,15 @@ class AgentConfig(BaseModel):
         ),
         json_schema_extra=dashboard_hint(reference="model"),
     )
+    allowed_models: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional allowlist of configured model aliases (without @<level>) this agent may itself run, covering "
+            "its replies, compaction, cheap, judgment, listen, and skill-review models, and provider fallbacks; "
+            "null allows all configured models"
+        ),
+        json_schema_extra=dashboard_hint(reference="model"),
+    )
     timezone: TimezoneName | None = Field(
         default=None,
         description="IANA timezone for this agent's dates, times, and schedules; inherits the top-level timezone",

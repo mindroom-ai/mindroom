@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.budgets.monitor import budget_model
+from mindroom.config.model_policy import check_model_allowed
 from mindroom.config.resolution import entity_model_name
 from mindroom.entity_resolution import resolve_room_scoped_value
 from mindroom.room_settings import resolve_room_model_override
@@ -167,9 +168,16 @@ def resolve_turn_model(
     Precedence: an explicit choice, the thread's saved choice for the entity, the room's `model` setting, a per-turn
     plan, the authored `room_models` entry, then the agent's authored model; the budget may then swap in its fallback.
     ``budget`` None skips the budget, for a turn that runs a model already budgeted or no requester's turn.
+
+    A model the entity's ``allowed_models`` fence refuses raises ``ModelPolicyError`` rather than running or being
+    silently replaced, so a saved override stays visible until its requester clears it.
     """
     requested, source = _requested_choice(config, runtime_paths, scope)
+    if scope.entity is not None:
+        _require_allowed(config, scope.entity, requested, source=source)
     model_name = _budgeted(config, runtime_paths, requested, budget)
+    if scope.entity is not None and budget is not None and model_name != requested:
+        _require_allowed(config, scope.entity, model_name, source="budget")
     context_window = (
         scope.explicit_context_window
         if scope.explicit_context_window is not None and model_name == requested
@@ -182,6 +190,12 @@ def resolve_turn_model(
         overridden=source in ("explicit", "thread", "room"),
         source=source,
     )
+
+
+def _require_allowed(config: Config, entity: str, reference: str, *, source: str) -> None:
+    """Refuse a model this entity's fence does not allow, naming what chose it."""
+    if denial := check_model_allowed(config, entity, reference, site=f"turn model ({source})"):
+        raise denial
 
 
 def resolve_team_turn_models(
@@ -203,7 +217,9 @@ def resolve_team_turn_models(
         team_requested = explicit
         member_requested = dict.fromkeys(member_names, explicit)
     else:
-        team_requested, _ = _requested_model(config, runtime_paths, scope)
+        team_requested, team_source = _requested_choice(config, runtime_paths, scope)
+        if scope.entity is not None:
+            _require_allowed(config, scope.entity, team_requested, source=team_source)
         member_requested = {
             member: _requested_model(
                 config,
@@ -215,6 +231,13 @@ def resolve_team_turn_models(
     budgeted = {
         name: _budgeted(config, runtime_paths, name, budget) for name in {team_requested, *member_requested.values()}
     }
+    if budget is not None:
+        # A budget swap is a choice this turn runs, so it answers to the same fence as every other source.
+        if scope.entity is not None and budgeted[team_requested] != team_requested:
+            _require_allowed(config, scope.entity, budgeted[team_requested], source="budget")
+        for member, chosen in member_requested.items():
+            if budgeted[chosen] != chosen:
+                _require_allowed(config, member, budgeted[chosen], source="budget")
     team_model_name = budgeted[team_requested]
     return TeamTurnModelSelection(
         team_model_name=team_model_name,
