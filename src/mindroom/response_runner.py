@@ -2674,24 +2674,8 @@ class ResponseRunner:
                 return None
             return current_reply_event_id()
 
-        validate_prompt = (
-            bool(request.queued_edit_ids)
-            and not request.recovered_model_calls
-            and handle.span.kind is not rl.SpanKind.APPROVAL_RESUME
-        )
-        uses_agent_loop = turn.response_kind == "ai" and not turn.collect_only
-        first_attempt = True
-
-        async def on_attempt_start(_run_id: str, _model_name: str) -> None:
-            nonlocal first_attempt
-            # Retries and model switches continue this execution, not the queued source.
-            if first_attempt:
-                await self._require_current_queued_prompt(request)
-                first_attempt = False
-
         completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
-            on_attempt_start=on_attempt_start if validate_prompt and uses_agent_loop else None,
             on_completed=completed.append,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
@@ -2708,13 +2692,8 @@ class ResponseRunner:
             ),
         )
 
-        async def response_stream() -> AsyncIterator[StreamInputChunk]:
-            if validate_prompt and not uses_agent_loop:
-                await self._require_current_queued_prompt(request)
-            stream = turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
-            async with closing_async_stream(stream):
-                async for chunk in stream:
-                    yield chunk
+        def response_stream() -> AsyncIterator[StreamInputChunk]:
+            return turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
 
         def final_extra_content() -> dict[str, Any] | None:
             # A turn that published no run metadata still names the run the record holds.
@@ -2793,15 +2772,6 @@ class ResponseRunner:
                 return FinalDeliveryOutcome(ending=AwaitingApproval())
         progress.note_delivery_started()
         return await self.deps.delivery_gateway.deliver_final(request)
-
-    async def _require_current_queued_prompt(self, request: ResponseRequest) -> None:
-        """Stop a frozen direct prompt from reaching generation after its edit or source is withdrawn."""
-        if await self.deps.replies.store.deleted_event_ids(
-            request.room_id,
-            (*request.queued_edit_ids, *request.sources.logical_source_event_ids),
-        ):
-            msg = "Queued prompt revision changed before generation"
-            raise RevisionSnapshotChangedError(msg)
 
     async def _deliver_streamed(
         self,

@@ -16,7 +16,6 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
-from mindroom import ai
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
@@ -911,20 +910,19 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     ("withdraw_at", "expected"),
     [
         ("never", "Latest question"),
-        ("started", "Latest question"),
         ("queued", "Original question"),
         ("snapshot", "Original question"),
         ("command", "Original question"),
         ("mentions", "Original question"),
         ("sidecar", "Original question"),
-        ("late-preparation-collected", "Original question"),
-        ("late-preparation-with-title", "Original question"),
         ("claimed", "Original question"),
         ("earlier", "Earlier revision"),
         ("deleted", None),
+        ("M_NOT_FOUND", "Next question"),
+        ("M_FORBIDDEN", "Next question"),
     ],
 )
-async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, PLR0915 - script journal intake and model start
+async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, PLR0915 - script journal intake and locked admission
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     withdraw_at: str,
@@ -934,7 +932,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     turn = await _turn(
         tmp_path,
         monkeypatch,
-        streaming=withdraw_at != "late-preparation-collected",
+        streaming=True,
         scripts={"default": [answer("Done.")]},
         seed_source=False,
     )
@@ -943,7 +941,9 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     client.rooms[_ROOM] = room
     turn.bot.config.agents["general"].thread_mode = "thread"
     dispatch = turn.bot._journal_dispatcher
-    root, latest, earlier = (None if withdraw_at == "late-preparation-with-title" else "$thread"), "$latest", "$earlier"
+    root = None if withdraw_at == "queued" else "$thread"
+    latest, earlier, next_source = "$latest", "$earlier", "$next"
+    hidden = withdraw_at.startswith("M_")
     original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
     mentions = {"user_ids": [_AGENT_ID]}
     original["content"]["m.mentions"] = mentions
@@ -976,22 +976,8 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
 
-    if withdraw_at == "started":
-        turn.models["default"].turns.insert(0, [Await(lambda: withdraw(latest)), *answer("")])
-
-    if withdraw_at.startswith("late-preparation-"):
-        prepare = ai._prepare_agent_run_context
-
-        async def withdraw_after_preparation(*args: Any, **kwargs: Any) -> ai._AgentRunContext:  # noqa: ANN401
-            prepared = await prepare(*args, **kwargs)
-            monkeypatch.setattr(ai, "_prepare_agent_run_context", prepare)
-            await withdraw(latest)
-            return prepared
-
-        monkeypatch.setattr(ai, "_prepare_agent_run_context", withdraw_after_preparation)
-
     prompt_summary = AsyncMock()
-    if withdraw_at == "late-preparation-with-title":
+    if root is None:
         turn.bot.config.defaults.thread_summary_first_threshold = 1
         monkeypatch.setattr("mindroom.turns.dispatch.maybe_generate_prompt_summary", prompt_summary)
 
@@ -1031,27 +1017,32 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
         if withdraw_at == "earlier":
             await _dispatch_room_message(turn, earlier, 3, previous["content"])
         await _dispatch_room_message(turn, latest, 4, edit["content"])
-        if withdraw_at in {"queued", "earlier", "deleted", "sidecar"}:
+        if hidden:
+            server.hidden_events[_SOURCE] = withdraw_at
+        if hidden or withdraw_at in {"queued", "earlier", "deleted", "sidecar"}:
             await withdraw(_SOURCE if withdraw_at == "deleted" else latest)
         await drain_coalescing(turn.bot)
+        if hidden:
+            # The denied original must not keep the room lane from admitting the next receipt.
+            await _dispatch_room_message(turn, next_source, 5, {"msgtype": "m.text", "body": "Next question"})
         await dispatch.drain_once()
         if retry := dispatch._worker._room_retries.get(_ROOM):
             await retry.task
             await dispatch.drain_once()
         await drain_coalescing(turn.bot)
 
-    requests = turn.models["default"].requests
-    assert len(requests) == (0 if expected is None else 2 if withdraw_at == "started" else 1)
-    if expected is None:
+    if hidden or expected is None:
         assert not await turn.bot.journal_principal().is_pending(_SOURCE)
         assert await turn.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
+    requests = turn.models["default"].requests
+    assert len(requests) == (0 if expected is None else 1)
+    if expected is None:
         return
-    bodies = ("Original question", "Earlier revision", edited_body)
-    for request in requests:
-        contents = "\n".join(_contents(request))
-        assert {body for body in bodies if body in contents} == {expected}
-    await _assert_settled(turn, _SOURCE)
-    if withdraw_at == "late-preparation-with-title":
+    contents = "\n".join(_contents(requests[0]))
+    bodies = ("Original question", "Earlier revision", edited_body, "Next question")
+    assert {body for body in bodies if body in contents} == {expected}
+    await _assert_settled(turn, next_source if hidden else _SOURCE)
+    if root is None:
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
         assert [call.kwargs["prompt"] for call in prompt_summary.await_args_list] == [expected]
 

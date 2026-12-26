@@ -80,7 +80,6 @@ from mindroom.run_metadata_keys import CONTINUED_RUNS_METADATA_KEY
 from mindroom.streaming import PausePresentationError, StreamingDeliveryError
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
 from mindroom.turn_origin import TurnIntent
-from mindroom.turn_record import RevisionSnapshotChangedError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -588,8 +587,6 @@ class LockedTurns:
                     ending=Failed(FailureCause.APPROVAL_NOT_STARTED),
                     event_id=existing_event_id(request),
                 )
-        except RevisionSnapshotChangedError:
-            raise  # The pending source needs replay, not a failed reply.
         except Exception as error:
             if current_task_is_process_shutdown():
                 raise

@@ -151,7 +151,6 @@ from mindroom.tool_system.events import (
 from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
-from mindroom.turn_record import RevisionSnapshotChangedError
 from mindroom.turn_restrictions import restamp_derived_turn_restrictions
 from mindroom.usage.turn import with_prior_usage
 
@@ -1869,7 +1868,7 @@ async def _stream_agent_attempt_chunks(
         async with closing_async_stream(run_events), closing_async_stream(events), aclosing(chunks):
             async for stream_chunk in chunks:
                 yield stream_chunk
-    except (ResponsePausedForApproval, RevisionSnapshotChangedError):
+    except ResponsePausedForApproval:
         raise
     except Exception as e:
         logger.warning("Error starting streaming AI response", exc_info=True)

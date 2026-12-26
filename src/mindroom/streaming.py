@@ -72,7 +72,6 @@ from mindroom.tool_system.events import tool_entry_live_started_at as _tool_entr
 from mindroom.tool_system.events import tool_trace_identity as _tool_trace_identity
 from mindroom.tool_system.events import tool_traces_match as _tool_traces_match
 from mindroom.tool_system.runtime_context import worker_progress_pump_scope
-from mindroom.turn_record import RevisionSnapshotChangedError
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -2153,8 +2152,6 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
                     raise PausePresentationError(suspension_error) from flush_error
             exc.capture_presentation(streaming.committed_presentation())
             raise
-        except RevisionSnapshotChangedError:
-            raise  # The response owner will replay the pending turn rather than settle a delivery failure.
         except Exception as exc:
             error = exc.error if isinstance(exc, _NonTerminalDeliveryError) else exc
             logger.exception("Streaming response failed", error=str(error))

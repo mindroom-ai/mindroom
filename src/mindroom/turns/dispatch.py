@@ -1624,7 +1624,6 @@ class TurnDispatcher:
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
                 source_event_revisions=source_event_revisions,
-                queued_edit_ids=queued_edit_ids,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,
