@@ -59,7 +59,7 @@ from mindroom.delegation.workers import (
     subagent_sandbox_worker_key,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import render_transient_context, system_text
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import Decoded
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
@@ -1190,7 +1190,9 @@ async def test_minimal_sandbox_mints_zero_cli_token_and_omits_mindroom_agent(tmp
     assert "TOP_SECRET_AGENT_ROLE" not in sys_text
     assert "LEAKED_MEMORY" not in sys_text
     assert turn.context_documents == {}
-    assert turn.transient_context == ""
+    assert build.prompt.turn_context
+    assert build.prompt.turn_context not in sys_text
+    assert turn.transient_context == render_transient_context((build.prompt.turn_context,))
 
     ctx = replace(
         _delegate_runtime_context(cfg, paths, agent_name="leader", execution_identity=identity),

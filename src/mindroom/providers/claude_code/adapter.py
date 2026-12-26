@@ -64,7 +64,7 @@ class ClaudeCodeProvider:
         if messages or not start:
             system, blocks = rebuild_input(messages, self.identity.provider)
             parts.text(system)
-            # Media already count by allowance, before the renderer sees the messages.
+            # Media are sized separately, before the renderer sees the messages.
             for block in blocks:
                 parts.text(block["text"])
         if not start and not disables_tools(request.tool_choice):
