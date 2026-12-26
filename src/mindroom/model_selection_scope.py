@@ -29,11 +29,6 @@ class ModelPickerScope:
     agent_user_ids: tuple[str, ...]
     entity_user_ids: tuple[tuple[str, str], ...]
 
-    @property
-    def entity_names(self) -> tuple[str, ...]:
-        """The responding entities' names, in the order of their accounts."""
-        return tuple(name for name, _ in self.entity_user_ids)
-
 
 async def model_picker_thread_root_denial(client: nio.AsyncClient, room_id: str, thread_id: str) -> str | None:
     """Return why the thread root is not a readable root of this room, or None."""
@@ -54,7 +49,7 @@ async def model_picker_thread_root_denial(client: nio.AsyncClient, room_id: str,
     return None if EventInfo.from_event(source).can_be_thread_root else "not_thread_root"
 
 
-async def validate_model_picker_scope(  # noqa: PLR0911
+async def validate_model_picker_scope(
     *,
     client: nio.AsyncClient,
     config: Config,
@@ -63,36 +58,28 @@ async def validate_model_picker_scope(  # noqa: PLR0911
     room_id: str,
     requester_user_id: str,
     thread_id: str | None,
-    recheck_membership: bool = True,
 ) -> ModelPickerScope | str:
     """Require the requester, the answering account and eligible agents actually joined, and an optional root.
 
-    If this check reads a root, pass ``recheck_membership=False`` only when the caller verifies membership
-    and scope again after its last root read and before acting on this result.
+    If this check reads a root, refresh membership again to catch changes during that lookup.
     A denied scope returns a short stable reason for diagnostic logs.
     """
     registry = entity_identity_registry(config, runtime_paths)
     required = {requester_user_id, client.user_id}
     try:
-        before = await read_joined_room(client, room_id)
-        if before is None:
-            return "room_unavailable"
-        if not required.issubset(before.users):
-            return "not_joined"
-        if thread_id is not None:
+        room = await read_joined_room(client, room_id)
+        if thread_id is not None and room is not None and required.issubset(room.users):
             if (denial := await model_picker_thread_root_denial(client, room_id, thread_id)) is not None:
                 return denial
-            after = await read_joined_room(client, room_id) if recheck_membership else before
-        else:
-            after = before
+            room = await read_joined_room(client, room_id)
     except (nio.EncryptionError, OSError, TimeoutError):
         return "scope_check_error"
-    if after is None:
+    if room is None:
         return "room_unavailable"
-    if not required.issubset(after.users):
+    if not required.issubset(room.users):
         return "not_joined"
     candidates = responder_candidate_entities_from_cached_room(
-        after,
+        room,
         requester_user_id,
         config,
         runtime_paths,
@@ -101,7 +88,7 @@ async def validate_model_picker_scope(  # noqa: PLR0911
     entities = tuple(
         (candidate.full_id, name)
         for candidate in candidates
-        if candidate.full_id in after.users
+        if candidate.full_id in room.users
         if (name := registry.current_entity_name_for_user_id(candidate.full_id, include_router=False)) is not None
     )
     agents = tuple(user_id for user_id, name in entities if name in config.agents)

@@ -32,15 +32,7 @@ import {
 
 type UseCase = { text: string; avatar: AvatarName }
 
-type Reason = {
-  title: string
-  body: string
-  image: string
-  wall: string
-  ink: 'dark' | 'light'
-  layout?: 'wide' | 'flip'
-  href: string
-}
+type Reason = { title: string; body: string; href: string }
 
 const docsUrl = 'https://docs.mindroom.chat/'
 const githubUrl = 'https://github.com/mindroom-ai/mindroom'
@@ -129,7 +121,7 @@ const personalUses: UseCase[] = [
 
 const workUses: UseCase[] = [
   { text: 'Find anything across email, chat, documents, tickets, and code, with sources.', avatar: 'research' },
-  { text: 'Get a morning briefing, or a summary of your week before a one-on-one.', avatar: 'general' },
+  { text: 'Get a morning briefing, or a summary of your week before a one\u2011on\u2011one.', avatar: 'general' },
   { text: 'Write status updates from what actually happened in chat and the tracker.', avatar: 'summary' },
   { text: 'Turn a question into a report or a presentation built from your own documents.', avatar: 'data' },
   { text: 'Triage the inbox and draft emails, approving each one before it is sent.', avatar: 'email' },
@@ -140,51 +132,31 @@ const reasons: Reason[] = [
   {
     title: 'Memory that keeps improving',
     body: 'Agents keep what matters from every conversation, get better as more people use them, and can turn work they repeat into reusable skills.',
-    image: '/house/attic.avif',
-    wall: '#43294d',
-    ink: 'light',
-    layout: 'wide',
     href: `${docsUrl}#they-remember-and-keep-improving`,
   },
   {
     title: 'Connected to your tools and documents',
     body: 'Personal agents and shared team agents connect to 100+ tools, including email, calendar, Slack, Jira, GitHub, and any MCP server, and search your own documents. Even from a server across the world, they can use a computer you pair.',
-    image: '/house/workshop.avif',
-    wall: '#2a5a90',
-    ink: 'light',
     href: `${docsUrl}#agents-that-know-you-and-your-work`,
   },
   {
     title: 'Works where you already are',
     body: 'Bridges bring the same agents to Slack, Telegram, WhatsApp, and Discord, and an MCP gateway brings them to Claude Code and Codex.',
-    image: '/house/hall.avif',
-    wall: '#74b8ad',
-    ink: 'dark',
     href: `${docsUrl}#works-where-you-already-are`,
   },
   {
     title: 'A chat app built for agents',
     body: 'MindRoom builds its own client for the web, Mac, iPhone, iPad, and Android, so agents can show live tool traces, ask for approval, open interactive canvases, join voice calls, and work in a real browser you can take over.',
-    image: '/house/living-room.avif',
-    wall: '#8f3f4e',
-    ink: 'light',
     href: `${docsUrl}#a-chat-app-built-for-agents`,
   },
   {
     title: 'Safe to give real access',
     body: 'One-tap approval for the actions you choose, sandboxed code execution (on by default in hosted MindRoom), and opt-in end-to-end encryption on Matrix, the open standard governments use for secure messaging.',
-    image: '/house/front-door.avif',
-    wall: '#e3a541',
-    ink: 'dark',
     href: `${docsUrl}#safe-to-give-real-access`,
   },
   {
     title: 'Private where it matters',
     body: 'Pick a model per agent: a local one for your most personal data, a frontier one for coding. With local memory and your own server, nothing that agent sees leaves your home, and what you tell a private agent stays out of shared ones.',
-    image: '/house/bedroom.avif',
-    wall: '#1c4550',
-    ink: 'light',
-    layout: 'flip',
     href: `${docsUrl}#private-where-it-matters`,
   },
 ]
@@ -356,13 +328,13 @@ function RunItYourself() {
 
 function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
-    <div className="mt-[72px]">
+    <div>
       <h3 className={`${titleClass} text-[1.625rem]`}>{title}</h3>
-      <ul aria-label={title} className="mt-[22px] grid grid-cols-2 items-start gap-x-[18px] gap-y-6 sm:grid-cols-3 sm:gap-[22px] lg:grid-cols-6">
+      <ul role="list" aria-label={title} className="mt-5 space-y-4">
         {items.map((item) => (
-          <li key={item.text}>
-            <AgentAvatar name={item.avatar} size="100%" className="aspect-square" />
-            <p className="text-pretty mt-3.5 text-[0.96875rem] leading-[1.45] text-brand-950/75 dark:text-brand-100/75">{item.text}</p>
+          <li key={item.text} className="flex items-center gap-4">
+            <AgentAvatar name={item.avatar} size={48} />
+            <p className="text-pretty text-[1.0625rem] leading-[1.4] text-brand-950/80 dark:text-brand-100/80">{item.text}</p>
           </li>
         ))}
       </ul>
@@ -370,34 +342,17 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   )
 }
 
-const roomLayouts = { wide: 'lg:grid-cols-[7fr_5fr]', flip: 'lg:grid-cols-[5fr_7fr]' }
-
-function PaintedRoom({ reason }: { reason: Reason }) {
-  const { title, body, image, wall, ink, layout, href } = reason
-
+function ReasonItem({ title, body, href }: Reason) {
   return (
-    <article className={`group relative flex flex-col ${layout ? `lg:col-span-2 lg:grid ${roomLayouts[layout]}` : ''} ${ink === 'dark' ? 'text-brand-950 [--focus-ring:var(--color-brand-950)]' : 'text-cream [--focus-ring:var(--color-cream)]'}`}>
-      <div className={`overflow-hidden ${layout === 'flip' ? 'lg:order-2' : ''}`}>
-        <img
-          src={image}
-          alt=""
-          width={1280}
-          height={960}
-          loading="lazy"
-          decoding="async"
-          className={`w-full object-cover object-[50%_60%] motion-safe:transition-transform motion-safe:duration-700 motion-safe:group-hover:scale-[1.03] ${layout ? 'aspect-[16/10] lg:h-full' : 'aspect-[3/2]'}`}
-        />
-      </div>
-      <div style={{ backgroundColor: wall }} className={`paint flex flex-1 flex-col px-6 pt-7 pb-9 ${layout ? 'justify-center lg:px-14 lg:py-12' : 'lg:px-11 lg:pt-9 lg:pb-[46px]'}`}>
-        <h3 className={`${titleClass} text-[1.75rem] leading-[1.06] ${layout ? 'lg:text-[2.625rem]' : 'lg:text-[2rem]'}`}>
-          <a href={href} className="after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-4 focus-visible:after:outline-(--focus-ring)">
-            {title}
-            <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.7em] align-baseline opacity-75 motion-safe:transition-transform motion-safe:group-hover:translate-x-1" />
-          </a>
-        </h3>
-        <p className={`text-pretty mt-3 max-w-[56ch] text-[1.0625rem] leading-[1.58] ${layout ? 'lg:text-lg' : ''}`}>{body}</p>
-      </div>
-    </article>
+    <li className="group relative row-span-2 grid grid-rows-subgrid content-start gap-y-3 border-t border-brand-950/15 pt-6 dark:border-white/15">
+      <h3 className={`${titleClass} text-2xl`}>
+        <a href={href} className="after:absolute after:inset-0">
+          {title}
+          <ArrowRight aria-hidden="true" className="ml-[0.25em] inline size-[0.75em] align-baseline text-brand-600 motion-safe:transition-transform motion-safe:group-hover:translate-x-1 dark:text-brand-300" />
+        </a>
+      </h3>
+      <p className="text-pretty text-[1.0625rem] leading-[1.58] text-brand-950/75 dark:text-brand-100/75">{body}</p>
+    </li>
   )
 }
 
@@ -571,47 +526,46 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <section id="use-cases" className="scroll-mt-[72px] py-20 lg:pt-32 lg:pb-[136px]">
+      <section id="use-cases" className="scroll-mt-[72px] py-20 lg:py-28">
         <div className={containerClass}>
           <SectionHeading
             title="Your assistant at home, your team's memory at work."
             body="Personal agents for your own life and shared agents for your team, each with its own model, memory, and access."
-            className="max-w-[15ch]"
+            className="max-w-[24ch]"
           />
           <div className="mt-14">
             <ProductFilm cover={<ProductPreview />} />
           </div>
-          <UseCaseList title="Personal" items={personalUses} />
-          <UseCaseList title="Work" items={workUses} />
+          <div className="mt-20 grid gap-x-16 gap-y-14 lg:grid-cols-2">
+            <UseCaseList title="Personal" items={personalUses} />
+            <UseCaseList title="Work" items={workUses} />
+          </div>
         </div>
       </section>
 
       <section id="why" className="scroll-mt-[72px]">
-        <div className={`${containerClass} pb-14`}>
+        <div className={`${containerClass} pb-24 lg:pb-32`}>
           <SectionHeading
             title="Agents that remember and stay yours."
             body="MindRoom builds the whole stack, from the chat app to the server to the AI backend, so it can be private, extensible, and built for agents from end to end."
-            className="max-w-[14ch]"
+            className="max-w-[20ch]"
           />
-        </div>
-        <div className="grid gap-4 bg-[#0f3a4d] bg-[url('/house/beam.avif')] bg-size-[1512px_53px] bg-repeat pt-4 lg:grid-cols-2">
-          {reasons.map((reason) => <PaintedRoom key={reason.href} reason={reason} />)}
+          <ul role="list" className="mt-14 grid gap-x-10 gap-y-12 md:grid-cols-2 lg:grid-cols-3">
+            {reasons.map((reason) => <ReasonItem key={reason.href} {...reason} />)}
+          </ul>
         </div>
       </section>
 
-      <section id="self-host" className="dark relative scroll-mt-[72px] overflow-hidden bg-[#0a1a2b] text-cream [--focus-ring:var(--color-cream)]">
-        <div className={`${containerClass} relative z-10 pt-[104px]`}>
+      <section id="self-host" className="dark scroll-mt-[72px] bg-[#0a1a2b] text-cream [--focus-ring:var(--color-cream)]">
+        <div className={`${containerClass} py-20 lg:py-28`}>
           <SectionHeading
             title="Start on your laptop, grow to your own servers."
             body="MindRoom is open source under the Apache 2.0 license, and every option runs the same software."
             className="max-w-[21ch]"
           />
-        </div>
-        <img src="/house/cellar.avif" alt="" width={2560} height={989} loading="lazy" decoding="async" className="-mt-6 w-[max(100%,900px)] max-w-none [mask-image:linear-gradient(transparent,#000_34%,#000_82%,transparent)]" />
-        <div className={`${containerClass} relative -mt-[76px] pb-32`}>
-          <div className="grid gap-7 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start lg:gap-14">
+          <div className="mt-14 grid gap-12 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] lg:items-start lg:gap-14">
             <RunItYourself />
-            <div className="lg:pt-[104px]">
+            <div className="lg:pt-6">
               <article>
                 <div className="flex items-center gap-3">
                   <Server className="h-5 w-5 shrink-0 text-brand-300" />

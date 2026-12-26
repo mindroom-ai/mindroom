@@ -80,7 +80,6 @@ THREAD_PATH = f"/_matrix/client/v1/rooms/{ROOM}/relations/$root/m.thread"
 # An alias, which the homeserver's directory resolves.
 ALIAS = "#planning:example.com"
 DIRECTORY_PATH = f"{CLIENT}/directory/room/{ALIAS}"
-ENCRYPTED = "The room is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 REACTION_KEY = "emoji must be one emoji, at most 8 characters and without spaces."
 MEGOLM = {"algorithm": "m.megolm.v1.aes-sha2"}
 # What a send to Bob, who has no DM with the owner, answers.
@@ -774,7 +773,9 @@ async def test_nothing_is_sent_into_an_encrypted_room(
 
     result = await _write(config, paths, homeserver, room_id=ROOM, **arguments)
 
-    assert result == error_result(arguments["action"], ENCRYPTED)
+    assert result == error_result(arguments["action"], "The room is encrypted.") | {
+        "encrypted_rooms": "The Matrix device service is not running. An administrator has to set this up first.",
+    }
     assert _changes(homeserver) == []
 
 
@@ -797,6 +798,7 @@ async def test_an_unreadable_encryption_state_counts_as_encrypted(
 
     assert result["status"] == "error"
     assert result["message"].startswith("Nothing was sent: whether the room is encrypted could not be read (")
+    assert "encrypted_rooms" not in result
     assert _changes(homeserver) == []
 
 
@@ -1453,7 +1455,7 @@ async def test_each_write_leaves_one_audit_line_without_the_text(
         "event_id": "$sent",
         "attachments": 0,
     }
-    assert (refused["status"], refused["error"]) == ("error", ENCRYPTED)
+    assert (refused["status"], refused["error"]) == ("error", "The room is encrypted.")
     assert all("secret plan" not in str(entry) for entry in logs)
 
 
