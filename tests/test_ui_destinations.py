@@ -116,7 +116,6 @@ def test_legacy_wire_does_not_claim_newer_settings() -> None:
         ("settings/general", {}, "settings/appearance"),
         ("settings", {"setting": "notificationSound"}, "settings/notifications"),
         ("connections/agents", {"server": "https://example.org:8448", "agent": "researcher"}, "connections/agents"),
-        ("connections/models", {"server": "http://127.0.0.1:9000"}, "connections/models"),
         (
             "room/panel/plugin/acme/inspector",
             {"room": "#demo:example.org", "thread": "$root"},
@@ -135,6 +134,22 @@ def test_validate_canonicalizes_only_known_targets(path: str, params: dict[str, 
     validated = validate_ui_destination(path, params)
     assert validated.destination == canonical
     assert validated.params == params
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        "https://example.test:8443",
+        "http://localhost:8400/",
+        "http://127.0.0.1:9000",
+        "http://[::1]:9000",
+        "https://bücher.test",
+        "https://xn--bcher-kva.test",
+    ],
+)
+def test_connections_preserves_supported_origins(server: str) -> None:
+    """Accept the same conventional origins as Chat without rewriting the destination parameters."""
+    assert validate_ui_destination("connections/models", {"server": server}).params == {"server": server}
 
 
 @pytest.mark.parametrize(
@@ -159,6 +174,8 @@ def test_validate_canonicalizes_only_known_targets(path: str, params: dict[str, 
                 "https://example.org:notaport",
                 "https://999.999.999.999",
                 "https://server.123",
+                "https://[2001::db8::1]",
+                "https://example.test:65536",
                 "https://xn--a.test",
             )
         ),
