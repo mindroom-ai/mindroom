@@ -28,6 +28,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from tests.agno_parity import prompt_scenarios
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import (
     FIXTURE_DIR,
@@ -74,6 +75,24 @@ async def test_recorded_requests_equal_the_goldens(name: str, tmp_path: Path) ->
     assert recorded.calls or recorded.output.exported is not None
     # Every request, the compaction summary included, went through the provider registry rather than an Agno model.
     assert all(isinstance(message, Message) for call in recorded.calls for message in call.messages)
+
+
+@pytest.mark.asyncio
+async def test_subagent_gets_automatic_compaction_guidance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The named subagent gets the instructions through the real delegation path."""
+    monkeypatch.setitem(prompt_scenarios._ANTHROPIC, "context_window", 200_000)
+    run = await record_scenario("delegated_child_run", tmp_path)
+    child_prompts = [
+        call.messages[0].get_content_string()
+        for call in run.calls
+        if "You are Researcher" in call.messages[0].get_content_string()
+    ]
+    assert child_prompts
+    for stable in child_prompts:
+        assert (
+            "automatically once it passes 160k tokens (the second number after `ctx`), and no later than 184k" in stable
+        )
+        assert "compact sooner" not in stable
 
 
 def test_instructions_render_as_bullets_unless_one_is_a_block() -> None:
