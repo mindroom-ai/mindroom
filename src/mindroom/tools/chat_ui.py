@@ -32,13 +32,17 @@ def _resolve_call(destination: object, params: object) -> ValidatedDestination |
         return None
 
 
-def _settings_sections(resolved: ValidatedDestination) -> tuple[str, ...]:
+def _settings_sections(resolved: ValidatedDestination, *, supplied: str | None = None) -> tuple[str, ...]:
     if resolved.legacy_tool != "open_settings":
         return ()
     if resolved.destination == "settings":
         # The settings root opens at the legacy default when it does not focus a tile.
         resolved = validate_ui_destination("settings/general")
-    return tuple(destination.removeprefix("settings/") for destination in (resolved.destination, *resolved.aliases))
+    # Focused tiles do not emit a legacy action, but their owning page can name its legacy section.
+    wire = validate_ui_destination(resolved.destination).wire if "setting" in resolved.params else resolved.wire
+    sections = tuple(path.removeprefix("settings/") for path in (resolved.destination, *resolved.aliases))
+    preferred = wire.legacy_value if wire is not None else supplied
+    return sections if preferred is None else (preferred, *(section for section in sections if section != preferred))
 
 
 def _judge_open_ui_as_settings(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
@@ -67,16 +71,16 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
     resolved = _resolve_call(f"settings/{section}", {"setting": setting} if setting is not None else None)
     if resolved is None:
         return None
-    # Keep every other argument as sent; an omitted section has not been judged in either spelling.
-    return [
-        {**arguments, "section": equivalent}
-        for equivalent in _settings_sections(resolved)
-        if equivalent != arguments.get("section")
-    ]
+    sections = _settings_sections(resolved, supplied=section)
+    # Keep legacy inputs unchanged, including omission; new spellings use the established wire section.
+    spellings = [{**arguments, "section": equivalent} for equivalent in sections]
+    if "section" not in arguments:
+        return [arguments, *(spelling for spelling in spellings if spelling != arguments)]
+    return spellings
 
 
 def _judge_panel_default(arguments: Mapping[str, object]) -> list[Mapping[str, object]]:
-    return [] if "panel" in arguments else [{**arguments, "panel": "members"}]
+    return [] if "panel" in arguments else [arguments, {**arguments, "panel": "members"}]
 
 
 @register_tool_with_metadata(

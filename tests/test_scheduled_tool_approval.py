@@ -30,6 +30,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.serper import SerperTools
@@ -3178,6 +3179,41 @@ async def test_replacement_arguments_run_only_under_an_any_arguments_approval(
             assert "only the stored arguments" in _failed_answer(result)
             assert runs == []
             assert await _binding_column(journal, "consumed_at_ns") is None
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_any_arguments_cannot_add_a_setting_focus_to_a_plain_wrapper(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """An existing scheduled plain Settings approval cannot be spent on a newly focused tile."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    binding = replace(
+        _binding(),
+        toolkit_name="chat_ui",
+        tool_name="open_settings",
+        arguments_json=canonical_arguments({"section": "notifications"}),
+    )
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=True,
+        )
+        assert (await _decide(manager, "approved", scheduled_scope=ANY_ARGUMENTS)).consumed
+        assert await _arm(manager) == "armed"
+        agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+        result = await _run(
+            manager,
+            agent,
+            arguments_json=canonical_arguments({"section": "notifications", "setting": "notificationSound"}),
+        )
+        assert "only the stored arguments" in _failed_answer(result)
+        assert await _binding_column(journal, "consumed_at_ns") is None
     finally:
         await manager.shutdown()
 

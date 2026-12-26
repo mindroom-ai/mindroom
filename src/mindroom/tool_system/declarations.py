@@ -182,7 +182,8 @@ class ApprovalAlias:
     ``judge`` returns the arguments of each call of ``judged_as`` one call amounts to, read from that call's arguments
     alone, since an approval covers exactly those: an empty list for a call that amounts to none, and None when its
     arguments cannot tell, which asks for approval whenever ``judged_as``'s rules may.
-    Set ``equivalent_spellings`` only when the argument maps spell the same operation, not independent calls.
+    With ``equivalent_spellings``, the first map is the input to approval scripts; other spellings participate only
+    in ordered rule matching and cannot relax an explicit requirement for an equivalent call.
     """
 
     judged_as: str

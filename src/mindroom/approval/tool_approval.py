@@ -450,25 +450,31 @@ async def _evaluate_alias(
         return True, timeout
     # A projection does not establish that a call belongs to a registered MCP catalog entry.
     match = partial(_match_rules, config, runtime_paths, alias.judged_as, agent_name=agent_name)
-    if alias.equivalent_spellings:
-        matches = [await match(dict(args)) for args in calls]
-        if original is not None:
-            matches.insert(0, original)
-        return await _evaluate_spellings(config, matches, apply)
+    if alias.equivalent_spellings and calls:
+        # Compare the actual call's rule too, even when a new alias supplies different script arguments.
+        matches = [
+            original if original is not None and original.arguments == args else await match(dict(args))
+            for args in calls
+        ]
+        if original is not None and not any(item is original for item in matches):
+            matches.append(original)
+        return await _evaluate_spellings(config, matches, apply, default_timeout)
     for args in calls:
         decision = await apply(await match(dict(args)))
         if decision[0]:
             return decision
-    return None
+    return await apply(original) if original is not None else None
 
 
 async def _evaluate_spellings(
     config: Config,
     matches: list[_RuleMatch],
     apply: Callable[[_RuleMatch], Awaitable[tuple[bool, float]]],
+    default_timeout: float,
 ) -> tuple[bool, float] | None:
-    """Ignore a fallback only if it also matches an earlier, allowed spelling of this call."""
+    """Run scripts on the first spelling only, and ignore fallbacks shadowed by an earlier allow."""
     rules = config.tool_approval.rules
+    primary = matches[0]
 
     def priority(match: _RuleMatch) -> int:
         if match.rule is None:
@@ -484,6 +490,11 @@ async def _evaluate_spellings(
             for earlier, arguments in allows
         ):
             continue
+        if match is not primary and match.rule is not None and match.rule.script is not None:
+            if primary.rule is not None and match.rule.script == primary.rule.script:
+                continue
+            # A script selected only by a different spelling must not get invented arguments or silently allow.
+            return True, policy.rule_timeout(match.rule, default_timeout)
         decision = await apply(match)
         if decision[0]:
             return decision

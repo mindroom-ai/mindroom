@@ -656,73 +656,78 @@ async def test_republished_receipt_aliases_remain_terminal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("origin", "equivalent", "other"),
+    ("tool_name", "first_args", "next_args"),
     [
-        pytest.param(
-            {"destination": "room/panel/computer"},
-            {"destination": "room/panel/computer"},
-            {"destination": "settings/appearance"},
-            id="different-families",
+        (
+            "open_ui",
+            {"destination": "settings/notifications", "params": {"setting": "notificationSound"}},
+            {"destination": "settings/notifications", "params": {"setting": "notifyRoomMention"}},
         ),
-        pytest.param(
-            {"destination": "settings", "params": {"setting": "notificationSound"}},
-            {"destination": "settings/notifications"},
-            {"destination": "settings", "params": {"setting": "exportKeys"}},
-            id="focused-settings",
-        ),
-        pytest.param(
-            {"destination": "settings"},
-            {"destination": "settings"},
-            {"destination": "settings", "params": {"setting": "exportKeys"}},
-            id="settings-root",
-        ),
-        pytest.param(
-            {"destination": "settings/general"},
-            {"destination": "settings/appearance"},
-            {"destination": "settings/privacy"},
-            id="legacy-section",
+        (
+            "open_settings",
+            {"section": "notifications"},
+            {"section": "notifications", "setting": "notificationSound"},
         ),
     ],
 )
-async def test_open_ui_timed_grant_only_approves_the_same_resolved_destination(
+async def test_chat_navigation_grants_do_not_cover_focused_settings(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    origin: dict[str, object],
-    equivalent: dict[str, object],
-    other: dict[str, object],
+    tool_name: str,
+    first_args: dict[str, object],
+    next_args: dict[str, object],
 ) -> None:
-    """A timed open_ui grant follows the resolved destination, not the caller's spelling."""
+    """Both Chat navigation entry points require separate consent to focus a different tile."""
     journal = journal_database()
     manager = _manager(journal, tmp_path)
     config = Config()
     tools = builtin_tool_registry()
 
-    async def card(name: str, arguments: dict[str, object]) -> str:
+    async def card(name: str, arguments: dict[str, object], *, timed: bool) -> str:
         tool = ToolExecution(
             tool_call_id=f"call-{name}",
-            tool_name="open_ui",
+            tool_name=tool_name,
             tool_args=arguments,
             requires_confirmation=True,
             approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
         )
         call = ApprovalCall(
             tool_call_id=f"call-{name}",
-            tool_name="open_ui",
+            tool_name=tool_name,
             invoking_agent="code",
             toolkit_name="chat_ui",
             expires_at_ns=9_000_000_000_000_000_000,
         )
         operation = timed_grant_operation(config, tool, call, tools=tools)
-        assert operation is not None
-        return await _card(journal, manager, name, tool_name="open_ui", grant_op=operation)
+        assert (operation is not None) is timed
+        return await _card(
+            journal,
+            manager,
+            name,
+            tool_name=tool_name,
+            arguments=arguments,
+            operation=None,
+            grant_op=operation,
+        )
 
     try:
-        first = await card("first", origin)
-        assert (await _approve(manager, first)).consumed
-        await card("equivalent", equivalent)
-        await card("other", other)
-        assert await _call_row(journal, "equivalent") == ("approved", "@human:test")
-        assert await _call_row(journal, "other") == (None, None)
+        timed = tool_name == "open_settings"
+        first = await card("first", first_args, timed=timed)
+        store = journal.principal("router@shared")
+        first_card = await pending_card(store.approvals, room_id="!room:test", card_event_id=first)
+        assert first_card is not None
+        assert ("auto_approve_options" in await card_content(store, first_card)) is timed
+        if not timed:
+            assert not (await _approve(manager, first)).consumed
+        assert (await _approve(manager, first, seconds=600 if timed else None)).consumed
+        second = await card("second", next_args, timed=False)
+        second_card = await pending_card(store.approvals, room_id="!room:test", card_event_id=second)
+        assert second_card is not None
+        assert "auto_approve_options" not in await card_content(store, second_card)
+        assert await _call_row(journal, "second") == (None, None)
+        if timed:
+            await card("plain", first_args, timed=True)
+            assert await _call_row(journal, "plain") == ("approved", "@human:test")
     finally:
         await manager.shutdown()
 
@@ -1553,60 +1558,44 @@ def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
     )
 
 
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        {},
-        {"destination": ""},
-        {"destination": "   "},
-        {"destination": 123},
-        {"destination": " settings/general "},
-        {"destination": "settings/unknown"},
-        {"destination": "settings", "params": []},
-        {"destination": "settings", "params": {"setting": 12}},
-        {"destination": "settings", "params": {"setting": "noSuchSetting"}},
-        {"destination": "settings/appearance", "params": {"setting": "exportKeys"}},
-    ],
-)
-def test_invalid_open_ui_calls_cannot_receive_a_timed_grant(arguments: dict[str, object]) -> None:
-    """Approving a malformed request never produces a grant for a well-formed request."""
-    assert grant_operation(Config(), "open_ui", arguments, toolkit_name="chat_ui") is None
-
-
 @pytest.mark.parametrize("toolkit", [None, "chat_ui", "other_toolkit"])
 @pytest.mark.parametrize(
-    ("destination", "canonical"),
+    ("tool_name", "arguments", "chat_ui_exact"),
     [
-        ("room/panel/computer", "room/panel/computer"),
-        ("settings/general", "settings/appearance"),
-        ("connections/models", "connections/models"),
+        ("open_ui", {"destination": "room/panel/computer"}, True),
+        ("open_ui", {"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}, True),
+        ("open_ui", {"destination": "invalid"}, True),
+        ("open_settings", {"setting": "messageSpacing"}, True),
+        ("open_settings", {"section": "general"}, False),
+        ("open_settings", {"setting": None}, False),
     ],
 )
-def test_open_ui_grant_and_schedule_scope_respects_toolkit_owner(
+def test_chat_navigation_timed_and_scheduled_grants_share_exact_call_exclusions(
     toolkit: str | None,
-    destination: str,
-    canonical: str,
+    tool_name: str,
+    arguments: dict[str, object],
+    *,
+    chat_ui_exact: bool,
 ) -> None:
-    """Only Chat UI binds its validated destination and disallows any-arguments scheduling."""
+    """Only new Chat navigation targets disallow timed or any-arguments consent."""
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
     registry = builtin_tool_registry()
-    arguments: dict[str, object] = {"destination": destination}
-    operation = grant_operation(config, "open_ui", arguments, tools=registry, toolkit_name=toolkit)
-    assert operation is not None
-    assert operation.tool_name == "open_ui"
-    is_chat_ui = toolkit != "other_toolkit"
-    assert operation.mcp_server_id == ("chat_ui" if is_chat_ui else None)
-    assert operation.mcp_tool_name == (canonical if is_chat_ui else None)
-    assert scheduled_call_offers_any_arguments(
-        config,
-        "open_ui",
-        arguments,
-        requester_id="@alice:example.org",
-        approver_id="@alice:example.org",
-        authored_confirmation=False,
-        tools=registry,
-        toolkit_name=toolkit,
-    ) is (not is_chat_ui)
+    eligible = toolkit == "other_toolkit" or not chat_ui_exact
+    operation = grant_operation(config, tool_name, arguments, tools=registry, toolkit_name=toolkit)
+    assert (operation is not None) is eligible
+    assert (
+        scheduled_call_offers_any_arguments(
+            config,
+            tool_name,
+            arguments,
+            requester_id="@alice:example.org",
+            approver_id="@alice:example.org",
+            authored_confirmation=False,
+            tools=registry,
+            toolkit_name=toolkit,
+        )
+        is eligible
+    )
 
 
 @pytest.mark.parametrize(
@@ -3265,6 +3254,7 @@ async def _card(
     operation: str | None = "binding:shell",
     grant_op: ApprovalOperation | None = None,
     command: object = None,
+    arguments: dict[str, object] | None = None,
     expires_at_ns: int = 9_000_000_000_000_000_000,
 ) -> str:
     responder = journal.principal(journal_principal_id("agent", agent))
@@ -3310,7 +3300,7 @@ async def _card(
         response_event_id=continuation.response_event_id,
         tool_call_id="call-" + name,
         tool_name=tool_name,
-        arguments={"command": name if command is None else command},
+        arguments={"command": name if command is None else command} if arguments is None else arguments,
         room_id="!room:test",
         requester_id=requester,
         approver_user_id=requester,

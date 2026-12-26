@@ -37,6 +37,7 @@ Views or focused settings that need a newer Chat client still produce a readable
 An `include_tools` list controls which functions the agent can call.
 Excluding `open_settings` also blocks `open_ui` from opening Settings, and excluding `open_panel` blocks it from opening room panels, including plugin panels.
 Approval rules for the older functions still apply when `open_ui` targets the same views.
+Approval cards for `open_ui` and for `open_settings` calls that focus a setting cover only the specific call, with no timed grant or scheduled any-arguments option.
 
 ## Panels, settings, and canvases
 

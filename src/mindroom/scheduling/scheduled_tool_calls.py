@@ -26,6 +26,7 @@ from mindroom.tool_approval_grants import (
     ANY_ARGUMENTS,
     canonical_arguments,
     is_shell_toolkit,
+    requires_exact_chat_navigation_approval,
     requires_exact_worker_approval,
 )
 from mindroom.tool_system.invocation import run_tool_call
@@ -321,7 +322,14 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
         arguments = replacement
         arguments_text = canonical_arguments(arguments)
         if arguments_text != call.arguments_json and (
-            call.approved_scope != ANY_ARGUMENTS or resolved.authored_confirmation
+            call.approved_scope != ANY_ARGUMENTS
+            or resolved.authored_confirmation
+            or requires_exact_chat_navigation_approval(
+                context.current_config,
+                call.tool_name,
+                arguments,
+                resolved.function.registered_toolkit or call.toolkit_name,
+            )
         ):
             return _REFUSALS["arguments"]
     invalid = _invalid_arguments(resolved.function, arguments)

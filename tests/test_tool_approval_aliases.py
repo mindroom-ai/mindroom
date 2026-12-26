@@ -808,13 +808,58 @@ async def test_settings_specific_requirements_win_over_an_equivalent_allowlist(
 
 
 @pytest.mark.asyncio
-async def test_settings_approval_script_can_require_one_spelling(tmp_path: Path) -> None:
-    """An allow from a script cannot shadow a require from that same rule on another spelling."""
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "expected"),
+    [
+        ("open_settings", {"section": "general"}, {"section": "general"}),
+        ("open_settings", {}, {}),
+        ("open_settings", {"section": "appearance"}, {"section": "general"}),
+        ("open_ui", {"destination": "settings/appearance"}, {"section": "general"}),
+        ("open_ui", {"destination": "settings"}, {"section": "general"}),
+        (
+            "open_ui",
+            {"destination": "settings/appearance", "params": {"setting": "messageSpacing"}},
+            {"section": "general", "setting": "messageSpacing"},
+        ),
+    ],
+)
+@pytest.mark.parametrize("required", [False, True])
+async def test_settings_generic_script_uses_only_the_legacy_input(
+    tmp_path: Path,
+    tool_name: str,
+    arguments: dict[str, object],
+    expected: dict[str, object],
+    *,
+    required: bool,
+) -> None:
+    """Real legacy inputs and their new equivalents invoke the script exactly once."""
     (tmp_path / "settings_review.py").write_text(
-        "def check(tool_name, arguments, agent_name):\n    return arguments['section'] == 'appearance'\n",
+        "calls = 0\n"
+        "def check(tool_name, arguments, agent_name):\n"
+        "    global calls\n"
+        "    calls += 1\n"
+        "    assert calls == 1\n"
+        "    assert tool_name == 'open_settings'\n"
+        f"    assert arguments == {expected!r}\n"
+        f"    return {required!r}\n",
         encoding="utf-8",
     )
     config, paths = _config(tmp_path, {"match": "open_settings", "script": "settings_review.py"})
+    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [required]
+
+
+@pytest.mark.asyncio
+async def test_settings_script_selected_only_by_an_alternate_spelling_asks(tmp_path: Path) -> None:
+    """A spelling-specific script still gates the action without receiving invented arguments."""
+    (tmp_path / "legacy_review.py").write_text(
+        "def check(tool_name, arguments, agent_name):\n    return {'general': False}[arguments['section']]\n",
+        encoding="utf-8",
+    )
+    config, paths = _config(
+        tmp_path,
+        {"match": "open_settings", "arguments": {"section": "appearance"}, "script": "alternate_review.py"},
+        {"match": "open_settings", "script": "legacy_review.py"},
+    )
     call = _paused_call("open_settings", {"section": "general"})
     assert await _planned_asks(config, paths, "chat_ui", call) == [True]
 
@@ -840,3 +885,24 @@ async def test_open_panel_default_cannot_skip_a_members_approval_rule(tmp_path: 
     )
     tool = _paused_call("open_panel", {})
     assert await _planned_asks(config, paths, "chat_ui", tool) == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{}, {"panel": "members"}])
+async def test_panel_generic_script_uses_the_actual_wrapper_arguments_once(
+    tmp_path: Path,
+    arguments: dict[str, object],
+) -> None:
+    """An omitted panel continues to reach a script as omitted, not as an invented default."""
+    (tmp_path / "panel_review.py").write_text(
+        "def check(tool_name, arguments, agent_name):\n"
+        "    global calls\n"
+        "    calls += 1\n"
+        "    assert calls == 1\n"
+        f"    assert arguments == {arguments!r}\n"
+        "    return False\n"
+        "calls = 0\n",
+        encoding="utf-8",
+    )
+    config, paths = _config(tmp_path, {"match": "open_panel", "script": "panel_review.py"})
+    assert await _planned_asks(config, paths, "chat_ui", _paused_call("open_panel", arguments)) == [False]
