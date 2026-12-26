@@ -33,7 +33,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import (
-    QUEUED_REPLY_STOP_KEY,
+    QUEUED_FOLLOW_UP_KEY,
     EventClass,
     EventKind,
     PendingPage,
@@ -5694,7 +5694,7 @@ class TestRouteDispatch:
     ) -> None:
         """Only the dispatch of a route event marks a message as a route: a managed account's own mark is dropped."""
         event = text_event("$message", "an ordinary message", sender="@mindroom_other:example.org")
-        event.source[QUEUED_REPLY_STOP_KEY] = True
+        event.source[QUEUED_FOLLOW_UP_KEY] = True
         event.source[ROUTE_EVENT_TYPE] = ["$question"]
         event.source[ROUTE_TEAM_OWNER_KEY] = BOT
         event.source[ROUTE_HAS_MEDIA_KEY] = True
@@ -5707,8 +5707,8 @@ class TestRouteDispatch:
         assert delivered.body == "an ordinary message"
         stored = await alice.load_event(event.event_id)
         assert stored is not None
-        assert QUEUED_REPLY_STOP_KEY not in stored.source
-        assert QUEUED_REPLY_STOP_KEY not in delivered.source
+        assert QUEUED_FOLLOW_UP_KEY not in stored.source
+        assert QUEUED_FOLLOW_UP_KEY not in delivered.source
         route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY}
         assert route_markers.isdisjoint(delivered.source)
         assert route_markers.isdisjoint(delivered.source["content"])

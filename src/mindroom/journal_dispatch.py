@@ -350,10 +350,10 @@ class JournalDispatcher:
         finally:
             _RUNNING_EVENT.reset(token)
 
-    def queued_retry_has(self, event_id: str, key: str) -> bool:
+    def queued_retry_value(self, event_id: str, key: str) -> object:
         """Read private retry evidence for this callback's exact admitted source, not its Matrix payload."""
         event = _RUNNING_EVENT.get()
-        return event is not None and event.event_id == event_id and event.source.get(key) is True
+        return event.source.get(key) if event is not None and event.event_id == event_id else None
 
     def semantic_consumer(self) -> SemanticConsumer | None:
         """Return the durable consumer already claimed for the running event."""

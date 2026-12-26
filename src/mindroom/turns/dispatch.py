@@ -29,6 +29,7 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
+    ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
@@ -660,7 +661,7 @@ class TurnDispatcher:
             turn.event.event_id,
         ):
             return False
-        await self._remember_queued_retry(turn.handled_turn, turn.notices)
+        await self._remember_queued_retry(turn.handled_turn, turn.notices, active_follow_up=turn.active_follow_up)
         if turn.command is not None:
             # Direct command ingress would otherwise report this early return as terminal.
             msg = "Queued command revision changed before dispatch"
@@ -672,9 +673,13 @@ class TurnDispatcher:
         self,
         turn: TurnRecord,
         notices: tuple[QueuedHumanNoticeReservation, ...],
+        *,
+        active_follow_up: bool,
     ) -> None:
+        follow_ups = dict.fromkeys(turn.source_event_ids, False) if active_follow_up else {}
+        follow_ups.update((notice.source_event_id, True) for notice in notices if notice.stopped_reply)
         await self.deps.pending_turns.record_queued_turn_retry(
-            stopped=frozenset(notice.source_event_id for notice in notices if notice.stopped_reply),
+            follow_ups=follow_ups,
             grouped=frozenset(turn.source_event_revisions or ()) if turn.is_coalesced else frozenset(),
         )
 
@@ -1648,7 +1653,13 @@ class TurnDispatcher:
                 fate = await run_response_action(self.deps.response_runner, response_request, action)
             except RevisionSnapshotChangedError:
                 if queued_edit_ids:
-                    await self._remember_queued_retry(handled_turn, notices)
+                    await self._remember_queued_retry(
+                        handled_turn,
+                        notices,
+                        active_follow_up=(
+                            dispatch.envelope.dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
+                        ),
+                    )
                 raise
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

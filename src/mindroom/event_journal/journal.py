@@ -46,7 +46,7 @@ from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
     QUEUED_BATCH_MEMBER_KEY,
-    QUEUED_REPLY_STOP_KEY,
+    QUEUED_FOLLOW_UP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
@@ -1513,16 +1513,16 @@ def record_queued_turn_retry(
     transaction: Transaction,
     principal_id: str,
     *,
-    stopped: frozenset[str],
+    follow_ups: Mapping[str, bool],
     grouped: frozenset[str],
 ) -> None:
-    """Preserve which receipts stopped a reply or were frozen as part of a conversation batch."""
-    for event_id in stopped | grouped:
+    """Preserve active follow-ups, including whether they stopped a reply, and frozen batch membership."""
+    for event_id in follow_ups.keys() | grouped:
         stored = load(transaction, principal_id, event_id)
         if stored is not None and stored.kind in (EventKind.MESSAGE, EventKind.MEDIA):
             source = dict(stored.source)
-            if event_id in stopped:
-                source[QUEUED_REPLY_STOP_KEY] = True
+            if event_id in follow_ups and source.get(QUEUED_FOLLOW_UP_KEY) is not True:
+                source[QUEUED_FOLLOW_UP_KEY] = follow_ups[event_id]
             if event_id in grouped:
                 source[QUEUED_BATCH_MEMBER_KEY] = True
             _replace_pending_source(transaction, principal_id, event_id, source)

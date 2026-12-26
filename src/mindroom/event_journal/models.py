@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
     "QUEUED_BATCH_MEMBER_KEY",
-    "QUEUED_REPLY_STOP_KEY",
+    "QUEUED_FOLLOW_UP_KEY",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
     "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
@@ -132,7 +132,8 @@ RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION,
 
 # Private pending-receipt metadata, never accepted from a Matrix event.
 QUEUED_BATCH_MEMBER_KEY = "_mindroom_queued_batch_member"
-QUEUED_REPLY_STOP_KEY = "_mindroom_queued_reply_stop"
+# False is an active follow-up that did not stop a reply; True preserves stop ownership too.
+QUEUED_FOLLOW_UP_KEY = "_mindroom_queued_reply_stop"
 
 FOLLOW_UP_ID_PREFIX = "job-follow-up:"
 # Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.

@@ -197,10 +197,10 @@ class PendingTurnView(PrincipalRows):
 
     __slots__ = ()
 
-    async def record_queued_turn_retry(self, *, stopped: frozenset[str], grouped: frozenset[str]) -> None:
-        """Keep stop and batch evidence on the pending receipts that will be retried."""
-        if stopped or grouped:
-            await self._write(journal.record_queued_turn_retry, stopped=stopped, grouped=grouped)
+    async def record_queued_turn_retry(self, *, follow_ups: Mapping[str, bool], grouped: frozenset[str]) -> None:
+        """Keep follow-up and batch evidence on the pending receipts that will be retried."""
+        if follow_ups or grouped:
+            await self._write(journal.record_queued_turn_retry, follow_ups=follow_ups, grouped=grouped)
 
     async def pending_thread_events_after(
         self,

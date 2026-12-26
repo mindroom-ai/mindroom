@@ -14,7 +14,7 @@ import nio
 
 from mindroom.event_journal.models import (
     QUEUED_BATCH_MEMBER_KEY,
-    QUEUED_REPLY_STOP_KEY,
+    QUEUED_FOLLOW_UP_KEY,
     EventClass,
     EventKind,
     InboundEvent,
@@ -278,7 +278,7 @@ def _event_source(event: _MatrixEvent) -> dict[str, object]:
     source = dict(event.source)
     source.pop(_SECURITY_METADATA_KEY, None)
     source.pop(QUEUED_BATCH_MEMBER_KEY, None)
-    source.pop(QUEUED_REPLY_STOP_KEY, None)
+    source.pop(QUEUED_FOLLOW_UP_KEY, None)
     if isinstance(event, nio.Event) and event.decrypted:
         source[_SECURITY_METADATA_KEY] = {
             "decrypted": True,
@@ -381,7 +381,7 @@ def parse_journal_event(stored: JournalEvent) -> nio.Event:
     source = dict(stored.source)
     security_metadata = source.pop(_SECURITY_METADATA_KEY, None)
     source.pop(QUEUED_BATCH_MEMBER_KEY, None)
-    source.pop(QUEUED_REPLY_STOP_KEY, None)
+    source.pop(QUEUED_FOLLOW_UP_KEY, None)
     # What marks a message as a route is written only by the dispatch of a route event, so no stored event keeps a
     # mark of its own: not beside its content, and not in the content of anything but a route.
     for marker in ROUTE_SOURCE_MARKS:

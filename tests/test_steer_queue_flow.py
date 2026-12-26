@@ -49,6 +49,7 @@ from mindroom.hooks.ingress import IngressHookRunner
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
+from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.conversation_reads import projected_visible_messages
 from mindroom.matrix.journal_ingress import _event_class_for
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -115,6 +116,7 @@ if TYPE_CHECKING:
     from mindroom.coalescing.batch import CoalescingKey
     from mindroom.coalescing.gate import _GateEntry
     from mindroom.event_journal.goals import Goal
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import AfterResponseContext, MessageEnvelope
     from mindroom.llm.messages import Message
@@ -1026,6 +1028,7 @@ def _record_queued_edit_hook_bodies(
     [
         ("never", "Latest question"),
         ("queued", "Original question"),
+        ("queued-db-error", "Original question"),
         ("snapshot", "Original question"),
         ("command", "Original question"),
         ("command-started-elsewhere", None),
@@ -1042,7 +1045,7 @@ def _record_queued_edit_hook_bodies(
         ("M_FORBIDDEN", "Next question"),
     ],
 )
-async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, PLR0915 - script journal intake and locked admission
+async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, PLR0912, PLR0915 - journal intake and locked admission
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     withdraw_at: str,
@@ -1104,6 +1107,10 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     monkeypatch.setattr(client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
     monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+
+    repair = AsyncMock(side_effect=[RuntimeError("Journal read failed"), None])
+    if withdraw_at == "queued-db-error":
+        monkeypatch.setattr(TurnIngress, "_restore_waiting_edit", repair)
 
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
@@ -1171,7 +1178,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
         await _dispatch_room_message(turn, latest, 4, edit["content"])
         if hidden:
             server.hidden_events[_SOURCE] = withdraw_at
-        if authored or withdraw_at in {"queued", "earlier", "deleted", "sidecar"}:
+        if authored or withdraw_at in {"queued", "queued-db-error", "earlier", "deleted", "sidecar"}:
             await withdraw(_SOURCE if withdraw_at == "deleted" else latest)
         await drain_coalescing(turn.bot)
         if hidden:
@@ -1184,6 +1191,8 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
         await drain_coalescing(turn.bot)
 
     assert hook_bodies == (["Original question"] if withdraw_at == "snapshot" else [])
+    if withdraw_at == "queued-db-error":
+        repair.assert_awaited_once()
     if hidden or expected is None:
         assert not await turn.bot.journal_principal().is_pending(_SOURCE)
         assert await turn.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
@@ -1295,12 +1304,24 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
 
     assert withdrew
     command.assert_not_awaited()
+    first, alice, alice_peer, bob_reply = [
+        await _reply(turn, source) for source in (_SOURCE, selected, peer, bob_follow_up)
+    ]
+    assert all(reply.state is rl.ReplyState.COMPLETED for reply in (first, alice, alice_peer, bob_reply))
+    assert bob_reply.reply_id not in {alice.reply_id, alice_peer.reply_id}
+    prompts = ["\n".join(_contents(request)) for request in model.requests]
+    alice_peer_body = "/model default" if late else "Alice peer"
+    assert all(
+        any(body in prompt for prompt in prompts[1:]) for body in ("Alice original", alice_peer_body, "Bob follow-up")
+    )
+    assert not any("Withdrawn Alice text" in prompt for prompt in prompts)
     if not late:
-        assert _answered_sources(turn) == [_SOURCE, peer, bob_follow_up]
-        alice_prompt = "\n".join(_contents(model.requests[1]))
-        assert "Alice original" in alice_prompt
-        assert "Alice peer" in alice_prompt
-        assert "Withdrawn Alice text" not in alice_prompt
+        assert alice.reply_id == alice_peer.reply_id
+        assert first.created_at_ns < alice.created_at_ns < bob_reply.created_at_ns
+        assert len(prompts) == 3
+        assert "Alice original" in prompts[1]
+        assert "Alice peer" in prompts[1]
+        assert "Bob follow-up" in prompts[2]
     for source_id in (selected, peer, bob_follow_up):
         assert not await turn.bot.journal_principal().is_pending(source_id)
 
@@ -1398,7 +1419,7 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - s
     await _assert_settled(turn, _SOURCE)
 
 
-async def test_transient_queued_edit_recovery_does_not_block_job_cancel(
+async def test_transient_queued_edit_recovery_does_not_block_job_cancel(  # noqa: PLR0915 - run two controls through one worker
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1414,35 +1435,58 @@ async def test_transient_queued_edit_recovery_does_not_block_job_cancel(
     monkeypatch.setattr(bot.client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(bot.client, "room_get_event_relations", server.room_get_event_relations)
     monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
-    cancel = AsyncMock()
-    dispatcher.callbacks = replace(dispatcher.callbacks, on_job_cancel=cancel)
-    cancel_event = nio.Event.parse_event(
-        {
-            "type": "io.mindroom.background_job_cancel",
-            "event_id": "$cancel",
-            "sender": _REQUESTER,
-            "origin_server_ts": 4,
-            "content": {"all": True},
-        },
-    )
+    real_recover = dispatcher.callbacks.recover_queued_edit
+    assert real_recover is not None
+    failures = 0
+    retried_while_unhealthy = asyncio.Event()
+    cancellations = {f"$cancel{number}": asyncio.Event() for number in (1, 2)}
+
+    async def recover(event: JournalEvent) -> JournalEvent | None:
+        nonlocal failures
+        try:
+            return await real_recover(event)
+        except ConversationReadError:
+            failures += 1
+            if failures == 2:
+                retried_while_unhealthy.set()
+            raise
+
+    async def cancel(_room: nio.MatrixRoom, event: nio.UnknownEvent) -> None:
+        cancellations[event.event_id].set()
+
+    dispatcher.callbacks = replace(dispatcher.callbacks, on_job_cancel=cancel, recover_queued_edit=recover)
+
+    async def admit_cancel(number: int) -> None:
+        event = nio.Event.parse_event(
+            {
+                "type": "io.mindroom.background_job_cancel",
+                "event_id": f"$cancel{number}",
+                "sender": _REQUESTER,
+                "origin_server_ts": 3 + number,
+                "content": {"all": True},
+            },
+        )
+        await admit_dispatch_event(dispatcher, room, event, EventKind.JOB_CANCEL, EventClass.ACTIONABLE)
+        await cancellations[event.event_id].wait()
+
+    dispatcher._worker.deferral_scan_seconds = 0.05
 
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await _dispatch_room_message(turn, _SOURCE, 1, original["content"])
         await _dispatch_room_message(turn, "$edit", 2, edit["content"])
         await admit_dispatch_event(dispatcher, room, _redaction("$edit"), EventKind.REDACTION, EventClass.ACTIONABLE)
         await drain_coalescing(bot)
-        await admit_dispatch_event(dispatcher, room, cancel_event, EventKind.JOB_CANCEL, EventClass.ACTIONABLE)
-        await dispatcher.drain_once()
-        cancel.assert_awaited_once()
-        assert await bot.journal_principal().is_pending(_SOURCE)
-        assert not turn.models["default"].requests
-
-        # Resume the owned deferral sweep at a short test cadence, with the read now healthy.
-        await dispatcher.stop()
-        dispatcher._worker.deferral_scan_seconds = 0.01
-        server.hidden_events.clear()
         dispatcher.start()
         try:
+            # The original claim release can already be backing off; a single drain is not a barrier for it.
+            await admit_cancel(1)
+            await retried_while_unhealthy.wait()
+            assert _ROOM not in dispatcher._worker._room_retries
+            await admit_cancel(2)
+            assert await bot.journal_principal().is_pending(_SOURCE)
+            assert not turn.models["default"].requests
+
+            server.hidden_events.clear()
             while not bot._coalescing_gate.has_pending_source_event(_SOURCE):  # noqa: ASYNC110 - wait for worker handoff
                 await asyncio.sleep(0.001)
             await drain_coalescing(bot)
@@ -1452,7 +1496,6 @@ async def test_transient_queued_edit_recovery_does_not_block_job_cancel(
     [request] = turn.models["default"].requests
     assert "Original question" in "\n".join(_contents(request))
     assert "Withdrawn question" not in "\n".join(_contents(request))
-    cancel.assert_awaited_once()
     await _assert_settled(turn, _SOURCE)
 
 

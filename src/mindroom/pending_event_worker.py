@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.cancellation import request_task_cancel
@@ -93,6 +93,7 @@ class _DeferredEvent:
 
     event: JournalEvent
     retry_after: float | None = None
+    retry_scheduled: bool = False
 
 
 @dataclass
@@ -231,6 +232,9 @@ class PendingEventWorker:
             }
             self._ready_rooms.clear()
             self._room_retries.clear()
+            for event_id, deferred in self._deferred.items():
+                if deferred.retry_scheduled:
+                    self._deferred[event_id] = replace(deferred, retry_scheduled=False)
             self._scan_cursor = self._scanned_through = None
         return True
 
@@ -252,11 +256,22 @@ class PendingEventWorker:
         for _ in range(min(_BATCH_SIZE, len(self._deferred))):
             event_id, deferred = self._deferred.popitem(last=False)
             self._deferred[event_id] = deferred
+            event = deferred.event
             if deferred.retry_after is not None:
-                if deferred.retry_after <= now:
-                    self.retry((event_id,))
-            elif not self.deferral_is_live(deferred.event):
-                self._reclaim_deferral(deferred.event)
+                if deferred.retry_scheduled:
+                    room_id = event.room_id
+                    if (
+                        room_id not in self._lanes
+                        and room_id not in self._ready_rooms
+                        and not self._room_is_backing_off(room_id)
+                    ):
+                        # The requested pass never saw the receipt: it settled while deferred.
+                        self.release((event_id,))
+                elif deferred.retry_after <= now:
+                    self._deferred[event_id] = replace(deferred, retry_scheduled=True)
+                    self._queue_room(event.room_id, rewind_before=event.receipt_order - 1)
+            elif not self.deferral_is_live(event):
+                self._reclaim_deferral(event)
 
     async def _discover_rooms(self, *, whole_backlog: bool = False) -> tuple[set[str], bool]:
         """Find rooms without passing global scan slices to their lanes."""
@@ -485,7 +500,8 @@ class PendingEventWorker:
         progress = self._rooms[room_id]
         if self._stopped or self._apply_rewind(progress):
             return False
-        if event.event_id in self._deferred:
+        deferred = self._deferred.get(event.event_id)
+        if deferred is not None and not deferred.retry_scheduled:
             progress.cursor = event.receipt_order
             return True
         if progress.deferred_count == 0:
@@ -502,13 +518,13 @@ class PendingEventWorker:
         if not pending:
             self.release((event.event_id,))
         else:
-            if event.receipt_order <= progress.admitted_through:
+            if deferred is None and event.receipt_order <= progress.admitted_through:
                 # A rewind revisits eligible work. Pace the next traversal even
                 # when callbacks alternate owners or span several page passes.
                 self._schedule_room_retry(room_id, event)
                 return False
             seen.add(event.event_id)
-            progress.admitted_through = event.receipt_order
+            progress.admitted_through = max(progress.admitted_through, event.receipt_order)
             await self._handle_admitted_event(event)
         progress.cursor = event.receipt_order
         return True

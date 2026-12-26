@@ -1545,7 +1545,11 @@ class CoalescingGate:
             and queued_edit_id(pending.event.source.get("content")) is not None
         )
         if candidates:
-            await self._repair_queued_edits(candidates)
+            try:
+                await self._repair_queued_edits(candidates)
+            except Exception:
+                # Claim the batch normally so a persistent read failure takes the journal's paced retry path.
+                logger.exception("coalescing_waiting_edit_repair_failed", room_id=candidates[0].room.room_id)
 
     async def _dispatch_active_follow_up_backlog(self, key: CoalescingKey, gate: _GateEntry) -> bool:
         """Dispatch the post-idle active-response backlog as receive-ordered per-run-identity batches."""

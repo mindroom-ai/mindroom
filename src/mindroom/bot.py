@@ -868,7 +868,7 @@ class AgentBot:
                 dispatcher=self._turn_dispatcher,
                 selections=self._interactive_selections,
                 voice=self._voice_ingress,
-                queued_retry_has=self._journal_dispatcher.queued_retry_has,
+                queued_retry_value=self._journal_dispatcher.queued_retry_value,
                 semantic_consumer=self._journal_dispatcher.semantic_consumer,
                 claim_semantic_consumer=self._journal_dispatcher.claim_semantic_consumer,
                 personal_room_command=self._personal_room_lifecycle.handle_command,

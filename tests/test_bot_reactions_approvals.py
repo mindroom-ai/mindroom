@@ -1470,7 +1470,9 @@ class TestAgentBot(AgentBotTestBase):
                 bot._journal_dispatcher._worker._defer(deferred)
                 assert bot._journal_dispatcher._deferral_is_live(deferred)
                 assert await bot._journal_dispatcher._worker.drain_once() == 0
-                assert bot._journal_dispatcher._worker._deferred[deferred.event_id] == deferred
+                parked = bot._journal_dispatcher._worker._deferred[deferred.event_id]
+                assert parked.event == deferred
+                assert parked.retry_after is None
             finally:
                 release_resume.set()
                 await asyncio.gather(handoff, return_exceptions=True)

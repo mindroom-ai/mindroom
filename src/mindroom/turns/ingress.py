@@ -40,7 +40,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal.models import QUEUED_BATCH_MEMBER_KEY, QUEUED_REPLY_STOP_KEY, SemanticConsumer
+from mindroom.event_journal.models import QUEUED_BATCH_MEMBER_KEY, QUEUED_FOLLOW_UP_KEY, SemanticConsumer
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
@@ -164,7 +164,7 @@ class TurnIngressDeps:
     claim_semantic_consumer: Callable[[SemanticConsumer], Awaitable[bool]]
     # Runs a personal-room onboarding command for its requester; True when the text was one.
     personal_room_command: Callable[[nio.MatrixRoom, nio.RoomMessageFormatted, str], Awaitable[bool]]
-    queued_retry_has: Callable[[str, str], bool] = lambda _id, _key: False
+    queued_retry_value: Callable[[str, str], object] = lambda _id, _key: None
 
 
 @dataclass
@@ -283,8 +283,9 @@ class TurnIngress:
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
         mode = facts.mid_turn_mode(event)
-        if self.deps.queued_retry_has(event.event_id, QUEUED_REPLY_STOP_KEY):
-            event = replace(event, active_follow_up=True, replayed_queued_stop=True)
+        follow_up = self.deps.queued_retry_value(event.event_id, QUEUED_FOLLOW_UP_KEY)
+        if isinstance(follow_up, bool):
+            event = replace(event, active_follow_up=True, replayed_queued_stop=follow_up)
         may_be_for_me = not event.replayed_queued_stop and not self.deps.turn_policy.not_for_this_agent(
             room,
             event.source,
@@ -400,7 +401,7 @@ class TurnIngress:
         ):
             facts = replace(facts, recovering_command=True)
             is_command = command_for(facts, command_text) is not None
-        grouped = self.deps.queued_retry_has(prepared_event.event_id, QUEUED_BATCH_MEMBER_KEY)
+        grouped = self.deps.queued_retry_value(prepared_event.event_id, QUEUED_BATCH_MEMBER_KEY) is True
         if is_command and (grouped or queued_edit_id(prepared_event.source.get("content")) is not None):
             checkpoint = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
             if checkpoint is False:
