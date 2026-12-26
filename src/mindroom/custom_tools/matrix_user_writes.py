@@ -30,6 +30,7 @@ from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.custom_tools.matrix_user_reads import (
     MATRIX_USER_ID,
     REQUEST_FAILURES,
+    MatrixEncryptedError,
     MatrixRequestError,
     json_objects,
     matrix_json,
@@ -83,7 +84,6 @@ _NOT_THE_OWNER = "user_id is whom to message or invite, never your owner."
 # A homeserver answers ok for a new room whose invitation failed, so create_room invites nobody and invite, whose
 # refusal the homeserver states, does it.
 _CREATE_INVITES_NOBODY = "create_room invites nobody: make the room first, then invite each person with invite."
-_ENCRYPTED = "The room is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 _ENCRYPTION_UNKNOWN = "Nothing was sent: whether the room is encrypted could not be read"
 _ROOM_UNCONFIRMED = (
     "The homeserver did not confirm the room. It may have been made: list your owner's rooms before making it again."
@@ -354,7 +354,8 @@ async def _require_room_encryption(client: nio.AsyncClient, room_id: str) -> Non
         msg = f"{_ENCRYPTION_UNKNOWN} ({request_failure(error).rstrip('.')})."
         raise MatrixRequestError(msg) from None
     if encrypted:
-        raise MatrixRequestError(_ENCRYPTED)
+        msg = "The room is encrypted."
+        raise MatrixEncryptedError(msg)
 
 
 def _delivered(outcome: MatrixSendOutcome) -> str:

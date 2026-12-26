@@ -22,6 +22,8 @@ from nio.store import SqliteMemoryStore
 
 from mindroom.api import main
 from mindroom.api.client_api import create_client_api_app
+from mindroom.api.config_lifecycle import ApiSnapshot
+from mindroom.api.connection_agents import resolve_connection_agent, resolve_connection_user
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.event_journal.models import EventClass
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_file_message_outcome, send_message_outcome
@@ -31,6 +33,7 @@ from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.owner_device_client import OwnerDeviceClient
 from mindroom.matrix.owner_devices import OwnerDeviceError, OwnerDevices, get_owner_devices
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.mcp_gateway import tools as gateway
 from tests.api.conftest import (
     publish_api_payload,
     trusted_upstream_env,
@@ -112,7 +115,12 @@ class _Server:
             if self.fail_login_after_creating:
                 return web.json_response({}, status=503)
             return web.json_response({"user_id": OWNER, "device_id": device_id, "access_token": _ACCESS})
-        assert request.headers["Authorization"] == f"Bearer {_ACCESS}"
+        if "user_id" in request.query:
+            assert request.query["user_id"] == OWNER
+            assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+            assert action in {"messages", "m.room.encryption"} or "/event/" in request.path
+        else:
+            assert request.headers["Authorization"] == f"Bearer {_ACCESS}"
         if self.peer_keys and (action in {"joined_members", "query", "claim"} or "/sendToDevice/" in request.path):
             return await self.peer_answer(request, action)
         if action == "upload" and "/media/" in request.path:
@@ -295,12 +303,13 @@ async def server() -> AsyncIterator[_Server]:
         await runner.cleanup()
 
 
-def _setup(tmp_path: Path, server: _Server) -> tuple[Config, RuntimePaths]:
+def _setup(tmp_path: Path, server: _Server, **runtime_env: str) -> tuple[Config, RuntimePaths]:
     paths = owner_runtime_paths(
         tmp_path,
         MATRIX_HOMESERVER=server.url,
         MATRIX_USER_APPSERVICE_TOKEN=TOKEN,
         MINDROOM_CREDENTIALS_ENCRYPTION_KEY=base64.urlsafe_b64encode(b"test-key" * 4).decode(),
+        **runtime_env,
     )
     config = owner_config(paths)
     config.matrix_user.encrypted_rooms = True
@@ -542,10 +551,99 @@ async def test_tool_reads_and_sends_through_its_own_encrypted_device(
             assert AGENT_AUTHORED_KEY not in raw["content"]
             read = json.loads(await toolkit.matrix_user_read("messages", room_id=ROOM))
             assert "private message" in read["messages"][0]
+            assert "encrypted_rooms" not in read
             server.encryption = 403
             refused = json.loads(await toolkit.matrix_user_write("send", room_id=ROOM, message="never sent"))
             assert refused["status"] == "error"
+            assert "encrypted_rooms" not in refused
             assert len(server.events) == 1
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_download_points_to_the_agents_switch(tmp_path: Path, server: _Server) -> None:
+    """An eligible owner with no device gets a link to turn it on."""
+    config, paths = _setup(tmp_path, server, MINDROOM_PUBLIC_URL="https://mind.example.com/")
+    devices = OwnerDevices(paths)
+    server.events["$file"] = room_event("$file", "m.room.encrypted", {"algorithm": "m.megolm.v1.aes-sha2"})
+    try:
+        await devices.sync(config)
+        with owner_turn(config, paths):
+            raw = await owner_toolkit(config, paths).matrix_user_read("download", room_id=ROOM, event_id="$file")
+        assert json.loads(raw) == {
+            "status": "error",
+            "tool": "matrix_user",
+            "action": "download",
+            "message": "That message is encrypted.",
+            "encrypted_rooms": (
+                "Encrypted rooms are off. To turn them on, your owner opens "
+                f"https://mind.example.com/connections/#agent-{AGENT} in MindRoom Chat "
+                "and clicks Turn on next to Encrypted rooms."
+            ),
+        }
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_room_hint_reports_disabled_deployment(tmp_path: Path, server: _Server) -> None:
+    """A bound service that disallows encryption tells the owner why."""
+    config, paths = _setup(tmp_path, server)
+    config.matrix_user.encrypted_rooms = False
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        with owner_turn(config, paths):
+            raw = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="Hello")
+        assert json.loads(raw)["encrypted_rooms"] == (
+            "Encrypted rooms are off in this deployment: matrix_user.encrypted_rooms is not true in its config. "
+            "An administrator has to set this up first."
+        )
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_room_hint_reports_device_error(tmp_path: Path, server: _Server) -> None:
+    """A failed device login points to Check again rather than Turn on."""
+    config, paths = _setup(tmp_path, server)
+    server.fail_login_after_creating = True
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        with pytest.raises(OwnerDeviceError) as failure:
+            await devices.turn_on(AGENT, OWNER)
+        with owner_turn(config, paths):
+            raw = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="Hello")
+        assert json.loads(raw)["encrypted_rooms"] == (
+            f"{failure.value} Your owner opens Connections → Agents & tools → your row in MindRoom Chat "
+            "and clicks Check again."
+        )
+    finally:
+        await devices.close()
+
+
+@pytest.mark.asyncio
+async def test_encrypted_room_hint_explains_the_gateway_limit(tmp_path: Path, server: _Server) -> None:
+    """The gateway cannot use an active device even when the agent could read the message in chat."""
+    config, paths = _setup(tmp_path, server)
+    devices = OwnerDevices(paths)
+    try:
+        await devices.sync(config)
+        await devices.turn_on(AGENT, OWNER)
+        assert (await _own_send(config, paths, "Private message"))["status"] == "ok"
+        owner = resolve_connection_user(ApiSnapshot(generation=1, runtime_paths=paths, runtime_config=config), OWNER)
+        result = await gateway.invoke_tool(
+            resolve_connection_agent(owner, AGENT),
+            toolkit="matrix_user",
+            function="matrix_user_read",
+            arguments={"action": "messages", "room_id": ROOM},
+        )
+        assert "result" in result
+        assert json.loads(result["result"])["encrypted_rooms"] == (
+            "Encrypted rooms work only in a chat with the agent, not through the MCP gateway."
+        )
     finally:
         await devices.close()
 
@@ -1030,6 +1128,10 @@ async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, serv
         with owner_turn(config, paths):
             result = json.loads(await owner_toolkit(config, paths).matrix_user_read("messages", room_id=ROOM))
         assert result["status"] == "ok"
+        assert result["encrypted_rooms"] == (
+            "On a device that can read the message, your owner opens Connections → Agents & tools → your row "
+            "in MindRoom Chat, clicks Verify if it is shown, and then Add older messages."
+        )
         foreign = next(line for line in result["messages"] if "$foreign" in line)
         assert all(part in foreign for part in (_PEER, "2026-", "no key", "👍", "2 replies"))
         assert any("$bad" in line and "no key" in line for line in result["messages"])
