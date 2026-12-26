@@ -224,8 +224,12 @@ class IdleCompactionService:
         correlation_id = f"idle-compact:{uuid4().hex}"
         log_context = _idle_log_context(key, candidate, correlation_id)
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context), ExitStack() as owner_logs:
+            deferred = False
             try:
-                await self._attempt(key, candidate, correlation_id, owner_logs)
+                deferred = await self._attempt(key, candidate, correlation_id, owner_logs) == "deferred"
+            except asyncio.CancelledError:
+                deferred = not self.admission.can_start_idle_work
+                raise
             except ConversationChangedError:
                 logger.debug("Idle compaction no longer eligible", entity=key.entity_name)
             except SummaryBudgetExceededError as exc:
@@ -239,8 +243,8 @@ class IdleCompactionService:
             except Exception:
                 logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
             finally:
-                # Leave the entry for replacement to recheck, even when it interrupted this attempt.
-                if self._pending.get(key) is candidate and self.admission.can_start_idle_work:
+                # Keep interrupted or deferred work, but never rearm a completed attempt just because reload is waiting.
+                if not deferred and self._pending.get(key) is candidate:
                     del self._pending[key]
 
     async def _attempt(  # noqa: C901, PLR0911, PLR0912, PLR0915
@@ -249,7 +253,7 @@ class IdleCompactionService:
         candidate: _PendingCandidate,
         correlation_id: str,
         owner_logs: ExitStack,
-    ) -> None:
+    ) -> Literal["deferred"] | None:
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
         room, thread = target.room_id, target.resolved_thread_id
@@ -262,7 +266,7 @@ class IdleCompactionService:
             or (client := bot.client) is None
             or room not in client.rooms
         ):
-            return
+            return None
         paths = self.runtime_paths
         requested = resolve_turn_model(config, paths, ModelScope(entity, room, thread), None).model_name
         idle = history.compaction_config.idle
@@ -284,7 +288,7 @@ class IdleCompactionService:
                 or not idle_policy_eligible(resolve_idle_prompt_cache_policy(config, fallback), idle.idle_seconds)
             )
         ):
-            return
+            return None
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
         storage_execution_identity = (
             bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id) if private else None
@@ -305,15 +309,15 @@ class IdleCompactionService:
 
         context = await run_blocking_until_complete(load_idle_session)
         if context is None or (session := context.session) is None or idle_session_blocked(session):
-            return
+            return None
         runs = scope_visible_runs(session)
         anchor = latest_idle_answer(runs)
         if anchor is None or (private and anchor[1] != requester_id):
-            return  # Never bind a private store to another user's execution identity.
+            return None  # Never bind a private store to another user's execution identity.
         answer_run_id, owner, _ = anchor
         scheduled_limit = idle_scheduled_history_limit(runs, answer_run_id)
         if scheduled_limit == 0:
-            return
+            return None
         # Keep the stored owner bound through the caller's failure logs.
         if owner is not None:
             owner_logs.enter_context(bound_log_context(requester_id=owner))
@@ -335,7 +339,7 @@ class IdleCompactionService:
         threshold = resolve_idle_compaction_threshold(plan, idle)
         now = self.clock()
         if self._pending.get(key) is not candidate or (candidate.work == "cold" and not idle.allow_cold):
-            return
+            return None
         cold_at = max(candidate.finished_at, session.updated_at) + (idle.idle_seconds or _COLD_QUIET_SECONDS)
 
         def queue_cold() -> None:
@@ -363,11 +367,11 @@ class IdleCompactionService:
             )
         if window is None and candidate.work != "cold":
             queue_cold()
-            return
+            return None
         fire_at, warm_expires_at = window if window is not None else (cold_at, None)
         if fire_at > now:
             self._pending[key] = replace(candidate, wake_at=fire_at)
-            return
+            return None
 
         def retry() -> None:
             wake_at = self.clock() + _TRANSIENT_RETRY_SECONDS
@@ -381,7 +385,7 @@ class IdleCompactionService:
         sync_blocked, journal_blocked = bot.idle_blocker(room, thread)
         if sync_blocked() or bot.is_conversation_busy(room, thread) or await journal_blocked():
             retry()
-            return
+            return None
         model_config = config.models.get(model_name)
 
         def below_warm_threshold(visible: Sequence[AnyRunRecord]) -> bool:
@@ -396,15 +400,15 @@ class IdleCompactionService:
             )
 
         if below_warm_threshold(runs):
-            return
+            return None
         if thread is not None:
             try:
                 content = await get_thread_tag_content(client, room, thread, RESOLVED_THREAD_TAG)
             except ThreadTagsError:
                 retry()
-                return
+                return None
             if parse_thread_tag_record(RESOLVED_THREAD_TAG, content) is not None:
-                return
+                return None
 
         task = asyncio.current_task()
         assert task is not None
@@ -513,7 +517,7 @@ class IdleCompactionService:
                 return False
 
             if not self.admission.can_start_idle_work:
-                return
+                return "deferred"
             ran, should_retry = await bot.try_run_locked(
                 target,
                 locked_compact,
@@ -521,3 +525,4 @@ class IdleCompactionService:
             )
         if not ran or should_retry:
             retry()
+        return None

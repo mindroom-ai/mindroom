@@ -1942,13 +1942,14 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrong_frame", [False, True])
+@pytest.mark.parametrize("case_kind", ["miss", "failed", "failed_during_reload"])
 async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     idle_compaction_env: _Environment,
-    wrong_frame: bool,
+    case_kind: str,
 ) -> None:
     """A rejected warm prefix can fall back after the quiet interval, but a failed warm call cannot."""
     case = idle_compaction_env
+    wrong_frame = case_kind == "miss"
     case.config.models["default"] = ModelConfig(
         provider="ollama",
         id="scripted-model",
@@ -1967,6 +1968,12 @@ async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     store = case.seed(wrong_frame=wrong_frame, older_runs=3, report_usage=False)
     case.note()
     case.now += 41  # Before the conservative warm cutoff for a nominal one-minute cache.
+    if case_kind == "failed_during_reload":
+        await _drain_during_failed_warm_request(case)
+        assert len(case.model.requests) == 1
+        assert not case.xml.requests
+        assert _stored(store).summary is None
+        return
     with capture_logs() as logs:
         await case.due()
     assert len(case.model.requests) == int(not wrong_frame), logs
@@ -1975,6 +1982,41 @@ async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     await case.due()
     assert len(case.xml.requests) == int(wrong_frame)
     assert (_stored(store).summary is not None) is wrong_frame
+
+
+async def _drain_during_failed_warm_request(case: _Environment) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_request() -> None:
+        entered.set()
+        await release.wait()
+
+    case.model.turns[0] = [Await(hold_request), *case.model.turns[0]]
+    await case.service.sync(case.config)
+    lifecycle = make_config_reload_lifecycle(case.paths, response_admission_gate=case.bot.response_admission_gate)
+
+    def request_is_current() -> bool:
+        # This runs inside the drain, before the first poll. Short warm work still owns admission.
+        case.now = _T0 + 60
+        release.set()
+        return True
+
+    async def apply() -> None:
+        case.config = case.config.model_copy(deep=True)
+        await case.service.sync(case.config)
+        assert not case.service._pending, "A finished warm request must not be rearmed"
+
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            await lifecycle.apply_with_response_admission(
+                apply,
+                operation_name="test reload",
+                request_is_current=request_is_current,
+            )
+    finally:
+        release.set()
+        await case.service.stop()
 
 
 def _seed_cold(
