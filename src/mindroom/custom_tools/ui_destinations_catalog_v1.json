@@ -3345,7 +3345,7 @@
         ],
         "requires": []
       },
-      "description": "Use {{sendKey}} + ENTER to send message and ENTER for newline.",
+      "description": "Use Ctrl/Cmd + ENTER to send message and ENTER for newline.",
       "fixed_params": {
         "setting": "enterForNewline"
       },
@@ -3906,8 +3906,7 @@
         "space",
         "talk",
         "to",
-        "voice",
-        "voicekey"
+        "voice"
       ],
       "kind": "setting",
       "params": [
@@ -3922,7 +3921,7 @@
       ],
       "scope": "global",
       "target_destination": "settings/chats",
-      "title": "{{voiceKey}} records voice messages",
+      "title": "Ctrl+Shift+Space records voice messages",
       "url": "mindroom://ui/settings/chats?setting=voiceHoldShortcut"
     },
     {
@@ -5359,8 +5358,7 @@
         "notifications",
         "room",
         "settings",
-        "user",
-        "userid"
+        "user"
       ],
       "kind": "setting",
       "params": [
@@ -5375,7 +5373,7 @@
       ],
       "scope": "global",
       "target_destination": "settings/notifications",
-      "title": "Mention User ID (\"{{userId}}\")",
+      "title": "Mention User ID",
       "url": "mindroom://ui/settings/notifications?setting=notifyUserMention"
     },
     {
@@ -5418,7 +5416,7 @@
       ],
       "scope": "global",
       "target_destination": "settings/notifications",
-      "title": "Contains Username (\"{{username}}\")",
+      "title": "Contains Username",
       "url": "mindroom://ui/settings/notifications?setting=notifyUsername"
     },
     {
@@ -6221,7 +6219,7 @@
         ],
         "requires": []
       },
-      "description": "When hidden, create a space from the ⋮ menu in Home or the command palette ({{shortcut}}).",
+      "description": "When hidden, create a space from the ⋮ menu in Home or the command palette (Ctrl+K or ⌘K).",
       "fixed_params": {
         "setting": "sidebarCreateSpace"
       },
@@ -6359,7 +6357,7 @@
         ],
         "requires": []
       },
-      "description": "Quick guides, the tour, and keyboard shortcuts. When hidden, open the tour from Settings under About or the command palette ({{shortcut}}), and shortcuts with {{helpShortcut}}.",
+      "description": "Quick guides, the tour, and keyboard shortcuts. When hidden, open the tour from Settings under About or the command palette (Ctrl+K or ⌘K), and shortcuts with Ctrl+/ or ⌘/.",
       "fixed_params": {
         "setting": "sidebarHelp"
       },
@@ -6451,7 +6449,7 @@
         ],
         "requires": []
       },
-      "description": "The button that opens the command palette. When hidden, open it from the Find anything field or with {{shortcut}}.",
+      "description": "The button that opens the command palette. When hidden, open it from the Find anything field or with Ctrl+K or ⌘K.",
       "fixed_params": {
         "setting": "sidebarSearch"
       },
@@ -6750,7 +6748,7 @@
         ],
         "requires": []
       },
-      "description": "Find old messages and thread titles in Find anything. Only history available to this account on this device is included.",
+      "description": "Keywords is on by default. Find old messages and thread titles in Find anything using history on this device.",
       "fixed_params": {
         "setting": "recall"
       },
