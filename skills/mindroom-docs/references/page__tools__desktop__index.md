@@ -398,6 +398,8 @@ These checks do not cover all browser traffic and are not a network sandbox.
 
 The Matrix homeserver sees routing metadata, timing, and encrypted media size, but not commands, screenshots, file contents, or output.
 Accessibility state, screenshots, file contents, and command output become model input in the cloud, so your model provider receives them.
+MindRoom keeps recent screenshots both during a turn and when replaying conversation history.
+If either group exceeds 30 screenshots or 5 MiB, MindRoom drops older screenshots in a batch, aiming to keep at most 2 screenshots and 1 MiB, and adds a notice where screenshots were omitted.
 Accessibility data can include labels, document text, and form values not obvious from the screenshot; macOS secure text fields are suppressed and cannot be changed semantically.
 Accessibility text fields (element names, values, descriptions, placeholders, and window titles) are also redacted locally for common secrets—API keys, AWS access keys, Bearer tokens, Luhn-validated credit card numbers, and inline secret assignments—before leaving the computer, though screenshots can still capture secrets visually.
 Screenshots and other results can remain in agent session storage, tool traces, and automatically saved workspace files, so protect and expire that storage according to the sensitivity of the controlled applications.

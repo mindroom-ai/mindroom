@@ -117,7 +117,7 @@ Images larger than 2048 pixels on the longest edge or 5 MiB are scaled down, ani
 Image viewing through `attachment(action="get", attachment_id=..., view=True)` follows the same limits.
 Viewing does not post anything to Matrix; to share the image, pass the returned attachment ID to `matrix_message`.
 That ID works within the same tool run; in later turns, view the original path again.
-Conversation history keeps up to four recently viewed images within 10 MiB in total, and older ones are replaced by a notice.
+When conversation history exceeds 8 viewed images or 10 MiB of viewed images, MindRoom drops the oldest in a batch to keep at most 4 images and 5 MiB, and adds a notice where each image was omitted.
 
 ### Saving Files to the Workspace
 
