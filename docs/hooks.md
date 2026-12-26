@@ -233,11 +233,12 @@ After resume, the model must request any skipped calls again.
 
 ### Policy
 
-Used by `contact:before_send`.
+Used by `contact:before_send` and `delegation:before_dispatch`.
 Hooks run one after another in priority order, and each sees the text the previous hook left in `ctx.text`.
 A hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
 The first `revise` or `deny` stops the chain.
 Unlike a gate, a policy fails closed: a hook that fails or times out denies the message.
+A `delegation:before_dispatch` hook cannot rewrite anything: it sees one resolved delegation and may only `deny()` it, so what a policy allows runs exactly as MindRoom resolved it.
 
 ```python
 from mindroom.plugin_api import hook
@@ -247,6 +248,12 @@ from mindroom.plugin_api import hook
 async def keep_prices_private(ctx):
     if "price" in ctx.text.lower():
         ctx.revise(f"Do not share prices with {ctx.counterparty_name}.")
+
+
+@hook("delegation:before_dispatch", agents=["lead"], priority=10)
+async def keep_private_files_local(ctx):
+    if "/home/" in ctx.task or "PRIVATE KEY" in ctx.task:
+        ctx.deny("That brief carries private content. Send an abstract description instead.")
 ```
 
 ### Model request and answer hooks
@@ -423,6 +430,7 @@ async def stop_when_checked(ctx: AfterAnswerContext) -> None:
 | `tool:after_call` | Observer | `ToolAfterCallContext` | After each tool call returns, raises, or is declined | None | 300 |
 | `judgment:completed` | Observer | `JudgmentCompletedContext` | After a tool-free judgment answers, abstains, fails, or is cancelled; dispatched in the background | None | 500 |
 | `contact:before_send` | Policy | `ContactBeforeSendContext` | Before an agent's message is sent to a contact | `rewrite()`, `revise()`, `deny()` | 10000 |
+| `delegation:before_dispatch` | Policy | `DelegationBeforeDispatchContext` | After a delegation's target, model, and task are resolved, and before any child record, session, or job exists | `deny()` | 10000 |
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
@@ -524,6 +532,10 @@ Custom events default to 1000 ms.
   Either event can be delivered more than once for the same join or leave after a restart, so handlers that create rooms, send invites, or write state must be idempotent.
 - **`contact:before_send`**: `ctx.text` is the message the agent wants to send, and `ctx.rules` holds the rules that apply to it.
   `agents` matches the sending agent, and `rooms` matches the room the message goes to.
+- **`delegation:before_dispatch`**: `ctx.task` is the text going to the child, `ctx.caller_agent_name` the agent whose content crosses, and `ctx.target_agent_name` the agent that will run it.
+  `ctx.operation` is `"start"`, `"continue"`, or `"steer"`, `ctx.resolved_model` the model the child runs, and `ctx.grant` `"delegate"` or `"workflow"`.
+  `agents` matches the caller, not the target.
+  A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
 
 ## Message enrichment (`message:enrich`)
 
@@ -731,7 +743,7 @@ await emit_custom_event("my-plugin", "todo:item_completed", {"item_id": "123"})
 
 Each hook runs under its timeout.
 A timeout cannot interrupt blocking code such as a CPU-bound loop, so a hook stuck in one stalls MindRoom until it returns.
-An exception or timeout is logged with the plugin and hook name and affects only that hook for that event, as described per mode under [Execution modes](#execution-modes), except for a required `agent:started` hook, a `contact:before_send` hook, whose failure denies the message, and a `tool:result_transform` hook, whose failure withholds the tool result from the model.
+An exception or timeout is logged with the plugin and hook name and affects only that hook for that event, as described per mode under [Execution modes](#execution-modes), except for a required `agent:started` hook, a policy hook, whose failure denies what it guards, and a `tool:result_transform` hook, whose failure withholds the tool result from the model.
 A failed or invalid request rewrite leaves the previous messages in place; a failed or invalid after-answer hook loses its decision; the next hook still runs.
 At the nesting limit, neither model-loop hook runs, and a required before-call gate declines the call.
 A user Stop ends the reply even if a model-loop hook catches the cancellation.

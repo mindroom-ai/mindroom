@@ -57,6 +57,10 @@ An agent may run a fresh copy of itself only when its own name is in `delegate_t
 For a personal agent template, see [Personal Agents](../personal-agents.md#configuration).
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
 
+`allowed_models` on the calling agent limits the models its own turns and internal calls may run, which is how an agent whose private history must stay local keeps a cloud model away from it; see [Agent Configuration](../configuration/agents.md).
+A named child is checked against the child's own `allowed_models`, while the caller's `allowed_subagent_models` separately limits which models it may ask for.
+To keep private content out of what a child reads, add a `delegation:before_dispatch` [policy hook](../hooks.md#policy) that denies a brief carrying it; a denial reaches the model as the tool result and creates no child.
+
 ```yaml
 agents:
   lead:

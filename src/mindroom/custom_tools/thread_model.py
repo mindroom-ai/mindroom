@@ -198,7 +198,9 @@ class ThreadModelTools(Toolkit):
         current = context.current_config
         entity_names = self._addressable_entities(context)
         # One override covers every entity the requester may address, so it must suit all of them.
-        switchable = context.config.models.keys() & current.models.keys() & selectable_models(context.config, entity_names)
+        switchable = (
+            context.config.models.keys() & current.models.keys() & selectable_models(context.config, entity_names)
+        )
         allowed = self._child_allowed_models(context, immediate=when == "after-toolcall")
         if allowed is not None:
             switchable &= allowed
