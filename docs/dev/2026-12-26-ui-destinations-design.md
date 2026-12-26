@@ -64,7 +64,7 @@ Rejected alternatives:
 
 ### Catalog schema (`ui-destinations-catalog-v1.json`)
 
-The [catalog snapshot](../../src/mindroom/custom_tools/ui_destinations_catalog_v1.json) is the exported wire data, and [the backend validator](../../src/mindroom/custom_tools/ui_destinations.py) owns the accepted v1 shape and invariants.
+The catalog snapshot at `src/mindroom/custom_tools/ui_destinations_catalog_v1.json` is the exported wire data, and the backend validator at `src/mindroom/custom_tools/ui_destinations.py` owns the accepted v1 shape and invariants.
 
 Every individual app setting from `SETTINGS` and every MindRoom room setting from `ROOM_SETTING_SECTIONS` also appears as a searchable `destinations` entry (`kind: "setting"` or `"room_setting"`) with `target_destination` (`settings/<pageId>` or `room/settings/mindroom`), `fixed_params: { "setting": "<id>" }`, canonical `url` (such as `mindroom://ui/settings/notifications?setting=notificationSound` or `mindroom://ui/settings/appearance?setting=messageSpacing`), and `advanced: true` when inside an `AdvancedFold`.
 Every `scope: "room"` destination declares optional `room` and `thread` parameters in `params` with bounded lengths up to 255 characters to accommodate Matrix room IDs, aliases, and event IDs.

@@ -70,7 +70,7 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
         return None
     sections = _settings_sections(resolved, supplied=section)
     # Keep legacy inputs unchanged, including omission; new spellings use the established wire section.
-    spellings = [{**arguments, "section": equivalent} for equivalent in sections]
+    spellings: list[Mapping[str, object]] = [{**arguments, "section": equivalent} for equivalent in sections]
     if "section" not in arguments:
         return [arguments, *(spelling for spelling in spellings if spelling != arguments)]
     return spellings
