@@ -1148,7 +1148,7 @@ async def _prepare_agent_and_prompt(
         active_context_window=runtime_model.context_window,
     )
     meter_instructions = context_meter_instructions(
-        history_inputs.execution_plan,
+        None if ctx.spoken_reply else history_inputs.execution_plan,
         has_compact_tool=not turn_disallows_tools() and build.has_compact_context,
     )
     if build.surface.mode == "minimal":

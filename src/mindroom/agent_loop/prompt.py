@@ -43,10 +43,12 @@ _MATRIX_TOOL_FOLDING_FORMAT = (
 )
 
 
-def context_meter_instructions(plan: ResolvedHistoryExecutionPlan, *, has_compact_tool: bool = False) -> str:
+def context_meter_instructions(plan: ResolvedHistoryExecutionPlan | None, *, has_compact_tool: bool = False) -> str:
     """Explain the meter and, where available, automatic compaction for this scope."""
+    if plan is None or not plan.automatic_compaction or not plan.text_compaction_available:
+        return _CONTEXT_METER_INSTRUCTIONS
     trigger, limit = plan.trigger_tokens, plan.limit_tokens
-    if not plan.automatic_compaction or not plan.text_compaction_available or trigger is None:
+    if trigger is None:
         return _CONTEXT_METER_INSTRUCTIONS
     threshold = f"{format_meter_tokens(trigger)} tokens (the second number after `ctx`)"
     if limit is not None and limit != trigger:

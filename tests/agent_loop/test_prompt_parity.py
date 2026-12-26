@@ -95,6 +95,20 @@ async def test_subagent_gets_automatic_compaction_guidance(tmp_path: Path, monke
         assert "compact sooner" not in stable
 
 
+@pytest.mark.asyncio
+async def test_cascaded_voice_prompt_is_unchanged_when_compaction_is_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cascaded voice call goes through the reply code but keeps its existing prompt."""
+    monkeypatch.setitem(prompt_scenarios._ANTHROPIC, "context_window", 200_000)
+    run = await record_scenario("voice_call_cascaded", tmp_path)
+    [call] = run.calls
+    stable = call.messages[0].get_content_string()
+    assert _METER in stable
+    assert "MindRoom compacts your context" not in stable
+
+
 def test_instructions_render_as_bullets_unless_one_is_a_block() -> None:
     """One instruction stays verbatim, single-line ones become bullets, and a multi-line one keeps its own layout.
 
