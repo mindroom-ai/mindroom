@@ -598,7 +598,7 @@ async def test_encrypted_room_hint_reports_disabled_deployment(tmp_path: Path, s
             raw = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="Hello")
         assert json.loads(raw)["encrypted_rooms"] == (
             "Encrypted rooms for matrix_user are disabled in this deployment. "
-            "An administrator has to set up matrix_user.encrypted_rooms in MindRoom's config first."
+            "An administrator has to set this up first (matrix_user.encrypted_rooms in MindRoom's config)."
         )
     finally:
         await devices.close()
@@ -617,8 +617,8 @@ async def test_encrypted_room_hint_reports_device_error(tmp_path: Path, server: 
         with owner_turn(config, paths):
             raw = await owner_toolkit(config, paths).matrix_user_write("send", room_id=ROOM, message="Hello")
         assert json.loads(raw)["encrypted_rooms"] == (
-            f"{failure.value} Your owner opens Connections → Agents & tools in MindRoom Chat, "
-            "expands you and clicks Check again."
+            f"{failure.value} Your owner opens Connections → Agents & tools → your row in MindRoom Chat "
+            "and clicks Check again."
         )
     finally:
         await devices.close()
@@ -1129,8 +1129,8 @@ async def test_timeline_keeps_context_for_unreadable_events(tmp_path: Path, serv
             result = json.loads(await owner_toolkit(config, paths).matrix_user_read("messages", room_id=ROOM))
         assert result["status"] == "ok"
         assert result["encrypted_rooms"] == (
-            "On a device that can read the message, your owner opens Connections → Agents & tools in MindRoom Chat, "
-            "expands you and clicks Add older messages."
+            "On a device that can read the message, your owner opens Connections → Agents & tools → your row "
+            "in MindRoom Chat and clicks Add older messages."
         )
         foreign = next(line for line in result["messages"] if "$foreign" in line)
         assert all(part in foreign for part in (_PEER, "2026-", "no key", "👍", "2 replies"))

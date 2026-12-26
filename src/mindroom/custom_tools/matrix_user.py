@@ -125,18 +125,18 @@ class MatrixUserTools(Toolkit):
         return actor
 
     def _encrypted_rooms_hint(self, devices: OwnerDevices | None, agent: str) -> str:
-        """Tell the owner what to do next, based on the device service's current state."""
+        """Say what the owner does next to let the agent into encrypted rooms, by its device's current state."""
         status = devices.status(agent) if devices is not None else None
         reason = status.reason if status is not None else "The Matrix device service is not running."
         if status is None or not status.allowed:
-            return f"{reason} An administrator has to set up matrix_user.encrypted_rooms in MindRoom's config first."
+            return f"{reason} An administrator has to set this up first (matrix_user.encrypted_rooms in MindRoom's config)."
         if status.state == "on" and get_tool_runtime_context() is None:
             return "Encrypted rooms work only in a chat with the agent, not through the MCP gateway."
         public_url = configured_public_url(self._runtime_paths)
         where = (
             f"{public_url}/connections/#agent-{agent} in MindRoom Chat"
             if public_url
-            else "Connections → Agents & tools in MindRoom Chat, expands you"
+            else "Connections → Agents & tools → your row in MindRoom Chat"
         )
         if status.state == "error":
             return f"{reason} Your owner opens {where} and clicks Check again."
