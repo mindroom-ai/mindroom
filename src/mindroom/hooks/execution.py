@@ -38,6 +38,7 @@ from .context import (
     CompactionHookContext,
     ContactBeforeSendContext,
     CustomEventContext,
+    DelegationBeforeDispatchContext,
     FinalResponseDraft,
     FinalResponseTransformContext,
     HookContext,
@@ -64,6 +65,7 @@ from .registry import HookRegistryLifetime
 from .types import (
     EVENT_AGENT_STARTED,
     EVENT_BOT_READY,
+    EVENT_DELEGATION_BEFORE_DISPATCH,
     EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_BEFORE_BATCH,
@@ -148,6 +150,9 @@ def _scope_agent_name(context: HookContext) -> str | None:
         return envelope.agent_name
     if isinstance(context, AgentLifecycleContext):
         return context.entity_name
+    if isinstance(context, DelegationBeforeDispatchContext):
+        # A delegation policy scopes to the agent whose content crosses, so it names the caller, not the target.
+        return context.caller_agent_name
     return None
 
 
@@ -164,13 +169,14 @@ def _scope_room_ids(context: HookContext) -> tuple[str, ...]:
         | RoomMemberJoinedContext
         | RoomMemberLeftContext
         | CompactionHookContext
-        | SessionHookContext,
+        | SessionHookContext
+        | CustomEventContext
+        | DelegationBeforeDispatchContext,
     ):
-        return (context.room_id,)
+        # These carry one room, which may be None outside Matrix.
+        return (context.room_id,) if context.room_id else ()
     if isinstance(context, AgentLifecycleContext):
         return context.rooms
-    if isinstance(context, CustomEventContext) and context.room_id:
-        return (context.room_id,)
     return ()
 
 
@@ -308,8 +314,13 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
         raise
     except (Exception, SystemExit) as error:
         duration_ms = elapsed_ms_since(started_at, ndigits=2)
-        # These hooks can see arguments or conversation text.
-        if hook.event_name in (EVENT_TOOL_BEFORE_BATCH, EVENT_TURN_BEFORE_REQUEST, EVENT_TURN_AFTER_ANSWER):
+        # These hooks can see arguments or conversation text, so a failure logs its type and timing only.
+        if hook.event_name in (
+            EVENT_TOOL_BEFORE_BATCH,
+            EVENT_TURN_BEFORE_REQUEST,
+            EVENT_TURN_AFTER_ANSWER,
+            EVENT_DELEGATION_BEFORE_DISPATCH,
+        ):
             log_failure = context.logger.bind(
                 error_type=type(error).__name__,
                 timed_out=isinstance(error, TimeoutError),
@@ -627,37 +638,45 @@ async def emit_gate(
 async def emit_policy(
     registry: HookRegistry,
     event_name: str,
-    context: ContactBeforeSendContext,
+    context: ContactBeforeSendContext | DelegationBeforeDispatchContext,
 ) -> None:
     """Run policy hooks serially in priority order, failing closed.
 
-    After each hook ``context`` takes its ``text``, ``verdict``, and ``feedback``, and the first verdict other than
-    ``send`` stops the chain.
-    A hook that fails or times out denies the send, as does a policy run nested too deeply.
+    After each hook ``context`` takes the fields that hook may change, and the first denial stops the chain.
+    A hook that fails or times out denies, as does a policy run nested too deeply.
+
+    A ``delegation:before_dispatch`` context carries only ``denied`` and ``deny_reason``: a delegation policy may
+    refuse a dispatch but never rewrite the task, target, or model it approved, so what runs is what was resolved.
     """
+    denied_message = "Contact" if isinstance(context, ContactBeforeSendContext) else "Delegation"
     if _EMIT_DEPTH.get() >= _MAX_EMIT_DEPTH:
         logger.warning(
-            "Denying contact policy emission after recursion limit",
+            f"Denying {denied_message.lower()} policy emission after recursion limit",
             event_name=event_name,
             correlation_id=context.correlation_id,
             max_depth=_MAX_EMIT_DEPTH,
         )
-        context.deny("Contact policy hooks nested too deeply.")
+        context.deny(f"{denied_message} policy hooks nested too deeply.")
         return
 
     with _nested_emission():
         for hook in await _eligible_hooks(registry, event_name, context):
-            hook_context = cast(
-                "ContactBeforeSendContext",
-                _bind_hook_context(registry, hook, context),
-            )
-            invocation = await _invoke_hook(hook, hook_context)
+            bound = _bind_hook_context(registry, hook, context)
+            invocation = await _invoke_hook(hook, bound)
             if not invocation.succeeded:
-                context.deny("A contact policy hook failed.")
+                context.deny(f"A {denied_message.lower()} policy hook failed.")
                 return
-            context.text = hook_context.text
-            context.verdict = hook_context.verdict
-            context.feedback = hook_context.feedback
+            if isinstance(context, DelegationBeforeDispatchContext):
+                delegation_hook = cast("DelegationBeforeDispatchContext", bound)
+                if delegation_hook.denied:
+                    context.denied = True
+                    context.deny_reason = delegation_hook.deny_reason
+                    return
+                continue
+            contact = cast("ContactBeforeSendContext", bound)
+            context.text = contact.text
+            context.verdict = contact.verdict
+            context.feedback = contact.feedback
             if context.verdict != "send":
                 return
 

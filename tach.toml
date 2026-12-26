@@ -11502,6 +11502,7 @@ depends_on = [
     "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_proxy_client",
+    "mindroom.tool_system.worker_routing",
     "mindroom.tool_system.progress",
     "mindroom.oauth.providers",
     "mindroom.background_tasks",
@@ -14001,7 +14002,7 @@ from = ["mindroom.tool_system.sync_entrypoint"]
 visibility = ["mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
-expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call"]
+expose = ["build_tool_hook_middleware", "check_delegation_dispatch", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call"]
 from = ["mindroom.tool_system.tool_hooks"]
 
 [[interfaces]]
@@ -15617,6 +15618,8 @@ depends_on = [
     "mindroom.delegation.parent_updates",
     "mindroom.agent_cli.session",
     "mindroom.config.models",
+    "mindroom.hooks.context",
+    "mindroom.tool_system.tool_hooks",
     "mindroom.agent_loop",
     "mindroom.ai_run_metadata",
     "mindroom.constants",

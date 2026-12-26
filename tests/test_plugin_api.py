@@ -52,6 +52,7 @@ _EXPORTS = [
     "EVENT_COMPACTION_BEFORE",
     "EVENT_CONFIG_RELOADED",
     "EVENT_CONTACT_BEFORE_SEND",
+    "EVENT_DELEGATION_BEFORE_DISPATCH",
     "EVENT_JUDGMENT_COMPLETED",
     "EVENT_MESSAGE_AFTER_RESPONSE",
     "EVENT_MESSAGE_BEFORE_RESPONSE",
@@ -106,6 +107,8 @@ _EXPORTS = [
     "ContactBeforeSendContext",
     "CurrentCall",
     "CustomEventContext",
+    "DelegationBeforeDispatchContext",
+    "DelegationDispatch",
     "Done",
     "EnrichmentItem",
     "EventSource",
@@ -334,6 +337,16 @@ _SIGNATURES = {
     "ContactBeforeSendContext": (
         f"({_TOOL_HOOK}, agent_name, room_id, thread_id, requester_id, contact_id, counterparty_id, "
         "counterparty_name, rules, text, message_received_depth, verdict, feedback)"
+    ),
+    "DelegationBeforeDispatchContext": (
+        f"({_TOOL_HOOK}, caller_agent_name, target_agent_name, operation, task, requested_model, resolved_model, "
+        "room_id, thread_id, requester_id, session_id, subagent_id, grant, depth, has_persona_override, "
+        "has_tool_override, dedicated_worker, denied, deny_reason)"
+    ),
+    "DelegationDispatch": (
+        "(*, caller_agent_name, target_agent_name, operation, task, requested_model, resolved_model, room_id, "
+        "thread_id, requester_id, session_id, subagent_id, grant, depth, has_persona_override, has_tool_override, "
+        "dedicated_worker)"
     ),
     "CurrentCall": "(*, call_id, toolkit, session_id, session_state, history_scope, runtime)",
     "CustomEventContext": (
@@ -707,6 +720,7 @@ _MEMBERS = {
         "revise": "(self, feedback)",
         "deny": "(self, reason)",
     },
+    "mindroom.plugin_api.DelegationBeforeDispatchContext": {"deny": "(self, reason)"},
     "mindroom.plugin_api.MessageEnvelope": {
         "room_id": "property",
         "requester_id": "property",
@@ -839,6 +853,7 @@ _CONSTANTS = {
     "EVENT_COMPACTION_BEFORE": "compaction:before",
     "EVENT_CONFIG_RELOADED": "config:reloaded",
     "EVENT_CONTACT_BEFORE_SEND": "contact:before_send",
+    "EVENT_DELEGATION_BEFORE_DISPATCH": "delegation:before_dispatch",
     "EVENT_JUDGMENT_COMPLETED": "judgment:completed",
     "EVENT_MESSAGE_AFTER_RESPONSE": "message:after_response",
     "EVENT_MESSAGE_BEFORE_RESPONSE": "message:before_response",
@@ -959,7 +974,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 74), "dfa3b9cf1337d7f971df50458ebbc0057bdfdbb91cf3c9cafd2dd73f815edf18")
+_PINNED_VERSION = ((1, 75), "RECOMPUTE_AFTER_REBASE")
 
 
 def _is_enum(obj: object) -> bool:
