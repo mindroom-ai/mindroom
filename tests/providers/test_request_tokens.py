@@ -41,7 +41,12 @@ from tests.providers.claude_code.support import LOOKUP, PNG, fake_cli, user
 from tests.providers.gemini_ollama_support import FAMILIES as GEMINI_OLLAMA_FAMILIES
 from tests.providers.gemini_ollama_support import build_adapter
 from tests.providers.golden_support import golden_id, golden_paths, golden_request, load_golden, pipeline_provider
-from tests.providers.openai_family_support import OPENAI_FAMILIES, golden_provider, responses_adapter
+from tests.providers.openai_family_support import (
+    OPENAI_FAMILIES,
+    golden_provider,
+    openai_family_adapter,
+    responses_adapter,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -94,7 +99,7 @@ _CONTEXT_FIELDS = ("messages", "input", "contents", "system", "systemInstruction
 
 
 def test_request_tokens_count_rendered_text_but_not_disabled_tools(tmp_path: Path) -> None:
-    """A cold request counts the renderer's text and media allowance, but not tools it omits."""
+    """A cold request counts the renderer's text and image tiles, but not tools it omits."""
     provider = fake_cli(tmp_path).provider()
     request = ModelRequest(
         messages=[
@@ -113,7 +118,7 @@ def test_request_tokens_count_rendered_text_but_not_disabled_tools(tmp_path: Pat
     assert provider.request_tokens(request, start=3) == count(provider.token_counter, "More?")
     image = Message(role="user", images=[Image(content=PNG)])
     with_image = replace(request, messages=[*request.messages, image])
-    assert provider.request_tokens(with_image) == provider.request_tokens(request) + MEDIA_ALLOWANCE_TOKENS
+    assert provider.request_tokens(with_image) == provider.request_tokens(request) + 1
 
 
 def _recording_counter(texts: list[str]) -> TokenCounter:
@@ -598,7 +603,8 @@ def test_gemini_sizes_and_identifies_the_tools_its_generation_config_authors(tmp
     assert long.context_key(request) != short.context_key(request)
 
 
-def test_unanchored_claude_request_sizes_thirty_replayed_screenshots(tmp_path: Path) -> None:
+@pytest.mark.parametrize("family", ["anthropic", "openrouter"])
+def test_unanchored_claude_request_sizes_thirty_replayed_screenshots(tmp_path: Path, family: str) -> None:
     """Size a cold next turn through the Claude route; measured input was about 59k for thirty 1568x980 shots."""
     buffer = BytesIO()
     PillowImage.new("RGB", (1568, 980)).save(buffer, format="PNG")
@@ -621,8 +627,16 @@ def test_unanchored_claude_request_sizes_thirty_replayed_screenshots(tmp_path: P
         num_history_messages=None,
         max_tool_calls_from_history=None,
     )
-    route = _route("anthropic", tmp_path)
-    sizer = RequestSizer(route, "anthropic")
+    route = (
+        _route(family, tmp_path)
+        if family == "anthropic"
+        else openai_family_adapter(
+            {"provider": "openrouter", "id": "anthropic/claude-sonnet-5.6", "api": "chat_completions", "api_key": "k"},
+            tmp_path,
+            lambda _: pytest.fail("Request sizing must not call the provider"),
+        )
+    )
+    sizer = RequestSizer(route, family)
     request = ModelRequest(messages=[*history, Message(role="user", content="What did you see?")])
     estimate = sizer.size(request)
 

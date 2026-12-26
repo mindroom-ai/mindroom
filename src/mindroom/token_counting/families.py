@@ -212,6 +212,7 @@ def counter_for_model(
     return TokenCounter(
         estimate=partial(_scaled_o200k_tokens, _margin(served)),
         pdf_page_tokens=_GEMINI_PDF_PAGE_TOKENS if "gemini" in served else None,
+        image_patch_size=28 if "claude" in served else None,
     )
 
 
