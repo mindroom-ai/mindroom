@@ -74,7 +74,10 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
         return None
     setting = arguments.get("setting")
     resolved = _resolve_call(f"settings/{section}", {"setting": setting} if setting is not None else None)
-    return None if resolved is None else _settings_projections(resolved, excluding=section)
+    if resolved is None:
+        return None
+    # An omitted section does not participate in the initial argument-rule match.
+    return _settings_projections(resolved, excluding=section if "section" in arguments else None)
 
 
 @register_tool_with_metadata(

@@ -724,8 +724,12 @@ async def test_open_ui_uses_both_legacy_approval_policies(
 
 
 @pytest.mark.asyncio
-async def test_settings_canonical_section_cannot_skip_legacy_section_approval(tmp_path: Path) -> None:
-    """Extending the legacy wrapper to canonical page names retains rules on its previous alias."""
+@pytest.mark.parametrize("arguments", [{"section": "appearance"}, {}])
+async def test_settings_canonical_or_default_section_cannot_skip_legacy_section_approval(
+    tmp_path: Path,
+    arguments: dict[str, object],
+) -> None:
+    """An explicit canonical page or an omitted default still honors the existing section rule."""
     config, paths = _config(
         tmp_path,
         {"match": "open_settings", "arguments": {"section": "general"}, "action": "require_approval"},
@@ -735,7 +739,7 @@ async def test_settings_canonical_section_cannot_skip_legacy_section_approval(tm
         config,
         paths,
         "open_settings",
-        {"section": "appearance"},
+        arguments,
         "code",
         alias,
     )
