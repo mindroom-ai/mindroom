@@ -1224,7 +1224,7 @@ async def test_download_leaves_an_existing_record_of_the_event_untouched(
         (text_message("$file", "Just words"), "That message has no file."),
         (
             room_event("$file", "m.room.encrypted", {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgA"}),
-            "That message is encrypted. Your owner can turn on encrypted rooms if this deployment allows it.",
+            "That message is encrypted.",
         ),
     ],
     ids=["text", "encrypted"],

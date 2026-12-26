@@ -5448,6 +5448,7 @@ depends_on = [
     "mindroom.custom_tools.matrix_user_reads",
     "mindroom.custom_tools.matrix_user_writes",
     "mindroom.matrix.user_masquerade",
+    "mindroom.origins",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.context_scope",
