@@ -944,6 +944,7 @@ def _build_harness(
             ingress=ingress_validator,
             visible_responses=visible_responses,
             retry_dispatch_sources=_retry_dispatch_sources,
+            refresh_queued_revisions=lambda events: gate.refresh_queued_revisions(events),
             selections=selections,
             visible_voice_echo=VisibleVoiceEchoLifecycle(
                 runtime=runtime,
@@ -5221,6 +5222,34 @@ async def test_a_steward_settles_the_message_it_routed(tmp_path: Path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [True, False], ids=["claim-refused", "command"])
+async def test_dispatch_without_response_closes_its_waiting_notice(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    refused: bool,
+) -> None:
+    """No inbox task takes the queued message when its claim fails or its command handles it."""
+    harness = _build_harness(config, tmp_path)
+    room = _room_with_members(config, "general")
+    event = _text_event("!help")
+    queue = _Conversation()
+    queue.add_waiting_human_message(event.event_id, text=event.body, requester_id=_SENDER)
+    notice = QueuedHumanNoticeReservation(queue, event.event_id)
+    turn = make_test_turn(room, event, _SENDER, queued_notice_reservation=notice)
+    if refused:
+        monkeypatch.setattr(harness.turn_store, "merge_claims", AsyncMock(return_value=None))
+
+    assert await harness.dispatcher.dispatch_turn(turn) is not refused
+
+    assert not harness.runner.inbox_tasks
+    assert turn.pending_events[0].notice is None
+    assert not queue.has_pending_human_messages()
+    assert not harness.turn_store.has_live_turn_claim(event.event_id)
+
+
+@pytest.mark.asyncio
 async def test_policy_decision_reserves_config_until_response_handoff(
     config: Config,
     tmp_path: Path,
@@ -5241,6 +5270,14 @@ async def test_policy_decision_reserves_config_until_response_handoff(
 
     monkeypatch.setattr(harness.turn_store, "record_pending_turn", hold_pending_write)
     admission_gate = harness.runtime.response_admission_gate
+    generate = harness.runner.generate_response
+
+    async def generate_while_admitted(request: ResponseRequest) -> SourceFate:
+        # The runner has not signalled handoff yet, so the dispatch slot must still be reserved.
+        assert admission_gate.in_flight_response_count > 0
+        return await generate(request)
+
+    monkeypatch.setattr(harness.runner, "generate_response", generate_while_admitted)
     reload_closed_gate = False
     delivery_task = asyncio.create_task(harness.deliver(room, event))
     try:
@@ -7716,7 +7753,7 @@ async def _project_text_prompt(
 @pytest.mark.usefixtures("enforce_turn_authorization")
 @pytest.mark.parametrize("capacity", ["own", "route-only", "denied"])
 @pytest.mark.parametrize("action", ["answer", "command", "hook", "route", "queued-edit", "numeric", "not-ready"])
-async def test_candidate_steward_authority_grid(  # noqa: C901, PLR0915 - one real ingress seam, seven input paths
+async def test_candidate_steward_authority_grid(  # noqa: C901, PLR0912, PLR0915 - one ingress seam, seven input paths
     capacity: str,
     action: str,
     tmp_path: Path,
@@ -7774,6 +7811,7 @@ async def test_candidate_steward_authority_grid(  # noqa: C901, PLR0915 - one re
         )
     if action == "numeric":
         await _project_text_prompt(room, principal, owner_id)
+    if action in {"numeric", "queued-edit"}:
         await principal.admit(_inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE))
     if action == "queued-edit":
         monkeypatch.setattr(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
@@ -8905,6 +8943,14 @@ async def test_a_correction_queued_behind_a_remark_that_waited_is_still_answered
         await gate.drain_all()
 
 
+async def _admit_queued_messages(harness: _Harness, room: nio.MatrixRoom, *events: nio.RoomMessageText) -> None:
+    """Give edits delivered directly to ingress the pending receipts they revise."""
+    principal = harness.journal_principal
+    _replace_harness_deps(harness, interactive_questions=principal)
+    for event in events:
+        await principal.admit(_inbound_event(room.room_id, event, EventKind.MESSAGE, EventClass.ACTIONABLE))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
 async def test_an_edit_before_the_turn_starts_changes_what_it_answers_unless_an_agent_made_it(
@@ -8933,6 +8979,7 @@ async def test_an_edit_before_the_turn_starts_changes_what_it_answers_unless_an_
     edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
     edit.source["content"][constants.SUBMISSION_CONTENT_KEY] = {"id": "not-a-submission"}
     key = CoalescingKey(_ROOM_ID, _THREAD_ROOT, RequesterCoalescingOwner(sender))
+    await _admit_queued_messages(harness, room, original)
 
     # The message waits out a debounce in its queue, as an agent's participation delay holds it.
     with patch.object(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0)):
@@ -9455,14 +9502,9 @@ async def test_edited_steer_behind_another_requester_keeps_its_followup_mark(con
                 source_event_id=event_id,
             )
         edited = "Use the long format"
-        assert gate.apply_pending_edit(
-            room_id=_ROOM_ID,
-            source_event_id="$steer:localhost",
-            sender=_SENDER,
-            body=edited,
-            new_content={"body": edited, "msgtype": "m.text"},
-            for_another_participant=False,
-        )
+        queued = gate.pending_text(_ROOM_ID, "$steer:localhost", _SENDER)
+        assert queued is not None
+        queued[1].revise(edited, {"body": edited, "msgtype": "m.text"}, for_another_participant=False)
         notices["$steer:localhost"].update(
             request_envelope(room_id=_ROOM_ID, reply_to_event_id="$steer:localhost", prompt=edited, user_id=_SENDER),
             mentions_nobody=False,
@@ -10193,6 +10235,7 @@ async def test_a_steward_routes_a_message_as_its_sender_edited_it_while_it_waite
     edit.source["content"]["m.new_content"] = {"body": corrected, "msgtype": "m.text"}
     edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": original.event_id}
     key = CoalescingKey(_ROOM_ID, _THREAD_ROOT, RequesterCoalescingOwner(_SENDER))
+    await _admit_queued_messages(harness, room, original)
 
     with patch.object(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0)):
         await harness.ingress.handle_text_event(room, original)
@@ -10233,6 +10276,7 @@ async def test_a_candidate_steward_that_only_routes_a_sender_routes_their_queued
     edit.source["content"]["m.new_content"] = {"body": "Book a table for July.", "msgtype": "m.text"}
     edit.source["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": first.event_id}
     key = CoalescingKey(_ROOM_ID, _THREAD_ROOT, RequesterCoalescingOwner(_SENDER))
+    await _admit_queued_messages(harness, room, first, second)
 
     with patch.object(harness.ingress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0)):
         await harness.ingress.handle_text_event(room, first)

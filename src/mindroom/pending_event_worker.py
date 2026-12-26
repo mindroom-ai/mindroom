@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from mindroom.cancellation import request_task_cancel
@@ -55,6 +55,10 @@ def _no_reply_owner(reply_ids: tuple[str, ...]) -> None:
     del reply_ids
 
 
+class DeferredEventRetryError(RuntimeError):
+    """Raised by a handler whose event must wait for a later sweep without holding up its room."""
+
+
 @dataclass
 class _RoomProgress:
     """The lane advances its cursor; outside notifications only request rewinds."""
@@ -83,19 +87,6 @@ class _RoomPass:
     failed: bool = False
 
 
-class DeferredEventRetryError(RuntimeError):
-    """Retry this receipt after a cooldown without parking the rest of its room."""
-
-
-@dataclass(frozen=True)
-class _DeferredEvent:
-    """A handoff to a live owner, or a receipt held until the retry sweep."""
-
-    event: JournalEvent
-    retry_after: float | None = None
-    retry_scheduled: bool = False
-
-
 @dataclass
 class PendingEventWorker:
     """Run one ordered lane per room while keeping unsettled work durable."""
@@ -111,7 +102,9 @@ class PendingEventWorker:
     _rooms: dict[str, _RoomProgress] = field(default_factory=dict, init=False, repr=False)
     _ready_rooms: set[str] = field(default_factory=set, init=False, repr=False)
     _room_retries: dict[str, _RoomRetry] = field(default_factory=dict, init=False, repr=False)
-    _deferred: OrderedDict[str, _DeferredEvent] = field(default_factory=OrderedDict, init=False, repr=False)
+    _deferred: OrderedDict[str, JournalEvent] = field(default_factory=OrderedDict, init=False, repr=False)
+    # Deferred events that nothing owns: only the timed sweep offers them again.
+    _unowned: set[str] = field(default_factory=set, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _pump: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _retry: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
@@ -153,25 +146,26 @@ class PendingEventWorker:
         even after an approval source has left this cache.
         """
         for event_id in event_ids:
-            deferred = self._deferred.get(event_id)
-            if deferred is not None and not (keep is not None and keep(deferred.event)):
+            event = self._deferred.get(event_id)
+            if event is not None and not (keep is not None and keep(event)):
                 del self._deferred[event_id]
-                self._rooms[deferred.event.room_id].deferred_count -= 1
-                self._queue_room(deferred.event.room_id)
+                self._unowned.discard(event_id)
+                self._rooms[event.room_id].deferred_count -= 1
+                self._queue_room(event.room_id)
                 self._wake.set()
 
     def retry(self, event_ids: Iterable[str]) -> None:
         """Take back deferred sources whose owner failed; each room's lane goes back for them."""
         for event_id in event_ids:
-            deferred = self._deferred.get(event_id)
-            if deferred is not None:
+            event = self._deferred.get(event_id)
+            if event is not None:
                 self.release((event_id,))
-                self.wake(room_id=deferred.event.room_id)
+                self.wake(room_id=event.room_id)
 
-    def _defer(self, event: JournalEvent, *, retry_after: float | None = None) -> None:
+    def _defer(self, event: JournalEvent) -> None:
         if event.event_id not in self._deferred:
             self._rooms.setdefault(event.room_id, _RoomProgress()).deferred_count += 1
-        self._deferred[event.event_id] = _DeferredEvent(event, retry_after)
+        self._deferred[event.event_id] = event
         # The sweep bounds how long silently runnable work waits, so it runs from the first deferral.
         self._schedule_deferral_scan()
 
@@ -225,6 +219,7 @@ class PendingEventWorker:
             self._retry = None
             self._deferral_scan = None
             self._lanes.clear()
+            self.release(tuple(self._unowned))
             self._rooms = {
                 room_id: _RoomProgress(deferred_count=progress.deferred_count)
                 for room_id, progress in self._rooms.items()
@@ -232,9 +227,6 @@ class PendingEventWorker:
             }
             self._ready_rooms.clear()
             self._room_retries.clear()
-            for event_id, deferred in self._deferred.items():
-                if deferred.retry_scheduled:
-                    self._deferred[event_id] = replace(deferred, retry_scheduled=False)
             self._scan_cursor = self._scanned_through = None
         return True
 
@@ -252,26 +244,19 @@ class PendingEventWorker:
 
     def _queue_lost_owners(self) -> None:
         """Rotate a bounded fallback probe; detected loss invalidates room admission."""
-        now = asyncio.get_running_loop().time()
         for _ in range(min(_BATCH_SIZE, len(self._deferred))):
-            event_id, deferred = self._deferred.popitem(last=False)
-            self._deferred[event_id] = deferred
-            event = deferred.event
-            if deferred.retry_after is not None:
-                if deferred.retry_scheduled:
-                    room_id = event.room_id
-                    if (
-                        room_id not in self._lanes
-                        and room_id not in self._ready_rooms
-                        and not self._room_is_backing_off(room_id)
-                    ):
-                        # The requested pass never saw the receipt: it settled while deferred.
-                        self.release((event_id,))
-                elif deferred.retry_after <= now:
-                    self._deferred[event_id] = replace(deferred, retry_scheduled=True)
-                    self._queue_room(event.room_id, rewind_before=event.receipt_order - 1)
-            elif not self.deferral_is_live(event):
+            event_id, event = self._deferred.popitem(last=False)
+            self._deferred[event_id] = event
+            if event_id not in self._unowned and not self.deferral_is_live(event):
                 self._reclaim_deferral(event)
+
+    def _retry_unowned(self) -> None:
+        """Offer each unowned event once more; the sweep already paced it, so its room need not back off."""
+        for event_id in tuple(self._unowned):
+            event = self._deferred[event_id]
+            progress = self._rooms[event.room_id]
+            progress.admitted_through = min(progress.admitted_through, event.receipt_order - 1)
+            self.retry((event_id,))
 
     async def _discover_rooms(self, *, whole_backlog: bool = False) -> tuple[set[str], bool]:
         """Find rooms without passing global scan slices to their lanes."""
@@ -500,8 +485,7 @@ class PendingEventWorker:
         progress = self._rooms[room_id]
         if self._stopped or self._apply_rewind(progress):
             return False
-        deferred = self._deferred.get(event.event_id)
-        if deferred is not None and not deferred.retry_scheduled:
+        if event.event_id in self._deferred:
             progress.cursor = event.receipt_order
             return True
         if progress.deferred_count == 0:
@@ -511,39 +495,33 @@ class PendingEventWorker:
             # reset the cooldown to its first step on every pass.
             self._record_room_progress(room_id, event.receipt_order - 1)
         pending = await self.store.is_pending(event.event_id)
-        if self._stopped:
-            return False
-        if self._apply_rewind(progress):
+        if self._stopped or self._apply_rewind(progress):
             return False
         if not pending:
             self.release((event.event_id,))
         else:
-            if deferred is None and event.receipt_order <= progress.admitted_through:
+            if event.receipt_order <= progress.admitted_through:
                 # A rewind revisits eligible work. Pace the next traversal even
                 # when callbacks alternate owners or span several page passes.
                 self._schedule_room_retry(room_id, event)
                 return False
             seen.add(event.event_id)
-            progress.admitted_through = max(progress.admitted_through, event.receipt_order)
-            await self._handle_admitted_event(event)
+            progress.admitted_through = event.receipt_order
+            try:
+                settles = await self.handle(event)
+            except DeferredEventRetryError:
+                settles = False
+                self._unowned.add(event.event_id)
+            if not settles:
+                self._defer(event)
+                if event.event_id not in self._unowned and not self.deferral_is_live(event):
+                    self._reclaim_deferral(event)
+            else:
+                self.release((event.event_id,))
+                self.replies_ended(await self.store.settle(event.event_id))
+                self._record_room_progress(room_id, event.receipt_order)
         progress.cursor = event.receipt_order
         return True
-
-    async def _handle_admitted_event(self, event: JournalEvent) -> None:
-        try:
-            settles = await self.handle(event)
-        except DeferredEventRetryError:
-            cooldown = min(self.deferral_scan_seconds, _INITIAL_RETRY_DELAY_SECONDS)
-            self._defer(event, retry_after=asyncio.get_running_loop().time() + cooldown)
-            return
-        if settles:
-            self.release((event.event_id,))
-            self.replies_ended(await self.store.settle(event.event_id))
-            self._record_room_progress(event.room_id, event.receipt_order)
-        else:
-            self._defer(event)
-            if not self.deferral_is_live(event):
-                self._reclaim_deferral(event)
 
     async def _run_room(self, room_id: str) -> _RoomPass:
         """Own selection, callback order, and the continuation of one room."""
@@ -599,6 +577,7 @@ class PendingEventWorker:
     async def _scan_after_deferral_delay(self) -> None:
         while self._deferred:
             await asyncio.sleep(self.deferral_scan_seconds)
+            self._retry_unowned()
             for _ in range(0, len(self._deferred), _BATCH_SIZE):
                 self._queue_lost_owners()
                 await asyncio.sleep(0)

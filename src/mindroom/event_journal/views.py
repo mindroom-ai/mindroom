@@ -126,7 +126,10 @@ class ReplayView(PrincipalRows):
         *,
         expected_edit_id: str | None = None,
     ) -> JournalEvent | None:
-        """Replace the pending revision if it still matches, and return the current pending row."""
+        """Revise a pending source, returning its current row or None for a settled or redacted source.
+
+        A repair must name the edit it replaces; a newer selection is returned unchanged.
+        """
         return await self._write(journal.revise_pending, event_id, content, expected_edit_id=expected_edit_id)
 
     async def settle(self, event_id: str) -> tuple[str, ...]:
@@ -196,11 +199,6 @@ class PendingTurnView(PrincipalRows):
     """
 
     __slots__ = ()
-
-    async def record_queued_turn_retry(self, *, follow_ups: Mapping[str, bool], grouped: frozenset[str]) -> None:
-        """Keep follow-up and batch evidence on the pending receipts that will be retried."""
-        if follow_ups or grouped:
-            await self._write(journal.record_queued_turn_retry, follow_ups=follow_ups, grouped=grouped)
 
     async def pending_thread_events_after(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -14,6 +15,7 @@ from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.authorization import ReplyMembershipPendingError, addressable_responder_names, is_requester_joined_to_room
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
+from mindroom.coalescing.batch import build_prepared_turn
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     ORIGINAL_SENDER_KEY,
@@ -29,7 +31,6 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
-    ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     EXTERNAL_TRIGGER_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
@@ -115,7 +116,7 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.coalescing.batch import PreparedTurn
+    from mindroom.coalescing.batch import PendingEvent, PreparedTurn, TimestampFormatter
     from mindroom.command_turn_executor import CommandTurnExecutor
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.delivery_gateway import DeliveryGateway
@@ -132,7 +133,7 @@ if TYPE_CHECKING:
     from mindroom.response_sources import SourceFate
     from mindroom.turn_policy import DispatchPlan, TurnPolicy
     from mindroom.turn_record import SourceEventRevision
-    from mindroom.turn_store import TurnClaim, TurnStore
+    from mindroom.turn_store import TurnStore
     from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelections
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
@@ -415,6 +416,26 @@ class _PreparedTextDispatch:
     dispatch_started_at: float
 
 
+@dataclass(frozen=True)
+class _PendingResponse:
+    prepared: _PreparedTextDispatch
+    action: ResponseAction
+    payload_inputs: DispatchPayloadInputs
+    handled_turn: TurnRecord
+    fixed: bool
+
+
+class _ReplanQueuedTurnError(RevisionSnapshotChangedError):
+    """Only an explicit pre-effect check may restart planning, never an executor failure."""
+
+
+def _queued_edit_ids(turn: PreparedTurn) -> tuple[str, ...]:
+    """A route resolves its own revisions at the responder."""
+    if turn.facts.routed_event_ids:
+        return ()
+    return tuple(revision_id for _, revision_id in (turn.handled_turn.source_event_revisions or {}).values())
+
+
 def _attachment_parts(prepared: _PreparedTextDispatch) -> tuple[list[str], list[str], dict[str, Any]]:
     turn = prepared.turn
     payload_metadata = turn.payload
@@ -493,13 +514,8 @@ class TurnDispatchDeps:
     retry_dispatch_sources: Callable[[str, tuple[str, ...]], None]
     selections: InteractiveSelections
     visible_voice_echo: VisibleVoiceEchoLifecycle
-
-
-def _queued_edit_ids(turn: PreparedTurn) -> tuple[str, ...]:
-    """Name the direct edits frozen into the batch's prompt, not revisions owned by a route."""
-    if turn.facts.routed_event_ids:
-        return ()
-    return tuple(revision_id for _, revision_id in (turn.handled_turn.source_event_revisions or {}).values())
+    refresh_queued_revisions: Callable[[Sequence[PendingEvent]], Awaitable[bool]]
+    timestamp_formatter: TimestampFormatter | None = None
 
 
 @dataclass
@@ -568,40 +584,74 @@ class TurnDispatcher:
         owner shares an event or a completed turn answered an alias; the caller
         still owns the sources then.
         """
-        detached = False
-
-        def detach_notices() -> None:
-            nonlocal detached
-            turn.detach_notices()
-            detached = True
-
-        try:
+        with ExitStack() as owner:
+            owner.callback(_release_notices, turn.notices)
+            owner.callback(turn.detach_notices)
             claim = await self.deps.turn_store.merge_claims(turn.claims, turn.handled_turn)
             if claim is None:
                 return False
-            await self._dispatch_claimed_text_turn(replace(turn, claims=(claim,)), claim, detach_notices=detach_notices)
+            owner.callback(claim.release)
+            await self._plan_response(replace(turn, claims=(claim,)), owner)
             return True
-        finally:
-            if not detached:
-                detach_notices()
-                _release_notices(turn.notices)
 
-    async def _dispatch_claimed_text_turn(
-        self,
-        turn: PreparedTurn,
-        claim: TurnClaim,
-        *,
-        detach_notices: Callable[[], None],
-    ) -> None:
-        """Run the dispatch pipeline under the turn's merged claim until a response task takes it."""
-        held: TurnClaim | None = claim
+    async def _check_queued_revisions(self, turn: PreparedTurn) -> bool:
+        """Require a current snapshot; a checkpoint may only resume delivery, without another hook."""
+        selected = _queued_edit_ids(turn)
+        room_id = turn.room.room_id
+        if not selected:
+            return True
+        sources = turn.handled_turn.source_event_revisions or {}
+        withdrawn = await self.deps.turn_store.redacted_event_ids(room_id, (*sources, *selected))
+        if not withdrawn:
+            return True
+        if (
+            turn.command is not None
+            and turn.event.event_id not in withdrawn
+            and await self.deps.turn_policy.command_checkpoint_is_local(room_id, turn.event.event_id)
+        ):
+            return False
+        msg = "Queued revision withdrawn before dispatch"
+        raise _ReplanQueuedTurnError(msg)
 
-        def take_claim() -> TurnClaim:
-            nonlocal held
-            taken, held = held, None
-            assert taken is not None
-            return taken
+    async def _refresh_turn(self, turn: PreparedTurn, error: RevisionSnapshotChangedError) -> PreparedTurn | None:
+        """Rebuild this same group, never surrendering a source to individual intake."""
+        if not _queued_edit_ids(turn) or not await self.deps.refresh_queued_revisions(turn.pending_events):
+            raise error
+        events = [event for event in turn.pending_events if not event.retired]
+        if not events:
+            return None
+        if turn.handled_turn.is_coalesced and len(events) == 1:
+            events[0].facts = replace(events[0].facts, suppress_command=True)
+        refreshed = build_prepared_turn(
+            turn.coalescing_key,
+            events,
+            queues_other_run=turn.queues_other_run,
+            timestamp_formatter=self.deps.timestamp_formatter,
+        )
+        # The old per-event claims are dead. The merged claim and reservations belong to
+        # dispatch, even after the inbox detached them from the original gate entries.
+        return replace(
+            refreshed,
+            claims=turn.claims,
+            notices=turn.notices,
+            detach_notices=turn.detach_notices,
+            active_follow_up=turn.active_follow_up,
+            stopped_reply=turn.stopped_reply or any(notice.stopped_reply for notice in turn.notices),
+        )
 
+    async def _plan_response(self, turn: PreparedTurn, owner: ExitStack | None = None) -> _PendingResponse | None:
+        """Hand off under the admission fence, or return a new plan to the inbox task that already owns it."""
+        while True:
+            try:
+                return await self._dispatch_claimed_text_turn(turn, owner)
+            except _ReplanQueuedTurnError as error:
+                refreshed = await self._refresh_turn(turn, error)
+                if refreshed is None:
+                    return None
+                turn = refreshed
+
+    async def _dispatch_claimed_text_turn(self, turn: PreparedTurn, owner: ExitStack | None) -> _PendingResponse | None:
+        """Prepare this snapshot under the merged claim, returning any response to hand off."""
         timing_scope_token = None
         try:
             routed = await self._with_routed_text(turn)
@@ -610,7 +660,7 @@ class TurnDispatcher:
                 None if routed is None else await self._prepare_text_dispatch(routed, dispatch_timing=dispatch_timing)
             )
             if prepared is None:
-                return
+                return None
             turn = prepared.turn
             timing_scope_token = timing_scope_context.set(event_timing_scope(turn.event.event_id))
             async with self.deps.ingress.admitted_reply_decision(
@@ -622,9 +672,9 @@ class TurnDispatcher:
                 or_desktop_disconnect=self._desktop_disconnect_admission(turn),
             ) as allowed:
                 if not allowed:
-                    return
+                    return None
                 if await self._blocked_before_plan(prepared):
-                    return
+                    return None
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_start")
                 plan = await self.deps.turn_policy.plan_turn(
@@ -634,6 +684,7 @@ class TurnDispatcher:
                 )
                 if dispatch_timing is not None:
                     dispatch_timing.mark("dispatch_plan_ready")
+                await self._check_queued_revisions(turn)
                 action = plan.response_action
                 disposition = prepared.handled_turn.disposition_for()
                 if (
@@ -643,45 +694,13 @@ class TurnDispatcher:
                     and (disposition is None or disposition.fixed_reply is None)
                 ):
                     self._queue_prompt_summary(prepared, action)
-                await self._apply_turn_plan(prepared, plan, take_claim=take_claim, detach_notices=detach_notices)
+                response = await self._apply_turn_plan(prepared, plan)
+                if response is not None and owner is not None:
+                    await self._handoff_pending_response(response, owner)
+                return response
         finally:
-            if held is not None:
-                held.release()
             if timing_scope_token is not None:
                 timing_scope_context.reset(timing_scope_token)
-
-    async def _retry_withdrawn_edits(self, turn: PreparedTurn) -> bool:
-        """Replay surviving content rather than planning or acting on withdrawn text and mentions."""
-        selected = _queued_edit_ids(turn)
-        room_id = turn.room.room_id
-        if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
-            return False
-        if turn.command is not None and await self.deps.turn_policy.command_checkpoint_is_local(
-            room_id,
-            turn.event.event_id,
-        ):
-            return False
-        await self._remember_queued_retry(turn.handled_turn, turn.notices, active_follow_up=turn.active_follow_up)
-        if turn.command is not None:
-            # Direct command ingress would otherwise report this early return as terminal.
-            msg = "Queued command revision changed before dispatch"
-            raise RevisionSnapshotChangedError(msg)
-        self.deps.turn_store.retry_when_claim_releases(room_id, turn.handled_turn.source_event_ids)
-        return True
-
-    async def _remember_queued_retry(
-        self,
-        turn: TurnRecord,
-        notices: tuple[QueuedHumanNoticeReservation, ...],
-        *,
-        active_follow_up: bool,
-    ) -> None:
-        follow_ups = dict.fromkeys(turn.source_event_ids, False) if active_follow_up else {}
-        follow_ups.update((notice.source_event_id, True) for notice in notices if notice.stopped_reply)
-        await self.deps.pending_turns.record_queued_turn_retry(
-            follow_ups=follow_ups,
-            grouped=frozenset(turn.source_event_revisions or ()) if turn.is_coalesced else frozenset(),
-        )
 
     @with_ai_policy_scope(
         lambda *, self, _action, **_: entity_ai_policy_scope(
@@ -696,6 +715,7 @@ class TurnDispatcher:
         thread_id = prepared.dispatch.target.resolved_thread_id
         if (
             thread_id is None
+            or _queued_edit_ids(turn)
             or prepared.dispatch.envelope.origin.restrictions.no_tools
             or not first_reply_reaches_first_threshold(self.deps.runtime.config)
         ):
@@ -731,11 +751,9 @@ class TurnDispatcher:
         else:
             # A single-event turn has no coalescing wrapper or reply enrichment;
             # voice normalization has already replaced the audio filename with text.
-            prompt = turn.event.body.removeprefix(VOICE_PREFIX) if turn.payload.voice_transcript else turn.event.body
-        # Provisional titles already exclude edited prompts in the thread's history. Don't submit their frozen
-        # text as an unedited prompt if a withdrawal restores the original while the title task is reading.
-        if prompt is not None and _queued_edit_ids(turn):
-            return
+            prompt = turn.event.body
+            if turn.payload.voice_transcript:
+                prompt = prompt.removeprefix(VOICE_PREFIX)
         create_background_task(
             maybe_generate_prompt_summary(
                 self._client(),
@@ -897,8 +915,7 @@ class TurnDispatcher:
         event = prepared.turn.event
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
-            # A command ends here without going through the plan's revision check.
-            await self._retry_withdrawn_edits(prepared.turn)
+            await self._check_queued_revisions(prepared.turn)
             facts = prepared.turn.facts
             command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
@@ -971,6 +988,8 @@ class TurnDispatcher:
                 thread_history,
                 may_be_superseded_by_newer_requester_turn=may_be_superseded,
             )
+        if newer_turn_found:
+            await self._check_queued_revisions(prepared.turn)
         if newer_turn_found and await visible_responses.settle_superseded_turn(prepared.handled_turn):
             self.deps.logger.info(
                 "Skipping older message — a newer message from same sender in thread superseded it",
@@ -980,29 +999,19 @@ class TurnDispatcher:
             return True
         return False
 
-    async def _apply_turn_plan(
-        self,
-        prepared: _PreparedTextDispatch,
-        plan: DispatchPlan,
-        *,
-        take_claim: Callable[[], TurnClaim],
-        detach_notices: Callable[[], None],
-    ) -> None:
-        # An ignore or a relay never reaches the response runner's locked revision check.
-        if await self._retry_withdrawn_edits(prepared.turn):
-            return
+    async def _apply_turn_plan(self, prepared: _PreparedTextDispatch, plan: DispatchPlan) -> _PendingResponse | None:
         room = prepared.turn.room
         visible_responses = self.deps.visible_responses
         if plan.kind == "ignore":
             await visible_responses.settle_source_events_ignored(prepared.handled_turn)
             await self._maybe_queue_passive_thread_summary(prepared)
-            return
+            return None
         message_attachment_ids, trusted_attachment_ids, route_extra_content = _attachment_parts(prepared)
         if plan.kind == "route":
             local_action = await self._execute_route_plan(prepared, route_extra_content or None)
             if local_action is None:
                 await self._maybe_queue_passive_thread_summary(prepared, after_route=True)
-                return
+                return None
             response_action = local_action
         else:
             assert plan.response_action is not None
@@ -1047,29 +1056,31 @@ class TurnDispatcher:
         )
         pending_turn = await self.deps.turn_store.record_pending_turn(handled_turn)
         if pending_turn is None or await visible_responses.settle_deleted_sources(pending_turn, room_id=room.room_id):
-            return
-        await self._handoff_pending_response(
-            prepared,
-            response_action,
-            payload_inputs,
-            pending_turn.record,
-            fixed=fixed,
-            take_claim=take_claim,
-            detach_notices=detach_notices,
-        )
+            return None
+        return _PendingResponse(prepared, response_action, payload_inputs, pending_turn.record, fixed)
 
-    async def _handoff_pending_response(
+    async def _run_pending_response(
         self,
-        prepared: _PreparedTextDispatch,
-        response_action: ResponseAction,
-        payload_inputs: DispatchPayloadInputs,
-        handled_turn: TurnRecord,
-        *,
-        fixed: bool,
-        take_claim: Callable[[], TurnClaim],
-        detach_notices: Callable[[], None],
+        response: _PendingResponse,
+        handed_off: asyncio.Event,
     ) -> None:
-        """Transfer a stored turn's claim and notices to its runner-owned response task."""
+        """An admission rejection changes the plan, not the inbox task or its claim."""
+        while True:
+            try:
+                await self._run_response_attempt(response, handed_off)
+            except RevisionSnapshotChangedError as error:
+                if handed_off.is_set():
+                    raise
+                turn = await self._refresh_turn(response.prepared.turn, error)
+                if turn is None or (replanned := await self._plan_response(turn)) is None:
+                    return
+                response = replanned
+            else:
+                return
+
+    async def _run_response_attempt(self, response: _PendingResponse, handed_off: asyncio.Event) -> None:
+        prepared, response_action = response.prepared, response.action
+        payload_inputs, handled_turn, fixed = response.payload_inputs, response.handled_turn, response.fixed
         turn = prepared.turn
         routed = bool(turn.facts.routed_event_ids)
         publish_voice = (
@@ -1092,48 +1103,52 @@ class TurnDispatcher:
         # Once queued on their thread lock, let other roots proceed. A lane for one
         # conversation still waits for lock acquisition before planning its next turn.
         handoff_on_reservation = (
-            turn.coalescing_key.thread_id is None and prepared.dispatch.target.resolved_thread_id is not None
+            turn.coalescing_key.thread_id is None
+            and prepared.dispatch.target.resolved_thread_id is not None
+            and not _queued_edit_ids(turn)
         )
-        own_notices = turn.notices
-        handed_off = asyncio.Event()
-        matrix_run_metadata = self.deps.turn_store.build_run_metadata(handled_turn)
-        claim = take_claim()
+        (claim,) = turn.claims
 
         def lifecycle_reserved() -> None:
             claim.finish_replay_preparation()
             if handoff_on_reservation:
                 handed_off.set()
 
+        await self._execute_response_action(
+            turn.room,
+            turn.event,
+            prepared.dispatch,
+            response_action,
+            payload_inputs,
+            dispatch_started_at=prepared.dispatch_started_at,
+            handled_turn=handled_turn,
+            source_event_revisions=turn.handled_turn.source_event_revisions,
+            matrix_run_metadata=self.deps.turn_store.build_run_metadata(handled_turn),
+            on_lifecycle_reserved=lifecycle_reserved if handoff_on_reservation or claim.replay_preparations else None,
+            on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
+            on_participation_approved=publish_voice if response_action.participation is not None else None,
+            human_route=turn.facts.human_route,
+            mention_names=turn.facts.mention_names,
+            on_model_response_selected=on_model_response_selected
+            if routed and response_action.kind in {"individual", "team"}
+            else None,
+            notices=turn.notices,
+            queued_edit_ids=_queued_edit_ids(turn),
+        )
+
+    async def _handoff_pending_response(self, response: _PendingResponse, owner: ExitStack) -> None:
+        """Transfer the stored group's claim and notices once, even across a locked replan."""
+        turn = response.prepared.turn
+        own_notices = turn.notices
+        handed_off = asyncio.Event()
         response_task = self.deps.response_runner.inbox.track_inbox_response(
-            self._execute_response_action(
-                turn.room,
-                turn.event,
-                prepared.dispatch,
-                response_action,
-                payload_inputs,
-                dispatch_started_at=prepared.dispatch_started_at,
-                handled_turn=handled_turn,
-                source_event_revisions=turn.handled_turn.source_event_revisions,
-                queued_edit_ids=_queued_edit_ids(turn),
-                matrix_run_metadata=matrix_run_metadata,
-                on_lifecycle_reserved=lifecycle_reserved
-                if handoff_on_reservation or claim.replay_preparations
-                else None,
-                on_lifecycle_lock_acquired=None if handoff_on_reservation else handed_off.set,
-                on_participation_approved=publish_voice if response_action.participation is not None else None,
-                human_route=turn.facts.human_route,
-                mention_names=turn.facts.mention_names,
-                on_model_response_selected=on_model_response_selected
-                if routed and response_action.kind in {"individual", "team"}
-                else None,
-                notices=own_notices,
-            ),
+            self._run_pending_response(response, handed_off),
             name=f"inbox_response:{turn.event.event_id}",
             room_id=turn.room.room_id,
             # The claim moves to the response task, which releases it when it ends. If this dispatch is
             # cancelled while waiting for the lifecycle lock, it must not reopen the source meanwhile.
-            claim=claim,
-            source_event_ids=handled_turn.source_event_ids,
+            claim=turn.claims[0],
+            source_event_ids=response.handled_turn.source_event_ids,
         )
         # Synchronously transfer notice ownership to response_task (no intervening await):
         # 1. Fallback cleanup for any exit/cancellation before run_locked_response.
@@ -1141,7 +1156,8 @@ class TurnDispatcher:
         #    cancellation cannot release notices owned by the live response_task.
         if own_notices:
             response_task.add_done_callback(lambda _task, held=own_notices: _release_notices(held))
-        detach_notices()
+        owner.pop_all()
+        turn.detach_notices()
         handoff_wait = asyncio.create_task(handed_off.wait())
         try:
             await asyncio.wait({handoff_wait, response_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -1326,10 +1342,7 @@ class TurnDispatcher:
             attachment_ids=turn.payload.attachment_ids,
             active_follow_up=turn.active_follow_up,
         )
-        if await self._message_received_hook_settles_turn(
-            turn,
-            envelope,
-        ):
+        if await self._message_received_hook_settles_turn(turn, envelope):
             return True
         self.deps.logger.debug(
             "ignore_unmentioned_agent_event",
@@ -1353,21 +1366,23 @@ class TurnDispatcher:
         or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Run the authorized ingress hook and settle when it blocks dispatch."""
-        room_id = turn.room.room_id
+        room, handled_turn = turn.room, turn.handled_turn
         hooks_start = time.monotonic()
         async with self.deps.ingress.admitted_reply_decision(
             envelope.requester_id,
-            room_id,
-            unanswered=turn.handled_turn.source_event_ids,
+            room.room_id,
+            unanswered=handled_turn.source_event_ids,
             or_routed=True,
             or_desktop_disconnect=or_desktop_disconnect,
         ) as allowed:
-            if not allowed or await self._retry_withdrawn_edits(turn):
+            if not allowed:
                 return True
+            if not await self._check_queued_revisions(turn):
+                return False
             # Routing and revoking a Desktop pairing grant neither chat access nor access to its hooks.
             suppressed = self.deps.turn_policy.can_reply_to_sender_in_room(
                 envelope.requester_id,
-                room_id,
+                room.room_id,
             ) and await self.deps.ingress_hook_runner.emit_message_received_hooks(
                 envelope=envelope,
                 correlation_id=envelope.source_event_id,
@@ -1381,7 +1396,7 @@ class TurnDispatcher:
         )
         if not suppressed:
             return False
-        await self.deps.visible_responses.settle_source_events_ignored(turn.handled_turn)
+        await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
         return True
 
     async def _prepare_dispatch(self, turn: PreparedTurn) -> PreparedDispatch | None:
@@ -1640,7 +1655,6 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
-                replayed_queued_stop=isinstance(event, PreparedIngress) and event.replayed_queued_stop,
                 source_event_revisions=source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
@@ -1649,17 +1663,6 @@ class TurnDispatcher:
                     selected_revision_ids=queued_edit_ids,
                 ),
             )
-            try:
-                fate = await run_response_action(self.deps.response_runner, response_request, action)
-            except RevisionSnapshotChangedError:
-                if queued_edit_ids:
-                    await self._remember_queued_retry(
-                        handled_turn,
-                        notices,
-                        active_follow_up=(
-                            dispatch.envelope.dispatch_policy_source_kind == ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND
-                        ),
-                    )
-                raise
+            fate = await run_response_action(self.deps.response_runner, response_request, action)
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

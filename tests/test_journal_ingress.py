@@ -32,14 +32,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
-from mindroom.event_journal.models import (
-    QUEUED_FOLLOW_UP_KEY,
-    EventClass,
-    EventKind,
-    PendingPage,
-    SemanticConsumer,
-    VisibleMessage,
-)
+from mindroom.event_journal.models import EventClass, EventKind, PendingPage, SemanticConsumer, VisibleMessage
 from mindroom.journal_dispatch import _BINDINGS, JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import (
@@ -47,7 +40,7 @@ from mindroom.matrix.client_visible_messages import (
     is_visible_room_message,
     latest_visible_sources,
 )
-from mindroom.matrix.conversation_hydration import _projected_from_event
+from mindroom.matrix.conversation_hydration import ConversationReadError, _projected_from_event
 from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
 from mindroom.matrix.journal_ingress import (
     JournalCorruptionError,
@@ -2709,6 +2702,80 @@ class TestRoomRetryBackoff:
             assert not worker._deferred
         finally:
             await worker.stop()
+
+    @pytest.mark.parametrize("restart_to_recover", [False, True])
+    async def test_a_cold_withdrawn_edit_retries_per_sweep_without_holding_up_its_room(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        restart_to_recover: bool,
+    ) -> None:
+        """After a restart, an unreadable source is read once per sweep while its room still takes cancellations."""
+        before = journal_database().principal("agent@alice")
+        await admit_message(before, text_event("$source", "Original question"))
+        edit = {"msgtype": "m.text", "body": "Withdrawn question", ROUTE_REVISION_KEY: [1_001, "$edit"]}
+        await before.revise_pending("$source", edit)
+        await admit_message(before, redaction_event("$redaction", "$edit"), kind=EventKind.REDACTION)
+
+        sweeps: list[asyncio.Event] = []
+        original_sleep = asyncio.sleep
+
+        async def sleep(delay: float) -> None:
+            task = asyncio.current_task()
+            if delay and task is not None and task.get_name() == "pending_event_deferral_scan":
+                sweeps.append(asyncio.Event())
+                await sweeps[-1].wait()
+            else:
+                await original_sleep(delay)
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        source = await before.load_event("$source")
+        assert source is not None
+        unavailable = ConversationReadError("homeserver unavailable")
+        recovered = {**source.source, "content": {"msgtype": "m.text", "body": "Original question"}}
+        recover = AsyncMock(side_effect=[unavailable, unavailable, replace(source, source=recovered)])
+        cancel = AsyncMock()
+        answer = AsyncMock(return_value=TurnDispatchOutcome.INTENTIONALLY_IGNORED)
+
+        store = journal_database().principal("agent@alice")
+        dispatcher = _journal_dispatcher(store, on_message=answer, on_job_cancel=cancel, recover_queued_edit=recover)
+        worker = dispatcher._worker
+        dispatcher.release_turn_replay()
+        dispatcher.start()
+        try:
+            for failures in (1, 2):
+                await _eventually(lambda failures=failures: recover.await_count == failures and len(sweeps) == failures)
+                control = nio.Event.parse_event(
+                    {
+                        "type": "io.mindroom.background_job_cancel",
+                        "event_id": f"$cancel{failures}",
+                        "sender": ALICE,
+                        "origin_server_ts": 3_000 + failures,
+                        "content": {"all": True},
+                    },
+                )
+                await admit_dispatch_event(dispatcher, room(), control, EventKind.JOB_CANCEL, EventClass.ACTIONABLE)
+                await _eventually(lambda failures=failures: cancel.await_count == failures and not worker._lanes)
+                # Neither the control nor an explicit drain reads the source again before the next sweep.
+                await dispatcher.drain_once()
+                assert recover.await_count == failures
+                assert list(worker._deferred) == ["$source"]
+                assert not worker._room_retries
+                if failures == 1 or not restart_to_recover:
+                    sweeps[-1].set()
+
+            if restart_to_recover:
+                await dispatcher.stop()
+                assert not worker._deferred
+                dispatcher.start()
+            await _eventually_async(store.pending)
+        finally:
+            await dispatcher.stop()
+
+        assert [call.args[1].body for call in answer.await_args_list] == ["Original question"]
+        assert recover.await_count == 3
+        assert not {*worker._deferred, *worker._unowned}
 
     @pytest.mark.parametrize("lose_after_first_sweep", [False, True])
     async def test_fallback_sweep_reaches_owners_beyond_one_probe_batch(
@@ -5694,7 +5761,6 @@ class TestRouteDispatch:
     ) -> None:
         """Only the dispatch of a route event marks a message as a route: a managed account's own mark is dropped."""
         event = text_event("$message", "an ordinary message", sender="@mindroom_other:example.org")
-        event.source[QUEUED_FOLLOW_UP_KEY] = True
         event.source[ROUTE_EVENT_TYPE] = ["$question"]
         event.source[ROUTE_TEAM_OWNER_KEY] = BOT
         event.source[ROUTE_HAS_MEDIA_KEY] = True
@@ -5705,10 +5771,6 @@ class TestRouteDispatch:
         [delivered] = await self._delivered(alice, event, kind=EventKind.MESSAGE)
 
         assert delivered.body == "an ordinary message"
-        stored = await alice.load_event(event.event_id)
-        assert stored is not None
-        assert QUEUED_FOLLOW_UP_KEY not in stored.source
-        assert QUEUED_FOLLOW_UP_KEY not in delivered.source
         route_markers = {ROUTE_EVENT_TYPE, ROUTE_TEAM_OWNER_KEY}
         assert route_markers.isdisjoint(delivered.source)
         assert route_markers.isdisjoint(delivered.source["content"])

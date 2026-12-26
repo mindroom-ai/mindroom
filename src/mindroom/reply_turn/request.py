@@ -163,8 +163,6 @@ class ResponseRequest:
     # This turn's own queued-human notices, held across pre-lock dispatch until the conversation lock is acquired
     # (or released on early failure/cancellation before lock acquisition).
     notices: tuple[QueuedHumanNoticeReservation, ...] = ()
-    # A replay of a queued stop must acquire the lock without signaling another reply.
-    replayed_queued_stop: bool = False
     # The source revisions that chose this response before any locked history retry.
     source_event_revisions: Mapping[str, SourceEventRevision] | None = None
     # Which sources became terminal while the request waited for its lock: deleted, or answered elsewhere.
@@ -206,6 +204,11 @@ class ResponseRequest:
             or self.disposition in {SourceDisposition.GOAL, SourceDisposition.GOAL_RESUME}
             or self.response_envelope.origin.restrictions.no_tools
         )
+
+    @property
+    def has_queued_edit(self) -> bool:
+        """The gate selected a direct edit, not an edit resolved by a route."""
+        return bool(self.source_event_revisions and not self.prompt_source_event_ids)
 
     @property
     def can_refresh_route(self) -> bool:

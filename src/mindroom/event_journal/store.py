@@ -381,9 +381,8 @@ class EventJournalStore:
 
     async def command_checkpoint_is_local(self, agent_name: str, room_id: str, event_id: str) -> bool | None:
         """Distinguish local, other-agent, and absent command checkpoints without exposing turn data."""
-        return await self.backend.read(
-            lambda t: turn_rows.command_checkpoint_is_local(t, agent_name, room_id, event_id),
-        )
+        agents = await self.backend.read(lambda t: turn_rows.command_checkpoint_agents(t, room_id, event_id))
+        return agent_name in agents if agents else None
 
     async def command_events_among(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
         """Return claimed command events in this history, regardless of which bot owned them."""

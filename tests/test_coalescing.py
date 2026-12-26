@@ -48,7 +48,7 @@ from mindroom.dispatch_source import (
 from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.execution_preparation import _messages_with_current_prompt
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, ROUTE_REVISION_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
@@ -170,6 +170,24 @@ def _voice_pending(
         nio.MatrixRoom("!room:localhost", "@mindroom:localhost"),
         source_kind=VOICE_SOURCE_KIND,
     )
+
+
+def _edit_queued(
+    gate: CoalescingGate,
+    *,
+    room_id: str,
+    source_event_id: str,
+    sender: str,
+    body: str,
+    new_content: dict[str, object],
+    for_another_participant: bool | None,
+) -> bool:
+    """Show an edit in a message still waiting in a queue; return whether one was."""
+    queued = gate.pending_text(room_id, source_event_id, sender)
+    if queued is None:
+        return False
+    queued[1].revise(body, new_content, for_another_participant=for_another_participant)
+    return True
 
 
 def _recording_gate(debounce_seconds: float) -> tuple[CoalescingGate, list[PreparedTurn]]:
@@ -2132,7 +2150,8 @@ async def test_an_edited_queued_caption_stays_in_its_submission() -> None:
     await asyncio.sleep(0.1)
     caption = _text_event("$caption:localhost", "caption", 1_003_200, submission=_final())
     await _admit_ready(gate, key, _pending(caption))
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$caption:localhost",
         sender="@user:localhost",
@@ -2180,7 +2199,8 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_composer_metadata(
     if has_edit:
         edited[key_name] = edited_value
 
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$queued:localhost",
         sender="@user:localhost",
@@ -2207,7 +2227,8 @@ async def test_edit_cannot_give_an_opening_model_pick_a_replacement_relation() -
         "model": "large",
     }
     await _admit_ready(gate, key, _pending(original))
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id=key.room_id,
         source_event_id=original.event_id,
         sender=original.sender,
@@ -3001,7 +3022,8 @@ async def test_a_queued_message_for_another_participant_is_another_run_in_any_qu
     await _admit_ready(gate, key, pending)
     assert not gate.queues_other_run(key, ("@user:localhost", None))
 
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$later:localhost",
         sender="@user:localhost",
@@ -3040,7 +3062,8 @@ async def test_an_edit_that_addresses_another_participant_takes_its_queued_messa
                 active_follow_up=True,
             ),
         )
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$a2:localhost",
         sender="@user:localhost",
@@ -3995,7 +4018,8 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
     await _admit_ready(gate, key, _pending(original))
     edited = {"msgtype": "m.text", "body": "what is 3+3?"}
 
-    assert not gate.apply_pending_edit(
+    assert not _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$queued:localhost",
         sender="@someone-else:localhost",
@@ -4003,7 +4027,8 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
         new_content=edited,
         for_another_participant=None,
     )
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$queued:localhost",
         sender="@user:localhost",
@@ -4017,7 +4042,8 @@ async def test_an_edit_of_a_queued_message_changes_what_its_turn_answers() -> No
     assert batch.event.body == "what is 3+3?"
     assert batch.handled_turn.source_event_prompts == {"$queued:localhost": "what is 3+3?"}
     assert batch.event.source["content"]["m.relates_to"] == {"rel_type": "m.thread", "event_id": "$root:localhost"}
-    assert not gate.apply_pending_edit(
+    assert not _edit_queued(
+        gate,
         room_id="!room:localhost",
         source_event_id="$queued:localhost",
         sender="@user:localhost",
@@ -4060,7 +4086,8 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
     if edited_mode is not None:
         edited[MID_TURN_MODE_KEY] = edited_mode
 
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id=room.room_id,
         source_event_id="$queued:localhost",
         sender="@user:localhost",
@@ -4224,6 +4251,71 @@ def test_build_prepared_turn_rejects_batch_mixing_hook_sources() -> None:
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_by", [None, "stop", "earlier-batch", "claim"])
+async def test_an_unreadable_revision_stalls_only_what_must_keep_its_group(
+    monkeypatch: pytest.MonkeyPatch,
+    held_by: str | None,
+) -> None:
+    """A stalled queued message goes back to the journal, unless its Stop or its group would be lost."""
+    monkeypatch.setattr(gate_module, "_REVISION_RETRY_SECONDS", 0.005)
+    monkeypatch.setattr(gate_module, "_LANE_WAIT_STALL_SECONDS", 0.03)
+    reads = 0
+    readable = False
+    waited_past_stall = asyncio.Event()
+    batches: list[tuple[str, ...]] = []
+    undelivered: list[tuple[str, str]] = []
+
+    async def refresh(view: PendingEvent) -> bool:
+        nonlocal reads
+        if not readable:
+            reads += 1
+            if reads == 6:  # The five delays before this read add up to several stall bounds.
+                waited_past_stall.set()
+            msg = "Relations are unreadable"
+            raise RuntimeError(msg)
+        view.revise("original", {"msgtype": "m.text", "body": "original"}, for_another_participant=None)
+        return True
+
+    async def dispatch_batch(turn: PreparedTurn) -> None:
+        assert "withdrawn" not in turn.event.body
+        batches.append(turn.handled_turn.source_event_ids)
+
+    gate = CoalescingGate(
+        dispatch_turn=dispatch_batch,
+        debounce_seconds=lambda: 60.0,
+        is_shutting_down=lambda: False,
+        refresh_queued_revision=refresh,
+        on_undelivered_source=lambda room_id, event_id: undelivered.append((room_id, event_id)),
+    )
+    key = requester_coalescing_key("!room:localhost", "$thread:localhost", "@user:localhost")
+    event = _text_event("$edited:localhost", "withdrawn", 1_000_000)
+    event.source["content"][ROUTE_REVISION_KEY] = [1_000_001, "$edit:localhost"]
+    edited, peer = _pending(event), _pending(_text_event("$peer:localhost", "peer", 1_000_002))
+    if held_by == "stop":
+        edited.notice = MagicMock(spec=QueuedHumanNoticeReservation, stopped_reply=True)
+    if held_by == "earlier-batch":
+        edited.facts = replace(edited.facts, suppress_command=True)
+    if held_by == "claim":
+        waiting = asyncio.create_task(gate.refresh_queued_revisions([edited, peer]))
+    else:
+        await _admit_ready(gate, key, edited)
+        await _admit_ready(gate, key, peer)
+        waiting = asyncio.create_task(gate.drain_all())
+    async with asyncio.timeout(5):
+        if held_by is not None:
+            await waited_past_stall.wait()
+            assert not waiting.done()
+            assert not undelivered
+            assert not batches
+            readable = True
+        await waiting
+
+    both = ("$edited:localhost", "$peer:localhost")
+    assert undelivered == ([("!room:localhost", "$edited:localhost")] if held_by is None else [])
+    assert batches == {None: [both[1:]], "claim": []}.get(held_by, [both])
+
+
 def test_only_a_single_source_turn_carries_a_command() -> None:
     """A command is one message's text; a batch of several carries none, whatever its last message says."""
     room = nio.MatrixRoom("!room:localhost", "@mindroom:localhost")
@@ -4258,7 +4350,8 @@ async def test_queued_message_edited_into_a_command(queued: int) -> None:
     for event in events:
         await _admit_ready(gate, key, make_pending_event(event, room, source_kind=MESSAGE_SOURCE_KIND))
 
-    assert gate.apply_pending_edit(
+    assert _edit_queued(
+        gate,
         room_id=room.room_id,
         source_event_id=events[-1].event_id,
         sender="@user:localhost",

@@ -30,10 +30,12 @@ from contextlib import closing, contextmanager, suppress
 from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
 
+from mindroom.constants import MID_TURN_MODE_KEY
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     REACTIVE_TRIGGER_SOURCE_KIND,
@@ -46,6 +48,7 @@ from mindroom.event_journal import (
     journal,
     outbox,
     reads,
+    replies,
     reply_messages,
     reply_spans,
     room_claims,
@@ -78,6 +81,7 @@ from mindroom.event_journal.models import (
     IngestionRecordAdmission,
     IngestionRecordDisposition,
     SemanticConsumer,
+    edited_source_content,
 )
 from mindroom.event_journal.offloading import ThreadOffload, settled
 from mindroom.event_journal.projection import ProjectedEvent
@@ -95,6 +99,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.matrix.event_types import POLL_START_EVENT_TYPES
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_start_content
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
@@ -1235,6 +1240,145 @@ class TestRedaction:
         await admit(alice, "$redaction", ts=2_000, redacts="$reaction", kind=EventKind.REDACTION)
 
         assert [event.event_id for event in await alice.pending()] == ["$unrelated", "$reaction", "$redaction"]
+
+    @pytest.mark.parametrize("order", ["edit-first", "redaction-first"])
+    async def test_withdrawing_a_waiting_edit_scrubs_its_text(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+        order: str,
+    ) -> None:
+        """A pending message never keeps a withdrawn edit's text, whichever of the two lands first."""
+        other_login = journal_store.principal("agent@alice-old")
+        original = {**text("Original text"), MID_TURN_MODE_KEY: "steer"}
+        edit = edited_source_content(
+            original,
+            {
+                **text("Withdrawn text"),
+                "formatted_body": "<b>Withdrawn text</b>",
+                "m.relates_to": {"event_id": "$another-thread"},
+                MID_TURN_MODE_KEY: "queue",
+                ROUTE_REVISION_KEY: [2_000, "$edit"],
+            },
+        )
+        inbound, projected = message("$waiting", content=original)
+        bundled = {**inbound.source, "unsigned": {"m.relations": {"m.replace": {"content": edit}}}}
+        for store in (alice, other_login):
+            await store.admit(replace(inbound, source=bundled), projected)
+            await admit(store, "$other", content=text("Other text"), ts=1_001)
+
+        async def revise() -> None:
+            for store in (alice, other_login):
+                waiting = await store.revise_pending("$waiting", edit)
+                assert waiting is not None
+                assert "unsigned" not in waiting.source  # Drop bundled edits on selection, not only on withdrawal.
+                await store.revise_pending("$other", {**edit, ROUTE_REVISION_KEY: [2_001, "$other-edit"]})
+
+        if order == "edit-first":
+            await revise()
+        await admit(alice, "$redaction", redacts="$edit", kind=EventKind.REDACTION, ts=3_000)
+        if order == "redaction-first":
+            await revise()
+
+        for store in (alice, other_login):
+            waiting, other = [event for event in await store.pending() if event.kind is EventKind.MESSAGE]
+            assert "unsigned" not in waiting.source
+            # It still names the withdrawn edit, which is what says its text must be read again.
+            assert waiting.source["content"] == {
+                "msgtype": "m.text",
+                "body": "",
+                MID_TURN_MODE_KEY: "steer",
+                ROUTE_REVISION_KEY: [2_000, "$edit"],
+            }
+            assert other.source["content"]["body"] == "Withdrawn text"
+
+    async def test_a_failed_redaction_scrubs_no_waiting_edit(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The scrub commits only with the redaction that asks for it."""
+        await admit(alice, "$waiting", content=text("Original text"))
+        edit = {**text("Edited text"), ROUTE_REVISION_KEY: [2_000, "$edit"]}
+        await alice.revise_pending("$waiting", edit)
+        monkeypatch.setattr(replies, "end_replies_of_deleted_source", Mock(side_effect=OSError))
+
+        with pytest.raises(OSError):  # noqa: PT011 - the injected write failure
+            await admit(alice, "$redaction", redacts="$edit", kind=EventKind.REDACTION, ts=3_000)
+
+        [waiting] = await alice.pending()
+        assert waiting.source["content"] == edit
+
+    @pytest.mark.parametrize("order", ["edit-first", "redaction-first"])
+    @pytest.mark.parametrize("owner", ["agent", "other"])
+    async def test_a_started_command_keeps_its_withdrawn_text_until_it_settles(
+        self,
+        journal_store: EventJournalStore,
+        alice: PrincipalStore,
+        order: str,
+        owner: str,
+    ) -> None:
+        """A replay must still read as the command that started, or its checkpoint is never finished."""
+        await admit(alice, "$waiting", content=text("Original text"))
+        edit = {**text("!help"), ROUTE_REVISION_KEY: [2_000, "$edit"]}
+        turn = await journal_store.backend.write(
+            lambda tx: turn_rows.record_pending_turn(
+                tx,
+                owner,
+                TurnRecord.create(["$waiting"], completed=False),
+                room_id=ROOM,
+            ),
+        )
+        assert isinstance(turn, turn_rows.PendingTurn)
+        turn_key = turn.record.turn_key
+        assert turn_key is not None
+        await journal_store.backend.write(
+            lambda tx: turn_rows.record_command_started(tx, owner, turn_key=turn_key),
+        )
+        local = owner == "agent"
+        assert await journal_store.command_checkpoint_is_local("agent", ROOM, "$waiting") is local
+        if order == "redaction-first":
+            await admit(alice, "$redaction", redacts="$edit", kind=EventKind.REDACTION, ts=3_000)
+        stored = await alice.revise_pending("$waiting", edit)
+        assert stored is not None
+        assert stored == await alice.load_event("$waiting")
+        if order == "edit-first":
+            assert stored.source["content"] == edit
+            await admit(alice, "$redaction", redacts="$edit", kind=EventKind.REDACTION, ts=3_000)
+
+        [waiting] = [event for event in await alice.pending() if event.kind is EventKind.MESSAGE]
+        assert waiting.source["content"] == (edit if local else {**edit, "body": ""})
+
+        await alice.settle("$waiting")
+        settled = await alice.load_event("$waiting")
+        assert settled is not None
+        assert settled.source == {}
+
+    async def test_a_repair_replaces_only_the_edit_it_read(self, alice: PrincipalStore) -> None:
+        """Every revision returns the row as it now is, so a repair sees the newer edit it must not overwrite."""
+        await admit(alice, "$waiting", content=text("Original text"))
+        first = {**text("First edit"), ROUTE_REVISION_KEY: [2_000, "$first"]}
+        second = {**text("Second edit"), ROUTE_REVISION_KEY: [2_001, "$second"]}
+
+        async def revise(content: dict[str, object], expected: str | None = None) -> object:
+            row = await alice.revise_pending("$waiting", content, expected_edit_id=expected)
+            assert row is not None
+            assert row == await alice.load_event("$waiting")
+            return row.source["content"]
+
+        assert await revise(second, "$first") == text("Original text")
+        assert await revise(first) == first
+        assert await revise(second, "$first") == second
+        assert await revise(first, "$first") == second
+
+        await admit(alice, "$redaction", redacts="$second", kind=EventKind.REDACTION, ts=3_000)
+        withdrawn = {**text(""), ROUTE_REVISION_KEY: [2_001, "$second"]}
+        assert await revise(second, "$second") == withdrawn
+        assert await revise(text("Original text"), "$second") == text("Original text")
+
+        await alice.settle("$waiting")
+        assert await alice.revise_pending("$waiting", first) is None
+        assert await alice.revise_pending("$waiting", first, expected_edit_id="$second") is None
 
     async def test_redacting_the_original_removes_the_message(self, alice: PrincipalStore) -> None:
         """Redacting the original removes the message."""

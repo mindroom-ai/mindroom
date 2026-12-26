@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
+from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY
+from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from typing import Any
     from uuid import UUID
 
@@ -20,8 +23,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
-    "QUEUED_BATCH_MEMBER_KEY",
-    "QUEUED_FOLLOW_UP_KEY",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
     "WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX",
@@ -57,6 +58,8 @@ __all__ = [
     "SemanticConsumer",
     "UnreadableMatrixDelivery",
     "VisibleMessage",
+    "edited_source_content",
+    "queued_edit_id",
 ]
 
 
@@ -129,11 +132,6 @@ class EventKind(StrEnum):
 TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCHEDULE_TRIGGER, EventKind.ROUTE})
 # Runtime sources admitted by MindRoom itself rather than Matrix sync; nothing for Matrix ingress to parse.
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
-
-# Private pending-receipt metadata, never accepted from a Matrix event.
-QUEUED_BATCH_MEMBER_KEY = "_mindroom_queued_batch_member"
-# False is an active follow-up that did not stop a reply; True preserves stop ownership too.
-QUEUED_FOLLOW_UP_KEY = "_mindroom_queued_reply_stop"
 
 FOLLOW_UP_ID_PREFIX = "job-follow-up:"
 # Unlike an ordinary job wake, this source belongs to the exact membership that admitted the decision.
@@ -264,6 +262,30 @@ class IngestionBatchAdmission:
     stream_id: UUID
     sequence: int
     records: tuple[IngestionRecordAdmission, ...]
+
+
+def queued_edit_id(content: object) -> str | None:
+    """Return the selected edit ID, or None for the message as sent."""
+    revision = content.get(ROUTE_REVISION_KEY) if isinstance(content, Mapping) else None
+    if isinstance(revision, list | tuple) and len(revision) == 2 and isinstance(revision[1], str):
+        return revision[1]
+    return None
+
+
+def edited_source_content(original: Mapping[str, object], edit: Mapping[str, object]) -> dict[str, object]:
+    """Keep the message's place, send choices and transcription result across edits and withdrawals."""
+    content = dict(edit)
+    for key in (
+        "m.relates_to",
+        MID_TURN_MODE_KEY,
+        SUBMISSION_CONTENT_KEY,
+        THREAD_MODEL_CONTENT_KEY,
+        VOICE_RAW_AUDIO_FALLBACK_KEY,
+    ):
+        content.pop(key, None)
+        if key in original:
+            content[key] = original[key]
+    return content
 
 
 @dataclass(frozen=True, slots=True)

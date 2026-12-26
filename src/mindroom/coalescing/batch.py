@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
-from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
@@ -22,6 +22,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
     source_kind_bypasses_coalescing,
 )
+from mindroom.event_journal.models import edited_source_content
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.member_display_names import room_member_display_names
@@ -56,10 +57,8 @@ __all__ = [
     "build_prepared_turn",
     "coalesced_prompt",
     "coalescing_owner_log_label",
-    "edited_source_content",
     "is_active_follow_up_coalescing_key",
     "pending_event_addressing",
-    "queued_edit_id",
     "requester_coalescing_key",
     "split_reply_segment",
     "tagged_coalesced_prompt",
@@ -116,34 +115,6 @@ def coalescing_owner_log_label(owner: CoalescingOwner) -> str:
     return "active_follow_up"
 
 
-def queued_edit_id(content: object) -> str | None:
-    """Read the selected edit ID of a pending text source."""
-    if (
-        isinstance(content, Mapping)
-        and isinstance(revision := content.get(ROUTE_REVISION_KEY), list | tuple)
-        and len(revision) == 2
-        and isinstance(revision[1], str)
-    ):
-        return revision[1]
-    return None
-
-
-def edited_source_content(original: Mapping[str, object], edit: Mapping[str, object]) -> dict[str, object]:
-    """Replace a queued text body without moving its source or changing its send choices."""
-    content = dict(edit)
-    for key in (
-        "m.relates_to",
-        MID_TURN_MODE_KEY,
-        SUBMISSION_CONTENT_KEY,
-        THREAD_MODEL_CONTENT_KEY,
-        VOICE_RAW_AUDIO_FALLBACK_KEY,
-    ):
-        content.pop(key, None)
-        if key in original:
-            content[key] = original[key]
-    return content
-
-
 @dataclass
 class PendingEvent:
     """One queued prepared ingress, its admission-time provenance, and what the queue owns for it until it dispatches.
@@ -161,6 +132,20 @@ class PendingEvent:
     claim: TurnClaim | None = None
     notice: QueuedHumanNoticeReservation | None = None
     selection: InteractiveSelectionDispatch | None = None
+    # Set once a withdrawn edit left this source nothing to answer here, so it settled.
+    retired: bool = False
+    # Held while an edit is stored and shown here, so that no turn takes the text it replaces.
+    revising: asyncio.Lock = field(default_factory=asyncio.Lock, compare=False, repr=False)
+
+    def revise(self, body: str, content: Mapping[str, object], *, for_another_participant: bool | None) -> None:
+        """Give this message another revision's text without moving it or changing how it was sent."""
+        original = self.event.source.get("content", {})
+        self.event = replace(
+            self.event,
+            body=body,
+            source={**self.event.source, "content": edited_source_content(original, content)},
+            for_another_participant=for_another_participant,
+        )
 
     def close(self) -> None:
         """Release this event's claim and queued notice when it will not dispatch; idempotent."""
@@ -209,6 +194,8 @@ class PreparedTurn:
     detach_notices: Callable[[], None] = field(default=lambda: None, compare=False)
     # Combined composer mid-turn mode of the batch for lock-race notice registration.
     mid_turn_mode: MidTurnMode = MidTurnMode.AUTO
+    # The views this turn was built from, which dispatch refreshes to rebuild it after a withdrawn edit.
+    pending_events: tuple[PendingEvent, ...] = ()
 
 
 _COALESCED_MESSAGES_INTRO = (
@@ -605,10 +592,7 @@ def build_prepared_turn(
         ),
         coalescing_key=key,
         active_follow_up=active_follow_up,
-        stopped_reply=any(
-            item.event.replayed_queued_stop or (item.notice is not None and item.notice.stopped_reply)
-            for item in ordered_pending_events
-        ),
+        stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
         payload=_batch_payload_metadata(ordered_pending_events),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(
@@ -623,4 +607,5 @@ def build_prepared_turn(
         queues_other_run=queues_other_run,
         detach_notices=detach_notices,
         mid_turn_mode=coalesced_mid_turn_mode(p.facts.mid_turn_mode(p.event) for p in ordered_pending_events),
+        pending_events=tuple(ordered_pending_events),
     )

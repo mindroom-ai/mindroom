@@ -195,6 +195,10 @@ class ConversationReadError(RuntimeError):
     """A conversation's complete content could not be read from the server, so no page was returned."""
 
 
+class _HiddenEventError(ConversationReadError):
+    """The homeserver no longer shows an event to this account."""
+
+
 def _is_hidden_relations_error(error: nio.RemoteProtocolError) -> bool:
     """Match the errcode in nio's stringified RoomEventRelationsError, not its message body."""
     message = str(error)
@@ -438,12 +442,29 @@ def _project_room_page(
 class _Revision:
     """The revision of a logical message that is currently on the server."""
 
-    event_id: str
-    event_type: str
-    origin_server_ts: int
-    sender: str
-    transaction_id: str | None
+    event: ProjectedEvent
     content: Mapping[str, object]
+
+    @property
+    def event_id(self) -> str:
+        return self.event.event_id
+
+    @property
+    def sender(self) -> str:
+        return self.event.sender
+
+    @property
+    def origin_server_ts(self) -> int:
+        return self.event.origin_server_ts
+
+    @property
+    def canonicalized_file(self) -> bool:
+        """Return whether a long-text file now holds its complete text instead of its wire preview."""
+        return (
+            self.event.content.get("msgtype") == "m.file"
+            and holds_unresolved_sidecar(self.event.content)
+            and self.content.get("msgtype") in ("m.text", "m.emote")
+        )
 
 
 def _is_replacement_of(relation: ProjectedEvent, original: ProjectedEvent) -> bool:
@@ -463,10 +484,6 @@ def _reduce_current_revision(
     Uses the same ordering rule as the live projection, so a refetched message
     and a message built from live events cannot disagree about which edit won.
     """
-    return _visible_revision(_current_revision_event(original, relations))
-
-
-def _current_revision_event(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> ProjectedEvent:
     winner = original
     for relation in relations:
         if not _is_replacement_of(relation, original):
@@ -477,23 +494,12 @@ def _current_revision_event(original: ProjectedEvent, relations: Sequence[Projec
         ):
             continue
         winner = relation
-    return winner
-
-
-def _visible_revision(winner: ProjectedEvent) -> _Revision:
     content = visible_content(winner.content)
     # Legacy edits may carry wire provenance only on the wrapper. Keep it when resolving the visible sidecar.
     fallback = {
         key: winner.content[key] for key in PROVENANCE_CONTENT_KEYS if key not in content and key in winner.content
     }
-    return _Revision(
-        event_id=winner.event_id,
-        event_type=winner.event_type,
-        origin_server_ts=winner.origin_server_ts,
-        sender=winner.sender,
-        transaction_id=winner.transaction_id,
-        content={**content, **fallback} if fallback else content,
-    )
+    return _Revision(event=winner, content={**content, **fallback} if fallback else content)
 
 
 def _edited_by_sender(original: ProjectedEvent, relations: Sequence[ProjectedEvent]) -> bool:
@@ -1481,50 +1487,46 @@ class ConversationHydrator:
         token durable, so the next strict read tries again rather than serving
         anything stale.
         """
-        original = await self._client().room_get_event(request.room_id, request.logical_event_id)
-        if not isinstance(original, nio.RoomGetEventResponse):
+        try:
+            original = await self._read_original(request.room_id, request.logical_event_id)
+        except ConversationReadError as error:
             logger.info(
                 "conversation_refresh_unavailable",
                 room_id=request.room_id,
                 logical_event_id=request.logical_event_id,
+                error=str(error),
             )
             return None
-        readable_original = readable_event(self._client(), original.event)
-        if readable_original is None:
-            # Unreadable is not deleted, and the branch below would treat it as
-            # deleted: an event that projects to nothing is how "the server no
-            # longer has this message" arrives here, so an undecryptable one
-            # would drop a message that exists and that every other client in
-            # the room can still read. Keeping the token instead leaves the
-            # message hidden and retries on the next strict read, which is what
-            # every other unreachable-server case here already does.
-            logger.info(
-                "conversation_refresh_unreadable",
-                room_id=request.room_id,
-                logical_event_id=request.logical_event_id,
-            )
-            return None
-        projected = _projected_from_event(request.room_id, readable_original, self_sender=self.self_sender)
-        if projected is None or projected.redacts_event_id is not None:
+        if original is None:
             # The whole logical message is gone, not just the revision that was
             # on screen, so there is no revision left to reduce to. Dropping the
             # row is the conditional form of that -- it holds the refresh token
             # and membership epoch this request was issued under, which
             # projecting the redaction would bypass.
             return 0 if await self.store.drop_refetched_message(request) else None
-        revision = await self._read_projected_revision(
-            projected,
-            previous_edit_id=request.revision_event_id,
-        )
-        assert revision is not None
+        revision, incomplete = await self._read_revision(original, previous_edit_id=request.revision_event_id)
+        content = await self._complete_content(revision)
+        if content is None:
+            # Keeping the debt instead would fetch the attachment again on every strict read and fail each one, so
+            # anyone able to post an unreadable attachment could keep the conversation from ever being read.
+            logger.info("conversation_refresh_sidecar_unresolved", event_id=revision.event_id)
+            content = _with_notice(without_sidecar_reference(revision.content), UNREADABLE_SIDECAR_NOTICE)
+        if incomplete:
+            # The debt settles here too: whether the edit ever becomes readable is up to its sender alone.
+            logger.info(
+                "conversation_refresh_edit_unreadable",
+                room_id=request.room_id,
+                logical_event_id=request.logical_event_id,
+            )
+            content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
         return await self.store.install_refetched_revision(
             request,
             revision_event_id=revision.event_id,
-            revision_event_type=revision.event_type,
+            revision_event_type=revision.event.event_type,
             revision_ts=revision.origin_server_ts,
             revision_sender=revision.sender,
-            revision_transaction_id=revision.transaction_id,
-            content=revision.content,
+            revision_transaction_id=revision.event.transaction_id,
+            content=content,
         )
 
     async def read_queued_revision(
@@ -1535,99 +1537,76 @@ class ConversationHydrator:
         previous_edit_id: str,
         is_actionable: Callable[[ProjectedEvent], bool],
     ) -> _Revision | None:
-        """Recover a queued source, or skip it when the server explicitly no longer serves it."""
+        """Read an actionable queued source, or return None if no such source remains.
+
+        An unreadable or inconclusive read raises ``ConversationReadError`` so
+        queued work can retry without dispatching display-only fallback text.
+        """
         try:
-            return await self._read_queued_revision(room_id, event_id, previous_edit_id, is_actionable)
+            original = await self._read_original(room_id, event_id)
+            if original is None:
+                return None
+            revision, incomplete = await self._read_revision(original, previous_edit_id=previous_edit_id)
+            if incomplete:
+                msg = f"Could not establish the current queued revision of {event_id!r} in {room_id!r}"
+                raise ConversationReadError(msg)
+            if not is_actionable(revision.event):
+                return None
+            content = await self._complete_content(revision)
+        except _HiddenEventError:
+            return None
         except (aiohttp.ClientConnectionError, TimeoutError) as error:
             msg = f"Could not read queued revision of {event_id!r} in {room_id!r}"
             raise ConversationReadError(msg) from error
-
-    async def _read_queued_revision(
-        self,
-        room_id: str,
-        event_id: str,
-        previous_edit_id: str,
-        is_actionable: Callable[[ProjectedEvent], bool],
-    ) -> _Revision | None:
-        client = self._client()
-        original = await client.room_get_event(room_id, event_id)
-        if isinstance(original, nio.RoomGetEventError) and original.status_code in _HIDDEN_EVENT_ERRCODES:
+        if content is None or not isinstance(content.get("body"), str):
+            msg = f"Could not read the queued revision sidecar of {revision.event_id!r}"
+            raise ConversationReadError(msg)
+        if content is not revision.content and not is_actionable(replace(revision.event, content=content)):
             return None
+        return replace(revision, content=content)
+
+    async def _read_original(self, room_id: str, event_id: str) -> ProjectedEvent | None:
+        """Return one message as sent, or None once it is deleted; raise when the server's answer proves neither."""
+        client = self._client()
+        response = await client.room_get_event(room_id, event_id)
+        if isinstance(response, nio.RoomGetEventError) and response.status_code in _HIDDEN_EVENT_ERRCODES:
+            msg = f"Homeserver hides {event_id!r} in {room_id!r}"
+            raise _HiddenEventError(msg)
+        # Undecryptable is not deleted: every other client in the room may still read the message.
         if (
-            not isinstance(original, nio.RoomGetEventResponse)
-            or (readable := readable_event(client, original.event)) is None
+            not isinstance(response, nio.RoomGetEventResponse)
+            or (readable := readable_event(client, response.event)) is None
         ):
-            msg = f"Could not read source {event_id!r} in {room_id!r}"
+            msg = f"Could not read {event_id!r} in {room_id!r}"
             raise ConversationReadError(msg)
         projected = _projected_from_event(room_id, readable, self_sender=self.self_sender)
-        if projected is None or projected.redacts_event_id is not None:
-            return None
-        # Let ordinary ingress resolve an original long-text preview using its admitted event kind.
-        return await self._read_projected_revision(
-            projected,
-            previous_edit_id=previous_edit_id,
-            keep_preview=True,
-            is_actionable=is_actionable,
-        )
+        return None if projected is None or projected.redacts_event_id is not None else projected
 
-    async def _read_projected_revision(
-        self,
-        projected: ProjectedEvent,
-        *,
-        previous_edit_id: str,
-        keep_preview: bool = False,
-        is_actionable: Callable[[ProjectedEvent], bool] | None = None,
-    ) -> _Revision | None:
-        room_id, event_id = projected.room_id, projected.event_id
-        unreadable = _UnreadableHistory(revision_of=(event_id, projected.sender))
+    async def _read_revision(self, original: ProjectedEvent, *, previous_edit_id: str) -> tuple[_Revision, bool]:
+        """Return the newest readable revision, and whether a newer one may exist that could not be read."""
+        unreadable = _UnreadableHistory(revision_of=(original.event_id, original.sender))
         # Its direct edits, not its relation tree: they are all the reduction
         # reads, and a recursive walk can drop them.
         relations = await self._fetch_relations(
-            room_id,
-            event_id,
+            original.room_id,
+            original.event_id,
             window_messages=None,
             unreadable=unreadable,
             edits_only=True,
-            edit_event_type=projected.event_type,
+            edit_event_type=original.event_type,
         )
-        winner = _current_revision_event(projected, relations.events)
-        if is_actionable is not None and not is_actionable(winner):
-            return None
-        revision = _visible_revision(winner)
-        content = revision.content
-        if not keep_preview or revision.event_id != event_id:
-            content = await self._resolved_content(revision.event_id, revision.sender, content)
+        revision = _reduce_current_revision(original, relations.events)
+        # Only the sender's own edit can replace the message, so no other unreadable relation counts.
         hidden = unreadable.newest_hidden_revision
         if hidden is not None and is_newer_revision(hidden, (revision.origin_server_ts, revision.event_id)):
-            # Only the sender's own edit can replace what is on screen, so no
-            # other unreadable relation holds the refetch back. One that would
-            # be the newest edit is not passed over silently: the newest
-            # readable revision is installed with a notice. Keeping the debt
-            # instead would fail every strict read of this conversation for as
-            # long as the edit stays unreadable, which its sender alone decides.
-            logger.info(
-                "conversation_refresh_edit_unreadable",
-                room_id=room_id,
-                logical_event_id=event_id,
-            )
-            content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
-        elif relations.ceiling_reached and revision.event_id == event_id and previous_edit_id != event_id:
-            # Edits arrive newest first, so a sender's edit found before the
-            # ceiling is still their newest. Finding none proves nothing once
-            # the screen held an edit, because anyone in the room can push the
-            # sender's surviving edits past the ceiling with edits of their
-            # own. The original gets the same notice rather than passing as
-            # unedited, and the debt still settles: another walk stops there too.
-            content = _with_notice(content, UNREADABLE_EDIT_NOTICE)
-        return replace(revision, content=content)
+            return revision, True
+        # Edits arrive newest first, so one found before the ceiling is still the newest. Finding none proves nothing
+        # once the message was edited, because anyone in the room can push the sender's edits past the ceiling.
+        original_wins = revision.event_id == original.event_id
+        return revision, relations.ceiling_reached and original_wins and previous_edit_id != original.event_id
 
-    async def _resolved_content(
-        self,
-        event_id: str,
-        sender: str,
-        content: Mapping[str, object],
-    ) -> Mapping[str, object]:
-        """Return one revision's whole text, fetching its sidecar when it has one.
+    async def _complete_content(self, revision: _Revision) -> Mapping[str, object] | None:
+        """Return one revision's whole text, fetching its sidecar when it has one, or None if that is unreadable.
 
         A message too large for a single Matrix event carries a preview in its
         content and its real text in an attached file, and the projection
@@ -1639,33 +1618,23 @@ class ConversationHydrator:
         counts as received. It happens per refetched message, and not per
         hydrated room, because the caller asking for the text is the one whose
         page size bounds how much of it is worth fetching.
-
-        An attachment that cannot be read settles the debt with the preview and
-        a notice that the rest is missing. Keeping the debt instead would fetch
-        it again on every strict read and fail each one, so anyone able to post
-        a message with an unreadable attachment could keep the conversation
-        from ever being read. An edit or redaction still replaces it.
         """
-        if not holds_unresolved_sidecar(content):
-            return content
+        if not holds_unresolved_sidecar(revision.content):
+            return revision.content
         resolved = await resolve_event_source_content(
-            {"event_id": event_id, "sender": sender, "content": dict(content)},
+            {"event_id": revision.event_id, "sender": revision.sender, "content": dict(revision.content)},
             self._client(),
         )
         resolved_content = resolved.get("content")
-        if isinstance(resolved_content, dict) and not holds_unresolved_sidecar(resolved_content):
-            # An edit's attachment holds the whole edit, so what the message
-            # shows is its new content, as settling an unreadable one keeps too.
-            return {
-                key: value
-                for key, value in visible_content(resolved_content).items()
-                if key in _STORED_MESSAGE_FIELDS or key.startswith(_MINDROOM_KEY_PREFIXES)
-            }
-        logger.info(
-            "conversation_refresh_sidecar_unresolved",
-            event_id=event_id,
-        )
-        return _with_notice(without_sidecar_reference(content), UNREADABLE_SIDECAR_NOTICE)
+        if not isinstance(resolved_content, dict) or holds_unresolved_sidecar(resolved_content):
+            return None
+        # An edit's attachment holds the whole edit, so what the message
+        # shows is its new content, as settling an unreadable one keeps too.
+        return {
+            key: value
+            for key, value in visible_content(resolved_content).items()
+            if key in _STORED_MESSAGE_FIELDS or key.startswith(_MINDROOM_KEY_PREFIXES)
+        }
 
     async def resolve_refreshes(self, requests: Sequence[RefreshRequest]) -> None:
         """Repair exactly the messages one read found missing.

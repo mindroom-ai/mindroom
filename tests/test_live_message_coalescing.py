@@ -79,9 +79,16 @@ from mindroom.inbound_turn_normalizer import (
 )
 from mindroom.llm.media import Audio
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.event_info import EventInfo
-from mindroom.matrix.journal_ingress import _inbound_event
+from mindroom.matrix.journal_ingress import (
+    JournalCorruptionError,
+    _inbound_event,
+    ingestion_timeline_views,
+    parse_journal_event,
+)
 from mindroom.matrix.media import is_matrix_media_dispatch_event
+from mindroom.matrix.message_content import resolve_event_source_content
 from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.thread_diagnostics import (
     THREAD_HISTORY_DEGRADED_DIAGNOSTIC,
@@ -90,7 +97,7 @@ from mindroom.matrix.thread_diagnostics import (
 )
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
+from mindroom.matrix_content_keys import ROUTE_REVISION_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_lifecycle import ResponseLifecycleCoordinator
@@ -127,6 +134,7 @@ from tests.support.turn_inputs import (
     message_origin,
 )
 from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
+from tests.test_conversation_hydration import FakeClient, raw
 from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_room_event
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
@@ -2212,8 +2220,10 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
 
 
 @pytest.mark.asyncio
-async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_path: Path) -> None:
-    """A slow journal write must not make an already claimed message look like a waiting follow-up."""
+async def test_flush_waits_until_its_queued_edit_is_stored(  # noqa: PLR0915 - hold the write between edit and flush
+    tmp_path: Path,
+) -> None:
+    """A turn answers the edit its journal row holds, and a slow write leaves no stale waiting notice."""
     bot = _make_bot(tmp_path)
     room = _make_room()
     gate = bot._coalescing_gate
@@ -2231,22 +2241,32 @@ async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_pat
     signal = runner.lifecycle_coordinator._conversation_for(target)
     revision_started = asyncio.Event()
     release_revision = asyncio.Event()
-    dispatched_bodies: list[str] = []
+    journal = bot.journal_principal()
+    revise_pending = PrincipalStore.revise_pending
+    dispatched: list[tuple[str, object]] = []
 
-    async def hold_revision(_event_id: str, _content: object, *, expected_edit_id: str | None = None) -> None:
-        assert expected_edit_id is None
+    async def hold_revision(store: PrincipalStore, event_id: str, content: dict[str, object]) -> JournalEvent | None:
         revision_started.set()
         await release_revision.wait()
+        return await revise_pending(store, event_id, content)
+
+    async def stored_body() -> object:
+        row = await journal.load_event(message.event_id)
+        assert row is not None
+        content = row.source["content"]
+        assert isinstance(content, dict)
+        return content["body"]
 
     async def dispatch(turn: PreparedTurn) -> bool:
-        dispatched_bodies.append(turn.event.body)
+        dispatched.append((turn.event.body, await stored_body()))
         signal.begin_response_turn()
         return True
 
+    await _admit_pending_thread_event(bot, message.source)
     signal.begin_response_turn()
     try:
         with (
-            patch.object(PrincipalStore, "revise_pending", new=AsyncMock(side_effect=hold_revision)),
+            patch.object(PrincipalStore, "revise_pending", new=hold_revision),
             patch.object(TurnDispatcher, "dispatch_turn", new=AsyncMock(side_effect=dispatch)),
         ):
             key = active_follow_up_coalescing_key(room.room_id, "$thread")
@@ -2262,14 +2282,125 @@ async def test_edit_cannot_renew_notice_after_its_queued_message_flushes(tmp_pat
                 )
                 await revision_started.wait()
                 signal.finish_response_turn()
-                await gate.drain_all()
+                drained = tasks.create_task(gate.drain_all())
+                await asyncio.sleep(0.05)
+                # The flush is due, but neither the old text nor the unstored edit may be answered.
+                assert not dispatched
+                assert not drained.done()
+                assert gate.pending_text(room.room_id, message.event_id, message.sender) is not None
+                assert await stored_body() == "before"
                 release_revision.set()
             assert edited.result()
-        assert dispatched_bodies == ["after"]
+        assert dispatched == [("after", "after")]
         assert signal.has_active_response_turn()
         assert signal.pending_human_messages == 0
     finally:
         signal.finish_response_turn()
+
+
+@pytest.mark.asyncio
+async def test_replayed_long_text_regains_its_kind_when_its_edit_is_withdrawn(  # noqa: PLR0915 - one journal lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A withdrawn edit on a long-text file replays the verified text, not the preview or attachment."""
+    bot = _make_bot(tmp_path)
+    assert bot.client is not None
+    room = _make_room()
+    journal = bot.journal_principal()
+    sender = "@user:localhost"
+    mxc = "mxc://localhost/long-text"
+    relation = {"rel_type": "m.thread", "event_id": "$thread"}
+    original = raw("$long", "Preview", sender=sender) | {"room_id": room.room_id}
+    original["content"] = {
+        "msgtype": "m.file",
+        "body": "Preview",
+        "url": mxc,
+        "info": {"mimetype": "application/json"},
+        "io.mindroom.long_text": {"version": 2, "encoding": "matrix_event_content_json"},
+        "m.relates_to": relation,
+    }
+    server = FakeClient(events={"$long": original})
+    monkeypatch.setattr(bot.client, "room_get_event", server.room_get_event)
+    monkeypatch.setattr(bot.client, "room_get_event_relations", server.room_get_event_relations)
+    monkeypatch.setattr(bot.client, "send", server.send)
+    admission = ingestion_timeline_views(
+        room_id=room.room_id,
+        source=original,
+        provenance=nio.TimelineEventProvenance.LIVE,
+    )
+    assert admission is not None
+    assert admission[0].kind is EventKind.MEDIA
+    assert await journal.admit(*admission) is AdmissionResult.ADMITTED
+    await journal.revise_pending(
+        "$long",
+        {"msgtype": "m.text", "body": "Short", "m.relates_to": relation, ROUTE_REVISION_KEY: [2_000, "$edit"]},
+    )
+    redaction = ingestion_timeline_views(
+        room_id=room.room_id,
+        source={
+            "event_id": "$redaction",
+            "room_id": room.room_id,
+            "type": "m.room.redaction",
+            "sender": sender,
+            "origin_server_ts": 3_000,
+            "redacts": "$edit",
+            "content": {},
+        },
+        provenance=nio.TimelineEventProvenance.LIVE,
+    )
+    assert redaction is not None
+    assert redaction[1] is not None
+    assert redaction[1].redacts_event_id == "$edit"
+    assert await journal.admit(*redaction) is AdmissionResult.ADMITTED
+    replayed = await journal.load_event("$long")
+    assert replayed is not None
+    assert replayed.kind is EventKind.MESSAGE
+
+    with pytest.raises(ConversationReadError, match="queued revision sidecar"):
+        await bot._turn_ingress.recover_queued_edit(replayed)
+    assert await journal.load_event("$long") == replayed
+
+    server.sidecars[mxc] = json.dumps({"msgtype": "m.notice", "body": "Display only"})
+    assert await bot._turn_ingress.recover_queued_edit(replayed) is None
+
+    whole = {"msgtype": "m.text", "body": "Verified full text", "m.mentions": {"user_ids": [sender]}}
+    server.sidecars[mxc] = json.dumps(whole)
+    recovered = await bot._turn_ingress.recover_queued_edit(replayed)
+
+    assert recovered is not None
+    assert recovered.kind is EventKind.MESSAGE
+    assert recovered.source["content"] == {
+        **whole,
+        "m.relates_to": relation,
+        ROUTE_REVISION_KEY: [original["origin_server_ts"], "$long"],
+    }
+
+    assert await journal.admit(*admission) is not AdmissionResult.ADMITTED
+    reloaded = await journal.load_event("$long")
+    assert reloaded == recovered
+
+    server.sidecars.clear()
+    dispatcher = bot._journal_dispatcher
+    assert reloaded is not None
+    on_message = AsyncMock(return_value=TurnDispatchOutcome.INTENTIONALLY_IGNORED)
+    monkeypatch.setattr(dispatcher, "callbacks", replace(dispatcher.callbacks, on_message=on_message))
+    assert await dispatcher._parse_and_invoke(reloaded, needs_turn_replay=True)
+    on_message.assert_awaited_once()
+    event = on_message.call_args.args[1]
+    assert isinstance(event, nio.RoomMessageText)
+    resolved = await resolve_event_source_content(event.source, bot.client)
+    assert resolved["content"] == {**whole, "m.relates_to": relation}
+    assert server.downloads == [mxc, mxc, mxc]
+
+    # Merely finding text in an ordinary media row is not evidence of verified recovery.
+    ordinary_media = {**original, "event_id": "$corrupt", "content": whole}
+    await _admit_pending_thread_event(bot, ordinary_media, kind=EventKind.MEDIA)
+    corrupt = await journal.load_event("$corrupt")
+    assert corrupt is not None
+    assert corrupt.kind is EventKind.MEDIA
+    with pytest.raises(JournalCorruptionError):
+        parse_journal_event(corrupt)
 
 
 @pytest.mark.asyncio

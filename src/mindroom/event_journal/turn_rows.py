@@ -537,17 +537,22 @@ def get_turn_record(transaction: Transaction, agent_name: str, event_id: str) ->
     return None if turn is None else _record(transaction, agent_name, turn.turn_key)
 
 
-def command_checkpoint_is_local(transaction: Transaction, agent_name: str, room_id: str, event_id: str) -> bool | None:
-    """Return True for this agent's checkpoint, False for another's, and None if no command started."""
-    row = transaction.fetchone(
-        """
-        SELECT MAX(CASE WHEN t.agent_name = ? THEN 1 ELSE 0 END) AS is_local
-        FROM turn_sources s JOIN turns t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
-        WHERE t.room_id = ? AND s.event_id = ? AND t.command_execution_started
-        """,
-        (agent_name, room_id, event_id),
+def command_checkpoint_agents(
+    transaction: Transaction,
+    room_id: str,
+    event_id: str,
+    agent_name: str | None = None,
+) -> frozenset[str]:
+    """Return agents that started this command; a scrub only needs the indexed local source."""
+    scope = " AND s.agent_name = ?" if agent_name is not None else ""
+    rows = transaction.fetchall(
+        f"""
+        SELECT s.agent_name FROM turn_sources s JOIN turns t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
+        WHERE t.room_id = ? AND s.event_id = ? AND t.command_execution_started{scope}
+        """,  # noqa: S608 - fixed clause
+        (room_id, event_id) if agent_name is None else (room_id, event_id, agent_name),
     )
-    return None if row is None or row["is_local"] is None else bool(row["is_local"])
+    return frozenset(str(row["agent_name"]) for row in rows)
 
 
 def load_turn(transaction: Transaction, agent_name: str, turn_key: str) -> TurnRecord | None:
@@ -1914,7 +1919,7 @@ __all__ = [
     "RevisionRegistration",
     "TurnRecordStore",
     "bind_final_delivery",
-    "command_checkpoint_is_local",
+    "command_checkpoint_agents",
     "complete_bound_delivery",
     "complete_turn_of",
     "deleted_events",

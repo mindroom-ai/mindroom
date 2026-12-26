@@ -45,8 +45,6 @@ from .identity import agent_of_principal, decode_thread_id, encode_thread_id
 from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
-    QUEUED_BATCH_MEMBER_KEY,
-    QUEUED_FOLLOW_UP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
@@ -68,6 +66,8 @@ from .models import (
     PendingPage,
     RoomMembershipPosition,
     SemanticConsumer,
+    edited_source_content,
+    queued_edit_id,
 )
 from .projection import ProjectedEvent, project, scrub_redacted_projection
 from .schema import PENDING_STATE, SETTLED_STATE
@@ -95,7 +95,6 @@ __all__ = [
     "pending_thread_events_after",
     "read_generation",
     "record_follow_up_turn_restrictions",
-    "record_queued_turn_retry",
     "redact_for_agent",
     "revise_pending",
     "room_history_recovery",
@@ -1121,11 +1120,10 @@ def redact_for_agent(
     The deletion is agent-scoped, as turn truth is: the agent's turn rows lose
     the event's plaintext, and every principal of the agent that has state in
     the room loses it from its projection, retires a pending turn row of it,
-    and ends the replies that lost every source to it, exactly as the
-    principal that observed the redaction does. An earlier login the agent
-    returns to would otherwise still read the deleted text. Another agent's
-    rows are never touched, and reads stay principal-scoped: sharing the
-    deletion fact shares no content.
+    scrubs any pending message edited to it, and ends replies that lost every
+    source to it. An earlier login the agent returns to would otherwise still
+    read the deleted text. Another agent's rows are never touched, and reads
+    stay principal-scoped: sharing the deletion fact shares no content.
     """
     turn_rows.record_redaction(transaction, agent_name, room_id=room_id, event_id=event_id)
     for principal_id in _principals_of_agent(transaction, agent_name, room_id=room_id):
@@ -1137,6 +1135,7 @@ def redact_for_agent(
             receipt_order=receipt_order,
         )
         _settle_redacted_turn_source(transaction, principal_id, room_id=room_id, event_id=event_id)
+        _scrub_withdrawn_edit(transaction, principal_id, room_id=room_id, edit_id=event_id)
         replies.end_replies_of_deleted_source(
             transaction,
             principal_id,
@@ -1475,11 +1474,59 @@ def load(
     transaction: Transaction,
     principal_id: str,
     event_id: str,
+    *,
+    pending_only: bool = False,
 ) -> JournalEvent | None:
-    """Return one admitted event regardless of its settlement state."""
+    """Return one admitted event, optionally excluding settled receipts."""
+    state = " AND state = 'pending'" if pending_only else ""
     row = transaction.fetchone(
-        f"SELECT {_JOURNAL_COLUMNS} FROM journal_events WHERE principal_id = ? AND event_id = ?",  # noqa: S608
+        f"SELECT {_JOURNAL_COLUMNS} FROM journal_events WHERE principal_id = ? AND event_id = ?{state}",  # noqa: S608
         (principal_id, event_id),
+    )
+    return None if row is None else _journal_event(row)
+
+
+def _scrub_withdrawn_edit(transaction: Transaction, principal_id: str, *, room_id: str, edit_id: str) -> None:
+    """Check only this room's pending messages: their selection can differ from the projection's."""
+    rows = transaction.fetchall(
+        f"""
+        SELECT {_JOURNAL_COLUMNS} FROM journal_events
+        WHERE principal_id = ? AND room_id = ? AND state = 'pending'
+          AND kind IN (?, ?) AND source_json LIKE ?
+        """,  # noqa: S608 - fixed columns
+        (principal_id, room_id, EventKind.MESSAGE.value, EventKind.MEDIA.value, f'%"{ROUTE_REVISION_KEY}"%'),
+    )
+    for event in _decode_rows(rows):
+        content = event.source.get("content")
+        if isinstance(content, dict) and queued_edit_id(content) == edit_id:
+            _write_revision(transaction, principal_id, event, content, withdrawn=True)
+
+
+def _write_revision(
+    transaction: Transaction,
+    principal_id: str,
+    event: JournalEvent,
+    content: Mapping[str, object],
+    *,
+    withdrawn: bool,
+) -> JournalEvent | None:
+    """Change only the payload, never the admitted kind against which redelivery is matched."""
+    source = dict(event.source)
+    source.pop("unsigned", None)  # A bundled edit can outlive its selection and even its redaction.
+    # Replay must still recognize a started command to finish from its checkpoint.
+    agent = agent_of_principal(principal_id)
+    if withdrawn and not turn_rows.command_checkpoint_agents(transaction, event.room_id, event.event_id, agent):
+        content = edited_source_content(
+            content,
+            {"msgtype": "m.text", "body": "", ROUTE_REVISION_KEY: content[ROUTE_REVISION_KEY]},
+        )
+    source["content"] = content
+    row = transaction.fetchone(
+        f"""
+        UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'
+        RETURNING {_JOURNAL_COLUMNS}
+        """,  # noqa: S608 - fixed columns
+        (json.dumps(source), principal_id, event.event_id),
     )
     return None if row is None else _journal_event(row)
 
@@ -1492,55 +1539,19 @@ def revise_pending(
     *,
     expected_edit_id: str | None = None,
 ) -> JournalEvent | None:
-    """Store the content its sender edited a pending message to, which names that edit under ``ROUTE_REVISION_KEY``.
-
-    Its row keeps the kind it was admitted as, which a redelivery is matched against.
-    A repair only replaces the edit it read; a superseding edit is returned unchanged.
-    """
-    stored = load(transaction, principal_id, event_id)
+    """Replace the selected revision, returning a superseding edit unchanged if a repair lost the race."""
+    # The serialized writer orders this read/modify/write against both settlement and redact_for_agent.
+    stored = load(transaction, principal_id, event_id, pending_only=True)
     if stored is None:
         return None
-    if expected_edit_id is not None:
-        stored_content = stored.source.get("content")
-        revision = stored_content.get(ROUTE_REVISION_KEY) if isinstance(stored_content, dict) else None
-        if not isinstance(revision, list) or len(revision) != 2 or revision[1] != expected_edit_id:
-            return stored if is_pending(transaction, principal_id, event_id) else None
-    row = _replace_pending_source(transaction, principal_id, event_id, {**stored.source, "content": content})
-    return None if row is None else _journal_event(row)
-
-
-def record_queued_turn_retry(
-    transaction: Transaction,
-    principal_id: str,
-    *,
-    follow_ups: Mapping[str, bool],
-    grouped: frozenset[str],
-) -> None:
-    """Preserve active follow-ups, including whether they stopped a reply, and frozen batch membership."""
-    for event_id in follow_ups.keys() | grouped:
-        stored = load(transaction, principal_id, event_id)
-        if stored is not None and stored.kind in (EventKind.MESSAGE, EventKind.MEDIA):
-            source = dict(stored.source)
-            if event_id in follow_ups and source.get(QUEUED_FOLLOW_UP_KEY) is not True:
-                source[QUEUED_FOLLOW_UP_KEY] = follow_ups[event_id]
-            if event_id in grouped:
-                source[QUEUED_BATCH_MEMBER_KEY] = True
-            _replace_pending_source(transaction, principal_id, event_id, source)
-
-
-def _replace_pending_source(
-    transaction: Transaction,
-    principal_id: str,
-    event_id: str,
-    source: Mapping[str, object],
-) -> Row | None:
-    return transaction.fetchone(
-        f"""
-        UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'
-        RETURNING {_JOURNAL_COLUMNS}
-        """,  # noqa: S608
-        (json.dumps(source), principal_id, event_id),
-    )
+    edit_id = queued_edit_id(content)
+    ids = (event_id,) if edit_id is None else (event_id, edit_id)
+    redacted = turn_rows.redacted_events(transaction, agent_of_principal(principal_id), stored.room_id, ids)
+    if event_id in redacted:
+        return None
+    if expected_edit_id is not None and queued_edit_id(stored.source.get("content")) != expected_edit_id:
+        return stored
+    return _write_revision(transaction, principal_id, stored, content, withdrawn=edit_id in redacted)
 
 
 def record_follow_up_turn_restrictions(
@@ -1724,9 +1735,18 @@ def _journal_event(row: Row) -> JournalEvent:
         msg = f"Journal event {row['event_id']!r} has a non-object source"
         raise TypeError(msg)
     kind, content = EventKind(row["kind"]), source.get("content")
-    if kind in (EventKind.MESSAGE, EventKind.MEDIA) and isinstance(content, dict) and ROUTE_REVISION_KEY in content:
-        # A waiting message replays as what its sender edited it to (revise_pending): a file event only for a long text.
-        kind = EventKind.MEDIA if content.get("msgtype") == "m.file" else EventKind.MESSAGE
+    if (
+        kind in (EventKind.MESSAGE, EventKind.MEDIA)
+        and isinstance(content, dict)
+        and queued_edit_id(content) is not None
+    ):
+        # Replay a selected revision as the content we verified, rather than as the admitted envelope.
+        # A selection can name the original itself when its long-text file was resolved during rollback.
+        msgtype = content.get("msgtype")
+        if msgtype in ("m.text", "m.emote"):
+            kind = EventKind.MESSAGE
+        elif msgtype in ("m.file", "m.image", "m.audio", "m.video"):
+            kind = EventKind.MEDIA
     return JournalEvent(
         event_id=row["event_id"],
         room_id=row["room_id"],

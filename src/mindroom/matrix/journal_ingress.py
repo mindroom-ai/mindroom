@@ -12,13 +12,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.event_journal.models import (
-    QUEUED_BATCH_MEMBER_KEY,
-    QUEUED_FOLLOW_UP_KEY,
-    EventClass,
-    EventKind,
-    InboundEvent,
-)
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, queued_edit_id
 from mindroom.event_journal.projection import ProjectedEvent, thread_root, visible_content
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
@@ -239,34 +233,6 @@ def _event_class_for(
     return EventClass.ACTIONABLE
 
 
-def queued_revision_is_actionable(revision: ProjectedEvent, *, sender_is_managed: bool) -> bool:
-    """Apply live admission to a refetched revision, before its wrapper is discarded."""
-    # The wrapper carries the authority marker; the inner content is what replay would dispatch.
-    for content in (revision.content, visible_content(revision.content)):
-        event = nio.Event.parse_event(
-            {
-                "type": revision.event_type,
-                "event_id": revision.event_id,
-                "sender": revision.sender,
-                "origin_server_ts": revision.origin_server_ts,
-                "content": dict(content),
-            },
-        )
-        kind = _event_kind(event)
-        if (
-            kind not in {EventKind.MESSAGE, EventKind.MEDIA}
-            or _event_class_for(
-                nio.TimelineEventProvenance.LIVE,
-                event,
-                kind,
-                sender_is_managed=lambda _: sender_is_managed,
-            )
-            is not EventClass.ACTIONABLE
-        ):
-            return False
-    return True
-
-
 def _event_source(event: _MatrixEvent) -> dict[str, object]:
     """Return the exact replay input for one event.
 
@@ -277,8 +243,6 @@ def _event_source(event: _MatrixEvent) -> dict[str, object]:
     """
     source = dict(event.source)
     source.pop(_SECURITY_METADATA_KEY, None)
-    source.pop(QUEUED_BATCH_MEMBER_KEY, None)
-    source.pop(QUEUED_FOLLOW_UP_KEY, None)
     if isinstance(event, nio.Event) and event.decrypted:
         source[_SECURITY_METADATA_KEY] = {
             "decrypted": True,
@@ -376,18 +340,46 @@ def ingestion_timeline_views(
     return _inbound_event(room_id, parsed, kind, event_class), projected
 
 
+def queued_revision_is_actionable(revision: ProjectedEvent, *, sender_is_managed: bool) -> bool:
+    """Apply live admission to a refetched revision, before its wrapper is discarded."""
+    # The wrapper carries the authority marker; the inner content is what replay would dispatch.
+    for content in (revision.content, visible_content(revision.content)):
+        admitted = ingestion_timeline_views(
+            room_id=revision.room_id,
+            source={
+                "type": revision.event_type,
+                "event_id": revision.event_id,
+                "sender": revision.sender,
+                "origin_server_ts": revision.origin_server_ts,
+                "content": dict(content),
+            },
+            provenance=nio.TimelineEventProvenance.LIVE,
+            sender_is_managed=lambda _: sender_is_managed,
+        )
+        if (
+            admitted is None
+            or admitted[0].kind not in {EventKind.MESSAGE, EventKind.MEDIA}
+            or admitted[0].event_class is not EventClass.ACTIONABLE
+        ):
+            return False
+    return True
+
+
 def parse_journal_event(stored: JournalEvent) -> nio.Event:
     """Rebuild one typed nio event from its stored replay payload."""
     source = dict(stored.source)
     security_metadata = source.pop(_SECURITY_METADATA_KEY, None)
-    source.pop(QUEUED_BATCH_MEMBER_KEY, None)
-    source.pop(QUEUED_FOLLOW_UP_KEY, None)
     # What marks a message as a route is written only by the dispatch of a route event, so no stored event keeps a
     # mark of its own: not beside its content, and not in the content of anything but a route.
     for marker in ROUTE_SOURCE_MARKS:
         source.pop(marker, None)
     if stored.kind is not EventKind.ROUTE and isinstance(content := source.get("content"), dict):
-        source["content"] = {key: value for key, value in content.items() if key not in ROUTE_CONTENT_FORBIDDEN_KEYS}
+        replay_content = {key: value for key, value in content.items() if key not in ROUTE_CONTENT_FORBIDDEN_KEYS}
+        if queued_edit_id(replay_content) == stored.event_id:
+            # A canonicalized original needs the revision stamp only to choose its replay kind.
+            # Its command and prompt must run as the original, not as an edit.
+            replay_content.pop(ROUTE_REVISION_KEY)
+        source["content"] = replay_content
     event = parse_matrix_media_event_source(source) if stored.kind is EventKind.MEDIA else nio.Event.parse_event(source)
     if not isinstance(event, nio.Event) or event.event_id != stored.event_id:
         msg = f"Journal event {stored.event_id!r} does not replay as itself"

@@ -712,7 +712,7 @@ class ResponseRunner:
                             signal_queued_message=(
                                 signal_queued_message
                                 and not request.allows_no_report
-                                and not request.replayed_queued_stop
+                                and not any(notice.stopped_reply for notice in request.notices)
                             ),
                             notices=request.notices,
                             mid_turn_mode=request.mid_turn_mode,
@@ -1506,7 +1506,9 @@ class ResponseRunner:
         """Pass locked authorization and terminal-source gates, then claim the reply, before setup."""
         if not await self.locked.request_remains_authorized(request, reply_entity_names=reply_entity_names):
             return Unclaimed(UnclaimedReason.REVOKED)
-        if request.on_lifecycle_lock_acquired is not None:
+        # A queued edit can still lose its selection in the claimed history read. Keep
+        # its group ahead of the next turn until that last admission check has passed.
+        if request.on_lifecycle_lock_acquired is not None and not request.has_queued_edit:
             request.on_lifecycle_lock_acquired()
         # Refresh stale history once without giving up the dispatch decision or prior stop.
         try:
@@ -1765,6 +1767,8 @@ class ResponseRunner:
         prepared = await self._prepare_locked_source(request)
         if not isinstance(prepared, ResponseRequest):
             return prepared
+        if request.has_queued_edit and request.on_lifecycle_lock_acquired is not None:
+            request.on_lifecycle_lock_acquired()
         return await self._with_interrupted_attempt(
             prepared,
             session_id=target.session_id,
@@ -2112,11 +2116,12 @@ class ResponseRunner:
             return admitted
         request = admitted
         route_refreshed = request.can_refresh_route
-        if route_refreshed:
+        refresh_revision = route_refreshed or request.has_queued_edit
+        if refresh_revision:
             refreshed = await self._run_cancellable_preparation(
                 request,
                 response_kind=response_kind,
-                coroutine=self._refresh_claimed_route(request),
+                coroutine=self._refresh_claimed_revision(request),
             )
             if not isinstance(refreshed, ResponseRequest):
                 return refreshed
@@ -2201,7 +2206,7 @@ class ResponseRunner:
                     placeholder_event_id=new_placeholder_event_id,
                     history_scope=history_scope,
                     execution_identity=execution_identity,
-                    history_refreshed=route_refreshed and not request.requires_model_history_refresh,
+                    history_refreshed=refresh_revision and not request.requires_model_history_refresh,
                 )
                 if not isinstance(prepared, ResponseRequest):
                     return prepared
@@ -2259,14 +2264,18 @@ class ResponseRunner:
             coroutine=prepare_turn(),
         )
 
-    async def _refresh_claimed_route(
+    async def _refresh_claimed_revision(
         self,
         request: ResponseRequest,
     ) -> ResponseRequest | SourceFate | _TerminalClaimedSource:
-        # Routed sources are local. Check their revision and disposition before committing to a placeholder,
-        # then authorize any deferred fork parent independently if the reply needs model preparation.
-        request = await self.locked.refresh_model_history(request, include_cross_room_forks=False)
-        request = await self.deps.request_preparer.refresh_route(request)
+        # Verify the selection before committing to a placeholder, fixed reply or goal.
+        # Only a route can reselect locally and defer its fork parent to model preparation.
+        request = await self.locked.refresh_model_history(
+            request,
+            include_cross_room_forks=not request.can_refresh_route,
+        )
+        if request.can_refresh_route:
+            request = await self.deps.request_preparer.refresh_route(request)
         return await self._prepare_locked_source(request)
 
     async def _select_model_path(

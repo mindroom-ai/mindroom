@@ -114,7 +114,7 @@ class JournalCallbacks:
     before_room_event: Callable[[str], Awaitable[object]] | None = None
     # Whether the owner of a runtime source takes it only once its runtime accepts work again.
     runtime_source_parked: Callable[[JournalEvent], bool] = lambda _event: False
-    # Repair the authored content before choosing the callback for an edited pending message.
+    # Replaces a pending message's withdrawn edit before its content picks the callback; None settles the message.
     recover_queued_edit: Callable[[JournalEvent], Awaitable[JournalEvent | None]] | None = None
 
 
@@ -349,11 +349,6 @@ class JournalDispatcher:
             return settles
         finally:
             _RUNNING_EVENT.reset(token)
-
-    def queued_retry_value(self, event_id: str, key: str) -> object:
-        """Read private retry evidence for this callback's exact admitted source, not its Matrix payload."""
-        event = _RUNNING_EVENT.get()
-        return event.source.get(key) if event is not None and event.event_id == event_id else None
 
     def semantic_consumer(self) -> SemanticConsumer | None:
         """Return the durable consumer already claimed for the running event."""

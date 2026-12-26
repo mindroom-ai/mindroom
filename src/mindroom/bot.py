@@ -829,6 +829,8 @@ class AgentBot:
                 retry_dispatch_sources=self._journal_dispatcher.retry_turn_sources,
                 selections=self._interactive_selections,
                 visible_voice_echo=self._visible_voice_echo,
+                refresh_queued_revisions=lambda events: self._coalescing_gate.refresh_queued_revisions(events),
+                timestamp_formatter=format_local_timestamp,
             ),
         )
         lifecycle = self._response_runner.lifecycle_coordinator
@@ -842,7 +844,7 @@ class AgentBot:
             is_preparing_replay=lifecycle.is_preparing_replay,
             hold_interrupted_replay=lifecycle.hold_interrupted_replay,
             timestamp_formatter=format_local_timestamp,
-            repair_queued_edits=lambda pending: self._turn_ingress.repair_waiting_edits(pending),
+            refresh_queued_revision=lambda pending: self._turn_ingress.refresh_queued_revision(pending),
             on_dispatch_failure=self._journal_dispatcher.retry_turn_sources,
             on_undelivered_source=self._journal_dispatcher.retry_turn_source,
             on_intentionally_ignored_sources=self._journal_dispatcher.settle_intentionally_ignored_turn_sources,
@@ -868,7 +870,6 @@ class AgentBot:
                 dispatcher=self._turn_dispatcher,
                 selections=self._interactive_selections,
                 voice=self._voice_ingress,
-                queued_retry_value=self._journal_dispatcher.queued_retry_value,
                 semantic_consumer=self._journal_dispatcher.semantic_consumer,
                 claim_semantic_consumer=self._journal_dispatcher.claim_semantic_consumer,
                 personal_room_command=self._personal_room_lifecycle.handle_command,

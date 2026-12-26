@@ -3030,7 +3030,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()) as apply_plan,
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock(return_value=None)) as apply_plan,
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3160,7 +3160,7 @@ class TestAgentBot(AgentBotTestBase):
         replace_turn_deps(bot, turn_policy=MagicMock(spec=TurnPolicy, plan_turn=AsyncMock(return_value=plan)))
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()) as apply_plan,
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock(return_value=None)) as apply_plan,
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3260,7 +3260,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock(return_value=None)),
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await bot._turn_dispatcher.handle_prepared_turn(replace(turn, claims=(claim,)))
@@ -3315,7 +3315,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock(return_value=None)),
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(
@@ -3382,7 +3382,7 @@ class TestAgentBot(AgentBotTestBase):
 
         with (
             patch.object(bot._turn_dispatcher, "_prepare_dispatch", new=AsyncMock(return_value=dispatch)),
-            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock()),
+            patch.object(bot._turn_dispatcher, "_apply_turn_plan", new=AsyncMock(return_value=None)),
             patch("mindroom.turns.dispatch.maybe_generate_prompt_summary", new=AsyncMock()) as summary,
         ):
             await dispatch_test_turn(

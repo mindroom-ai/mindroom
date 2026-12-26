@@ -1224,8 +1224,6 @@ class TestMaybeGenerateThreadSummary:
             await dispatcher._apply_turn_plan(
                 prepared,
                 DispatchPlan(kind="route" if case in {"empty-route", "handed-off"} else "ignore"),
-                take_claim=MagicMock(),
-                detach_notices=MagicMock(),
             )
         assert await wait_for_background_tasks(owner=deps.runtime)
 

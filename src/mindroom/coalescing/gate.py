@@ -9,11 +9,12 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import islice
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from mindroom.cancellation import request_task_cancel
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
+from mindroom.event_journal.models import queued_edit_id
 from mindroom.logging_config import get_logger
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
@@ -32,10 +33,8 @@ from .batch import (
     active_follow_up_coalescing_key,
     build_prepared_turn,
     coalescing_owner_log_label,
-    edited_source_content,
     is_active_follow_up_coalescing_key,
     pending_event_addressing,
-    queued_edit_id,
     split_reply_segment,
 )
 from .cleanup import (
@@ -55,8 +54,9 @@ from .policy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Sequence
 
+    from mindroom.dispatch_handoff import PreparedIngress
     from mindroom.turn_store import TurnClaim
     from mindroom.turns.facts import RunIdentity
 
@@ -78,7 +78,12 @@ _SUBMISSION_WAIT_SECONDS = 10.0
 # reported. Voice readiness legitimately takes seconds, so this is set well
 # past any real burst: reaching it means the lane is not going to settle, and
 # the batch would otherwise sit admitted and undispatched with nothing logged.
+# A queued message whose withdrawn edit stays unresolved this long goes back to the journal.
 _LANE_WAIT_STALL_SECONDS = 60.0
+# How long a withdrawn edit that cannot be resolved yet waits before it is read again, as the journal's first retry does.
+_REVISION_RETRY_SECONDS = 1.0
+# Each further wait doubles up to this, the journal's own limit.
+_REVISION_RETRY_LIMIT_SECONDS = 30.0
 logger = get_logger(__name__)
 
 
@@ -250,7 +255,7 @@ class CoalescingGate:
         is_preparing_replay: Callable[[str, str | None], bool] | None = None,
         hold_interrupted_replay: Callable[[TurnClaim, str, str | None], None] | None = None,
         timestamp_formatter: TimestampFormatter | None = None,
-        repair_queued_edits: Callable[[tuple[PendingEvent, ...]], Awaitable[None]] | None = None,
+        refresh_queued_revision: Callable[[PendingEvent], Awaitable[bool | None]] | None = None,
         on_dispatch_failure: Callable[[str, tuple[str, ...]], None] | None = None,
         on_undelivered_source: Callable[[str, str], None] | None = None,
         on_intentionally_ignored_sources: Callable[[tuple[str, ...]], Awaitable[None]] | None = None,
@@ -259,11 +264,12 @@ class CoalescingGate:
 
         ``is_preparing_replay`` and ``active_thread_ids_for_room`` distinguish preparing
         work from a running response, while ``wait_for_thread_response_idle`` waits for both.
+        ``refresh_queued_revision`` replaces a withdrawn edit's text in one view, returning whether it
+        did, or None when its message has no answer left; an error keeps the message waiting.
         ``on_dispatch_failure``, ``on_undelivered_source``, and ``on_intentionally_ignored_sources`` hand
         sources the gate no longer owns back to the journal.
         """
         self._dispatch_turn = dispatch_turn
-        self._repair_queued_edits = repair_queued_edits
         self._debounce_seconds = debounce_seconds
         self._is_shutting_down = is_shutting_down
         self._wait_for_thread_response_idle = wait_for_thread_response_idle
@@ -272,6 +278,7 @@ class CoalescingGate:
         self._is_preparing_replay = is_preparing_replay
         self._hold_interrupted_replay = hold_interrupted_replay
         self._timestamp_formatter = timestamp_formatter
+        self._refresh_queued_revision = refresh_queued_revision
         self._on_dispatch_failure = on_dispatch_failure
         self._on_undelivered_source = on_undelivered_source
         self._on_intentionally_ignored_sources = on_intentionally_ignored_sources
@@ -306,44 +313,134 @@ class CoalescingGate:
             )
         )
 
-    def apply_pending_edit(
+    def pending_text(
         self,
-        *,
         room_id: str,
         source_event_id: str,
         sender: str,
-        body: str,
-        new_content: Mapping[str, Any],
-        for_another_participant: bool | None,
-        expected_edit_id: str | None = None,
     ) -> tuple[CoalescingKey, PendingEvent] | None:
-        """Give a text message still waiting in a queue the text its sender edited it to; return it and its queue's key.
+        """Return the sender's text message still waiting in a queue, with that queue's key.
 
         A message a flush already claimed answers the text it had then.
         """
         for key, gate in self._gates.items():
             for queued in gate.queue:
                 pending_event = queued.pending_event
-                event = pending_event.event
                 if (
-                    queued.source_event_id != source_event_id
-                    or pending_event.room.room_id != room_id
-                    or event.sender != sender
-                    or event.raw_event is not None
-                    or (
-                        expected_edit_id is not None and queued_edit_id(event.source.get("content")) != expected_edit_id
-                    )
+                    queued.source_event_id == source_event_id
+                    and pending_event.room.room_id == room_id
+                    and pending_event.event.sender == sender
+                    and pending_event.event.raw_event is None
                 ):
-                    continue
-                content = edited_source_content(event.source.get("content", {}), new_content)
-                pending_event.event = replace(
-                    event,
-                    body=body,
-                    source={**event.source, "content": content},
-                    for_another_participant=for_another_participant,
-                )
-                return key, pending_event
+                    return key, pending_event
         return None
+
+    async def refresh_queued_revisions(self, events: Sequence[PendingEvent]) -> bool:
+        """Replace withdrawn edits in these queued or claimed views; return whether any view changed.
+
+        A message with no answer left settles and retires from the views, without splitting the rest of its group.
+        One that cannot be resolved yet keeps its place while this waits, except at shutdown: its view then stays
+        withdrawn, which dispatch refuses, so its receipt replays after the restart. A wait that stalls hands a
+        still queued message back to the journal. One that is claimed, stopped a reply, or was conversation in an
+        earlier batch keeps waiting: replayed alone, it could run as a command or lose that Stop.
+        """
+        changed = False
+        for pending_event in events:
+            async with pending_event.revising:
+                pass  # An edit being stored shows its text first.
+            changed = await self._refresh_view(pending_event) or changed
+        return changed
+
+    async def _refresh_view(self, pending_event: PendingEvent) -> bool:
+        event = pending_event.event
+        if (
+            self._refresh_queued_revision is None
+            or pending_event.retired
+            or event.raw_event is not None
+            or pending_event.facts.routed_event_ids
+            or queued_edit_id(event.source.get("content")) is None
+        ):
+            return False
+        started, delay = time.monotonic(), _REVISION_RETRY_SECONDS
+        while True:
+            try:
+                refreshed = await self._refresh_queued_revision(pending_event)
+                if refreshed is None:
+                    if self._on_intentionally_ignored_sources is not None:
+                        await self._on_intentionally_ignored_sources((event.event_id,))
+                    self._retire(pending_event)
+            except Exception:
+                logger.warning(
+                    "coalescing_queued_revision_unresolved",
+                    room_id=pending_event.room.room_id,
+                    event_id=event.event_id,
+                    retry_seconds=delay,
+                    exc_info=delay == _REVISION_RETRY_SECONDS,  # Only the first failure shows its traceback.
+                )
+            else:
+                return refreshed is not False
+            if self._is_shutting_down():
+                return False
+            if pending_event.event is not event:
+                return True  # The sender edited it again meanwhile, so that text decides instead.
+            if (
+                time.monotonic() - started >= _LANE_WAIT_STALL_SECONDS
+                and not pending_event.revising.locked()
+                and not pending_event.facts.suppress_command
+                and not (pending_event.notice is not None and pending_event.notice.stopped_reply)
+                and self._dequeue(pending_event)
+            ):
+                logger.warning(
+                    "coalescing_queued_revision_stalled",
+                    room_id=pending_event.room.room_id,
+                    event_id=event.event_id,
+                )
+                self._handle_undelivered_lane_source(pending_event.room.room_id, event.event_id)
+                return True
+            await self._pause_revision_retry(pending_event, delay)
+            delay = min(delay * 2, _REVISION_RETRY_LIMIT_SECONDS)
+
+    async def _pause_revision_retry(self, pending_event: PendingEvent, delay: float) -> None:
+        """Wait in short steps, so that neither a shutdown nor a newer edit waits out the whole delay."""
+        event, retry_at = pending_event.event, time.monotonic() + delay
+        while time.monotonic() < retry_at and pending_event.event is event and not self._is_shutting_down():  # noqa: ASYNC110
+            await asyncio.sleep(_REVISION_RETRY_SECONDS)
+
+    def _retire(self, pending_event: PendingEvent) -> None:
+        """Drop one settled source; the claim of an already dispatched one stays with its turn."""
+        pending_event.retired = True
+        if not self._dequeue(pending_event) and pending_event.notice is not None:
+            pending_event.notice.release()
+
+    def _dequeue(self, pending_event: PendingEvent) -> bool:
+        """Take one message out of its queue, releasing its claim and notice; False once a flush claimed it."""
+        for gate in self._gates.values():
+            if any(queued.pending_event is pending_event for queued in gate.queue):
+                gate.queue = deque(queued for queued in gate.queue if queued.pending_event is not pending_event)
+                pending_event.close()
+                return True
+        return False
+
+    async def _claim_current(
+        self,
+        gate: _GateEntry,
+        front: _QueuedEvent,
+        turn_length: Callable[[], int],
+    ) -> list[_QueuedEvent]:
+        """Claim the turn at the front once each of its views holds a current revision; empty if the front changed.
+
+        A revision can change which messages share the turn, so a turn is claimed only after a refresh left it as it was.
+        """
+        kind = self._queued_kind(front)
+        refreshed: list[tuple[PendingEvent, PreparedIngress]] | None = None
+        while gate.queue and gate.queue[0] is front and self._queued_kind(front) is kind and (count := turn_length()):
+            views = [queued.pending_event for queued in islice(gate.queue, count)]
+            current = [(view, view.event) for view in views]
+            if current == refreshed and not any(view.revising.locked() for view in views):
+                return self._claim_front_events(gate, count)
+            await self.refresh_queued_revisions(views)
+            refreshed = current
+        return []
 
     def _queued_pending_events(self, key: CoalescingKey) -> tuple[PendingEvent, ...]:
         """Return the unclaimed events still queued under one coalescing key."""
@@ -1395,12 +1492,12 @@ class CoalescingGate:
             earlier = [task for task, (root_key, _) in self._root_dispatches.items() if root_key == key]
             if earlier:
                 await asyncio.wait(earlier)
-        if queued_edit_id(front.pending_event.event.source.get("content")) is not None:
-            await self._repair_waiting_text(gate)
         # A lane can insert an earlier event, or an edit can change the front's kind.
-        if not gate.queue or gate.queue[0] is not front or self._queued_kind(front) is not QueueKind.BYPASS:
+        if self._queued_kind(front) is not QueueKind.BYPASS:
             return True
-        claimed_admissions = self._claim_front_events(gate, 1)
+        claimed_admissions = await self._claim_current(gate, front, lambda: 1)
+        if not claimed_admissions:
+            return True
         if parallel_root:
             self._start_root_dispatch(key, gate, claimed_admissions)
         else:
@@ -1491,17 +1588,17 @@ class CoalescingGate:
         if parallel_root and not await self._wait_for_root_preparation_capacity(gate, front):
             return
 
-        await self._repair_waiting_text(gate)
-        if self._normal_front(gate) is not front:
-            return
-        candidate_count = self._turn_length(
-            gate.queue,
-            run_limit=self._run_limit(key, gate.queue),
-            max_receipt_time=debounce_result.quiet_deadline,
+        claimed_admissions = await self._claim_current(
+            gate,
+            front,
+            lambda: self._turn_length(
+                gate.queue,
+                run_limit=self._run_limit(key, gate.queue),
+                max_receipt_time=debounce_result.quiet_deadline,
+            ),
         )
-        if candidate_count == 0:
+        if not claimed_admissions:
             return
-        claimed_admissions = self._claim_front_events(gate, candidate_count)
         if parallel_root:
             self._start_root_dispatch(key, gate, claimed_admissions)
         else:
@@ -1533,24 +1630,6 @@ class CoalescingGate:
             uploads_start = None
         return count
 
-    async def _repair_waiting_text(self, gate: _GateEntry) -> None:
-        """Refresh edited direct text in place before the existing selector sees its addressing."""
-        if self._repair_queued_edits is None:
-            return
-        candidates = tuple(
-            pending
-            for queued in gate.queue
-            if not (pending := queued.pending_event).facts.routed_event_ids
-            and pending.event.raw_event is None
-            and queued_edit_id(pending.event.source.get("content")) is not None
-        )
-        if candidates:
-            try:
-                await self._repair_queued_edits(candidates)
-            except Exception:
-                # Claim the batch normally so a persistent read failure takes the journal's paced retry path.
-                logger.exception("coalescing_waiting_edit_repair_failed", room_id=candidates[0].room.room_id)
-
     async def _dispatch_active_follow_up_backlog(self, key: CoalescingKey, gate: _GateEntry) -> bool:
         """Dispatch the post-idle active-response backlog as receive-ordered per-run-identity batches."""
         if not is_active_follow_up_coalescing_key(key):
@@ -1559,18 +1638,16 @@ class CoalescingGate:
         if self._queued_kind(front) is not QueueKind.NORMAL:
             return False
 
-        await self._repair_waiting_text(gate)
-        if self._normal_front(gate) is not front:
-            return True
-        candidate_count = self._same_run_identity_length(
-            gate.queue,
-            count=self._normal_run_length(gate.queue, run_limit=None),
+        claimed_admissions = await self._claim_current(
+            gate,
+            front,
+            lambda: self._same_run_identity_length(
+                gate.queue,
+                count=self._normal_run_length(gate.queue, run_limit=None),
+            ),
         )
-        if candidate_count == 0:
-            return False
-
-        claimed_admissions = self._claim_front_events(gate, candidate_count)
-        await self._dispatch_claim(key, gate, claimed_admissions)
+        if claimed_admissions:
+            await self._dispatch_claim(key, gate, claimed_admissions)
         return True
 
     async def _drain_gate_iteration(self, key: CoalescingKey, gate: _GateEntry) -> None:
