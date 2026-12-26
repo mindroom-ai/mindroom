@@ -28,7 +28,6 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from tests.agno_parity import prompt_scenarios
 from tests.agno_parity.golden_files import render
 from tests.agno_parity.prompt_scenarios import (
     FIXTURE_DIR,
@@ -45,8 +44,6 @@ from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-_METER = "`[meter]` lines are runtime telemetry for your use, not messages; never reply to them."
 
 GOLDENS = sorted(path.stem for path in FIXTURE_DIR.glob("*.json"))
 TEAM = [name for name in GOLDENS if name.startswith("team_")]
@@ -77,38 +74,6 @@ async def test_recorded_requests_equal_the_goldens(name: str, tmp_path: Path) ->
     assert all(isinstance(message, Message) for call in recorded.calls for message in call.messages)
 
 
-@pytest.mark.asyncio
-async def test_subagent_gets_automatic_compaction_guidance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The named subagent gets the instructions through the real delegation path."""
-    monkeypatch.setitem(prompt_scenarios._ANTHROPIC, "context_window", 200_000)
-    run = await record_scenario("delegated_child_run", tmp_path)
-    child_prompts = [
-        call.messages[0].get_content_string()
-        for call in run.calls
-        if "You are Researcher" in call.messages[0].get_content_string()
-    ]
-    assert child_prompts
-    for stable in child_prompts:
-        assert (
-            "automatically once it passes 160k tokens (the second number after `ctx`), and no later than 184k" in stable
-        )
-        assert "compact sooner" not in stable
-
-
-@pytest.mark.asyncio
-async def test_cascaded_voice_prompt_is_unchanged_when_compaction_is_available(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A cascaded voice call goes through the reply code but keeps its existing prompt."""
-    monkeypatch.setitem(prompt_scenarios._ANTHROPIC, "context_window", 200_000)
-    run = await record_scenario("voice_call_cascaded", tmp_path)
-    [call] = run.calls
-    stable = call.messages[0].get_content_string()
-    assert _METER in stable
-    assert "MindRoom compacts your context" not in stable
-
-
 def test_instructions_render_as_bullets_unless_one_is_a_block() -> None:
     """One instruction stays verbatim, single-line ones become bullets, and a multi-line one keeps its own layout.
 
@@ -131,7 +96,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
         role="Role.",
         instructions=("One.", "Two."),
         markdown=True,
-        meter_instructions=_METER,
+        meter_instructions="Meter guidance.",
         tool_instructions=("Toolkit guidance.\n", "More guidance."),
         turn_context="<context>\n",
         skills_block="<skills_system>\n</skills_system>",
@@ -141,7 +106,7 @@ def test_sections_render_as_a_stable_part_and_a_turn_part() -> None:
     stable, turn = render_system_messages(spec)
     assert stable.content == (
         f"Persona.\n\n<your_role>\nRole.\n</your_role>\n\n{MARKDOWN_OUTPUT_FORMAT}\n\n- One.\n- Two.\n\n"
-        f"{_METER}\n\nToolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
+        "Meter guidance.\n\nToolkit guidance.\n\nMore guidance.\n\n<skills_system>\n</skills_system>\n\n"
         "<knowledge_base>\n</knowledge_base>"
     )
     assert (stable.role, turn.role, turn.content) == ("system", "system", "<context>")

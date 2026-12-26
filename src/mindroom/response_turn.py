@@ -374,7 +374,6 @@ class ResponseTurnContext:
     # Set for a voice call's turn, where no reply owns its calls' outcomes afterwards, and for a contact turn, whose
     # jobs would be published to the other side: their calls finish inside the turn.
     inline_tools: bool = False
-    spoken_reply: bool = False
     participation: ParticipationGate | None = None
     # Set only for scheduled fires that carry a history limit; identifies the
     # prompt-owning event while capping this turn without changing authored config.

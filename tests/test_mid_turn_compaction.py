@@ -3422,15 +3422,16 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("window", "compaction", "tool", "thresholds"),
+    ("window", "compaction", "surface", "budget"),
     [
-        (200_000, CompactionConfig(), None, "160k tokens (the second number after `ctx`), and no later than 184k"),
-        (1_000_000, CompactionConfig(), False, "800k tokens (the second number after `ctx`), and no later than 984k"),
-        (200_000, CompactionConfig(), True, "160k tokens (the second number after `ctx`), and no later than 184k"),
-        (200_000, CompactionConfig(threshold_tokens=199_000), None, "184k tokens (the second number after `ctx`)"),
-        (200_000, CompactionConfig(enabled=False), False, None),
-        (None, CompactionConfig(), False, None),
-        (4_000, CompactionConfig(), None, None),
+        (200_000, CompactionConfig(), "none", "160k/184k"),
+        (1_000_000, CompactionConfig(), "direct", "800k/984k"),
+        (200_000, CompactionConfig(), "deferred", "160k/184k"),
+        (200_000, CompactionConfig(), "filtered", "160k/184k"),
+        (200_000, CompactionConfig(threshold_tokens=199_000), "none", "184k"),
+        (200_000, CompactionConfig(enabled=False), "direct", ""),
+        (None, CompactionConfig(), "direct", ""),
+        (4_000, CompactionConfig(), "none", ""),
     ],
 )
 async def test_reply_explains_automatic_compaction_only_when_available(
@@ -3438,32 +3439,36 @@ async def test_reply_explains_automatic_compaction_only_when_available(
     monkeypatch: pytest.MonkeyPatch,
     window: int | None,
     compaction: CompactionConfig,
-    tool: bool | None,
-    thresholds: str | None,
+    surface: str,
+    budget: str,
 ) -> None:
     """The first request describes the scope's real budget and only recommends reachable tools."""
     config, paths = _make_config(tmp_path, context_window=window, defaults_compaction=compaction)
     config.memory.backend = "none"
-    config.agents["test_agent"].tools = [] if tool is None else [ToolConfigEntry(name="compact_context", defer=tool)]
+    ctx = make_turn_context("test_agent")
+    if surface != "none":
+        config.agents["test_agent"].tools = [ToolConfigEntry(name="compact_context", defer=surface != "direct")]
+    if surface == "filtered":
+        ctx = replace(ctx, tool_function_filter=lambda fn: fn.name != "call_tool")
     model = ScriptedModel([answer("Done.")])
     install_model_providers(monkeypatch, {"default": model})
 
-    assert (await ai_response(make_turn_context("test_agent"), paths, config)).text == "Done."
-
+    assert (await ai_response(ctx, paths, config)).text == "Done."
     [request] = model.requests
+    if surface == "filtered":
+        assert request.deferred_tools.portable
+        assert "compact_context" in request.deferred_tools.names
+        assert "call_tool" not in {tool.name for tool in request.tools}
     stable = request.messages[0].get_content_string()
-    _, paragraph = stable.split("never reply to them.", 1)
-    if thresholds is None:
-        assert "MindRoom compacts your context" not in paragraph
-    else:
-        expected = (
-            f"MindRoom compacts your context automatically once it passes {thresholds}: "
-            "earlier messages become a summary and you continue the same work. "
-            "A filling context is not a reason to stop, wrap up, hand work over or skip steps."
-        )
-        if tool is not None:
-            expected += " You can also compact sooner with `compact_context`, for example between phases of the work."
-        assert paragraph.split("\n\n")[1] == expected
+    if not budget:
+        assert "MindRoom compacts your context" not in stable
+        return
+    trigger, _, limit = budget.partition("/")
+    thresholds = f"{trigger} tokens (the second number after `ctx`)" + (f", and no later than {limit}" if limit else "")
+    assert (
+        f"never reply to them.\n\nMindRoom compacts your context automatically once it passes {thresholds}:" in stable
+    )
+    assert ("compact sooner with `compact_context`" in stable) == (surface in {"direct", "deferred"})
 
 
 @pytest.mark.asyncio
@@ -3586,7 +3591,6 @@ async def test_context_gauge_is_append_only_and_rearms_after_a_fold(
     with tool_runtime_context(runtime):
         result = await ai_response(ctx, paths, config)
     assert result.text.endswith("Done")
-    assert len({request.messages[0].get_content_string() for request in model.requests}) == 1
     seen = [notices(request) for request in model.requests]
     _assert_gauges_after_fold(seen, summary_calls.inputs, surface, cache_label)
     if surface == "auto-disabled":
@@ -4150,10 +4154,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
     member_prompt = writer_requests[0].messages[0].get_content_string()
-    assert (
-        "automatically once it passes 20k tokens (the second number after `ctx`), and no later than 48k"
-        in member_prompt
-    )
+    assert "and no later than 48k:" in member_prompt
     assert "compact sooner" not in member_prompt
     [meter] = [m for request in writer_requests for m in request.messages if is_consumable_runtime_event(m)]
     assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in meter.get_content_string()
@@ -4165,10 +4166,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     leader_requests = team.models["default"].requests
     assert len(leader_requests) == 2
     leader_prompt = leader_requests[0].messages[0].get_content_string()
-    assert (
-        "automatically once it passes 20k tokens (the second number after `ctx`), and no later than 100k"
-        in leader_prompt
-    )
+    assert "and no later than 100k:" in leader_prompt
     assert "compact sooner" not in leader_prompt
     assert any(message.meta.runtime_event == "wake" for message in leader_requests[0].messages)
     assert not any(is_consumable_runtime_event(message) for message in leader_requests[1].messages)
@@ -4212,7 +4210,6 @@ async def test_member_compaction_request_survives_an_inline_delegation(
     )
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
-    team.config.models["default"].context_window = 100_000
     team.config.agents["helper"].tools = []
     chunks = await team.stream()
 

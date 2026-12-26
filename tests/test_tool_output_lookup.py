@@ -833,14 +833,7 @@ async def test_lookup_in_minimal_or_sandbox_builds(tmp_path: Path, surface: str)
         return
 
     assert set(presented_build(build).spec.functions) == {"bash"}
-    turn = minimal_turn(
-        build,
-        meter_instructions="",
-        session_preamble="",
-        transient_memory="",
-        system_enrichment=(),
-        transient_enrichment=(),
-    )
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
     assert _NAME in system_text(turn.system_messages)
     session = _session("s1", agent_id=build.spec.id)
     ctx = RunContext(run_id="r", user_id=runtime.requester_id, session=session)

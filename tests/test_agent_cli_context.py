@@ -75,7 +75,6 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
     build = _minimal_build(_runtime_context(tmp_path))
     turn = minimal_turn(
         build,
-        meter_instructions="",
         session_preamble="Earlier the disk was nearly full.",
         transient_memory="The user prefers short answers.",
         system_enrichment=(
@@ -121,7 +120,6 @@ def test_a_toolkit_s_instructions_are_a_context_document_not_part_of_the_bootstr
     build = _minimal_build(_runtime_context(tmp_path), tools=("shell", "chat_ui"))
     turn = minimal_turn(
         build,
-        meter_instructions="",
         session_preamble="",
         transient_memory="",
         system_enrichment=(),
@@ -189,14 +187,7 @@ async def test_live_context_reads_workspace_and_operator_skills(
     worker_isolated = placement in {"worker", "scratch"}
     assert build.surface.output_file_policy is not None
     assert not build.surface.output_file_policy.tools_use_workdir
-    turn = minimal_turn(
-        build,
-        meter_instructions="",
-        session_preamble="",
-        transient_memory="",
-        system_enrichment=(),
-        transient_enrichment=(),
-    )
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
     system = system_text(turn.system_messages)
     assert "Skills: `tdd`, `code-review`; read one with `mindroom-agent context read skill:<name>`." in system
     assert "Read the whole diff first." not in system
@@ -336,14 +327,7 @@ def test_minimal_mode_does_not_offer_approval_hidden_skills(tmp_path: Path) -> N
         rules=[ApprovalRuleConfig(match="skill", action="require_approval")],
     )
     build = _minimal_build(runtime)
-    turn = minimal_turn(
-        build,
-        meter_instructions="",
-        session_preamble="",
-        transient_memory="",
-        system_enrichment=(),
-        transient_enrichment=(),
-    )
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
     assert "Skills:" not in system_text(turn.system_messages)
     assert not any(name.startswith("skill:") for name in turn.context_documents)
     assert "private-guide" not in turn.context_documents["agent-context"]

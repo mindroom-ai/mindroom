@@ -101,7 +101,11 @@ class AgentBuild:
 
     @property
     def has_compact_context(self) -> bool:
-        """Whether this build offers the compaction tool to the model, via search or the CLI if needed."""
+        """Whether this build offers the compaction tool to the model, via search or the CLI if needed.
+
+        A tool filter can remove portable search's ``call_tool`` while ``compact_context`` stays in ``model_functions``
+        as a deferred function. Its schema is hidden from the model, so without the wrapper it cannot be called.
+        """
         if self.surface.mode == "minimal":
             return self.surface.worker_sandbox is None and "compact_context" in self.surface.toolkit_names
         tools, deferred = self.spec.model_functions, self.request_template.deferred_tools

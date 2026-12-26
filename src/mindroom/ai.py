@@ -16,7 +16,6 @@ from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_context_do
 from mindroom.agent_cli.session import reload_stop_text
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
 from mindroom.agent_loop.model_loop import ModelCallBudget
-from mindroom.agent_loop.prompt import context_meter_instructions
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
@@ -60,10 +59,10 @@ from mindroom.execution_preparation import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER, is_goal_start
+from mindroom.history.context_gauge import context_meter_instructions
 from mindroom.history.interrupted_replay import TurnInput, stored_turn_input
 from mindroom.history.mid_turn_compaction import without_run_usage
 from mindroom.history.native import restore_native_history, with_native_history
-from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import compaction_marker, configured_replay_plan
 from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
@@ -1141,14 +1140,11 @@ async def _prepare_agent_and_prompt(
         runtime_model, build = await build_agent_off_loop(_build_agent, agent_name=agent_name)
         _mark_pipeline_timing(pipeline_timing, "agent_build_ready")
 
-    history_inputs = resolve_history_preparation_inputs(
-        config=config,
-        history_settings=build.history_settings,
-        active_model_name=runtime_model.model_name,
-        active_context_window=runtime_model.context_window,
-    )
     meter_instructions = context_meter_instructions(
-        None if ctx.spoken_reply else history_inputs.execution_plan,
+        config,
+        build.history_settings,
+        runtime_model.model_name,
+        context_window=runtime_model.context_window,
         has_compact_tool=not turn_disallows_tools() and build.has_compact_context,
     )
     if build.surface.mode == "minimal":
@@ -1182,10 +1178,11 @@ async def _prepare_agent_and_prompt(
         ctx,
         scope_context=scope_context,
         model=build.spec.model,
+        runtime_model=runtime_model,
         # Budget the wire tools, but choose the mark from the full surface, including the hidden CLI catalog.
         request_template=_offered_request(presented_build(build) if build.surface.mode == "minimal" else build),
         system_messages=system_messages,
-        resolved_inputs=history_inputs,
+        history_settings=build.history_settings,
         prompt=current_turn_prompt,
         transient_context_messages=(
             *owner_effects.context_messages(),

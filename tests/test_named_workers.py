@@ -1787,7 +1787,6 @@ def test_a_minimal_agent_is_told_of_named_workers_only_when_it_may_run_them(
     )
     turn = minimal_turn(
         build,
-        meter_instructions="",
         session_preamble="",
         transient_memory="",
         system_enrichment=(),
@@ -1840,14 +1839,7 @@ async def test_minimal_deferred_shell_advertises_only_offered_workers(
     )
     shell = next(entry for entry in build.surface.deferred if entry.name == "shell")
     assert any(fn.name == "run_worker_command" for fn in (await shell.materialize()).functions) is offered
-    turn = minimal_turn(
-        build,
-        meter_instructions="",
-        session_preamble="",
-        transient_memory="",
-        system_enrichment=(),
-        transient_enrichment=(),
-    )
+    turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
     assert ("mindroom-agent workers run NAME -- COMMAND" in system_text(turn.system_messages)) is offered
 
 

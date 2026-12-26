@@ -143,12 +143,12 @@ def _minimal_sandbox_note(build: AgentBuild) -> str:
 def minimal_turn(
     build: AgentBuild,
     *,
-    meter_instructions: str,
     session_preamble: str,
     transient_memory: str,
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
     stored_turn_context: Sequence[Message] = (),
+    meter_instructions: str | None = None,
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
@@ -210,8 +210,8 @@ def minimal_turn(
     )
 
 
-def _minimal_system_messages(bootstrap: str, turn: str, meter_instructions: str) -> tuple[Message, ...]:
-    stable = f"{bootstrap}\n\n{meter_instructions}"
+def _minimal_system_messages(bootstrap: str, turn: str, meter_instructions: str | None) -> tuple[Message, ...]:
+    stable = f"{bootstrap}\n\n{meter_instructions}" if meter_instructions else bootstrap
     return tuple(Message(role="system", content=text) for text in (stable, turn) if text)
 
 

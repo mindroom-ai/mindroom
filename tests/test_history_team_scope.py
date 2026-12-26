@@ -18,7 +18,6 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.execution_preparation import prepare_execution_context, render_prepared_messages_text
-from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import prepare_scope_history
 from mindroom.history.session_context import (
     ScopeSessionContext,
@@ -152,14 +151,10 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
         replace(ctx, compaction_lifecycle=lifecycle, pipeline_timing=timing),
         scope_context=scope_context,
         model=built.spec.leader.model,
+        runtime_model=replace(turn_model(config, runtime_paths, "zeta", "default"), context_window=1_500),
         request_template=ModelRequest(messages=(), tools=leader_tool_specs(built.spec)),
         system_messages=built.spec.leader.system_messages,
-        resolved_inputs=resolve_history_preparation_inputs(
-            config=config,
-            history_settings=built.history_inputs.history_settings,
-            active_model_name="default",
-            active_context_window=1_500,
-        ),
+        history_settings=built.history_settings,
         prompt="Current prompt",
         transient_context_messages=(),
         response_sender_id=None,
@@ -176,7 +171,7 @@ async def test_a_team_turn_prepares_its_scope_once_on_the_leader_model(
     assert (kwargs["compaction_lifecycle"], kwargs["pipeline_timing"]) == (lifecycle, timing)
     assert kwargs["allow_native_compaction"] is not scheduled
     resolved_inputs = kwargs["resolved_inputs"]
-    assert resolved_inputs.history_settings is built.history_inputs.history_settings
+    assert resolved_inputs.history_settings is built.history_settings
     plan = resolved_inputs.execution_plan
     assert (plan.compaction_model_name, plan.replay_window_tokens) == ("default", 1_500)
     # The provisional first request holds the turn the run sends.
@@ -221,6 +216,7 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
         message="Current prompt",
         config=config,
         runtime_paths=runtime_paths,
+        runtime_model=turn_model(config, runtime_paths, "pair", "default"),
         response_sender_id=None,
     )
     start_notes.assert_awaited_once_with()

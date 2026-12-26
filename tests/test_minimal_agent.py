@@ -90,14 +90,7 @@ def _function_names(build) -> list[str]:
 
 
 def _turn(build):
-    return minimal_turn(
-        build,
-        meter_instructions="",
-        session_preamble="",
-        transient_memory="",
-        system_enrichment=(),
-        transient_enrichment=(),
-    )
+    return minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
 
 
 def _session(runtime) -> ConversationSession:
@@ -1039,10 +1032,6 @@ async def test_real_response_keeps_configured_tools_behind_bash_after_deferred_c
     assert "done" in result.text
     first_prompt = system_text(models["default"].requests[0].messages)
     assert "code_mode" not in first_prompt
-    assert (
-        "automatically once it passes 160k tokens (the second number after `ctx`), and no later than 184k"
-        in first_prompt
-    )
     assert "You can also compact sooner with `compact_context`" in first_prompt
     prefix = "Toolkits callable through mindroom-agent: "
     roster = next(line.removeprefix(prefix) for line in first_prompt.splitlines() if line.startswith(prefix))

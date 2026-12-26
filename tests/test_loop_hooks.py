@@ -28,7 +28,6 @@ from mindroom.final_delivery import Suppressed, Suppression
 from mindroom.history.compaction_status import settle_compaction_at_loop_end
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
-from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import (
@@ -140,11 +139,7 @@ def _agent_build(model: ScriptedModel, *toolkits: AdaptedToolkit) -> AgentBuild:
 def _built_team(model: ScriptedModel, *toolkits: AdaptedToolkit) -> BuiltTeam:
     return BuiltTeam(
         spec=team_spec("squad", "Squad", model, "You lead the squad.", (), toolkits=toolkits),
-        history_inputs=resolve_history_preparation_inputs(
-            config=Config(),
-            history_settings=replay_settings(),
-            active_model_name="default",
-        ),
+        history_settings=replay_settings(),
         timezone="UTC",
         leader_middleware=(_middleware,),
         leader_jobs=JobActor(name="squad", team=True, depth=0, tools={}),

@@ -12,7 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.build import appended_context, prompt_for_turn, tool_owners_by_agent
-from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, context_meter_instructions, matrix_markdown_output_format
+from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, matrix_markdown_output_format
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits, toolkit_instructions
 from mindroom.agents import create_agent, team_background_jobs
@@ -21,7 +21,7 @@ from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
-from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.context_gauge import context_meter_instructions
 from mindroom.hooks.enrichment import render_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.messages import render_transient_context
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.types import HistoryPreparationInputs
+    from mindroom.history.types import ResolvedHistorySettings
     from mindroom.hooks.registry import HookRegistry
     from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -280,11 +280,6 @@ def _member_build(
     model_name = members.model_names[agent_name]
     build = members.build(agent_name, model_name)
     as_member = _as_member(build.spec.id, model_name)
-    history_inputs = resolve_history_preparation_inputs(
-        config=config,
-        history_settings=build.history_settings,
-        active_model_name=model_name,
-    )
     turn = HookTurn(
         config=config,
         runtime_paths=runtime_paths,
@@ -292,7 +287,6 @@ def _member_build(
         storage=None,
         replay_plan=None,
         prompt_id=None,
-        history_inputs=history_inputs,
         execution_identity=_member_identity(members.execution_identity, agent_name),
     )
 
@@ -315,7 +309,7 @@ def _member_build(
             tool_middleware=(as_member, *hooks.tool_middleware),
         )
 
-    meter = context_meter_instructions(history_inputs.execution_plan)
+    meter = context_meter_instructions(config, build.history_settings, model_name)
     return MemberBuild(
         spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_instructions=meter)),
         new_hooks=new_hooks,
@@ -348,7 +342,7 @@ class BuiltTeam:
     """
 
     spec: TeamSpec
-    history_inputs: HistoryPreparationInputs
+    history_settings: ResolvedHistorySettings
     timezone: str
     leader_middleware: tuple[ToolMiddleware, ...]
     leader_jobs: JobActor | None
@@ -460,12 +454,6 @@ def build_team_spec(
     channel = execution_channel(execution_identity)
     turn_context = appended_context(render_session_context(config, timezone), system_enrichment)
     team_config = config.teams.get(configured_team_name) if configured_team_name is not None else None
-    # Team turns always use the configured window of the selected model alias.
-    history_inputs = resolve_history_preparation_inputs(
-        config=config,
-        history_settings=team_scope.history_settings,
-        active_model_name=model_name,
-    )
     system_messages = render_leader_system_messages(
         team_members,
         mode,
@@ -479,7 +467,7 @@ def build_team_spec(
         markdown_format=(
             MARKDOWN_OUTPUT_FORMAT if channel != "matrix" else matrix_markdown_output_format(has_tools=True)
         ),
-        meter_instructions=context_meter_instructions(history_inputs.execution_plan),
+        meter_instructions=context_meter_instructions(config, team_scope.history_settings, model_name),
         tool_instructions=toolkit_instructions(leader.toolkits),
         turn_context=turn_context,
     )
@@ -490,7 +478,7 @@ def build_team_spec(
             members=team_members,
             member_task_context=render_transient_context((render_enrichment_block(list(member_enrichment_items)),)),
         ),
-        history_inputs=history_inputs,
+        history_settings=team_scope.history_settings,
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,
         leader_jobs=None if jobs is None else jobs.actor,

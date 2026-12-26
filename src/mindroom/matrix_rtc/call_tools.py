@@ -1099,7 +1099,6 @@ async def _run_authorized_call_agent(
             transient_enrichment_items=append_knowledge_availability_enrichment((), knowledge_resolution.unavailable),
             system_enrichment_items=system_enrichment_items,
             inline_tools=True,
-            spoken_reply=True,
             prompt=transcript,
             show_tool_calls=False,
             execution_identity=context.execution_identity,

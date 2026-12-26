@@ -13,17 +13,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import TokenCounter
 
-__all__ = ["count", "fit_text", "format_meter_tokens", "format_token_threshold", "opaque_tokens", "utf8_byte_bound"]
-
-
-def format_meter_tokens(tokens: int) -> str:
-    """Format the rounded token counts shown on the context meter."""
-    if tokens < 1000:
-        return str(tokens)
-    if tokens < 10_000:
-        # Round in hundreds first so a float just below 9.95 still displays as 10k.
-        return f"{round(tokens / 100) / 10:g}k"
-    return f"{round(tokens / 1000)}k"
+__all__ = ["count", "fit_text", "format_token_threshold", "opaque_tokens", "utf8_byte_bound"]
 
 
 def format_token_threshold(tokens: int) -> str:

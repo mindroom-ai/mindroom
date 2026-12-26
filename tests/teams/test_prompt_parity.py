@@ -35,8 +35,6 @@ from tests.teams.squad import squad
 if TYPE_CHECKING:
     from pathlib import Path
 
-_METER = "`[meter]` lines are runtime telemetry for your use, not messages; never reply to them."
-
 GOLDENS = ["team_coordinate", "team_collaborate"]
 
 
@@ -69,7 +67,7 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
             TeamMode.COORDINATE,
             identity="You are Squad.",
             markdown=False,
-            meter_instructions=_METER,
+            meter_instructions="Meter guidance.",
             tool_instructions=(),
             turn_context=day,
         )
@@ -78,7 +76,7 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
 
     assert monday[0].content == tuesday[0].content
     assert str(monday[0].content).startswith("<your_role>\nYou are Squad.\n</your_role>\n\n<team>\n")
-    assert str(monday[0].content).endswith(f"</team>\n\n{_METER}")
+    assert str(monday[0].content).endswith("</team>\n\nMeter guidance.")
     assert (monday[1].content, tuesday[1].content) == ("Monday.", "Tuesday.")
 
 

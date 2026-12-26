@@ -1178,7 +1178,6 @@ async def test_minimal_sandbox_mints_zero_cli_token_and_omits_mindroom_agent(tmp
 
     turn = minimal_turn(
         build,
-        meter_instructions="",
         session_preamble="LEAKED_MEMORY",
         transient_memory="LEAKED_TRANSIENT",
         system_enrichment=(),
