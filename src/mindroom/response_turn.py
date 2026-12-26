@@ -73,6 +73,7 @@ from mindroom.tool_system.events import (
 )
 from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
+from mindroom.turn_record import RevisionSnapshotChangedError
 from mindroom.usage.storage import carry_request_usage
 from mindroom.usage.turn import attempt_metrics, carry_provider_calls, carry_usage, merge_usage, prior_usage_by_run
 
@@ -1445,7 +1446,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     except (asyncio.CancelledError, GeneratorExit):
         await _record_interrupted(ctx, adapter, sinks, run, continuation, RunStatus.cancelled)
         raise
-    except ResponsePausedForApproval:
+    except (ResponsePausedForApproval, RevisionSnapshotChangedError):
         raise
     except Exception as e:
         _settle_controls(sinks)

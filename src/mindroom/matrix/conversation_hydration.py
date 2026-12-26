@@ -1543,6 +1543,9 @@ class ConversationHydrator:
         content = revision.content
         if not keep_original_preview or revision.event_id != event_id:
             content = await self._resolved_content(revision.event_id, revision.sender, content)
+        # A newer unreadable edit gets a notice instead of holding up every strict read.
+        # Relations arrive newest first, but reaching the ceiling without finding the sender's edit
+        # does not prove there is none: other senders' edits can fill the results.
         hidden = unreadable.newest_hidden_revision
         if (hidden is not None and is_newer_revision(hidden, (revision.origin_server_ts, revision.event_id))) or (
             relations.ceiling_reached and revision.event_id == event_id and previous_edit_id != event_id

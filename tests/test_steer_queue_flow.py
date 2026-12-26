@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
+from mindroom import ai
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.approval import manager as approval_manager
@@ -41,7 +42,6 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.conversation_reads import projected_visible_messages
-from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
@@ -54,7 +54,6 @@ from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.prompts import QUEUED_MESSAGE_NOTICE_TEXT
 from mindroom.response_payload_preparation import _STEER_CONTINUATION_LINE, _steered_follow_up_prompt
-from mindroom.room_tree.note import with_room_tree
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -107,7 +106,6 @@ if TYPE_CHECKING:
     from mindroom.event_journal.goals import Goal
     from mindroom.history.types import HistoryScope
     from mindroom.hooks.context import AfterResponseContext
-    from mindroom.hooks.types import EnrichmentItem
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -116,7 +114,6 @@ if TYPE_CHECKING:
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_sources import SourceFate
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_store import SourcePreparation
     from mindroom.turns.facts import IngressFacts
     from tests.fakes.scripted_model import ScriptStep
@@ -914,15 +911,14 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     ("withdraw_at", "expected"),
     [
         ("never", "Latest question"),
+        ("started", "Latest question"),
         ("queued", "Original question"),
         ("snapshot", "Original question"),
         ("command", "Original question"),
         ("mentions", "Original question"),
         ("sidecar", "Original question"),
-        ("presence", "Original question"),
-        ("room-tree-streamed", "Original question"),
-        ("room-tree-collected", "Original question"),
-        ("title", "Original question"),
+        ("late-preparation-collected", "Original question"),
+        ("late-preparation-with-title", "Original question"),
         ("claimed", "Original question"),
         ("earlier", "Earlier revision"),
         ("deleted", None),
@@ -938,7 +934,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     turn = await _turn(
         tmp_path,
         monkeypatch,
-        streaming=withdraw_at not in {"presence", "room-tree-collected"},
+        streaming=withdraw_at != "late-preparation-collected",
         scripts={"default": [answer("Done.")]},
         seed_source=False,
     )
@@ -947,7 +943,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     client.rooms[_ROOM] = room
     turn.bot.config.agents["general"].thread_mode = "thread"
     dispatch = turn.bot._journal_dispatcher
-    root, latest, earlier = (None if withdraw_at == "title" else "$thread"), "$latest", "$earlier"
+    root, latest, earlier = (None if withdraw_at == "late-preparation-with-title" else "$thread"), "$latest", "$earlier"
     original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
     mentions = {"user_ids": [_AGENT_ID]}
     original["content"]["m.mentions"] = mentions
@@ -980,35 +976,22 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
 
-    if withdraw_at in {"presence", "title"}:
+    if withdraw_at == "started":
+        turn.models["default"].turns.insert(0, [Await(lambda: withdraw(latest)), *answer("")])
 
-        async def withdraw_during_streaming_decision(
-            client: nio.AsyncClient,
-            room_id: str,
-            requester_user_id: str | None,
-            *,
-            enable_streaming: bool,
-        ) -> bool:
-            monkeypatch.setattr("mindroom.response_runner.should_use_streaming", should_use_streaming)
+    if withdraw_at.startswith("late-preparation-"):
+        prepare = ai._prepare_agent_run_context
+
+        async def withdraw_after_preparation(*args: Any, **kwargs: Any) -> ai._AgentRunContext:  # noqa: ANN401
+            prepared = await prepare(*args, **kwargs)
+            monkeypatch.setattr(ai, "_prepare_agent_run_context", prepare)
             await withdraw(latest)
-            return await should_use_streaming(client, room_id, requester_user_id, enable_streaming=enable_streaming)
+            return prepared
 
-        monkeypatch.setattr("mindroom.response_runner.should_use_streaming", withdraw_during_streaming_decision)
-
-    if withdraw_at.startswith("room-tree-"):
-
-        async def withdraw_during_room_tree(
-            items: Sequence[EnrichmentItem],
-            context: ToolRuntimeContext,
-        ) -> tuple[EnrichmentItem, ...]:
-            monkeypatch.setattr("mindroom.response_runner.with_room_tree", with_room_tree)
-            await withdraw(latest)
-            return await with_room_tree(items, context)
-
-        monkeypatch.setattr("mindroom.response_runner.with_room_tree", withdraw_during_room_tree)
+        monkeypatch.setattr(ai, "_prepare_agent_run_context", withdraw_after_preparation)
 
     prompt_summary = AsyncMock()
-    if withdraw_at == "title":
+    if withdraw_at == "late-preparation-with-title":
         turn.bot.config.defaults.thread_summary_first_threshold = 1
         monkeypatch.setattr("mindroom.turns.dispatch.maybe_generate_prompt_summary", prompt_summary)
 
@@ -1057,19 +1040,20 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
             await dispatch.drain_once()
         await drain_coalescing(turn.bot)
 
-    if withdraw_at == "title":
+    requests = turn.models["default"].requests
+    assert len(requests) == (0 if expected is None else 2 if withdraw_at == "started" else 1)
+    if expected is None:
+        assert not await turn.bot.journal_principal().is_pending(_SOURCE)
+        assert await turn.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
+        return
+    bodies = ("Original question", "Earlier revision", edited_body)
+    for request in requests:
+        contents = "\n".join(_contents(request))
+        assert {body for body in bodies if body in contents} == {expected}
+    await _assert_settled(turn, _SOURCE)
+    if withdraw_at == "late-preparation-with-title":
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
         assert [call.kwargs["prompt"] for call in prompt_summary.await_args_list] == [expected]
-    requests = turn.models["default"].requests
-    assert len(requests) == (0 if expected is None else 1)
-    assert not await turn.bot.journal_principal().is_pending(_SOURCE)
-    if expected is not None:
-        contents = "\n".join(_contents(requests[0]))
-        bodies = ("Original question", "Earlier revision", edited_body)
-        assert {body for body in bodies if body in contents} == {expected}
-        await _assert_settled(turn, _SOURCE)
-    else:
-        assert await turn.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
 @pytest.mark.usefixtures("tools")

@@ -967,6 +967,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 path = "mindroom.ai"
 depends_on = [
     "mindroom.turn_continuation",
+    "mindroom.turn_record",
     "mindroom.goal_mode",
     "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
@@ -1069,6 +1070,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.turn_continuation",
+    "mindroom.turn_record",
     "mindroom.delegation.cost",
     "mindroom.background_tasks",
     "mindroom.error_handling",

@@ -462,10 +462,11 @@ class _LockedTurn:
     execution_identity: ToolExecutionIdentity
     runtime: PreparedResponseRuntime
     run_id: str
-    # Finish the entity's stream setup before the last check that its frozen prompt is still current.
-    prepare_stream: Callable[
+    # The entity's response stream for one generation, given the runtime the turn delivers with, the room's live
+    # replies, its compaction lifecycle, and what the turn writes back.
+    stream: Callable[
         [PreparedResponseRuntime, set[str], CompactionLifecycle | None, TurnSinks],
-        Awaitable[AsyncIterator[StreamInputChunk]],
+        AsyncIterator[StreamInputChunk],
     ]
     post_response_deps: Callable[[], PostResponseEffectsDeps]
     replaces_text: bool = False
@@ -2412,7 +2413,7 @@ class ResponseRunner:
             ),
         )
 
-        async def prepare_stream(
+        def stream(
             _runtime: PreparedResponseRuntime,
             active_event_ids: set[str],
             compaction_lifecycle: CompactionLifecycle | None,
@@ -2462,7 +2463,7 @@ class ResponseRunner:
             runtime=runtime,
             run_id=run_id,
             replaces_text=True,
-            prepare_stream=prepare_stream,
+            stream=stream,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
                 queue_memory_persistence=queue_memory_persistence,
@@ -2673,8 +2674,24 @@ class ResponseRunner:
                 return None
             return current_reply_event_id()
 
+        validate_prompt = (
+            bool(request.queued_edit_ids)
+            and not request.recovered_model_calls
+            and handle.span.kind is not rl.SpanKind.APPROVAL_RESUME
+        )
+        uses_agent_loop = turn.response_kind == "ai" and not turn.collect_only
+        first_attempt = True
+
+        async def on_attempt_start(_run_id: str, _model_name: str) -> None:
+            nonlocal first_attempt
+            # Retries and model switches continue this execution, not the queued source.
+            if first_attempt:
+                await self._require_current_queued_prompt(request)
+                first_attempt = False
+
         completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
+            on_attempt_start=on_attempt_start if validate_prompt and uses_agent_loop else None,
             on_completed=completed.append,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
@@ -2692,9 +2709,10 @@ class ResponseRunner:
         )
 
         async def response_stream() -> AsyncIterator[StreamInputChunk]:
-            stream = await turn.prepare_stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
-            async with closing_async_stream(stream):
+            if validate_prompt and not uses_agent_loop:
                 await self._require_current_queued_prompt(request)
+            stream = turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
+            async with closing_async_stream(stream):
                 async for chunk in stream:
                     yield chunk
 
@@ -2778,7 +2796,7 @@ class ResponseRunner:
 
     async def _require_current_queued_prompt(self, request: ResponseRequest) -> None:
         """Stop a frozen direct prompt from reaching generation after its edit or source is withdrawn."""
-        if request.queued_edit_ids and await self.deps.replies.store.deleted_event_ids(
+        if await self.deps.replies.store.deleted_event_ids(
             request.room_id,
             (*request.queued_edit_ids, *request.sources.logical_source_event_ids),
         ):
@@ -3203,26 +3221,12 @@ class ResponseRunner:
         )
         run_id = str(uuid5(NAMESPACE_URL, origin)) if selection is not None else str(uuid4())
 
-        async def prepare_stream(
+        async def stream(
             runtime: PreparedResponseRuntime,
             active_event_ids: set[str],
             compaction_lifecycle: CompactionLifecycle | None,
             sinks: TurnSinks,
         ) -> AsyncIterator[StreamInputChunk]:
-            if selection is not None:
-                return stream_workflow_reply(
-                    runtime,
-                    active_event_ids,
-                    compaction_lifecycle,
-                    sinks,
-                    request=normalized_request,
-                    origin=origin,
-                    run_id=run_id,
-                    selection=selection,
-                    history_scope=history_scope,
-                    matrix_metadata=_turn_run_metadata(request),
-                    storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
-                )
             pipeline_timing = normalized_request.pipeline_timing
             if pipeline_timing is not None:
                 pipeline_timing.mark("knowledge_access_start")
@@ -3249,7 +3253,10 @@ class ResponseRunner:
                 transient_enrichment_items=await with_room_tree(ctx.transient_enrichment_items, runtime.tool_context),
             )
             ctx = await self._with_room_activity(ctx)
-            return stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
+            response_stream = stream_agent_response(ctx, self.deps.runtime_paths, self.deps.runtime.config, sinks=sinks)
+            async with closing_async_stream(response_stream):
+                async for chunk in response_stream:
+                    yield chunk
 
         return _LockedTurn(
             request=request,
@@ -3258,7 +3265,18 @@ class ResponseRunner:
             execution_identity=execution_identity,
             runtime=runtime,
             run_id=run_id,
-            prepare_stream=prepare_stream,
+            stream=stream
+            if selection is None
+            else partial(
+                stream_workflow_reply,
+                request=normalized_request,
+                origin=origin,
+                run_id=run_id,
+                selection=selection,
+                history_scope=history_scope,
+                matrix_metadata=_turn_run_metadata(request),
+                storage=partial(self.deps.state_writer.create_storage, execution_identity, scope=history_scope),
+            ),
             collect_only=selection is not None,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
