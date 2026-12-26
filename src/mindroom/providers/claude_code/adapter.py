@@ -11,7 +11,7 @@ from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_input
-from mindroom.providers.claude_code.session import SESSIONS
+from mindroom.providers.claude_code.session import SESSIONS, require_profile
 from mindroom.providers.claude_code.turn import ResultsOutrun, read_step
 from mindroom.providers.extra_kwargs import settings_params
 from mindroom.providers.tool_policy import disables_tools, is_one_off
@@ -108,6 +108,8 @@ class ClaudeCodeProvider:
             plan = await asyncio.to_thread(plan_continuation, session.answer, tail, self.identity.provider)
             if plan is None:
                 return False
+            if self.target.explicit:
+                await asyncio.to_thread(require_profile, self.target, self.identity.provider)
             results, blocks = plan
             await request.on_send({"model": self.identity.id, "mode": "continue", "results": results, "input": blocks})
             # The process may have gone on meanwhile: nothing comes between this look and what continues it.

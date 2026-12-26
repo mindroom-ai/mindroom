@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from mindroom.providers.claude_code.settings import ClaudeCodeTarget
     from mindroom.providers.session_prompt import Answer
 
-__all__ = ["SESSIONS", "LiveSession"]
+__all__ = ["SESSIONS", "LiveSession", "require_profile"]
 
 logger = get_logger(__name__)
 
@@ -227,13 +227,18 @@ async def _refuse_unless_ready(
         await asyncio.sleep(0.05)
 
 
+def require_profile(target: ClaudeCodeTarget, provider: str) -> None:
+    """Reject a missing explicit profile before starting or continuing Claude Code."""
+    if not target.profile_available():
+        msg = f"The configured Claude Code profile directory is missing or unavailable. {target.sign_in_hint}"
+        raise AuthenticationFailed(msg, provider=provider, status_code=401)
+
+
 def _prepare(root: Path, system: str, provider: str, target: ClaudeCodeTarget) -> tuple[Path, Path | None, Path]:
     """Check the launch target and prepare its launcher, empty working directory, and optional prompt file."""
     if target.cli_path is None or not Path(target.cli_path).is_file():
         raise AuthenticationFailed(_NOT_FOUND, provider=provider)
-    if not target.profile_available():
-        msg = f"The configured Claude Code profile directory is missing or unavailable. {target.sign_in_hint}"
-        raise AuthenticationFailed(msg, provider=provider, status_code=401)
+    require_profile(target, provider)
     home = root / "claude_code"
     cwd = home / "cwd"
     for directory in (home, cwd):

@@ -71,6 +71,48 @@ async def test_same_model_switches_profile_instead_of_continuing_its_parked_proc
     assert "config_dir" not in second.model_params
 
 
+@pytest.mark.parametrize("fallbacks", [[], ["backup"]], ids=["refuse", "authored-fallback"])
+@pytest.mark.asyncio
+async def test_a_parked_process_cannot_continue_after_its_profile_is_removed(
+    tmp_path: Path,
+    fallbacks: list[str],
+) -> None:
+    primary, backup = tmp_path / "primary", tmp_path / "backup"
+    primary.mkdir()
+    backup.mkdir()
+    cli = fake_cli(
+        tmp_path,
+        profiles={
+            str(primary): {"turns": [text_turn("Primary."), text_turn("Stale primary.")]},
+            str(backup): {"turns": [text_turn("Backup.")]},
+        },
+    )
+    config = Config(
+        models={
+            "default": cli.model(config_dir=str(primary)).model_copy(update={"fallbacks": fallbacks}),
+            "backup": cli.model(config_dir=str(backup)),
+        },
+    )
+    provider = build_model_provider(config, cli.runtime_paths, execution_identity=CONVERSATION)
+    opening = user("Hello.")
+    answer = await complete(provider, ModelRequest(messages=[opening]))
+    assert answer.content == "Primary."
+    primary.rename(tmp_path / "removed")
+
+    follow_up = ModelRequest(messages=[opening, answer.message, user("And now?")])
+    if fallbacks:
+        result = await complete(provider, follow_up)
+        assert result.content == "Backup."
+        assert result.message.meta.fallback_model == "backup"
+    else:
+        with pytest.raises(AuthenticationFailed, match="profile directory is missing or unavailable") as caught:
+            await complete(provider, follow_up)
+        assert str(primary) not in str(caught.value)
+    assert [row["config_dir"] for row in cli.events("spawn")] == [str(primary), *([str(backup)] if fallbacks else [])]
+    assert len(cli.events("user")) == (2 if fallbacks else 1)
+    assert not primary.exists()
+
+
 @pytest.mark.parametrize("failure", ["missing", "signed out", "expired"])
 @pytest.mark.asyncio
 async def test_unavailable_profile_only_uses_a_backup_if_authored(tmp_path: Path, failure: str) -> None:
