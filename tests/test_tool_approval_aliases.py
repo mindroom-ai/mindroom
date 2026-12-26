@@ -755,12 +755,12 @@ async def test_settings_canonical_and_legacy_rules_gate_either_spelling_and_the_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback", ["default", "catchall-rule", "catchall-script"])
 @pytest.mark.parametrize("allowed_section", ["general", "appearance"])
-async def test_settings_allowlist_beats_a_fallback_for_either_spelling(
+async def test_settings_only_primary_allowlist_beats_a_fallback(
     tmp_path: Path,
     fallback: str,
     allowed_section: str,
 ) -> None:
-    """An allowlist on either spelling covers both forms and the default, but never another page."""
+    """A projected allow cannot override the primary's default, catchall, or script decision."""
     rules: list[dict[str, object]] = [
         {"match": "open_ui", "action": "auto_approve"},
         {"match": "open_settings", "arguments": {"section": allowed_section}, "action": "auto_approve"},
@@ -770,7 +770,7 @@ async def test_settings_allowlist_beats_a_fallback_for_either_spelling(
     elif fallback == "catchall-script":
         (tmp_path / "settings_review.py").write_text(
             "def check(tool_name, arguments, agent_name):\n"
-            "    assert arguments['section'] == 'notifications'\n"
+            "    assert arguments in ({}, {'section': 'general'}, {'section': 'notifications'})\n"
             "    return True\n",
             encoding="utf-8",
         )
@@ -784,7 +784,13 @@ async def test_settings_allowlist_beats_a_fallback_for_either_spelling(
             for section in ("general", "appearance", "notifications")
         )
         default = _paused_call(tool_name, {key: "settings"} if prefix else {}, call_id="call-default")
-        assert await _planned_asks(config, paths, "chat_ui", *calls, default) == [False, False, True, False]
+        general_needs_approval = allowed_section != "general"
+        assert await _planned_asks(config, paths, "chat_ui", *calls, default) == [
+            general_needs_approval,
+            general_needs_approval,
+            True,
+            general_needs_approval if prefix else True,
+        ]
 
 
 @pytest.mark.asyncio
@@ -885,6 +891,32 @@ async def test_open_panel_default_cannot_skip_a_members_approval_rule(tmp_path: 
     )
     tool = _paused_call("open_panel", {})
     assert await _planned_asks(config, paths, "chat_ui", tool) == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "field", "value"),
+    [("open_settings", "section", "general"), ("open_panel", "panel", "members")],
+)
+async def test_explicit_wrapper_allowlist_cannot_skip_the_script_for_omitted_arguments(
+    tmp_path: Path,
+    tool_name: str,
+    field: str,
+    value: str,
+) -> None:
+    """A wrapper still asks when its original omission matches a script before any projection."""
+    (tmp_path / "review_omission.py").write_text(
+        f"def check(tool_name, arguments, agent_name):\n    return {field!r} not in arguments\n",
+        encoding="utf-8",
+    )
+    config, paths = _config(
+        tmp_path,
+        {"match": tool_name, "arguments": {field: value}, "action": "auto_approve"},
+        {"match": tool_name, "script": "review_omission.py"},
+    )
+    omitted = _paused_call(tool_name, {}, call_id="omitted")
+    explicit = _paused_call(tool_name, {field: value}, call_id="explicit")
+    assert await _planned_asks(config, paths, "chat_ui", omitted, explicit) == [True, False]
 
 
 @pytest.mark.asyncio

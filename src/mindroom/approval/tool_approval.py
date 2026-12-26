@@ -359,7 +359,7 @@ async def evaluate_tool_approval(
 
     A call of a function with an approval ``alias`` also needs approval when a call of the function it is judged as,
     one its ``judge`` names, would under that function's own rules; when its arguments cannot tell, whenever those
-    rules may ask. Equivalent spellings share an allowlist but can add spelling-specific requirements.
+    rules may ask. Equivalent spellings can only add argument-specific requirements to the primary decision.
     ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
     MCP hints require a registered toolkit owner, supplied via ``toolkit_name`` or the matching active call.
     A function name alone never establishes MCP ownership.
@@ -451,55 +451,29 @@ async def _evaluate_alias(
     # A projection does not establish that a call belongs to a registered MCP catalog entry.
     match = partial(_match_rules, config, runtime_paths, alias.judged_as, agent_name=agent_name)
     if alias.equivalent_spellings and calls:
-        # Compare the actual call's rule too, even when a new alias supplies different script arguments.
-        matches = [
-            original if original is not None and original.arguments == args else await match(dict(args))
-            for args in calls
-        ]
-        if original is not None and not any(item is original for item in matches):
-            matches.append(original)
-        return await _evaluate_spellings(config, matches, apply, default_timeout)
+        primary, *alternates = calls
+        primary_match = (
+            original if original is not None and original.arguments == primary else await match(dict(primary))
+        )
+        decision = await apply(primary_match)
+        if not decision[0]:
+            for args in alternates:
+                rule = (await match(dict(args))).rule
+                if (
+                    rule is not None
+                    and rule.arguments is not None
+                    and not rule.matches_arguments(primary)
+                    and rule.action != "auto_approve"
+                ):
+                    # An alternate-specific script must not receive invented arguments.
+                    decision = True, policy.rule_timeout(rule, default_timeout)
+                    break
+        return decision
     for args in calls:
         decision = await apply(await match(dict(args)))
         if decision[0]:
             return decision
     return await apply(original) if original is not None else None
-
-
-async def _evaluate_spellings(
-    config: Config,
-    matches: list[_RuleMatch],
-    apply: Callable[[_RuleMatch], Awaitable[tuple[bool, float]]],
-    default_timeout: float,
-) -> tuple[bool, float] | None:
-    """Run scripts on the first spelling only, and ignore fallbacks shadowed by an earlier allow."""
-    rules = config.tool_approval.rules
-    primary = matches[0]
-
-    def priority(match: _RuleMatch) -> int:
-        if match.rule is None:
-            return -1 if match.exempt else len(rules)
-        # Only authored rules have an index. The implicit approved-egress requirement is never shadowed.
-        return next((index for index, rule in enumerate(rules) if rule is match.rule), -1)
-
-    allows: list[tuple[int, dict[str, Any]]] = []
-    for match in sorted(matches, key=priority):
-        rank = priority(match)
-        if any(
-            earlier < rank and (match.rule is None or match.rule.matches_arguments(arguments))
-            for earlier, arguments in allows
-        ):
-            continue
-        if match is not primary and match.rule is not None and match.rule.script is not None:
-            if primary.rule is not None and match.rule.script == primary.rule.script:
-                continue
-            # A script selected only by a different spelling must not get invented arguments or silently allow.
-            return True, policy.rule_timeout(match.rule, default_timeout)
-        decision = await apply(match)
-        if decision[0]:
-            return decision
-        allows.append((rank, match.arguments))
-    return None
 
 
 async def _judged_calls(
