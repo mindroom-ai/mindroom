@@ -330,11 +330,11 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
   return (
     <div>
       <h3 className={`${titleClass} text-[1.625rem]`}>{title}</h3>
-      <ul aria-label={title} className="mt-5 space-y-4">
+      <ul role="list" aria-label={title} className="mt-5 space-y-4">
         {items.map((item) => (
           <li key={item.text} className="flex items-center gap-4">
             <AgentAvatar name={item.avatar} size={48} />
-            <p className="text-pretty text-[1.0625rem] leading-[1.45] text-brand-950/80 dark:text-brand-100/80">{item.text}</p>
+            <p className="text-pretty text-[1.0625rem] leading-[1.4] text-brand-950/80 dark:text-brand-100/80">{item.text}</p>
           </li>
         ))}
       </ul>
@@ -344,7 +344,7 @@ function UseCaseList({ title, items }: { title: string; items: UseCase[] }) {
 
 function ReasonItem({ title, body, href }: Reason) {
   return (
-    <li className="group relative row-span-2 grid grid-rows-subgrid gap-y-3 border-t border-brand-950/15 pt-6 dark:border-white/15">
+    <li className="group relative row-span-2 grid grid-rows-subgrid content-start gap-y-3 border-t border-brand-950/15 pt-6 dark:border-white/15">
       <h3 className={`${titleClass} text-2xl`}>
         <a href={href} className="after:absolute after:inset-0">
           {title}
@@ -526,7 +526,7 @@ export default function LandingPage() {
         </div>
       </section>
 
-      <section id="use-cases" className="scroll-mt-[72px] py-20 lg:pt-28 lg:pb-28">
+      <section id="use-cases" className="scroll-mt-[72px] py-20 lg:py-28">
         <div className={containerClass}>
           <SectionHeading
             title="Your assistant at home, your team's memory at work."
@@ -550,7 +550,7 @@ export default function LandingPage() {
             body="MindRoom builds the whole stack, from the chat app to the server to the AI backend, so it can be private, extensible, and built for agents from end to end."
             className="max-w-[20ch]"
           />
-          <ul className="mt-14 grid gap-x-10 gap-y-12 md:grid-cols-2 lg:grid-cols-3">
+          <ul role="list" className="mt-14 grid gap-x-10 gap-y-12 md:grid-cols-2 lg:grid-cols-3">
             {reasons.map((reason) => <ReasonItem key={reason.href} {...reason} />)}
           </ul>
         </div>
