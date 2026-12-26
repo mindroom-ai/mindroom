@@ -154,6 +154,7 @@ _BUILTIN_ARGUMENT_SCOPES = {
 }
 _TOOL_ENTRIES = TypeAdapter(list[ToolConfigEntry])
 _TOOLKIT_DISPATCH_SCOPED_ARGS: dict[tuple[str, str], str] = {
+    ("chat_ui", "open_ui"): "destination",
     ("file_generation", "generate_file"): "format",
     ("visualization", "create_chart"): "chart_type",
 }

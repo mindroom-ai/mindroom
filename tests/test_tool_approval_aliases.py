@@ -519,7 +519,7 @@ async def test_desktop_approval_rules_gate_run_desktop_shell_and_fail_closed_on_
     # 1. Plain match: desktop rule gates run_desktop_shell.
     plain_config, plain_paths = _config(tmp_path, {"match": "desktop", "action": "require_approval", "timeout_days": 2})
     alias = toolkit_approval_alias(plain_config, builtin_tool_registry(), "desktop", "run_desktop_shell")
-    assert alias is not None
+    assert isinstance(alias, ApprovalAlias)
     assert alias.judged_as == "desktop"
     assert tool_may_require_approval(plain_config, "run_desktop_shell", alias) is True
 
@@ -621,7 +621,7 @@ async def test_desktop_shell_approval_alias_preserves_mindroom_output_path(tmp_p
         {"match": "desktop", "script": "desktop_output_path.py", "timeout_days": 1},
     )
     alias = toolkit_approval_alias(config, builtin_tool_registry(), "desktop", "run_desktop_shell")
-    assert alias is not None
+    assert isinstance(alias, ApprovalAlias)
 
     asks_with_path, _ = await evaluate_tool_approval(
         config,
@@ -666,7 +666,7 @@ async def test_alias_judged_as_rules_respect_agent_name(tmp_path: Path) -> None:
         {"match": "desktop", "agents": "guarded", "action": "require_approval", "timeout_days": 2},
     )
     alias = toolkit_approval_alias(config, builtin_tool_registry(), "desktop", "run_desktop_shell")
-    assert alias is not None
+    assert isinstance(alias, ApprovalAlias)
 
     assert tool_may_require_approval(config, "run_desktop_shell", alias, agent_name="other") is False
     assert tool_may_require_approval(config, "run_desktop_shell", alias, agent_name="guarded") is True
@@ -723,24 +723,65 @@ async def test_open_ui_uses_both_legacy_approval_policies(
     assert (await evaluate_tool_approval(config, paths, "open_ui", arguments, "code", alias))[0] is required
 
 
+def _paused_navigation(name: str, arguments: dict[str, object], *, call_id: str = "call-1") -> ToolExecution:
+    return ToolExecution(
+        tool_call_id=call_id,
+        tool_name=name,
+        tool_args=arguments,
+        requires_confirmation=True,
+        approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{"section": "appearance"}, {}])
-async def test_settings_canonical_or_default_section_cannot_skip_legacy_section_approval(
+@pytest.mark.parametrize(
+    ("section", "arguments"),
+    [
+        ("general", {"section": "appearance"}),
+        ("general", {}),
+        ("appearance", {"section": "general"}),
+        ("appearance", {}),
+    ],
+)
+async def test_settings_canonical_and_legacy_rules_gate_either_spelling_and_the_default(
     tmp_path: Path,
+    section: str,
     arguments: dict[str, object],
 ) -> None:
-    """An explicit canonical page or an omitted default still honors the existing section rule."""
+    """An allow on the supplied form must not lift a requirement on an equivalent Settings section."""
     config, paths = _config(
         tmp_path,
-        {"match": "open_settings", "arguments": {"section": "general"}, "action": "require_approval"},
+        {"match": "open_settings", "arguments": {"section": section}, "action": "require_approval"},
+        {"match": "open_settings", "action": "auto_approve"},
     )
-    alias = toolkit_approval_alias(config, builtin_tool_registry(), "chat_ui", "open_settings")
-    required, _timeout = await evaluate_tool_approval(
-        config,
-        paths,
-        "open_settings",
-        arguments,
-        "code",
-        alias,
+    tool = _paused_navigation("open_settings", arguments)
+    assert await _planned_asks(config, paths, "chat_ui", tool) == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("catchall_rule", [False, True], ids=["default", "catchall-rule"])
+async def test_legacy_settings_allowlist_beats_a_fallback_for_an_explicit_call(
+    tmp_path: Path,
+    *,
+    catchall_rule: bool,
+) -> None:
+    """An allowlisted general call still runs even if no rule mentions its new spelling."""
+    allow = {"match": "open_settings", "arguments": {"section": "general"}, "action": "auto_approve"}
+    fallback = {"match": "open_settings", "action": "require_approval"}
+    config, paths = _config(tmp_path, allow, fallback) if catchall_rule else _config(tmp_path, allow)
+    if not catchall_rule:
+        config.tool_approval.default = "require_approval"
+    allowed = _paused_navigation("open_settings", {"section": "general"})
+    unlisted = _paused_navigation("open_settings", {"section": "notifications"}, call_id="call-2")
+    assert await _planned_asks(config, paths, "chat_ui", allowed, unlisted) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_open_panel_default_cannot_skip_a_members_approval_rule(tmp_path: Path) -> None:
+    """Omitting the panel opens Members and must honor the corresponding argument rule."""
+    config, paths = _config(
+        tmp_path,
+        {"match": "open_panel", "arguments": {"panel": "members"}, "action": "require_approval"},
     )
-    assert required
+    tool = _paused_navigation("open_panel", {})
+    assert await _planned_asks(config, paths, "chat_ui", tool) == [True]

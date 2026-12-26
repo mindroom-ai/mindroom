@@ -1,8 +1,7 @@
 # Agent Chat UI Actions
 
-The `chat_ui` toolkit lets an agent show parts of MindRoom Chat to the user: the Computer panel (a live view of the agent's own worker browser), the Canvas panel (an interactive web page the agent writes, which the user can answer), the Members panel, or a Settings section.
-Each call posts a notice in the current conversation that MindRoom Chat turns into the requested view.
-Success means the request was sent, not that the user saw it.
+The `chat_ui` toolkit lets an agent find and link to views in MindRoom Chat, request that Chat open a view, or show an interactive canvas.
+Opening a view does not change settings or take actions on the user's behalf.
 
 ## Enable the tool
 
@@ -23,11 +22,25 @@ agents:
 The toolkit is opt-in and works only for a configured agent replying in a Matrix conversation; teams and the owner account cannot use it.
 A subagent running as a different agent cannot use it; the replying agent must make the request.
 Canvases need a separate opt-in; see [Turn canvases on](https://docs.mindroom.chat/canvases/#turn-canvases-on).
-The agent cannot choose the recipient, room, thread, or a URL: every request goes to the current conversation and is addressed to the user the agent is answering.
+The agent cannot choose the recipient, room, thread, or an external URL for an open request: every request goes to the current conversation and is addressed to the user the agent is answering.
 
-## Actions
+## Link to a view or open it now
 
-None of the actions touches the user's own computer or browser:
+Use `find_ui(query="message spacing")` to look up a supported destination ID, its parameters, and a ready-to-paste Markdown link.
+`find_ui` sends no notice, and a link in an ordinary reply opens nothing until someone chooses it.
+A link is usually enough, for example when explaining where to find a setting or the **Usage** page to check AI spend.
+Use `open_ui(destination, params=None)` when the user wants the view opened now, passing the ID from `find_ui` rather than its URL.
+For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` focuses Message Spacing without changing it.
+Success means Chat was asked to open the view, not that the user saw it.
+Views or focused settings that need a newer Chat client still produce a readable notice on older clients.
+
+An `include_tools` list controls which functions the agent can call.
+Excluding `open_settings` also blocks `open_ui` from opening Settings, and excluding `open_panel` blocks it from opening room panels, including plugin panels.
+Approval rules for the older functions still apply when `open_ui` targets the same views.
+
+## Panels, settings, and canvases
+
+None of these actions touches the user's own computer or browser:
 
 | Call | What the user sees | What it works on | What comes back to the agent |
 | --- | --- | --- | --- |
@@ -38,7 +51,8 @@ None of the actions touches the user's own computer or browser:
 | `open_settings(section="general")` | Settings dialog | The user's Chat settings, opened at one section; nothing is changed | Nothing |
 
 - `open_panel` accepts only `members` (the default) and `computer`.
-- `open_settings` accepts `general` (the default), `account`, `notifications`, `devices`, `emojis-stickers`, `developer`, or `about`.
+- `open_settings(section="general", setting=None)` accepts canonical Settings page IDs without the `settings/` prefix, as well as the older `general`, `devices`, `emojis-stickers`, and `developer` names.
+- The seven Settings sections supported by older clients are `general` (the default), `account`, `notifications`, `devices`, `emojis-stickers`, `developer`, and `about`.
 - `show_canvas` and `read_canvas_state` exist only when canvases are turned on for the agent; [Interactive Canvases](https://docs.mindroom.chat/canvases/) covers turning them on, answers, shared state, updates, and writing pages.
 
 The Computer, Canvas, and Members panels share one place on the screen, so opening one replaces whichever is open.

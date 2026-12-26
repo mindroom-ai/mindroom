@@ -7,7 +7,7 @@ import inspect
 import json
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
@@ -106,7 +106,7 @@ def test_chat_ui_tool_registered_and_exposes_only_bounded_arguments(tmp_path: Pa
     assert tuple(inspect.signature(ChatUITools.read_canvas_state).parameters) == ("self", "canvas_event_id")
     assert inspect.signature(ChatUITools.open_panel).parameters["panel"].default == "members"
     function = toolkit_offers(ChatUITools(), "open_panel")
-    assert function.parameters["properties"]["panel"]["type"] == "string"
+    assert function.parameters["properties"]["panel"]["enum"] == ["members", "computer"]
     libraries = toolkit_offers(ChatUITools(enable_show_canvas=True), "show_canvas").parameters["properties"][
         "libraries"
     ]
@@ -159,7 +159,7 @@ def test_show_canvas_schema_documents_state_lifecycle_and_update_inputs() -> Non
 
 @pytest.mark.asyncio
 async def test_excluding_legacy_settings_does_not_offer_a_bypass(tmp_path: Path) -> None:
-    """``show_canvas`` is declared but off by default, so excluding it keeps the toolkit and its other functions."""
+    """Excluding the legacy function blocks its destinations without hiding open_ui or unrelated destinations."""
     context = _context(tmp_path)
 
     toolkit = get_tool_by_name(
@@ -286,7 +286,10 @@ async def test_canvas_notice_and_its_edit_create_no_agent_work(tmp_path: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("panel", ["members", "computer"])
-async def test_room_level_request_uses_null_thread_without_relation(tmp_path: Path, panel: str) -> None:
+async def test_room_level_request_uses_null_thread_without_relation(
+    tmp_path: Path,
+    panel: Literal["members", "computer"],
+) -> None:
     """Room-level requests must not invent a thread root or Matrix relation."""
     context = _context(tmp_path, thread_id=None, reply_to_event_id=None)
 
@@ -411,7 +414,11 @@ async def test_invalid_action_argument_is_rejected_without_sending(
     function = toolkit_offers(ChatUITools(), function_name)
 
     with tool_runtime_context(context):
-        assert json.loads(await function.entrypoint(**arguments))["status"] == "error"
+        if function_name == "open_panel":
+            with pytest.raises(ValidationError, match="panel"):
+                await function.entrypoint(**arguments)
+        else:
+            assert json.loads(await function.entrypoint(**arguments))["status"] == "error"
 
     context.client.room_send.assert_not_awaited()
 
@@ -2081,6 +2088,16 @@ async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Pat
     ("destination", "params", "wire_fields"),
     [
         ("settings/notifications", None, {"action": "open_settings", "section": "notifications"}),
+        ("settings/appearance", None, {"action": "open_settings", "section": "general"}),
+        ("settings/general", None, {"action": "open_settings", "section": "general"}),
+        ("settings/privacy", None, {"action": "open_settings", "section": "devices"}),
+        ("settings/devices", None, {"action": "open_settings", "section": "devices"}),
+        ("settings/chats", None, {"action": "open_settings", "section": "emojis-stickers"}),
+        ("settings/emojis-stickers", None, {"action": "open_settings", "section": "emojis-stickers"}),
+        ("settings/developer-tools", None, {"action": "open_settings", "section": "developer"}),
+        ("settings/developer", None, {"action": "open_settings", "section": "developer"}),
+        ("settings/mindroom", None, {"action": "open_destination", "destination": "settings/mindroom"}),
+        ("settings/computers", None, {"action": "open_destination", "destination": "settings/mindroom"}),
         ("room/panel/members", {"room": ROOM_ID, "thread": THREAD_ID}, {"action": "open_panel", "panel": "members"}),
         (
             "settings/appearance",
@@ -2158,3 +2175,21 @@ async def test_configured_panel_filters_cannot_be_bypassed(tmp_path: Path, filte
         for destination in ("room/panel/members", "room/panel/computer", "room/panel/plugin/acme/inspector"):
             assert json.loads(await toolkit.open_ui(destination))["status"] == "error"
     context.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicitly_including_only_open_ui_allows_legacy_destinations(tmp_path: Path) -> None:
+    """Opting in to open_ui is sufficient unless the operator explicitly excludes a destination family."""
+    context = _context(tmp_path)
+    toolkit = get_tool_by_name(
+        "chat_ui",
+        context.runtime_paths,
+        tool_config_overrides={"include_tools": ["open_ui"]},
+        worker_target=None,
+        tools=builtin_tool_registry(),
+    )
+    assert toolkit_function_names(toolkit) == ("open_ui",)
+    assert isinstance(toolkit, ChatUITools)
+    with tool_runtime_context(context):
+        assert json.loads(await toolkit.open_ui("settings/notifications"))["status"] == "ok"
+        assert json.loads(await toolkit.open_ui("room/panel/members"))["status"] == "ok"

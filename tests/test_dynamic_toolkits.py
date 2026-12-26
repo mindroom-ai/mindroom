@@ -1414,7 +1414,7 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
 
     browser_matches = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, "browser"))["matches"])]
     assert set(browser_matches[:2]) == {"browser_read", "browser_control"}
-    assert {"open_settings", "show_canvas", "read_canvas_state"}.isdisjoint(browser_matches)
+    assert {"find_ui", "open_ui", "open_settings", "show_canvas", "read_canvas_state"}.isdisjoint(browser_matches)
 
     screenshot_matches = [
         m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, "screenshot"))["matches"])
@@ -1441,8 +1441,10 @@ def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path)
     agent = _code_agent(config, tmp_path)
 
     assert sorted(function.name for function in _toolkit(agent, "chat_ui").functions) == [
+        "find_ui",
         "open_panel",
         "open_settings",
+        "open_ui",
     ]
 
 
@@ -1450,6 +1452,7 @@ def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path)
     ("options", "available"),
     [
         ({"include_tools": ["open_panel"]}, "open_panel"),
+        ({"include_tools": ["open_ui"]}, "open_ui"),
         ({"enable_show_canvas": True, "include_tools": ["show_canvas"]}, "show_canvas"),
     ],
 )
@@ -1471,7 +1474,7 @@ def test_chat_ui_instructions_never_point_at_a_missing_function(
     assert description is not None
     for name in set(builtin_tool_registry().entries["chat_ui"].function_names) - {available}:
         assert f"{name}(" not in instructions
-        assert f"{name}(" not in description
+        assert name not in description
     assert "a canvas cannot." not in instructions
     prompt = _build_prompt(agent)
     assert "chat_ui only affects MindRoom Chat" in prompt
@@ -1513,9 +1516,11 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     agent = _code_agent(config, tmp_path, **narrowing)
     chat_ui = _toolkit(agent, "chat_ui")
 
-    assert [function.name for function in chat_ui.functions] == ["open_settings"]
+    expected = ["find_ui", "open_settings"] if narrowed_by == "approval" else ["open_settings"]
+    assert [function.name for function in chat_ui.functions] == expected
     for text in (_build_prompt(agent), chat_ui.guidance or ""):
         assert "chat_ui only affects MindRoom Chat" in text
+        assert ("Use find_ui to include copyable in-app links" in text) == ("find_ui" in expected)
         assert "a canvas cannot." not in text
         assert "https://cdn.jsdelivr.net/npm/" not in text
         assert _CANVAS_EXAMPLE_BULLET not in text

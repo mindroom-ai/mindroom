@@ -181,6 +181,7 @@ The `chat_ui` toolkit exposes two new functions while preserving existing tool n
 Tool restrictions and approval policies stay strictly equivalent so `open_ui` never bypasses existing controls:
 - `ToolkitFinishing` records explicit `exclude_tools` names so `open_ui` refuses any `settings` or `settings/*` destination when `open_settings` is excluded and refuses any `room/panel/*` destination (including plugin panels) when `open_panel` is excluded, while explicit `include_tools` allowlists continue to control which functions are offered.
 - `ToolMetadata.approval_aliases` accepts `ApprovalAlias | tuple[ApprovalAlias, ...]` (preserving the existing `ApprovalAlias` constructor and single-alias API), and `chat_ui` registers `open_ui` against both `open_settings` and `open_panel` approval judges so existing approval rules on `open_settings` or `open_panel` (including argument-specific rules) also gate equivalent `open_ui` calls and fail closed on missing or invalid `destination` arguments.
+- A timed grant for `open_ui` is limited to the approved destination rather than shared across destinations.
 
 Sender and room binding stay strict on agent requests:
 - For `room/panel/computer`, trusted agent requests remain bound to the authenticated requesting agent; if `params` includes `agent`, both backend validation and Chat reject any value that does not match the requesting `agent_user_id` instead of redirecting to another agent or silently dropping `agent` during downgrade.
@@ -189,8 +190,8 @@ Sender and room binding stay strict on agent requests:
 Wire downgrade rules preserve older Chat clients automatically whenever an exact v1 equivalent exists:
 - `room/panel/computer` (with no `agent` param or an `agent` param matching the requesting agent, and no cross-room params) emits `action: "show_computer"` through the existing per-reply deduplication lock (`_show_computer`).
 - `room/panel/members` emits `action: "open_panel", panel: "members"`.
-- `settings/<pageId>` without `setting` emits `action: "open_settings", section: "<pageId or legacy section>"`.
-- All other destinations (individual settings with `?setting=`, Connections views, app pages, room settings, room dialogs, `subagents`/`workflow`/`canvas` panels, and plugin panels or pages) emit `action: "open_destination"`.
+- An unfocused Settings page emits `action: "open_settings"` only when it is one of the seven pages older clients know, and always uses its declared legacy section (`general`, `account`, `notifications`, `devices`, `emojis-stickers`, `developer`, or `about`) regardless of the caller's spelling.
+- All other destinations, including newer Settings pages and focused settings, emit `action: "open_destination"`.
 
 Every emitted `m.notice` also includes a readable plain-text fallback `body` describing the target so older Chat builds that cannot render unknown `open_destination` notices and non-MindRoom Matrix clients still show clear text without broken links.
 

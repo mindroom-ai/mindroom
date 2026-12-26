@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 
 __all__ = ["ChatUITools", "show_computer_once"]
 
+_SidePanel = Literal["members", "computer"]
 # The libraries MindRoom Chat serves to canvas pages itself.
 _CanvasLibrary = Literal["chartjs", "d3", "mermaid", "katex"]
 
@@ -451,16 +452,15 @@ class ChatUITools(Toolkit):
 
     @tool(offer_background_after=False)
     async def open_ui(self, destination: str, params: dict[str, str] | None = None) -> str:
-        """Ask Chat to open a destination now for the requester. No settings change. For a link, use find_ui.
+        """Ask Chat to open a destination now for the requester. No settings change.
 
         Args:
-            destination: Destination ID from find_ui, not its URL.
+            destination: Chat destination ID, not its URL.
             params: String parameters for this destination.
 
         """
         return await self._open_destination(destination, params, source="open_ui")
 
-    @tool(offer_background_after=False)
     async def open_settings(self, section: str = "general", setting: str | None = None) -> str:
         """Open Chat Settings at a section and optionally focus a setting, without changing it."""
         return await self._open_destination(
@@ -469,8 +469,7 @@ class ChatUITools(Toolkit):
             source="open_settings",
         )
 
-    @tool(offer_background_after=False)
-    async def open_panel(self, panel: str = "members") -> str:
+    async def open_panel(self, panel: _SidePanel = "members") -> str:
         """Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically.
 
         Args:
@@ -502,7 +501,7 @@ class ChatUITools(Toolkit):
             return self._payload("error", action=source, message=values)
         if action == "show_computer":
             return await self._show_computer(context, requester_id)
-        body, action_fields = self._destination_notice(resolved, action, destination, values)
+        body, action_fields = self._destination_notice(resolved, action, values)
         return await self._send_validated_action(context, requester_id, action, body, action_fields)
 
     def _check_destination_offered(self, resolved: ValidatedDestination, source: str, action: str) -> None:
@@ -543,17 +542,16 @@ class ChatUITools(Toolkit):
     def _destination_notice(
         resolved: ValidatedDestination,
         action: str,
-        destination: str,
         values: dict[str, str],
     ) -> tuple[str, dict[str, object]]:
         # LEGACY_COMPAT: Retain v1 notices accepted by Chat clients predating open_destination.
         # Legacy format: section/panel fields and a dedicated Computer action from Chat's immutable v1 protocol.
         # Last legacy release: v2026.12.702 is the latest backend tag before the destination implementation.
-        # Handling: use a catalog-declared downgrade only for the same target; keep recognized legacy page spellings.
+        # Handling: use only the exact legacy action and value declared for the resolved destination.
         # Coverage: tests/test_chat_ui_contract_fixture.py and tests/test_chat_ui_tools.py.
         wire = resolved.wire
         if wire is not None and action == wire.legacy_action and wire.legacy_field is not None:
-            value = destination.removeprefix("settings/") if destination in resolved.aliases else wire.legacy_value
+            value = wire.legacy_value
             body = (
                 f"Open Settings ({value}) in MindRoom Chat."
                 if action == "open_settings"

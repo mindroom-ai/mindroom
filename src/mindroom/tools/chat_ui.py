@@ -35,27 +35,21 @@ def _resolve_call(destination: object, params: object) -> ValidatedDestination |
         return None
 
 
-def _settings_projections(
-    resolved: ValidatedDestination,
-    *,
-    excluding: str | None = None,
-) -> list[Mapping[str, object]]:
+def _settings_sections(resolved: ValidatedDestination) -> tuple[str, ...]:
     if resolved.legacy_tool != "open_settings":
-        return []
+        return ()
     if resolved.destination == "settings":
         # The settings root opens at the legacy default when it does not focus a tile.
         resolved = validate_ui_destination("settings/general")
-    setting = {"setting": resolved.params["setting"]} if "setting" in resolved.params else {}
-    return [
-        {"section": section, **setting}
-        for destination in (resolved.destination, *resolved.aliases)
-        if (section := destination.removeprefix("settings/")) != excluding
-    ]
+    return tuple(destination.removeprefix("settings/") for destination in (resolved.destination, *resolved.aliases))
 
 
 def _judge_open_ui_as_settings(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
     resolved = _resolve_call(arguments.get("destination"), arguments.get("params"))
-    return None if resolved is None else _settings_projections(resolved)
+    if resolved is None:
+        return None
+    setting = {"setting": resolved.params["setting"]} if "setting" in resolved.params else {}
+    return [{"section": section, **setting} for section in _settings_sections(resolved)]
 
 
 def _judge_open_ui_as_panel(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
@@ -76,8 +70,16 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
     resolved = _resolve_call(f"settings/{section}", {"setting": setting} if setting is not None else None)
     if resolved is None:
         return None
-    # An omitted section does not participate in the initial argument-rule match.
-    return _settings_projections(resolved, excluding=section if "section" in arguments else None)
+    # Keep every other argument as sent; an omitted section has not been judged in either spelling.
+    return [
+        {**arguments, "section": equivalent}
+        for equivalent in _settings_sections(resolved)
+        if equivalent != arguments.get("section")
+    ]
+
+
+def _judge_panel_default(arguments: Mapping[str, object]) -> list[Mapping[str, object]]:
+    return [] if "panel" in arguments else [{**arguments, "panel": "members"}]
 
 
 @register_tool_with_metadata(
@@ -123,6 +125,7 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
             ApprovalAlias(judged_as="open_panel", judge=_judge_open_ui_as_panel),
         ),
         "open_settings": ApprovalAlias(judged_as="open_settings", judge=_judge_settings_aliases),
+        "open_panel": ApprovalAlias(judged_as="open_panel", judge=_judge_panel_default),
     },
     managed_init_args=(ToolManagedInitArg.TOOL_OUTPUT_WORKSPACE_ROOT, ToolManagedInitArg.FILE_ACCESS),
 )

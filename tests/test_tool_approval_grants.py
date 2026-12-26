@@ -53,6 +53,7 @@ from mindroom.tool_approval_grants import (
     is_current_grant_operation,
 )
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.approval_card_helpers import (
     card_content,
     card_is_terminal,
@@ -649,6 +650,47 @@ async def test_republished_receipt_aliases_remain_terminal(
         continuation = await journal.principal("agent@code").approvals.approval_continuation("subsequent")
         assert continuation is not None
         assert continuation.calls[0].decision.value == "approved"
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_computer_timed_grant_does_not_approve_settings_in_the_same_thread(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """Approving Computer for a duration cannot satisfy an independent Settings approval."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path)
+    config = Config()
+    tools = builtin_tool_registry()
+
+    async def card(name: str, destination: str) -> str:
+        tool = ToolExecution(
+            tool_call_id=f"call-{name}",
+            tool_name="open_ui",
+            tool_args={"destination": destination},
+            requires_confirmation=True,
+            approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
+        )
+        call = ApprovalCall(
+            tool_call_id=f"call-{name}",
+            tool_name="open_ui",
+            invoking_agent="code",
+            toolkit_name="chat_ui",
+            expires_at_ns=9_000_000_000_000_000_000,
+        )
+        operation = timed_grant_operation(config, tool, call, tools=tools)
+        assert operation is not None
+        return await _card(journal, manager, name, tool_name="open_ui", grant_op=operation)
+
+    try:
+        first = await card("computer", "room/panel/computer")
+        assert (await _approve(manager, first)).consumed
+        await card("computer-later", "room/panel/computer")
+        await card("settings", "settings/appearance")
+        assert await _call_row(journal, "computer-later") == ("approved", "@human:test")
+        assert await _call_row(journal, "settings") == (None, None)
     finally:
         await manager.shutdown()
 
@@ -1408,6 +1450,12 @@ def test_action_dispatched_scheduled_calls_never_offer_any_arguments(
         ("unsplash", "unsplash", "action", ("search", "get", "download")),
         ("file_generation", "generate_file", "format", ("txt", "pdf", "code")),
         ("visualization", "create_chart", "chart_type", ("bar", "line", "scatter")),
+        (
+            "chat_ui",
+            "open_ui",
+            "destination",
+            ("room/panel/computer", "settings/general", "connections/models"),
+        ),
     ],
 )
 def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(

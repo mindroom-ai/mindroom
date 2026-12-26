@@ -242,6 +242,10 @@
             "properties": {
               "panel": {
                 "type": "string",
+                "enum": [
+                  "members",
+                  "computer"
+                ],
                 "description": "members or computer."
               }
             },
@@ -266,13 +270,13 @@
         },
         {
           "name": "open_ui",
-          "description": "Ask Chat to open a destination now for the requester. No settings change. For a link, use find_ui.",
+          "description": "Ask Chat to open a destination now for the requester. No settings change.",
           "parameters": {
             "type": "object",
             "properties": {
               "destination": {
                 "type": "string",
-                "description": "Destination ID from find_ui, not its URL."
+                "description": "Chat destination ID, not its URL."
               },
               "params": {
                 "type": "object",

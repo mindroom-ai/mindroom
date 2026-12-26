@@ -344,7 +344,8 @@ async def evaluate_tool_approval(
 
     A call of a function with an approval ``alias`` also needs approval when a call of the function it is judged as,
     one its ``judge`` names, would under that function's own rules; when its arguments cannot tell, whenever those
-    rules may ask. ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
+    rules may ask. Alternate arguments for the same function can add a requirement specific to those arguments.
+    ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
     MCP hints require a registered toolkit owner, supplied via ``toolkit_name`` or the matching active call.
     A function name alone never establishes MCP ownership.
     """
@@ -402,6 +403,7 @@ async def evaluate_tool_approval(
                 dict(judged_arguments),
                 agent_name,
                 default_timeout=default_timeout,
+                original_arguments=arguments if item.judged_as == tool_name else None,
             )
             if judged[0]:
                 return judged
@@ -444,6 +446,7 @@ async def _evaluate_rules(
     agent_name: str,
     *,
     default_timeout: float,
+    original_arguments: Mapping[str, Any] | None = None,
     toolkit_name: str | None = None,
     resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, float]:
@@ -461,10 +464,15 @@ async def _evaluate_rules(
         resolve_mcp_read_only=resolve_mcp_read_only,
     )
     if rule is None:
-        return config.tool_approval.default == "require_approval", default_timeout
+        return original_arguments is None and config.tool_approval.default == "require_approval", default_timeout
     timeout_seconds = policy.rule_timeout(rule, default_timeout)
     if rule.script is None:
-        return rule.action != "auto_approve", timeout_seconds
+        # A fixed fallback that also matched the supplied arguments already lost to the original allowlist.
+        return (
+            rule.action != "auto_approve"
+            and (original_arguments is None or not rule.matches_arguments(original_arguments)),
+            timeout_seconds,
+        )
 
     module, resolved_path = _load_script_module(rule.script, runtime_paths)
     check = getattr(module, "check", None)

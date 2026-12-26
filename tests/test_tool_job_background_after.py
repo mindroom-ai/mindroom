@@ -16,6 +16,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.calculator import CalculatorTools
+from mindroom.custom_tools.chat_ui import ChatUITools
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.custom_tools.job import JobTools
@@ -819,6 +820,28 @@ def test_background_after_schema_omits_default_description_and_formats_caps(tmp_
         "description": "Default: 0s (backgrounds immediately).",
     }
     assert "wait time in seconds" in (JobTools(_runtime_paths(tmp_path)).instructions or "")
+
+
+@pytest.mark.asyncio
+async def test_legacy_chat_ui_calls_keep_their_managed_job_schema(tmp_path: Path) -> None:
+    """Managed replies still offer the legacy wait budgets and the bounded panel enum."""
+    context, runtime = await _managed_context(tmp_path)
+    tools = toolkit_job_tools(ChatUITools(), authored_name="chat_ui")
+    actor = job_actor(*tools.values())
+    raw_defs = tuple(tool.function.definition() for tool in tools.values())
+    try:
+        async with execution_resources():
+            with tool_runtime_context(context):
+                projected = {definition.name: definition for definition in offered_definitions(actor, raw_defs)}
+        for name in ("open_settings", "open_panel"):
+            schema = projected[name].parameters
+            assert schema["properties"]["background_after"] == background_after_schema(None)
+            assert "background_after" not in schema.get("required", [])
+        assert projected["open_panel"].parameters["properties"]["panel"]["enum"] == ["members", "computer"]
+        for name in ("find_ui", "open_ui"):
+            assert "background_after" not in projected[name].parameters["properties"]
+    finally:
+        await runtime.shutdown()
 
 
 @pytest.mark.asyncio
