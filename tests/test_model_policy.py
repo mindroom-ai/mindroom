@@ -11,10 +11,8 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.model_policy import (
     ModelPolicyError,
+    _entity_allowed_models,
     check_model_allowed,
-    entities_selectable_models,
-    entity_allowed_models,
-    require_model_allowed,
     selectable_models,
     transitive_fallback_refusal,
 )
@@ -44,7 +42,7 @@ def _config(**overrides: object) -> Config:
 def test_absent_fence_is_unrestricted() -> None:
     """An agent without ``allowed_models`` keeps today's behavior and answers every configured model."""
     config = _config(agents={"coder": AgentConfig(display_name="C", role="R", model=_LOCAL)})
-    assert entity_allowed_models(config, "coder") is None
+    assert _entity_allowed_models(config, "coder") is None
     assert check_model_allowed(config, "coder", _CLOUD, site="test") is None
     assert selectable_models(config, ["coder"]) == frozenset(config.models)
 
@@ -131,7 +129,9 @@ def test_transitive_fallback_inside_fence_is_allowed() -> None:
     config = Config.model_validate(
         {
             "models": models,
-            "agents": {"coder": AgentConfig(display_name="C", role="R", model=_LOCAL, allowed_models=[_LOCAL, "default"])},
+            "agents": {
+                "coder": AgentConfig(display_name="C", role="R", model=_LOCAL, allowed_models=[_LOCAL, "default"]),
+            },
         },
     )
     assert transitive_fallback_refusal(config, "coder", _LOCAL) is None
@@ -147,7 +147,7 @@ def test_team_fence_is_member_intersection() -> None:
         },
         teams={"crew": TeamConfig(display_name="Crew", role="R", agents=["local_only", "both", "open"])},
     )
-    assert entity_allowed_models(config, "crew") == {_LOCAL}
+    assert _entity_allowed_models(config, "crew") == {_LOCAL}
     assert selectable_models(config, ["crew"]) == {_LOCAL}
     assert check_model_allowed(config, "crew", _CLOUD, site="test") is not None
 
@@ -161,7 +161,7 @@ def test_team_without_fenced_members_is_unrestricted() -> None:
         },
         teams={"crew": TeamConfig(display_name="Crew", role="R", agents=["a", "b"])},
     )
-    assert entity_allowed_models(config, "crew") is None
+    assert _entity_allowed_models(config, "crew") is None
     assert selectable_models(config, ["crew"]) == frozenset(config.models)
 
 
@@ -175,19 +175,16 @@ def test_selectable_models_intersects_addressable_entities() -> None:
     )
     assert selectable_models(config, ["coder", "planner"]) == frozenset()
     assert selectable_models(config, ["coder"]) == {_LOCAL}
-    per_entity = entities_selectable_models(config, ["coder", "planner"])
-    assert per_entity == {"coder": {_LOCAL}, "planner": {_CLOUD}}
+    assert selectable_models(config, ["planner"]) == {_CLOUD}
 
 
-def test_require_model_allowed_names_entity_model_and_fence() -> None:
+def test_a_refusal_names_the_entity_model_and_fence() -> None:
     """A refusal names the entity, the refused alias, and the aliases it may use."""
     config = _config(agents={"coder": AgentConfig(display_name="C", role="R", model=_LOCAL, allowed_models=[_LOCAL])})
-    with pytest.raises(ModelPolicyError) as raised:
-        require_model_allowed(config, "coder", _CLOUD, site="turn")
-    assert raised.value.entity == "coder"
-    assert raised.value.model == _CLOUD
-    assert raised.value.allowed_models == (_LOCAL,)
-    assert "turn" in str(raised.value)
+    denial = check_model_allowed(config, "coder", _CLOUD, site="turn")
+    assert denial is not None
+    assert (denial.entity, denial.model, denial.allowed_models) == ("coder", _CLOUD, (_LOCAL,))
+    assert "turn" in str(denial)
 
 
 def test_fenced_agent_refuses_disallowed_thread_override(tmp_path: Path) -> None:

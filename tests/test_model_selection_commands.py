@@ -1142,4 +1142,7 @@ def test_thread_override_allowed_for_every_addressable_entity_is_applied(tmp_pat
     )
     paths = runtime_paths_for(config)
     assert _run_model_command(config, "shared", USER).startswith("✅")
-    assert resolve_thread_model_override(paths, "$root", config=config).active == {"coder": "shared", "planner": "shared"}
+    assert resolve_thread_model_override(paths, "$root", config=config).active == {
+        "coder": "shared",
+        "planner": "shared",
+    }
