@@ -236,6 +236,8 @@ class ChatUITools(Toolkit):
             lines.append(_CANVAS_EXAMPLES_HINT)
         if {"show_canvas", "open_panel"} <= enabled:
             lines.append(_REAL_WEBSITE_HINT)
+        if {"show_canvas", "read_canvas_state"} <= enabled:
+            lines.append("Use read_canvas_state to read state from canvases shown with share_state=true.")
         # Remote assets include the library source, and the libraries hint says no other source works.
         if "show_canvas" in enabled and self._canvas_remote_assets:
             lines.append(_CANVAS_REMOTE_ASSETS_HINT)
@@ -590,7 +592,7 @@ class ChatUITools(Toolkit):
         Vars (--mr-*, e.g. var(--mr-bg)): bg, surface, surface-raised, border, text, text-muted, accent, accent-text, success, warning, danger, radius, font; window.mindroom.colorScheme (light|dark).
 
         Submit & state: nothing reaches you until commit via window.mindroom.submit(data, {label: "short summary"}) (<512KB JSON; decimals as text) or <form data-mindroom-label="...">. User confirms before Canvas response (<canvas_event_id>, revision <event_id>): <label> + JSON (older = earlier) or Canvas error (<canvas_event_id>, revision <event_id>): + lines.
-        Auto-persist inputs/selects/textareas via stable id/name (not type=password/hidden/autocomplete="off"; rename id if meaning changes; redraw on restored input). Other state: call window.mindroom.saveState(v) on change (<=256K chars JSON; larger throws); restore from window.mindroom.state on load (undefined if unset; read defensively). Device-local (100 recent) unless share_state=true (at creation; user notified; room-readable via read_canvas_state without submit; no secrets).
+        Auto-persist inputs/selects/textareas via stable id/name (not type=password/hidden/autocomplete="off"; rename id if meaning changes; redraw on restored input). Other state: call window.mindroom.saveState(v) on change (<=256K chars JSON; larger throws); restore from window.mindroom.state on load (undefined if unset; read defensively). Device-local (100 recent) unless share_state=true (at creation; user notified; room-readable without submit; no secrets).
 
         path reads immediately: call ONLY after file writes finish, never in parallel. Success = request sent, not opened/answered.
 
@@ -599,7 +601,7 @@ class ChatUITools(Toolkit):
             html: Inline HTML; pass html or path, never both (one required on update).
             path: Workspace HTML path instead of html; finish writes first (one required on update).
             canvas_event_id: Original $ID in this conversation to replace in place; still needs html or path, cannot reopen unchanged.
-            share_state: Expose state to read_canvas_state (on create; kept on update).
+            share_state: Share state with the room (on create; kept on update).
             inline: Show inline vs side panel (on create; kept on update).
             raw: Omit Chat styles/vars (per revision; re-pass on update).
             width: Target width px, 320-2560 (per revision; panel uses own).

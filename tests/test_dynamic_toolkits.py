@@ -1303,6 +1303,7 @@ async def test_tool_search_suggests_code_mode_only_when_eager(tmp_path: Path, co
         ("chat_ui", ("show_canvas", "read_canvas_state")),
         ({"chat_ui": {"enable_show_canvas": True}}, ()),
         ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["open_settings"]}}, ("open_settings",)),
+        ({"chat_ui": {"enable_show_canvas": True, "exclude_tools": ["read_canvas_state"]}}, ("read_canvas_state",)),
     ],
 )
 def test_chat_ui_instructions_map_only_the_enabled_functions(
@@ -1325,6 +1326,7 @@ def test_chat_ui_instructions_map_only_the_enabled_functions(
     for name in builtin_tool_registry().entries["chat_ui"].function_names:
         assert f"\n- {name}(" not in prompt
     assert prompt.count(_CANVAS_EXAMPLE_BULLET) == ("show_canvas" not in excluded)
+    assert ("Use read_canvas_state" in prompt) == ("read_canvas_state" not in excluded)
     # With show_canvas beside open_panel, the agent learns that a real website needs the Computer panel, not a canvas.
     assert ("a canvas cannot." in prompt) is ("show_canvas" not in excluded)
     if "show_canvas" not in excluded:
@@ -1473,7 +1475,7 @@ def test_chat_ui_instructions_never_point_at_a_missing_function(
     assert instructions is not None
     assert description is not None
     for name in set(builtin_tool_registry().entries["chat_ui"].function_names) - {available}:
-        assert f"{name}(" not in instructions
+        assert name not in instructions
         assert name not in description
     assert "a canvas cannot." not in instructions
     prompt = _build_prompt(agent)
@@ -1669,7 +1671,7 @@ def test_unsupported_models_use_portable_tool_search(
 
 @pytest.mark.asyncio
 async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Path) -> None:
-    """The deferred catalog exposes both browser and chat_ui Computer/Members panel discovery without coupling."""
+    """The deferred catalog and search expose Chat destinations without coupling them to browser tools."""
     raw = _base_config_data()
     raw["agents"]["code"]["tools"] = [  # type: ignore[index]
         {"browser": {"defer": True}},
@@ -1681,9 +1683,10 @@ async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Pa
 
     catalog = next(block for block in agent.prompt.instructions if block.startswith("## Deferred Tools\n"))
     assert "chat_ui.open_panel" not in catalog
-    assert "Computer/Members panels" in catalog
+    assert "Computer/Members panels, Settings, Connections" in catalog
     assert (await _search(agent, "browser"))["matches"][0]["toolkit"] == "browser"
-    assert any(match["toolkit"] == "chat_ui" for match in (await _search(agent, "computer"))["matches"])
+    for query in ("computer", "members", "settings", "connections"):
+        assert any(match["toolkit"] == "chat_ui" for match in (await _search(agent, query))["matches"]), query
 
 
 class _CrmTools(Toolkit):

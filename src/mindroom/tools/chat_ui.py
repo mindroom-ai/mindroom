@@ -86,7 +86,10 @@ def _judge_panel_default(arguments: Mapping[str, object]) -> list[Mapping[str, o
     name="chat_ui",
     file_access=ToolFileAccess.AGENT,
     display_name="Chat UI",
-    description="Find and open MindRoom Chat destinations or show interactive canvases (when enabled)",
+    description=(
+        "Find or open MindRoom Chat destinations (Computer/Members panels, Settings, Connections); "
+        "show interactive canvases when enabled"
+    ),
     category=ToolCategory.COMMUNICATION,
     status=ToolStatus.AVAILABLE,
     setup_type=SetupType.NONE,
