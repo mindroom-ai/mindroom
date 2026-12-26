@@ -3429,6 +3429,7 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
         (200_000, CompactionConfig(), "deferred", "160k/184k"),
         (200_000, CompactionConfig(), "filtered", "160k/184k"),
         (200_000, CompactionConfig(threshold_tokens=199_000), "none", "184k"),
+        (200_000, CompactionConfig(threshold_tokens=183_600), "none", "184k"),
         (200_000, CompactionConfig(enabled=False), "direct", ""),
         (None, CompactionConfig(), "direct", ""),
         (4_000, CompactionConfig(), "none", ""),
@@ -3464,10 +3465,16 @@ async def test_reply_explains_automatic_compaction_only_when_available(
         assert "MindRoom compacts your context" not in stable
         return
     trigger, _, limit = budget.partition("/")
-    thresholds = f"{trigger} tokens (the second number after `ctx`)" + (f", and no later than {limit}" if limit else "")
-    assert (
-        f"never reply to them.\n\nMindRoom compacts your context automatically once it passes {thresholds}:" in stable
+    thresholds = (
+        f"between {trigger} (the second number after `ctx`) and {limit} tokens"
+        if limit
+        else f"at {trigger} tokens (the second number after `ctx`)"
     )
+    assert (
+        f"never reply to them.\n\nMindRoom compacts your context automatically {thresholds}, "
+        "also in the middle of a turn: earlier messages become a summary and you go on with the same work. "
+        "So a filling context is never a reason to end your turn, wrap up, hand work over or skip steps."
+    ) in stable
     assert ("compact sooner with `compact_context`" in stable) == (surface in {"direct", "deferred"})
 
 
@@ -4154,7 +4161,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
     member_prompt = writer_requests[0].messages[0].get_content_string()
-    assert "and no later than 48k:" in member_prompt
+    assert "and 48k tokens, also in the middle of a turn:" in member_prompt
     assert "compact sooner" not in member_prompt
     [meter] = [m for request in writer_requests for m in request.messages if is_consumable_runtime_event(m)]
     assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in meter.get_content_string()
@@ -4166,7 +4173,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     leader_requests = team.models["default"].requests
     assert len(leader_requests) == 2
     leader_prompt = leader_requests[0].messages[0].get_content_string()
-    assert "and no later than 100k:" in leader_prompt
+    assert "and 100k tokens, also in the middle of a turn:" in leader_prompt
     assert "compact sooner" not in leader_prompt
     assert any(message.meta.runtime_event == "wake" for message in leader_requests[0].messages)
     assert not any(is_consumable_runtime_event(message) for message in leader_requests[1].messages)

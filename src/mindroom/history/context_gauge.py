@@ -329,13 +329,17 @@ def context_meter_instructions(
     trigger, limit = plan.trigger_tokens, plan.limit_tokens
     if not plan.automatic_compaction or not plan.text_compaction_available or trigger is None:
         return _CONTEXT_METER_INSTRUCTIONS
-    threshold = f"{_format_tokens(trigger)} tokens (the second number after `ctx`)"
-    if limit is not None and limit != trigger:
-        threshold += f", and no later than {_format_tokens(limit)}"
+    trigger_label = _format_tokens(trigger)
+    limit_label = _format_tokens(limit) if limit is not None else trigger_label
+    threshold = (
+        f"at {trigger_label} tokens (the second number after `ctx`)"
+        if trigger_label == limit_label
+        else f"between {trigger_label} (the second number after `ctx`) and {limit_label} tokens"
+    )
     guidance = (
-        f"MindRoom compacts your context automatically once it passes {threshold}: "
-        "earlier messages become a summary and you continue the same work. "
-        "A filling context is never a reason to stop, wrap up, hand work over or skip steps."
+        f"MindRoom compacts your context automatically {threshold}, "
+        "also in the middle of a turn: earlier messages become a summary and you go on with the same work. "
+        "So a filling context is never a reason to end your turn, wrap up, hand work over or skip steps."
     )
     if has_compact_tool:
         guidance += " You can also compact sooner with `compact_context`, for example between phases of the work."
