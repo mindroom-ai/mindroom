@@ -5,6 +5,8 @@ The optional `personal_agents` section gives each person onboarded through [`per
 Use `private` when one shared agent with separate state per requester is enough, and `personal_agents` when each person needs an agent others can mention or put in a team.
 A generated agent is a personal agent in the sense of the [egress broker](https://docs.mindroom.chat/deployment/egress-broker/) and [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/) pages only when its worker scope, from the template's `agent` or `defaults.worker_scope`, is `user` or `user_agent`.
 
+A generated personal agent can use [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) only on behalf of its owner, even if someone else can talk to the agent.
+
 ## Setup
 
 ```yaml
