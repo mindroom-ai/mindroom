@@ -74,7 +74,7 @@ from mindroom.timing import (
     get_dispatch_pipeline_timing,
 )
 from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord, canonicalize_turn_record
-from mindroom.turns.facts import command_for, is_voice_echo
+from mindroom.turns.facts import command_for, is_voice_echo, source_disposition_for
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
 if TYPE_CHECKING:
@@ -401,12 +401,24 @@ class TurnIngress:
             if local is None:
                 # A message edited to a command inside a batch was conversation there, and replays as that.
                 recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
-                # So does one whose model reply was already written: the turn record names no reply until it ends.
-                reply = await self.deps.interactive_questions.replies.for_sources((prepared_event.event_id,))
-                if (recorded is not None and recorded.is_coalesced) or (reply is not None and reply.reply_sequence > 0):
+                # So does one whose model reply was already written.
+                if (recorded is not None and recorded.is_coalesced) or await self._reply_written(prepared_event):
                     facts = replace(facts, suppress_command=True)
                 # The queue still runs it as a command, and can wait for a withdrawn edit without holding up the room.
                 is_command = False
+        elif (
+            not is_command
+            and turn_dispatch_recovery_active()
+            and (goal := source_disposition_for(facts, command_text)) is not None
+        ):
+            # A goal the turn recorded keeps its reply. One that only a withdrawal restored may not take a reply over.
+            recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
+            if (
+                recorded is not None
+                and (recorded.source_dispositions or {}).get(prepared_event.event_id) is not goal
+                and await self._reply_written(prepared_event)
+            ):
+                facts = replace(facts, suppress_command=True)
         if is_command:
             return await self._dispatch_command_control_input(
                 room=room,
@@ -424,6 +436,11 @@ class TurnIngress:
             ticket=ticket,
         )
         return TurnDispatchOutcome.DEFERRED
+
+    async def _reply_written(self, event: PreparedIngress) -> bool:
+        """Return whether a model reply to this message was written; its turn record names none until it ends."""
+        reply = await self.deps.interactive_questions.replies.for_sources((event.event_id,))
+        return reply is not None and reply.reply_sequence > 0
 
     def _mentioned_entity_final_reply(
         self,

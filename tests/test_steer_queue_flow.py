@@ -1635,13 +1635,24 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - s
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("shown", [True, False], ids=["visible-reply", "claimed-but-unshown"])
+@pytest.mark.parametrize(
+    ("restored", "first_text", "shown"),
+    [
+        pytest.param("/model default", False, True, id="visible-reply"),
+        pytest.param("/model default", False, False, id="claimed-but-unshown"),
+        pytest.param("/goal write the report", False, True, id="goal-start"),
+        pytest.param("/goal resume", False, True, id="goal-resume"),
+        pytest.param("/goal write the report", True, True, id="goal-as-first-sent"),
+    ],
+)
 async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_command(  # noqa: PLR0915 - one restart flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    restored: str,
+    first_text: bool,
     shown: bool,
 ) -> None:
-    """A restored command never takes over a visible model reply, but still runs when no reply was shown."""
+    """A restored command or goal never takes over a visible model reply; a command still runs when none was shown."""
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -1655,10 +1666,10 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
     turn.bot.config.agents["general"].thread_mode = "thread"
     dispatcher = turn.bot._journal_dispatcher
     latest = "$question-edit"
-    original = raw(_SOURCE, "Original question", ts=1, sender=_REQUESTER)
-    command = raw("$model-edit", "/model default", ts=2, sender=_REQUESTER, replaces=_SOURCE)
+    original = raw(_SOURCE, restored if first_text else "Original question", ts=1, sender=_REQUESTER)
+    command = raw("$command-edit", restored, ts=2, sender=_REQUESTER, replaces=_SOURCE)
     question = raw(latest, "Latest question", ts=3, sender=_REQUESTER, replaces=_SOURCE)
-    server = FakeClient(events={_SOURCE: original}, relations={_SOURCE: [command]})
+    server = FakeClient(events={_SOURCE: original}, relations={} if first_text else {_SOURCE: [command]})
     monkeypatch.setattr(turn.bot.client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(turn.bot.client, "room_get_event_relations", server.room_get_event_relations)
     monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
@@ -1671,8 +1682,16 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
         monkeypatch.setattr(type(turn.runner), "_send_placeholder", stall_before_placeholder)
 
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        for event in (original, command, question):
-            await _dispatch_room_message(turn, event["event_id"], event["origin_server_ts"], event["content"])
+        if first_text:
+            # A goal waits for no debounce, so its edit is stored before the message is first read.
+            event = nio.Event.parse_event(original)
+            await admit_dispatch_event(dispatcher, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
+            content = {**question["content"]["m.new_content"], ROUTE_REVISION_KEY: [3, latest]}
+            await turn.bot.journal_principal().revise_pending(_SOURCE, content)
+            await dispatcher.drain_once()
+        else:
+            for event in (original, command, question):
+                await _dispatch_room_message(turn, event["event_id"], event["origin_server_ts"], event["content"])
         assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
         draining = asyncio.create_task(turn.bot._coalescing_gate.drain_all())
         await running.wait()
@@ -1711,6 +1730,7 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
         await recovered.bot._journal_dispatcher.drain_once()
         await drain_coalescing(recovered.bot)
 
+    assert await recovered.bot.journal_principal().goals.get(_ROOM, _SOURCE) is None
     requests = recovered.models["default"].requests
     assert len(requests) == int(shown)
     record = await recovered.bot._turn_store.get_turn_record(_SOURCE)
@@ -1720,7 +1740,7 @@ async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_
     assert [t for c in turn.homeserver.writes if (t := reply_to_event_id_from_content(c))] == [_SOURCE]
     if shown:
         contents = "\n".join(_contents(requests[0]))
-        assert "/model default" in contents
+        assert restored in contents
         assert "Latest question" not in contents
         completed = await _reply(recovered, _SOURCE)
         assert (completed.reply_id, completed.event_id) == (interrupted.reply_id, interrupted.event_id)
