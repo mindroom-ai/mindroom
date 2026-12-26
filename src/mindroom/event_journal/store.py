@@ -380,7 +380,7 @@ class EventJournalStore:
         return await self.backend.read(lambda t: room_claims.saved_owner(t, room_id, event_id, purpose))
 
     async def command_checkpoint_is_local(self, agent_name: str, room_id: str, event_id: str) -> bool | None:
-        """Distinguish local, other-agent, and absent command checkpoints without exposing turn data."""
+        """Say who started this command or committed its answer: us (True), another agent (False), or nobody (None)."""
         agents = await self.backend.read(lambda t: turn_rows.command_checkpoint_agents(t, room_id, event_id))
         return agent_name in agents if agents else None
 

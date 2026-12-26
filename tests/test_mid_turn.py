@@ -50,7 +50,9 @@ from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.providers import registry as provider_registry
 from mindroom.redaction import redact_sensitive_text
+from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator, _Conversation
+from mindroom.response_sources import Owned, ResponseSources
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_jobs.consumption import set_consumption_storage
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -66,7 +68,9 @@ from tests.cpu_budget_helpers import cpu_budget
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.judgment_helpers import install_judgment_post
+from tests.response_runner_helpers import _bot
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import request_envelope
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.tool_job_helpers import (
@@ -2836,6 +2840,7 @@ async def _steers_after_tool_batch(queue: _Conversation) -> tuple[bool | None, l
     ],
 )
 async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for_the_lock(
+    tmp_path: Path,
     mode: MidTurnMode,
     *,
     stopped_earlier: bool,
@@ -2843,7 +2848,8 @@ async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for
     cancel: bool,
 ) -> None:
     """A split holds Bob's notice through edits, but his dispatch can stop an intervening job reply."""
-    lifecycle = ResponseLifecycleCoordinator()
+    runner = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
+    lifecycle = runner.lifecycle_coordinator
     bob = request_envelope(thread_id="$thread", reply_to_event_id="$bob", user_id=_OTHER, prompt="Use the other file")
     alice = request_envelope(thread_id="$thread", reply_to_event_id="$alice", user_id=_REQUESTER)
     queue = lifecycle._conversation_for(bob.target)
@@ -2891,9 +2897,10 @@ async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for
             () if cancel else ({"event_id": "$bob", "state": "steering" if stops_job else "queued"},)
         )
 
-    async def bobs_reply() -> None:
+    async def bobs_reply() -> Owned:
         assert not queue._waiting_entries
         assert notice.stopped_reply is (stopped_earlier or stops_job)
+        return Owned()
 
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(
@@ -2907,19 +2914,22 @@ async def test_held_follow_up_only_signals_again_when_its_own_dispatch_waits_for
         )
         await asyncio.wait_for(job_running.wait(), JOB_TEST_TIMEOUT)
         assert queue.pending_human_messages == 0  # Bob's job can take the lock while his message is still in prep.
-        dispatch = replace(bob, body="Final prepared prompt")
+        dispatch = bob if stopped_earlier else replace(bob, body="Final prepared prompt")
         waiting = tasks.create_task(
-            lifecycle.run_locked_response(
-                target=dispatch.target,
-                response_envelope=dispatch,
-                pipeline_timing=None,
+            runner._run_locked_response_lifecycle(
+                ResponseRequest(
+                    thread_history=[],
+                    prompt=dispatch.body,
+                    response_envelope=dispatch,
+                    sources=ResponseSources(("$bob",), ("$bob",)),
+                    notices=(notice,),
+                    mid_turn_mode=mode,
+                ),
+                response_kind="agent",
                 locked_operation=bobs_reply,
-                notices=(notice,),
-                mid_turn_mode=mode,
             ),
         )
         await asyncio.sleep(0)  # Give dispatch its first synchronous slice, which ends waiting for the busy lock.
-        assert queue.pending_human_messages == 1
         (pending,) = queue.pending_message_snapshot()
         assert pending.text == dispatch.body
         assert queue.requester_steer_snapshot() == ((pending,) if mode is MidTurnMode.STEER else ())

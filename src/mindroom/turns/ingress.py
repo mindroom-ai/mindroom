@@ -401,7 +401,9 @@ class TurnIngress:
             if local is None:
                 # A message edited to a command inside a batch was conversation there, and replays as that.
                 recorded = await self.deps.turn_store.get_turn_record(prepared_event.event_id)
-                if recorded is not None and recorded.is_coalesced:
+                # So does one whose model reply was already written: the turn record names no reply until it ends.
+                reply = await self.deps.interactive_questions.replies.for_sources((prepared_event.event_id,))
+                if (recorded is not None and recorded.is_coalesced) or (reply is not None and reply.reply_sequence > 0):
                     facts = replace(facts, suppress_command=True)
                 # The queue still runs it as a command, and can wait for a withdrawn edit without holding up the room.
                 is_command = False

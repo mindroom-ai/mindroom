@@ -48,7 +48,7 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
 )
-from mindroom.conversation_resolver import MessageContext
+from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import (
     DispatchEvent,
@@ -67,6 +67,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, JournalEvent
+from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.event_journal.store import PrincipalStore
 from mindroom.event_journal.views import PendingTurnView
 from mindroom.hooks.context import MessageEnvelope
@@ -111,6 +112,7 @@ from mindroom.turns.facts import command_for
 from mindroom.turns.ingress import TurnIngress
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
+from tests.fakes.scripted_model import answer
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import streamed_answer
@@ -136,6 +138,9 @@ from tests.support.turn_inputs import (
 )
 from tests.support.turn_mocks import install_generate_response_mock, install_send_response_mock, make_visible_message
 from tests.test_conversation_hydration import FakeClient, raw
+from tests.test_reply_endings_characterization import _REQUESTER, _ROOM, _SOURCE, _dispatch_room_message, _turn
+from tests.test_response_redaction_recovery import _redaction
+from tests.test_steer_queue_flow import _contents, _projected_thread_messages, _room, _thread_observers
 from tests.threading_helpers import seed_hydrated_conversation, seed_unhydrated_room_event
 from tests.turn_dispatch_helpers import dispatch_test_turn, nothing_else_queued, prepared_turn_recorder
 
@@ -2547,6 +2552,93 @@ async def test_queued_edit_uses_edited_mentions_to_classify_the_command(
     expected = command_for(edited_facts, body)
     assert (None if expected is None else expected.type) is expected_type
     assert turn.command == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("helper", ["answering", "answered", "elected-only"])
+async def test_withdrawn_help_edit_is_answered_by_one_agent(  # noqa: PLR0915 - two agents' intake and one delivery
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper: str,
+) -> None:
+    """Another agent's committed /help answer is this message's answer; merely electing that agent is not."""
+    scripts = {"default": [], "writer-model": [answer("Writer answer.")]}
+    general = await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts, seed_source=False)
+    _router, writer = _thread_observers(general)
+    server = general.homeserver
+    writer.bot.client.room_send = AsyncMock(side_effect=server.room_send)
+    writer.bot.config.agents["writer"].model = "writer-model"
+    await writer.bot._reply_runtime.start()
+    general_id, writer_id = general.bot.matrix_id.full_id, writer.bot.matrix_id.full_id
+
+    original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id="$thread")
+    original["content"]["m.mentions"] = {"user_ids": [writer_id]}
+    edit = raw("$help-edit", "/help", ts=3, sender=_REQUESTER, replaces=_SOURCE)
+    edit["content"]["m.new_content"]["m.mentions"] = {"user_ids": [general_id]}
+    history = FakeClient(events={_SOURCE: original})
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        messages = await _projected_thread_messages(resolver, room_id, thread_id)
+        return thread_history_result(messages, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    # Hold each agent's queue as its running reply would, until the test drains that agent.
+    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    if helper == "elected-only":
+        # The agent saves its claim, then stops before it sends anything.
+        monkeypatch.setattr(type(general.bot._command_turn_executor), "execute", AsyncMock())
+    elif helper == "answering":
+        server.hold_text = "Available Commands"
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        for agent in (general, writer):
+            client = agent.bot.client
+            monkeypatch.setattr(client, "room_get_event", history.room_get_event)
+            monkeypatch.setattr(client, "room_get_event_relations", history.room_get_event_relations)
+            client.rooms[_ROOM] = _room(writer_id)
+            client.rooms[_ROOM].members_synced = True
+            context = {"msgtype": "m.text", "body": "Context"}
+            await _dispatch_room_message(agent, "$thread", 1, context, event_class=EventClass.CONTEXT_ONLY)
+            await _dispatch_room_message(agent, _SOURCE, 2, original["content"])
+            await _dispatch_room_message(agent, "$help-edit", 3, edit["content"])
+            assert agent.bot._coalescing_gate.has_pending_source_event(_SOURCE)
+
+        helping = asyncio.create_task(drain_coalescing(general.bot))
+        await (server.held.wait() if helper == "answering" else helping)
+        journal = general.bot.orchestrator.event_journal_store()
+        assert await journal.room_event_owner(_ROOM, _SOURCE, COMMAND_CLAIM_PURPOSE) == general_id
+
+        dispatcher = writer.bot._journal_dispatcher
+        withdrawal = _redaction("$help-edit")
+        room = writer.bot.client.rooms[_ROOM]
+        await admit_dispatch_event(dispatcher, room, withdrawal, EventKind.REDACTION, EventClass.ACTIONABLE)
+        await dispatcher.drain_once()
+        await drain_coalescing(writer.bot)
+        server.release.set()
+        await helping
+
+    requests = writer.models["writer-model"].requests
+    help_answers = [content for content in server.writes if "Available Commands" in content["body"]]
+    assert not await writer.bot.journal_principal().is_pending(_SOURCE)
+    assert not general.models["default"].requests
+    if helper == "elected-only":
+        [request] = requests
+        assert "Original question" in "\n".join(_contents(request))
+        assert not help_answers
+        return
+    assert not requests
+    assert len(help_answers) == 1
+    record = await general.bot._turn_store.get_turn_record(_SOURCE)
+    assert record is not None
+    assert record.completed
+    assert record.response_event_id is not None
+    # Help is read-only, so no started checkpoint told the writer about it.
+    assert not record.command_execution_started
 
 
 @pytest.mark.asyncio

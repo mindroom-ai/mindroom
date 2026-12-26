@@ -543,12 +543,20 @@ def command_checkpoint_agents(
     event_id: str,
     agent_name: str | None = None,
 ) -> frozenset[str]:
-    """Return agents that started this command; a scrub only needs the indexed local source."""
-    scope = " AND s.agent_name = ?" if agent_name is not None else ""
+    """Return agents that started this command or committed its answer; a scrub needs only a local start.
+
+    A read-only command records no start, but its answer's FINAL is bound to the turn as the outbox takes it, which
+    a refused or merely elected command never reaches. Only commands bind one: AI answers and routes do not.
+    """
+    proof = (
+        "(t.command_execution_started OR t.final_delivery_id IS NOT NULL)"
+        if agent_name is None
+        else "t.command_execution_started AND s.agent_name = ?"
+    )
     rows = transaction.fetchall(
         f"""
         SELECT s.agent_name FROM turn_sources s JOIN turns t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
-        WHERE t.room_id = ? AND s.event_id = ? AND t.command_execution_started{scope}
+        WHERE t.room_id = ? AND s.event_id = ? AND {proof}
         """,  # noqa: S608 - fixed clause
         (room_id, event_id) if agent_name is None else (room_id, event_id, agent_name),
     )

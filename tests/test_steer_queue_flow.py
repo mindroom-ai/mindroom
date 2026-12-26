@@ -55,6 +55,7 @@ from mindroom.llm.runs import RunStatus, run_tool_executions
 from mindroom.matrix.client_visible_messages import extract_visible_edit_body
 from mindroom.matrix.conversation_hydration import ConversationHydrator, ConversationReadError
 from mindroom.matrix.conversation_reads import projected_visible_messages
+from mindroom.matrix.event_info import reply_to_event_id_from_content
 from mindroom.matrix.journal_ingress import _event_class_for
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
@@ -99,6 +100,7 @@ from tests.test_reply_endings_characterization import (
     _REQUESTER,
     _ROOM,
     _SOURCE,
+    _blocks,
     _dispatch_room_message,
     _new_bot,
     _require_echo_approval,
@@ -1630,6 +1632,105 @@ async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - s
     assert not turn.models["default"].requests
     assert turn.homeserver.bodies.count(result) == 1
     await _assert_settled(turn, _SOURCE)
+
+
+@pytest.mark.usefixtures("tools")
+@pytest.mark.parametrize("shown", [True, False], ids=["visible-reply", "claimed-but-unshown"])
+async def test_restart_keeps_a_visible_reply_when_its_withdrawn_edit_restores_a_command(  # noqa: PLR0915 - one restart flow
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shown: bool,
+) -> None:
+    """A restored command never takes over a visible model reply, but still runs when no reply was shown."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [[_blocks(running)]]},
+        seed_source=False,
+    )
+    room = _room()
+    turn.bot.client.rooms[_ROOM] = room
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    dispatcher = turn.bot._journal_dispatcher
+    latest = "$question-edit"
+    original = raw(_SOURCE, "Original question", ts=1, sender=_REQUESTER)
+    command = raw("$model-edit", "/model default", ts=2, sender=_REQUESTER, replaces=_SOURCE)
+    question = raw(latest, "Latest question", ts=3, sender=_REQUESTER, replaces=_SOURCE)
+    server = FakeClient(events={_SOURCE: original}, relations={_SOURCE: [command]})
+    monkeypatch.setattr(turn.bot.client, "room_get_event", server.room_get_event)
+    monkeypatch.setattr(turn.bot.client, "room_get_event_relations", server.room_get_event_relations)
+    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+
+    async def stall_before_placeholder(*_args: object, **_kwargs: object) -> None:
+        running.set()
+        await asyncio.Event().wait()
+
+    if not shown:
+        monkeypatch.setattr(type(turn.runner), "_send_placeholder", stall_before_placeholder)
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        for event in (original, command, question):
+            await _dispatch_room_message(turn, event["event_id"], event["origin_server_ts"], event["content"])
+        assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
+        draining = asyncio.create_task(turn.bot._coalescing_gate.drain_all())
+        await running.wait()
+        pending = await turn.bot._turn_store.get_turn_record(_SOURCE)
+        assert pending is not None
+        # The turn's own record looks the same either way; only the reply's writes tell that it was shown.
+        assert (pending.history_scope is not None, pending.response_event_id) == (True, None)
+        interrupted = await _reply(turn, _SOURCE)
+        assert (interrupted.event_id is not None, interrupted.reply_sequence) == (shown, int(shown))
+        await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
+        await turn.runner.inbox.finish_process_shutdown(timeout_seconds=4)
+        await draining
+
+        recovered = await _restart(turn, monkeypatch, tmp_path, answer("Recovered answer."))
+        client = recovered.bot.client
+        recovered.bot.config.agents["general"].thread_mode = "thread"
+        client.rooms[_ROOM] = room
+        monkeypatch.setattr(client, "room_get_event", server.room_get_event)
+        monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
+        if shown:
+            # Command recovery looks for its answer in the room, which holds the model's placeholder.
+            placeholder = {
+                "type": "m.room.message",
+                "event_id": interrupted.event_id,
+                "sender": _AGENT_ID,
+                "origin_server_ts": 4,
+                "content": turn.homeserver.writes[0],
+            }
+            client.room_messages.return_value = nio.RoomMessagesResponse(
+                room_id=_ROOM,
+                chunk=[nio.Event.parse_event(placeholder)],
+                start="",
+                end=None,
+            )
+        await recovered.bot._take_over_replies()
+        await recovered.bot._journal_dispatcher.drain_once()
+        await drain_coalescing(recovered.bot)
+
+    requests = recovered.models["default"].requests
+    assert len(requests) == int(shown)
+    record = await recovered.bot._turn_store.get_turn_record(_SOURCE)
+    assert record is not None
+    assert record.command_execution_started is not shown
+    # One new event answers the source; every other write edits it.
+    assert [t for c in turn.homeserver.writes if (t := reply_to_event_id_from_content(c))] == [_SOURCE]
+    if shown:
+        contents = "\n".join(_contents(requests[0]))
+        assert "/model default" in contents
+        assert "Latest question" not in contents
+        completed = await _reply(recovered, _SOURCE)
+        assert (completed.reply_id, completed.event_id) == (interrupted.reply_id, interrupted.event_id)
+        assert completed.state is rl.ReplyState.COMPLETED
+        final = _last_edit(turn, interrupted.event_id)
+        assert final[STREAM_STATUS_KEY] == "completed"
+        assert "Recovered answer." in turn.homeserver.bodies[-1]
+    else:
+        assert turn.homeserver.bodies == [record.command_result_text]
+    await _assert_settled(recovered, _SOURCE)
 
 
 @pytest.mark.parametrize("prolonged", [False, True])
