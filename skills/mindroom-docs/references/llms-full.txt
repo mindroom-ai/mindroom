@@ -16049,6 +16049,7 @@ This requires the application-service token configured above and a valid `MINDRO
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
 In Chat, open Connections → Agents & tools, expand your personal agent, and turn on **Encrypted rooms**.
+If encrypted rooms are off and the agent encounters an encrypted message, it tells you where to turn them on.
 Chat verifies the agent’s device and can share the room keys on this device so the agent can read older messages.
 
 To verify by hand, match the fingerprint with the device named “<agent> (acts as you)” in your Matrix client before trusting it.
