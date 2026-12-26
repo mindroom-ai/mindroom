@@ -251,9 +251,16 @@ class PendingEventWorker:
                 self._reclaim_deferral(event)
 
     def _retry_unowned(self) -> None:
-        """Offer each unowned event once more; the sweep already paced it, so its room need not back off."""
+        """Offer each unowned event once more; the sweep already paced it, so its room need not back off.
+
+        A room whose lane still runs waits for the next sweep: sent back to its front on every sweep, a lane whose
+        retries outlast one would never reach the room's later events. Lanes are read first, as a retry starts one.
+        """
+        busy_rooms = set(self._lanes)
         for event_id in tuple(self._unowned):
             event = self._deferred[event_id]
+            if event.room_id in busy_rooms:
+                continue
             progress = self._rooms[event.room_id]
             progress.admitted_through = min(progress.admitted_through, event.receipt_order - 1)
             self.retry((event_id,))

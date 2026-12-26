@@ -122,6 +122,10 @@ _REQUIRED_RECURSION_DEPTH = 0
 _REPLY_EDIT_DEPTH = 1
 
 _ROOM_HISTORY_WAIT_SECONDS = 30
+# How long one read of a queued message's surviving revision may take, as long as a prompt waits for a source's
+# current text. The client's own retries of timeouts and rate limits can outlast the journal's 30-second sweep, and
+# a replay's read holds up its room's later events, a cancellation among them. The sweep reads again.
+_QUEUED_REVISION_READ_SECONDS = 10.0
 _MESSAGES_PAGE_LIMIT = 100
 # How much of a room hydration is for: enough recent logical messages to fill
 # the largest prompt the runtime will build, and no more. The projection is a
@@ -1539,20 +1543,22 @@ class ConversationHydrator:
     ) -> _Revision | None:
         """Read an actionable queued source, or return None if no such source remains.
 
-        An unreadable or inconclusive read raises ``ConversationReadError`` so
+        An unreadable, inconclusive or overlong read raises ``ConversationReadError`` so
         queued work can retry without dispatching display-only fallback text.
         """
         try:
-            original = await self._read_original(room_id, event_id)
-            if original is None:
-                return None
-            revision, incomplete = await self._read_revision(original, previous_edit_id=previous_edit_id)
-            if incomplete:
-                msg = f"Could not establish the current queued revision of {event_id!r} in {room_id!r}"
-                raise ConversationReadError(msg)
-            if not is_actionable(revision.event):
-                return None
-            content = await self._complete_content(revision)
+            # Only homeserver reads run in here, so running out of time interrupts no journal write.
+            async with asyncio.timeout(_QUEUED_REVISION_READ_SECONDS):
+                original = await self._read_original(room_id, event_id)
+                if original is None:
+                    return None
+                revision, incomplete = await self._read_revision(original, previous_edit_id=previous_edit_id)
+                if incomplete:
+                    msg = f"Could not establish the current queued revision of {event_id!r} in {room_id!r}"
+                    raise ConversationReadError(msg)
+                if not is_actionable(revision.event):
+                    return None
+                content = await self._complete_content(revision)
         except _HiddenEventError:
             return None
         except (aiohttp.ClientConnectionError, TimeoutError) as error:

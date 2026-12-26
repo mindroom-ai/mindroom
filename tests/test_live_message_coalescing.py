@@ -108,6 +108,7 @@ from mindroom.turn_policy import DispatchPlan, PreparedDispatch
 from mindroom.turn_record import SourceEventMetadata, TurnRecord
 from mindroom.turns.dispatch import TurnDispatcher, _attachment_parts
 from mindroom.turns.facts import command_for
+from mindroom.turns.ingress import TurnIngress
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot
 from tests.journal_helpers import admit_dispatch_event
@@ -2241,14 +2242,21 @@ async def test_flush_waits_until_its_queued_edit_is_stored(  # noqa: PLR0915 - h
     signal = runner.lifecycle_coordinator._conversation_for(target)
     revision_started = asyncio.Event()
     release_revision = asyncio.Event()
+    flush_started = asyncio.Event()
     journal = bot.journal_principal()
     revise_pending = PrincipalStore.revise_pending
+    refresh_queued_revisions = CoalescingGate.refresh_queued_revisions
     dispatched: list[tuple[str, object]] = []
 
     async def hold_revision(store: PrincipalStore, event_id: str, content: dict[str, object]) -> JournalEvent | None:
         revision_started.set()
         await release_revision.wait()
         return await revise_pending(store, event_id, content)
+
+    async def observe_flush(gate: CoalescingGate, events: Sequence[PendingEvent]) -> bool:
+        # The flush goes on from here without yielding until it waits for the edit.
+        flush_started.set()
+        return await refresh_queued_revisions(gate, events)
 
     async def stored_body() -> object:
         row = await journal.load_event(message.event_id)
@@ -2267,6 +2275,7 @@ async def test_flush_waits_until_its_queued_edit_is_stored(  # noqa: PLR0915 - h
     try:
         with (
             patch.object(PrincipalStore, "revise_pending", new=hold_revision),
+            patch.object(CoalescingGate, "refresh_queued_revisions", new=observe_flush),
             patch.object(TurnDispatcher, "dispatch_turn", new=AsyncMock(side_effect=dispatch)),
         ):
             key = active_follow_up_coalescing_key(room.room_id, "$thread")
@@ -2283,7 +2292,7 @@ async def test_flush_waits_until_its_queued_edit_is_stored(  # noqa: PLR0915 - h
                 await revision_started.wait()
                 signal.finish_response_turn()
                 drained = tasks.create_task(gate.drain_all())
-                await asyncio.sleep(0.05)
+                await flush_started.wait()
                 # The flush is due, but neither the old text nor the unstored edit may be answered.
                 assert not dispatched
                 assert not drained.done()
@@ -2296,6 +2305,69 @@ async def test_flush_waits_until_its_queued_edit_is_stored(  # noqa: PLR0915 - h
         assert signal.pending_human_messages == 0
     finally:
         signal.finish_response_turn()
+
+
+@pytest.mark.asyncio
+async def test_an_edit_stored_while_its_message_has_no_answer_left_is_still_answered(tmp_path: Path) -> None:
+    """Finding no surviving text must not settle a message whose sender is just storing a new edit of it."""
+    bot = _make_bot(tmp_path)
+    room = _make_room()
+    gate = bot._coalescing_gate
+    ingress = bot._turn_ingress
+    message = _text_event(event_id="$queued", body="withdrawn", thread_id="$thread")
+    edit = _text_event(event_id="$edit", body="* after", server_timestamp=1002)
+    edit.source["content"].update(
+        {
+            "m.relates_to": {"rel_type": "m.replace", "event_id": message.event_id},
+            "m.new_content": {"msgtype": "m.text", "body": "after"},
+        },
+    )
+    lookup_started = asyncio.Event()
+    edit_stored = asyncio.Event()
+    lookup_finished = asyncio.Event()
+    revise_pending = PrincipalStore.revise_pending
+    refresh_queued_revision = TurnIngress.refresh_queued_revision
+    dispatch = AsyncMock(return_value=True)
+
+    async def find_no_answer_first(turn_ingress: TurnIngress, pending_event: PendingEvent) -> bool | None:
+        if lookup_finished.is_set():
+            return await refresh_queued_revision(turn_ingress, pending_event)
+        lookup_started.set()
+        await edit_stored.wait()
+        lookup_finished.set()
+        return None
+
+    async def store_during_lookup(
+        store: PrincipalStore,
+        event_id: str,
+        content: dict[str, object],
+    ) -> JournalEvent | None:
+        stored = await revise_pending(store, event_id, content)
+        edit_stored.set()
+        await lookup_finished.wait()
+        return stored
+
+    await _admit_pending_thread_event(bot, message.source)
+    message.source["content"][ROUTE_REVISION_KEY] = [1001, "$withdrawn"]
+    with (
+        patch.object(TurnIngress, "refresh_queued_revision", new=find_no_answer_first),
+        patch.object(PrincipalStore, "revise_pending", new=store_during_lookup),
+        patch.object(TurnDispatcher, "dispatch_turn", new=dispatch),
+    ):
+        key = requester_coalescing_key(room.room_id, "$thread", message.sender)
+        await _admit_ready(gate, key, make_pending_event(message, room, source_kind=MESSAGE_SOURCE_KIND))
+        async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS), asyncio.TaskGroup() as tasks:
+            tasks.create_task(gate.drain_all())
+            await lookup_started.wait()
+            assert await ingress._edit_queued_message(
+                room,
+                edit,
+                EventInfo.from_event(edit.source),
+                ingress.deps.ingress.classify(edit, room_id=room.room_id),
+            )
+
+    assert [call.args[0].event.body for call in dispatch.await_args_list] == ["after"]
+    assert await bot.journal_principal().is_pending(message.event_id)
 
 
 @pytest.mark.asyncio

@@ -381,9 +381,7 @@ class CoalescingGate:
             try:
                 refreshed = await self._refresh_queued_revision(pending_event)
                 if refreshed is None:
-                    if self._on_intentionally_ignored_sources is not None:
-                        await self._on_intentionally_ignored_sources((event.event_id,))
-                    self._retire(pending_event)
+                    await self._retire(pending_event, event)
             except Exception:
                 logger.warning(
                     "coalescing_queued_revision_unresolved",
@@ -421,11 +419,20 @@ class CoalescingGate:
         while time.monotonic() < retry_at and pending_event.event is event and not self._is_shutting_down():  # noqa: ASYNC110
             await asyncio.sleep(_REVISION_RETRY_SECONDS)
 
-    def _retire(self, pending_event: PendingEvent) -> None:
-        """Drop one settled source; the claim of an already dispatched one stays with its turn."""
-        pending_event.retired = True
-        if not self._dequeue(pending_event) and pending_event.notice is not None:
-            pending_event.notice.release()
+    async def _retire(self, pending_event: PendingEvent, unanswerable: PreparedIngress) -> None:
+        """Settle and drop one source without an answer, unless an edit replaced the text that was found to have none.
+
+        An edit waiting meanwhile finds the message gone from its queue. The claim of an already dispatched message
+        stays with its turn.
+        """
+        async with pending_event.revising:
+            if pending_event.event is not unanswerable:
+                return
+            if self._on_intentionally_ignored_sources is not None:
+                await self._on_intentionally_ignored_sources((unanswerable.event_id,))
+            pending_event.retired = True
+            if not self._dequeue(pending_event) and pending_event.notice is not None:
+                pending_event.notice.release()
 
     def _dequeue(self, pending_event: PendingEvent) -> bool:
         """Take one message out of its queue, releasing its claim and notice; False once a flush claimed it."""

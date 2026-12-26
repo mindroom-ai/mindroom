@@ -363,6 +363,12 @@ def _noop_activate_run(_participation: ParticipationGate | None) -> None:
     pass
 
 
+def _handoff_queued_edit(request: ResponseRequest) -> None:
+    """Release the dispatch lane once this reply path has passed its last selection check."""
+    if request.has_queued_edit and request.on_lifecycle_lock_acquired is not None:
+        request.on_lifecycle_lock_acquired()
+
+
 def _approve_continued_reply(participation: ParticipationGate | None, request: ResponseRequest) -> None:
     """A claim that continued a reply already showing this turn's answer needs no new participation decision."""
     if participation is not None and existing_event_id(request) is not None:
@@ -1767,8 +1773,7 @@ class ResponseRunner:
         prepared = await self._prepare_locked_source(request)
         if not isinstance(prepared, ResponseRequest):
             return prepared
-        if request.has_queued_edit and request.on_lifecycle_lock_acquired is not None:
-            request.on_lifecycle_lock_acquired()
+        _handoff_queued_edit(prepared)
         return await self._with_interrupted_attempt(
             prepared,
             session_id=target.session_id,
@@ -2137,6 +2142,7 @@ class ResponseRunner:
                 ad_hoc_team=team is not None and self.deps.agent_name not in self.deps.runtime.config.teams,
             )
         if reply is not None:
+            _handoff_queued_edit(request)
             activate_run(None)
             await self._settle_fixed_reply(request, reply, response_kind=response_kind)
             return Owned()

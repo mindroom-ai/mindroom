@@ -1435,20 +1435,32 @@ async def test_withdrawn_edit_ends_no_follow_up_batch(
 
 
 @pytest.mark.usefixtures("tools")
-@pytest.mark.parametrize("case", ["auto", "auto-stopped", "auto-before-publication", "steer"])
-async def test_withdrawn_queued_edit_leaves_the_running_judge(
+@pytest.mark.parametrize(
+    "case",
+    ["auto", "auto-before-publication", "auto-edited-again", "auto-stopped", "auto-stopped-before-callback", "steer"],
+)
+async def test_withdrawn_queued_edit_leaves_the_running_judge(  # noqa: C901, PLR0915 - one intake flow withdrawn at each point
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """A deleted edit is not judged, keeps a Stop it caused, and leaves the requester's Steer steering."""
-    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": []}, judge=True)
+    """A deleted edit is not judged, keeps a Stop it caused, and leaves its message to steer or be judged once edited."""
+    stopped, edited_again = case.startswith("auto-stopped"), case == "auto-edited-again"
+    verdicts = [answer(_CANNOT_WAIT)] if stopped or edited_again else []
+    turn = await _flow(tmp_path, monkeypatch, scripts={"default": [], "judge": verdicts}, judge=True)
     client, dispatcher, room = turn.bot.client, turn.bot._journal_dispatcher, _room()
     client.rooms[_ROOM] = room
     server = FakeClient(events={_STEER: raw(_STEER, _STEER_TEXT, ts=2, sender=_REQUESTER)})
     monkeypatch.setattr(client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
     steers, deleted = case == "steer", "Deleted text"
+    answered = "Fresh text" if edited_again else _STEER_TEXT
+
+    def queued_notice() -> QueuedHumanNoticeReservation:
+        queued = turn.bot._coalescing_gate.pending_text(_ROOM, _STEER, _REQUESTER)
+        assert queued is not None
+        assert queued[1].notice is not None
+        return queued[1].notice
 
     async def withdraw() -> None:
         await admit_dispatch_event(dispatcher, room, _redaction("$edit"), EventKind.REDACTION, EventClass.ACTIONABLE)
@@ -1469,30 +1481,55 @@ async def test_withdrawn_queued_edit_leaves_the_running_judge(
         await _dispatch_room_message(turn, "$edit", 3, edit["content"])
         if case != "auto-before-publication":
             assert [message.text for message in queue.pending_message_snapshot()] == [deleted]
-            if case == "auto-stopped":
-                queue.mark_stopped_reply(queue.pending_message_snapshot())
+            if stopped:
+                return  # The judge reads this edit and stops the reply for it.
             await withdraw()
             await dispatcher.drain_once()
-        assert [message.text for message in queue.pending_message_snapshot()] == ([""] if steers else [])
-        queued = turn.bot._coalescing_gate.pending_text(_ROOM, _STEER, _REQUESTER)
-        assert queued is not None
-        notice = queued[1].notice
-        assert notice is not None
-        assert notice.stopped_reply is (case in {"auto-stopped", "steer"})
+        assert [message.text for message in queue.interrupting_snapshot()] == ([""] if steers else [])
+        assert queued_notice().stopped_reply is steers
+        if edited_again:
+            queue.add_waiting_human_message("$later", mode=MidTurnMode.QUEUE)
+            again = raw("$edit-again", answered, ts=4, sender=_REQUESTER, replaces=_STEER)
+            await _dispatch_room_message(turn, "$edit-again", 4, again["content"])
+            assert [message.text for message in queue.interrupting_snapshot()] == [answered]
+            assert [message.event_id for message in queue.pending_message_snapshot()] == [_STEER, "$later"]
+            queue.consume_waiting_human_message("$later")
+
+    gate_owner = turn.bot._coalescing_gate
+    run_backlog = gate_owner._dispatch_active_follow_up_backlog
+
+    async def withdraw_after_the_stop(key: CoalescingKey, gate: _GateEntry) -> bool:
+        assert queued_notice().stopped_reply
+        await withdraw()
+        if case == "auto-stopped":
+            await dispatcher.drain_once()
+            assert queued_notice().stopped_reply
+        monkeypatch.setattr(gate_owner, "_dispatch_active_follow_up_backlog", run_backlog)
+        return await run_backlog(key, gate)
+
+    if stopped:
+        monkeypatch.setattr(gate_owner, "_dispatch_active_follow_up_backlog", withdraw_after_the_stop)
 
     model = turn.models["default"]
     model.turns.extend([[*_FIRST_BATCH[:-1], Await(arrive), _FIRST_BATCH[-1]], answer("Finished."), answer("Next.")])
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
         await turn.runner.generate_response(_first_request())
         final = _last_edit(turn, (await _reply(turn, _SOURCE)).event_id)
-        assert _completed_run_metadata(final).get("ended_for") == ("steer" if steers else None)
+        ended_early = steers or stopped or edited_again
+        assert _completed_run_metadata(final).get("ended_for") == ("steer" if ended_early else None)
         await drain_coalescing(turn.bot)
 
-    assert not turn.models["judge"].requests
+    judged = [text for request in turn.models["judge"].requests for text in _contents(request)]
+    assert len(turn.models["judge"].requests) == len(verdicts)
+    assert any(deleted in text for text in judged) is stopped
+    assert any(answered in text for text in judged) is edited_again
     assert _answered_sources(turn) == [_SOURCE, _STEER]
     contents = [text for request in model.requests for text in _contents(request)]
     assert not any(deleted in text for text in contents)
-    assert any(_STEER_TEXT in text for text in _contents(model.requests[-1]))
+    follow_up = _contents(model.requests[-1])
+    assert any(answered in text for text in follow_up)
+    # The follow-up carries on the work its message stopped, even when the text that stopped it is gone.
+    assert any(_STEER_CONTINUATION_LINE in text for text in follow_up) is ended_early
 
 
 @pytest.mark.parametrize("case", ["withdrawn-after-start", "earlier-command", "cold-singleton"])

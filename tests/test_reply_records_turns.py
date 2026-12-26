@@ -75,7 +75,7 @@ from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, SYNC_RESTART_SHUTD
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_in_text
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_policy import ResponseAction
-from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord
+from mindroom.turn_record import FixedReply, RevisionSnapshotChangedError, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.turn_store import SourcePreparation
 from tests.agent_tool_helpers import tool_policy
@@ -1843,6 +1843,32 @@ async def _coalesced_turn(bot: AgentBot) -> ResponseRequest:
         _plain_request(_target(reply_to_event_id="$event2"), source_event_id="$event2"),
         sources=ResponseSources(("$event2", "$event"), ("$event", "$event2")),
     )
+
+
+async def test_queued_edit_fixed_reply_hands_off_before_delivery(tmp_path: Path) -> None:
+    """Release the dispatch lane after the last selection check without waiting for Matrix."""
+    bot = await _streaming_bot(tmp_path)
+    await _pending_turn(bot)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    handed_off = asyncio.Event()
+
+    async def check_source(_history: object) -> SourcePreparation:
+        assert not handed_off.is_set()
+        return SourcePreparation()
+
+    def handoff() -> None:
+        bot.client.room_send.assert_not_awaited()
+        handed_off.set()
+
+    request = replace(
+        _plain_request(_target()),
+        source_event_revisions={"$event": (2, "$edit")},
+        on_lifecycle_lock_acquired=handoff,
+        prepare_source_turn=check_source,
+    )
+    assert await runner.deliver_fixed_reply(request, FixedReply("Unavailable.")) == Owned()
+    assert handed_off.is_set()
+    assert _sent_bodies(bot) == ["Unavailable."]
 
 
 async def test_queued_edit_withdrawn_during_preparation_leaves_no_visible_reply(tmp_path: Path) -> None:

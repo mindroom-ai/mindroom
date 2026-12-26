@@ -333,8 +333,15 @@ class _Conversation:
         return tuple({"event_id": event_id, "state": state} for event_id, state in entries.items())
 
     def interrupting_snapshot(self) -> tuple[QueuedMessage, ...]:
-        """Snapshot the waiting messages that may interrupt the running reply: all but Queue ones."""
-        return tuple(message for message in self._signaling_messages() if message.mode is not MidTurnMode.QUEUE)
+        """Snapshot the waiting messages that may interrupt the running reply: all but Queue ones and withdrawn text.
+
+        A message whose edit was withdrawn has blank text until its next revision; only the requester's Steer needs none.
+        """
+        return tuple(
+            message
+            for message in self._signaling_messages()
+            if message.mode is not MidTurnMode.QUEUE and (message.text != "" or self._steers_directly(message))
+        )
 
     def queued_snapshot(self) -> tuple[QueuedMessage, ...]:
         """Snapshot the waiting Queue messages, which never interrupt the running reply."""
@@ -345,7 +352,7 @@ class _Conversation:
         return tuple(message for message in self._signaling_messages() if self._steers_directly(message))
 
     def has_interrupting_messages(self) -> bool:
-        return any(message.mode is not MidTurnMode.QUEUE for message in self._signaling_messages())
+        return bool(self.interrupting_snapshot())
 
     def _steers_directly(self, message: QueuedMessage) -> bool:
         return (
@@ -458,6 +465,17 @@ class _Conversation:
         entry.stopped_reply = entry.hidden = False
         if entry.signaling:
             self._remember_requester_message(entry)
+            self._notify_changed()
+
+    def withdraw_waiting_text(self, source_event_id: str) -> None:
+        """Blank a waiting message's deleted text, keeping its place, whether it is held, and any Stop it caused."""
+        if (entry := self._waiting_entries.get(source_event_id)) is None:
+            return
+        entry.message = replace(entry.message, text="")
+        # The reply already stopped, so the next revision must not clear that with the verdict on the deleted text.
+        entry.previously_stopped_reply = entry.has_stopped_reply
+        entry.stopped_reply = False
+        if entry.signaling:
             self._notify_changed()
 
     def mark_stopped_reply(self, judged: tuple[QueuedMessage, ...]) -> None:
@@ -591,6 +609,11 @@ class QueuedHumanNoticeReservation:
                 text=message_text_for_judgment(response_envelope),
                 mentions_nobody=mentions_nobody,
             )
+
+    def withdraw_text(self) -> None:
+        """Take deleted text from the judge until the message's next revision."""
+        if self._closed_stop is None:
+            self._state.withdraw_waiting_text(self._source_event_id)
 
     def disarm(self) -> None:
         """Hold a split-off follow-up in admission order without signaling the next reply."""

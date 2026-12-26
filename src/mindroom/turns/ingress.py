@@ -93,7 +93,6 @@ if TYPE_CHECKING:
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.identity import MatrixID
-    from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnStore
@@ -497,7 +496,7 @@ class TurnIngress:
         queued = gate.pending_text(room.room_id, original_event_id, event.sender)
         if queued is None:
             return False
-        key, pending_event = queued
+        _, pending_event = queued
         # The edit settles here, so after a crash only the message replays: the journal keeps it as edited. The queue
         # shows only what the journal stored, and no turn takes the message in between.
         async with pending_event.revising:
@@ -519,42 +518,14 @@ class TurnIngress:
             else:
                 # An edit already withdrawn is stored without its text, which the queue then replaces before dispatch.
                 pending_event.replace_queued_content("", stored_content, for_another_participant=None)
-                self._withhold_notice(room, key, pending_event)
+                self.withdraw_queued_edit(room, event.event_id)
         return True
 
     def withdraw_queued_edit(self, room: nio.MatrixRoom, edit_id: str) -> None:
         """Stop offering a deleted edit to the running reply's judge; the queue finds the surviving text at dispatch."""
-        for key, pending_event in self.deps.coalescing_gate.queued_with_edit(room.room_id, edit_id):
-            self._withhold_notice(room, key, pending_event)
-
-    def _withhold_notice(self, room: nio.MatrixRoom, key: CoalescingKey, pending_event: PendingEvent) -> None:
-        """Take a withdrawn edit from the judge, keeping its message's place in the queue and any Stop it caused.
-
-        The requester's Steer needs no judge, so it still steers; any other message now waits for the reply to end.
-        """
-        if (notice := pending_event.notice) is None or not notice.active:
-            return
-        _, envelope = self._queued_envelope(room, key, pending_event)
-        mode = pending_event.facts.mid_turn_mode(pending_event.event)
-        if self.deps.response_runner.lifecycle_coordinator.is_requester_steer(envelope, mode):
-            notice.update(replace(envelope, body=""), mentions_nobody=False)
-        else:
-            notice.disarm()
-
-    def _queued_envelope(
-        self,
-        room: nio.MatrixRoom,
-        key: CoalescingKey,
-        pending_event: PendingEvent,
-    ) -> tuple[MessageTarget, MessageEnvelope]:
-        event = pending_event.event
-        target = self.deps.resolver.build_message_target(
-            room_id=room.room_id,
-            thread_id=key.thread_id,
-            reply_to_event_id=event.event_id,
-            event_source=event.source,
-        )
-        return target, self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
+        for _, pending_event in self.deps.coalescing_gate.queued_with_edit(room.room_id, edit_id):
+            if pending_event.notice is not None:
+                pending_event.notice.withdraw_text()
 
     def _show_revision(
         self,
@@ -604,6 +575,10 @@ class TurnIngress:
             return None
         if stored is None:
             return False
+        # The redaction's callback may not have run yet, and showing the surviving text would clear a Stop.
+        withdrawn_edit_id = queued_edit_id(content)
+        assert withdrawn_edit_id is not None
+        self.withdraw_queued_edit(room, withdrawn_edit_id)
         self._show_revision(pending_event, body, source["content"], pending_event.facts)
         return True
 
@@ -681,7 +656,13 @@ class TurnIngress:
             # An answer to an interactive question never waits as a follow-up, and its dispatch releases no notice.
             return
         event = pending_event.event
-        target, envelope = self._queued_envelope(room, key, pending_event)
+        target = self.deps.resolver.build_message_target(
+            room_id=room.room_id,
+            thread_id=key.thread_id,
+            reply_to_event_id=event.event_id,
+            event_source=event.source,
+        )
+        envelope = self.deps.resolver.build_envelope(event=event, facts=pending_event.facts, target=target)
         mode = pending_event.facts.mid_turn_mode(event)
         if self.deps.turn_policy.not_for_this_agent(
             room,

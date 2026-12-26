@@ -83,6 +83,7 @@ from tests.runtime_fixture_helpers import make_matrix_client_mock
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.support.delivery import parsed_route
 from tests.support.turn_inputs import request_envelope
+from tests.test_conversation_hydration import FakeClient, hydrator, raw
 from tests.test_event_journal_store import CARD_SENDER, corrupt
 from tests.test_event_journal_store import TestApprovalContinuations as _ApprovalContinuations
 
@@ -2776,6 +2777,74 @@ class TestRoomRetryBackoff:
         assert [call.args[1].body for call in answer.await_args_list] == ["Original question"]
         assert recover.await_count == 3
         assert not {*worker._deferred, *worker._unowned}
+
+    async def test_stalled_reads_of_withdrawn_edits_leave_their_room_to_a_cancellation(
+        self,
+        alice: PrincipalStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Sweeps that fire while a room still reads its later sources do not send it back to the first one."""
+        # Not required to exist, so that a read without a budget fails on the held room itself.
+        monkeypatch.setattr(
+            "mindroom.matrix.conversation_hydration._QUEUED_REVISION_READ_SECONDS",
+            0.05,
+            raising=False,
+        )
+        client = FakeClient(events={event_id: raw(event_id, f"Original {event_id}") for event_id in ("$one", "$two")})
+        for event_id in client.events:
+            await admit_message(alice, text_event(event_id))
+            edit = {"msgtype": "m.text", "body": "Withdrawn", ROUTE_REVISION_KEY: [1_001, f"{event_id}-edit"]}
+            await alice.revise_pending(event_id, edit)
+            redaction = redaction_event(f"{event_id}-redaction", f"{event_id}-edit")
+            await admit_message(alice, redaction, kind=EventKind.REDACTION)
+
+        fetch = client.room_get_event
+        reachable = asyncio.Event()
+
+        async def stalled_fetch(room_id: str, event_id: str) -> nio.RoomGetEventResponse | nio.RoomGetEventError:
+            await reachable.wait()
+            return await fetch(room_id, event_id)
+
+        monkeypatch.setattr(client, "room_get_event", stalled_fetch)
+        reads = hydrator(alice, client)
+
+        async def recover(event: JournalEvent) -> JournalEvent:
+            revision = await reads.read_queued_revision(
+                event.room_id,
+                event.event_id,
+                previous_edit_id=f"{event.event_id}-edit",
+                is_actionable=lambda _event: True,
+            )
+            assert revision is not None
+            return replace(event, source={**event.source, "content": dict(revision.content)})
+
+        cancel = AsyncMock()
+        answer = AsyncMock(return_value=TurnDispatchOutcome.INTENTIONALLY_IGNORED)
+        dispatcher = _journal_dispatcher(alice, on_message=answer, on_job_cancel=cancel, recover_queued_edit=recover)
+        control = nio.Event.parse_event(
+            {
+                "type": "io.mindroom.background_job_cancel",
+                "event_id": "$cancel",
+                "sender": ALICE,
+                "origin_server_ts": 3_000,
+                "content": {"all": True},
+            },
+        )
+        await admit_dispatch_event(dispatcher, room(), control, EventKind.JOB_CANCEL, EventClass.ACTIONABLE)
+        # Shorter than one read, so a sweep always fires during the read after the first deferral.
+        dispatcher._worker.deferral_scan_seconds = 0.02
+        dispatcher.release_turn_replay()
+        dispatcher.start()
+        try:
+            await _eventually(lambda: cancel.await_count == 1)
+            answer.assert_not_awaited()
+            reachable.set()
+            await _eventually_async(alice.pending)
+        finally:
+            await dispatcher.stop()
+
+        assert sorted(call.args[1].body for call in answer.await_args_list) == ["Original $one", "Original $two"]
+        assert cancel.await_count == 1
 
     @pytest.mark.parametrize("lose_after_first_sweep", [False, True])
     async def test_fallback_sweep_reaches_owners_beyond_one_probe_batch(

@@ -4,6 +4,13 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Withdrawn edits to queued messages
+
+Before upgrading, stop all writers and take a coordinated offline backup of configuration and persistent storage, including the event journal.
+Do not downgrade in place or allow automatic rollback: after an edit is withdrawn, a pending receipt can temporarily contain an empty body that older backends cannot reconstruct.
+To roll back, stop all writers, preserve the upgraded state separately and restore the pre-upgrade backup before starting the older backend.
+The backup does not include messages accepted after it was taken.
+
 ## Requester-only goal waits
 
 On first startup, the new backend adds goal-wait columns and builds a receipt index in the SQLite or PostgreSQL event journal.
