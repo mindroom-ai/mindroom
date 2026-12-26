@@ -35,7 +35,7 @@ def test_registered_with_env_key_and_ai_policy() -> None:
 
 
 def test_search_sends_headers_and_trims_results() -> None:
-    """Search sends the key and client headers and keeps only known result fields."""
+    """Search sends the API key without a client header and keeps only known result fields."""
     body = {
         "results": [
             {"position": 1, "title": "A", "url": "https://a.com", "snippet": "s", "site_name": "A", "extra": 1},

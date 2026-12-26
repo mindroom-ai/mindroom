@@ -406,9 +406,12 @@ def _native_error_object(tool: tuple[str, str], result: dict[str, object]) -> bo
             # GraphQL errors can be a list of provider objects rather than one message.
             return keys == {"error"} and isinstance(error, list) and bool(error)
         case "spotify":
-            if keys == {"error"} and isinstance(error, dict):
-                return isinstance(error.get("message"), str) and isinstance(error.get("status"), int)
-            return name == "spotify_playlist_write" and isinstance(result.get("track_add_error"), (str, dict))
+            return (
+                keys == {"error"}
+                and isinstance(error, dict)
+                and isinstance(error.get("message"), str)
+                and isinstance(error.get("status"), int)
+            ) or (name == "spotify_playlist_write" and isinstance(result.get("track_add_error"), (str, dict)))
         case "tinyfish":
             # Every fetched URL failed; a partial batch still counts as success.
             errors = result.get("errors")
