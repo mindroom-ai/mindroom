@@ -55,6 +55,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import aiohttp
 import nio
 from nio.api import RelationshipType
 
@@ -1535,6 +1536,19 @@ class ConversationHydrator:
         is_actionable: Callable[[ProjectedEvent], bool],
     ) -> _Revision | None:
         """Recover a queued source, or skip it when the server explicitly no longer serves it."""
+        try:
+            return await self._read_queued_revision(room_id, event_id, previous_edit_id, is_actionable)
+        except (aiohttp.ClientConnectionError, TimeoutError) as error:
+            msg = f"Could not read queued revision of {event_id!r} in {room_id!r}"
+            raise ConversationReadError(msg) from error
+
+    async def _read_queued_revision(
+        self,
+        room_id: str,
+        event_id: str,
+        previous_edit_id: str,
+        is_actionable: Callable[[ProjectedEvent], bool],
+    ) -> _Revision | None:
         client = self._client()
         original = await client.room_get_event(room_id, event_id)
         if isinstance(original, nio.RoomGetEventError) and original.status_code in _HIDDEN_EVENT_ERRCODES:

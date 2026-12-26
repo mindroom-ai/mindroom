@@ -1947,6 +1947,7 @@ class TestPendingEventWorker:
         assert waiting.kind is EventKind.MESSAGE
         assert waiting.source["content"] == short
         assert waiting.source["sender"] == ALICE
+        assert await alice.revise_pending("$waiting", {"body": "Old revision"}, expected_edit_id="$old-edit") == waiting
         answered = await alice.load_event("$answered")
         assert answered is not None
         assert answered.source == {}

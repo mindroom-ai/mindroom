@@ -1200,15 +1200,15 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
         assert [call.kwargs["prompt"] for call in prompt_summary.await_args_list] == [expected]
 
 
-@pytest.mark.parametrize("late", [False, True], ids=["before-selection", "after-snapshot"])
+@pytest.mark.parametrize("withdraw_at", ["before-selection", "after-snapshot", "after-claim"])
 async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - controlled intake and snapshot timing
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    late: bool,
+    withdraw_at: str,
 ) -> None:
     """Live Queue keeps Alice ahead of Bob; late replay cannot run a batched edit as a command."""
     turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": []}, seed_source=False)
+    late = withdraw_at != "before-selection"
     bob, root = "@bob:localhost", "$thread"
     room = _room(bob)
     room.members_synced = True
@@ -1227,6 +1227,8 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
     command = AsyncMock(return_value=False)
     monkeypatch.setattr(executor, "execute_if_owned", command)
     withdrew = False
+    selected_reads = 0
+    withdraw_on_read = {"after-snapshot": 1, "after-claim": 2}.get(withdraw_at)
 
     async def withdraw() -> None:
         nonlocal withdrew
@@ -1239,8 +1241,10 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
         thread_id: str,
         **_kwargs: object,
     ) -> ThreadHistoryResult:
+        nonlocal selected_reads
         messages = await _projected_thread_messages(resolver, room_id, thread_id)
-        if late and not withdrew and any(message.latest_event_id == withdrawn for message in messages):
+        selected_reads += any(message.latest_event_id == withdrawn for message in messages)
+        if selected_reads == withdraw_on_read and not withdrew:
             await withdraw()
         return thread_history_result(messages, is_full_history=True)
 
@@ -1301,11 +1305,13 @@ async def test_withdrawn_edit_in_active_follow_up_batch(  # noqa: PLR0915 - cont
         assert not await turn.bot.journal_principal().is_pending(source_id)
 
 
-async def test_withdrawn_queued_command_recovers_checkpointed_result(
+@pytest.mark.parametrize("case", ["withdrawn-after-start", "earlier-command", "cold-singleton"])
+async def test_queued_command_recovers_checkpointed_result(  # noqa: PLR0915 - same checkpoint and delivery failure in all cases
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
 ) -> None:
-    """The command keeps ownership once started, even if its edit is withdrawn before result delivery."""
+    """A singleton can start, then replay its checkpoint rather than answer or execute twice."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
@@ -1320,7 +1326,7 @@ async def test_withdrawn_queued_command_recovers_checkpointed_result(
     latest = "$model-edit"
     original = raw(_SOURCE, "Original question", ts=1, sender=_REQUESTER)
     edit = raw(latest, "/model default", ts=2, sender=_REQUESTER, replaces=_SOURCE)
-    server = FakeClient(events={_SOURCE: original})
+    server = FakeClient(events={_SOURCE: original}, relations={_SOURCE: [edit]} if case == "earlier-command" else {})
     monkeypatch.setattr(client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
     monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
@@ -1329,6 +1335,7 @@ async def test_withdrawn_queued_command_recovers_checkpointed_result(
     visible = type(executor.deps.visible_responses)
     deliver = visible.deliver_recoverable_text
     checkpointed: list[str] = []
+    journal = turn.bot.journal_principal()
 
     async def lose_first_delivery(_self: object, command_turn: TurnRecord, **_kwargs: object) -> str:
         assert await executor.deps.turn_policy.has_command_claim(_ROOM, _SOURCE)
@@ -1337,18 +1344,48 @@ async def test_withdrawn_queued_command_recovers_checkpointed_result(
         assert persisted.command_execution_started
         assert persisted.command_result_text
         assert command_turn.command_result_text == persisted.command_result_text
+        receipt = await journal.load_event(_SOURCE)
+        assert receipt is not None
+        content = receipt.source["content"]
+        assert isinstance(content, dict)
+        assert content[ROUTE_REVISION_KEY] == [2, latest]
         checkpointed.append(persisted.command_result_text)
         monkeypatch.setattr(visible, "deliver_recoverable_text", deliver)
-        await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
+        if case == "withdrawn-after-start":
+            await admit_dispatch_event(dispatcher, room, _redaction(latest), EventKind.REDACTION, EventClass.ACTIONABLE)
         msg = "Simulated command result delivery failure"
         raise RuntimeError(msg)
 
     monkeypatch.setattr(visible, "deliver_recoverable_text", lose_first_delivery)
     async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
-        await _dispatch_room_message(turn, _SOURCE, 1, original["content"])
-        assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
-        await _dispatch_room_message(turn, latest, 2, edit["content"])
-        await drain_coalescing(turn.bot)
+        if case == "cold-singleton":
+            # Restart has only the pending receipt, not the old gate or a command checkpoint.
+            await admit_dispatch_event(
+                dispatcher,
+                room,
+                nio.Event.parse_event(original),
+                EventKind.MESSAGE,
+                EventClass.ACTIONABLE,
+            )
+            await journal.revise_pending(
+                _SOURCE,
+                {**edit["content"]["m.new_content"], ROUTE_REVISION_KEY: [2, latest]},
+            )
+        else:
+            await _dispatch_room_message(turn, _SOURCE, 1, original["content"])
+            assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
+            await _dispatch_room_message(turn, latest, 2, edit["content"])
+            if case == "earlier-command":
+                plain = raw("$plain", "Withdrawn question", ts=3, sender=_REQUESTER, replaces=_SOURCE)
+                await _dispatch_room_message(turn, "$plain", 3, plain["content"])
+                await admit_dispatch_event(
+                    dispatcher,
+                    room,
+                    _redaction("$plain"),
+                    EventKind.REDACTION,
+                    EventClass.ACTIONABLE,
+                )
+            await drain_coalescing(turn.bot)
         await dispatcher.drain_once()
         if retry := dispatcher._worker._room_retries.get(_ROOM):
             await retry.task
@@ -1358,6 +1395,64 @@ async def test_withdrawn_queued_command_recovers_checkpointed_result(
     [result] = checkpointed
     assert not turn.models["default"].requests
     assert turn.homeserver.bodies.count(result) == 1
+    await _assert_settled(turn, _SOURCE)
+
+
+async def test_transient_queued_edit_recovery_does_not_block_job_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same room processes a cancellation while the withdrawn source waits for a usable read."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Done")]}, seed_source=False)
+    bot = turn.bot
+    room = _room()
+    bot.client.rooms[_ROOM] = room
+    dispatcher = bot._journal_dispatcher
+    original = raw(_SOURCE, "Original question", ts=1, sender=_REQUESTER)
+    edit = raw("$edit", "Withdrawn question", ts=2, sender=_REQUESTER, replaces=_SOURCE)
+    server = FakeClient(events={_SOURCE: original}, hidden_events={_SOURCE: "M_UNKNOWN"})
+    monkeypatch.setattr(bot.client, "room_get_event", server.room_get_event)
+    monkeypatch.setattr(bot.client, "room_get_event_relations", server.room_get_event_relations)
+    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+    cancel = AsyncMock()
+    dispatcher.callbacks = replace(dispatcher.callbacks, on_job_cancel=cancel)
+    cancel_event = nio.Event.parse_event(
+        {
+            "type": "io.mindroom.background_job_cancel",
+            "event_id": "$cancel",
+            "sender": _REQUESTER,
+            "origin_server_ts": 4,
+            "content": {"all": True},
+        },
+    )
+
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(turn, _SOURCE, 1, original["content"])
+        await _dispatch_room_message(turn, "$edit", 2, edit["content"])
+        await admit_dispatch_event(dispatcher, room, _redaction("$edit"), EventKind.REDACTION, EventClass.ACTIONABLE)
+        await drain_coalescing(bot)
+        await admit_dispatch_event(dispatcher, room, cancel_event, EventKind.JOB_CANCEL, EventClass.ACTIONABLE)
+        await dispatcher.drain_once()
+        cancel.assert_awaited_once()
+        assert await bot.journal_principal().is_pending(_SOURCE)
+        assert not turn.models["default"].requests
+
+        # Resume the owned deferral sweep at a short test cadence, with the read now healthy.
+        await dispatcher.stop()
+        dispatcher._worker.deferral_scan_seconds = 0.01
+        server.hidden_events.clear()
+        dispatcher.start()
+        try:
+            while not bot._coalescing_gate.has_pending_source_event(_SOURCE):  # noqa: ASYNC110 - wait for worker handoff
+                await asyncio.sleep(0.001)
+            await drain_coalescing(bot)
+        finally:
+            await dispatcher.stop()
+
+    [request] = turn.models["default"].requests
+    assert "Original question" in "\n".join(_contents(request))
+    assert "Withdrawn question" not in "\n".join(_contents(request))
+    cancel.assert_awaited_once()
     await _assert_settled(turn, _SOURCE)
 
 

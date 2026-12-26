@@ -845,6 +845,7 @@ depends_on = [
     "mindroom.dispatch_callback_outcome",
     "mindroom.dispatch_recovery_context",
     "mindroom.event_journal",
+    "mindroom.matrix.conversation_hydration",
     "mindroom.matrix.journal_ingress",
     "mindroom.matrix.media",
     "mindroom.matrix.message_builder",
@@ -852,6 +853,7 @@ depends_on = [
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.runtime_shutdown",
+    "mindroom.turn_record",
 ]
 visibility = [
     "mindroom.bot",
@@ -874,6 +876,7 @@ depends_on = [
     "mindroom.event_journal.history_recovery",
 ]
 visibility = [
+    "mindroom.journal_dispatch",
     "mindroom.custom_tools.poll_snapshot",
     "mindroom.custom_tools.thread_link_access",
     "mindroom.bot",

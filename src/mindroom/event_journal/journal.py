@@ -45,6 +45,7 @@ from .identity import agent_of_principal, decode_thread_id, encode_thread_id
 from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
+    QUEUED_BATCH_MEMBER_KEY,
     QUEUED_REPLY_STOP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
@@ -94,7 +95,7 @@ __all__ = [
     "pending_thread_events_after",
     "read_generation",
     "record_follow_up_turn_restrictions",
-    "record_queued_reply_stops",
+    "record_queued_turn_retry",
     "redact_for_agent",
     "revise_pending",
     "room_history_recovery",
@@ -1488,24 +1489,43 @@ def revise_pending(
     principal_id: str,
     event_id: str,
     content: Mapping[str, object],
+    *,
+    expected_edit_id: str | None = None,
 ) -> JournalEvent | None:
     """Store the content its sender edited a pending message to, which names that edit under ``ROUTE_REVISION_KEY``.
 
     Its row keeps the kind it was admitted as, which a redelivery is matched against.
+    A repair only replaces the edit it read; a superseding edit is returned unchanged.
     """
     stored = load(transaction, principal_id, event_id)
     if stored is None:
         return None
+    if expected_edit_id is not None:
+        stored_content = stored.source.get("content")
+        revision = stored_content.get(ROUTE_REVISION_KEY) if isinstance(stored_content, dict) else None
+        if not isinstance(revision, list) or len(revision) != 2 or revision[1] != expected_edit_id:
+            return stored if is_pending(transaction, principal_id, event_id) else None
     row = _replace_pending_source(transaction, principal_id, event_id, {**stored.source, "content": content})
     return None if row is None else _journal_event(row)
 
 
-def record_queued_reply_stops(transaction: Transaction, principal_id: str, event_ids: tuple[str, ...]) -> None:
-    """Preserve which pending direct messages actually stopped a reply while waiting."""
-    for event_id in event_ids:
+def record_queued_turn_retry(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    stopped: frozenset[str],
+    grouped: frozenset[str],
+) -> None:
+    """Preserve which receipts stopped a reply or were frozen as part of a conversation batch."""
+    for event_id in stopped | grouped:
         stored = load(transaction, principal_id, event_id)
         if stored is not None and stored.kind in (EventKind.MESSAGE, EventKind.MEDIA):
-            _replace_pending_source(transaction, principal_id, event_id, {**stored.source, QUEUED_REPLY_STOP_KEY: True})
+            source = dict(stored.source)
+            if event_id in stopped:
+                source[QUEUED_REPLY_STOP_KEY] = True
+            if event_id in grouped:
+                source[QUEUED_BATCH_MEMBER_KEY] = True
+            _replace_pending_source(transaction, principal_id, event_id, source)
 
 
 def _replace_pending_source(

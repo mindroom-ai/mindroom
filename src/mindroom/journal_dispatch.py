@@ -27,7 +27,6 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import is_silent_wake_content
 from mindroom.event_journal.models import (
-    QUEUED_REPLY_STOP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     EventKind,
@@ -35,6 +34,7 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix.conversation_hydration import ConversationReadError
 from mindroom.matrix.journal_ingress import TEXTUAL_MESSAGE_EVENT_TYPE, JournalCorruptionError, parse_journal_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
@@ -44,9 +44,10 @@ from mindroom.matrix_content_keys import (
     ROUTE_REVISION_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
 )
-from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.pending_event_worker import DeferredEventRetryError, PendingEventWorker
 from mindroom.router.route_event import parse_route_payload, route_context_extra_content
 from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
+from mindroom.turn_record import RevisionSnapshotChangedError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -284,7 +285,16 @@ class JournalDispatcher:
             and isinstance(content := event.source.get("content"), dict)
             and ROUTE_REVISION_KEY in content
         ):
-            recovered = await self.callbacks.recover_queued_edit(event)
+            try:
+                recovered = await self.callbacks.recover_queued_edit(event)
+            except (ConversationReadError, RevisionSnapshotChangedError) as error:
+                logger.warning(
+                    "journal_queued_edit_recovery_deferred",
+                    event_id=event.event_id,
+                    room_id=event.room_id,
+                    exc_info=True,
+                )
+                raise DeferredEventRetryError from error
             if recovered is None:
                 return True
             event = recovered
@@ -340,10 +350,10 @@ class JournalDispatcher:
         finally:
             _RUNNING_EVENT.reset(token)
 
-    def queued_reply_was_stopped(self, event_id: str) -> bool:
-        """Read stop evidence for this callback's exact admitted source, not its Matrix payload."""
+    def queued_retry_has(self, event_id: str, key: str) -> bool:
+        """Read private retry evidence for this callback's exact admitted source, not its Matrix payload."""
         event = _RUNNING_EVENT.get()
-        return event is not None and event.event_id == event_id and event.source.get(QUEUED_REPLY_STOP_KEY) is True
+        return event is not None and event.event_id == event_id and event.source.get(key) is True
 
     def semantic_consumer(self) -> SemanticConsumer | None:
         """Return the durable consumer already claimed for the running event."""

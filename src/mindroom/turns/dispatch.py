@@ -660,7 +660,7 @@ class TurnDispatcher:
             turn.event.event_id,
         ):
             return False
-        await self._remember_queued_stops(turn.notices)
+        await self._remember_queued_retry(turn.handled_turn, turn.notices)
         if turn.command is not None:
             # Direct command ingress would otherwise report this early return as terminal.
             msg = "Queued command revision changed before dispatch"
@@ -668,9 +668,14 @@ class TurnDispatcher:
         self.deps.turn_store.retry_when_claim_releases(room_id, turn.handled_turn.source_event_ids)
         return True
 
-    async def _remember_queued_stops(self, notices: tuple[QueuedHumanNoticeReservation, ...]) -> None:
-        await self.deps.pending_turns.record_queued_reply_stops(
-            tuple(notice.source_event_id for notice in notices if notice.stopped_reply),
+    async def _remember_queued_retry(
+        self,
+        turn: TurnRecord,
+        notices: tuple[QueuedHumanNoticeReservation, ...],
+    ) -> None:
+        await self.deps.pending_turns.record_queued_turn_retry(
+            stopped=frozenset(notice.source_event_id for notice in notices if notice.stopped_reply),
+            grouped=frozenset(turn.source_event_revisions or ()) if turn.is_coalesced else frozenset(),
         )
 
     @with_ai_policy_scope(
@@ -1630,7 +1635,7 @@ class TurnDispatcher:
                 on_lifecycle_reserved=on_lifecycle_reserved,
                 on_lifecycle_lock_acquired=on_lifecycle_lock_acquired,
                 notices=notices,
-                replayed_queued_stop=event.replayed_queued_stop,
+                replayed_queued_stop=isinstance(event, PreparedIngress) and event.replayed_queued_stop,
                 source_event_revisions=source_event_revisions,
                 prepare_source_turn=lambda history: self.deps.turn_store.prepare_pending_response_source(
                     target=dispatch.target,
@@ -1643,7 +1648,7 @@ class TurnDispatcher:
                 fate = await run_response_action(self.deps.response_runner, response_request, action)
             except RevisionSnapshotChangedError:
                 if queued_edit_ids:
-                    await self._remember_queued_stops(notices)
+                    await self._remember_queued_retry(handled_turn, notices)
                 raise
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

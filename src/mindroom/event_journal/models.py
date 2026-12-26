@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FOLLOW_UP_ID_PREFIX",
+    "QUEUED_BATCH_MEMBER_KEY",
     "QUEUED_REPLY_STOP_KEY",
     "RUNTIME_SOURCE_KINDS",
     "TURN_BACKED_KINDS",
@@ -130,6 +131,7 @@ TURN_BACKED_KINDS = frozenset({EventKind.MESSAGE, EventKind.MEDIA, EventKind.SCH
 RUNTIME_SOURCE_KINDS = frozenset({EventKind.JOB_FOLLOW_UP, EventKind.COMPACTION, EventKind.TURN_RERUN})
 
 # Private pending-receipt metadata, never accepted from a Matrix event.
+QUEUED_BATCH_MEMBER_KEY = "_mindroom_queued_batch_member"
 QUEUED_REPLY_STOP_KEY = "_mindroom_queued_reply_stop"
 
 FOLLOW_UP_ID_PREFIX = "job-follow-up:"

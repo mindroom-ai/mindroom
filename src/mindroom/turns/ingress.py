@@ -40,7 +40,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal.models import SemanticConsumer
+from mindroom.event_journal.models import QUEUED_BATCH_MEMBER_KEY, QUEUED_REPLY_STOP_KEY, SemanticConsumer
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
@@ -164,7 +164,7 @@ class TurnIngressDeps:
     claim_semantic_consumer: Callable[[SemanticConsumer], Awaitable[bool]]
     # Runs a personal-room onboarding command for its requester; True when the text was one.
     personal_room_command: Callable[[nio.MatrixRoom, nio.RoomMessageFormatted, str], Awaitable[bool]]
-    queued_reply_was_stopped: Callable[[str], bool] = lambda _: False
+    queued_retry_has: Callable[[str, str], bool] = lambda _id, _key: False
 
 
 @dataclass
@@ -283,7 +283,7 @@ class TurnIngress:
         # A message for someone else, or one the room's reply mode leaves to nobody, must not cut this agent's running
         # response short or show that it waits for this agent.
         mode = facts.mid_turn_mode(event)
-        if self.deps.queued_reply_was_stopped(event.event_id):
+        if self.deps.queued_retry_has(event.event_id, QUEUED_REPLY_STOP_KEY):
             event = replace(event, active_follow_up=True, replayed_queued_stop=True)
         may_be_for_me = not event.replayed_queued_stop and not self.deps.turn_policy.not_for_this_agent(
             room,
@@ -400,15 +400,17 @@ class TurnIngress:
         ):
             facts = replace(facts, recovering_command=True)
             is_command = command_for(facts, command_text) is not None
-        # A journal receipt no longer knows which other events shared its batch.
-        # A previously queued edit can resume a command here, but cannot start one as a replayed singleton.
-        if is_command and queued_edit_id(prepared_event.source.get("content")) is not None:
+        grouped = self.deps.queued_retry_has(prepared_event.event_id, QUEUED_BATCH_MEMBER_KEY)
+        if is_command and (grouped or queued_edit_id(prepared_event.source.get("content")) is not None):
             checkpoint = await self.deps.turn_policy.command_checkpoint_is_local(room.room_id, prepared_event.event_id)
             if checkpoint is False:
                 return TurnDispatchOutcome.INTENTIONALLY_IGNORED
             if checkpoint is None:
-                facts = replace(facts, suppress_command=True)
-                is_command = False
+                # After a restart a batch that had reached response admission already has a turn record.
+                recorded = None if grouped else await self.deps.turn_store.get_turn_record(prepared_event.event_id)
+                if grouped or (recorded is not None and recorded.is_coalesced):
+                    facts = replace(facts, suppress_command=True)
+                    is_command = False
         if is_command:
             return await self._dispatch_command_control_input(
                 room=room,
@@ -812,6 +814,10 @@ class TurnIngress:
             config=self.deps.runtime.config,
             runtime_paths=self.deps.runtime_paths,
         )
+        # Persist the wire content before a restored command can start, without overwriting a newer queued edit.
+        stored = await self.deps.interactive_questions.revise_pending(event.event_id, updated, expected_edit_id=edit_id)
+        if stored is None or queued_edit_id(stored.source.get("content")) != queued_edit_id(updated):
+            return
         restored = self.deps.coalescing_gate.apply_pending_edit(
             room_id=room.room_id,
             source_event_id=event.event_id,
@@ -839,7 +845,7 @@ class TurnIngress:
         updated = await self._surviving_queued_content(event.room_id, event, edit_id)
         if updated is None:
             return None
-        return await self.deps.interactive_questions.revise_pending(event.event_id, updated)
+        return await self.deps.interactive_questions.revise_pending(event.event_id, updated, expected_edit_id=edit_id)
 
     async def _surviving_queued_content(
         self,
