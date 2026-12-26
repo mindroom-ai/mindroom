@@ -8,8 +8,8 @@ from importlib.resources import files
 import pytest
 
 from mindroom.custom_tools.ui_destinations import (
-    load_ui_destination_catalog,
-    parse_ui_destination_catalog,
+    _load_catalog,
+    _parse_catalog,
     search_ui_destinations,
     validate_ui_destination,
 )
@@ -18,7 +18,7 @@ from mindroom.matrix.ui_destination_links import is_mindroom_ui_href
 
 def test_published_targets_and_aliases_round_trip() -> None:
     """Every exported built-in has a valid shareable link and resolves using its own schema."""
-    for entry in load_ui_destination_catalog().destinations:
+    for entry in _load_catalog().destinations:
         assert is_mindroom_ui_href(entry.url)
         if entry.auto_openable:
             valid = validate_ui_destination(entry.target_destination, entry.fixed_params)
@@ -28,7 +28,7 @@ def test_published_targets_and_aliases_round_trip() -> None:
                 assert validate_ui_destination(alias).destination == entry.target_destination
 
 
-@pytest.mark.parametrize("defect", ["version", "duplicate", "url", "required", "regex", "enum_by"])
+@pytest.mark.parametrize("defect", ["version", "duplicate", "url", "required", "regex", "enum_by", "platforms"])
 def test_bad_publication_is_rejected(defect: str) -> None:
     """Reject a broken exporter snapshot instead of silently shipping incorrect links."""
     data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
@@ -41,6 +41,8 @@ def test_bad_publication_is_rejected(defect: str) -> None:
         entry["url"] = "https://example.org/"
     elif defect == "required":
         del entry["scope"]
+    elif defect == "platforms":
+        entry["availability"]["platforms"] = ["unknown"]
     elif defect == "enum_by":
         tour = next(item for item in data["destinations"] if item["id"] == "dialog/tour")
         step = next(spec for spec in tour["params"] if spec["name"] == "step")
@@ -48,8 +50,8 @@ def test_bad_publication_is_rejected(defect: str) -> None:
     else:
         pattern = data["patterns"][0]["segments"]
         pattern[next(iter(pattern))] = "["
-    with pytest.raises(ValueError, match=r"schema_version|Duplicate|Invalid|scope"):
-        parse_ui_destination_catalog(json.dumps(data))
+    with pytest.raises(ValueError, match=r"schema_version|Duplicate|Invalid|scope|platforms"):
+        _parse_catalog(json.dumps(data))
 
 
 @pytest.mark.parametrize(
@@ -79,6 +81,13 @@ def test_fixed_setting_discovery_only_offers_its_value() -> None:
     assert {spec["name"] for spec in result["params"]} == {"setting", "room", "thread"}
     setting = next(spec for spec in result["params"] if spec["name"] == "setting")
     assert setting["enum"] == ("model",)
+
+
+def test_discovery_preserves_platform_restrictions() -> None:
+    """Discovery reports platform requirements without claiming the client meets them."""
+    (result,) = search_ui_destinations("settings/thisMac", kind="settings_page", limit=1)["results"]
+    assert result["destination"] == "settings/thisMac"
+    assert result["availability"] == {"platforms": ("desktop",), "requires": ("desktop_features",)}
 
 
 def test_plugin_discovery_never_claims_a_plugin_is_enabled() -> None:

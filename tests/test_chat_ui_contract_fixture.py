@@ -7,23 +7,37 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from mindroom.custom_tools import chat_ui
 from mindroom.custom_tools.chat_ui import ChatUITools
-from mindroom.custom_tools.ui_destinations import ValidatedDestination
 from tests.chat_ui_contract_fixture import build_chat_ui_contract, serialize_chat_ui_contract
 
+if TYPE_CHECKING:
+    from mindroom.custom_tools.ui_destinations import ValidatedDestination
 
-def _assert_page_preview(case: dict[str, object]) -> None:
-    """A page preview reaches the client as first shown: inline, raw, at its own width."""
+
+def _assert_canvas_presentation(case: dict[str, object]) -> None:
+    """Only the inline and page preview cases set non-default presentation metadata."""
+    case_id = case["id"]
     metadata = case["event"]["content"]["io.mindroom.ui_action"]
-    assert metadata["inline"] is True
-    assert metadata["canvas"]["raw"] is True
-    assert metadata["canvas"]["width"] == 1440
-    assert metadata["canvas"]["libraries"] == ["chartjs", "katex"]
-    assert "replacement" not in case
+    if case_id.endswith("/show_canvas/page"):
+        assert metadata["inline"] is True
+        assert metadata["canvas"]["raw"] is True
+        assert metadata["canvas"]["width"] == 1440
+        assert metadata["canvas"]["libraries"] == ["chartjs", "katex"]
+        assert "replacement" not in case
+        return
+    if case_id.endswith("/show_canvas/inline"):
+        assert metadata["inline"] is True
+        assert case["replacement"]["content"]["m.new_content"]["io.mindroom.ui_action"]["inline"] is True
+    else:
+        assert "inline" not in metadata
+    assert "raw" not in metadata.get("canvas", {})
+    assert "width" not in metadata.get("canvas", {})
+    assert "libraries" not in metadata.get("canvas", {})
 
 
 def _assert_destination_notice(case: dict[str, object]) -> None:
@@ -108,17 +122,7 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
             assert case["replacement"]["content"]["m.new_content"]["io.mindroom.ui_action"]["share_state"] is True
         else:
             assert "share_state" not in metadata
-        if case["id"].endswith("/show_canvas/inline"):
-            assert metadata["inline"] is True
-            assert case["replacement"]["content"]["m.new_content"]["io.mindroom.ui_action"]["inline"] is True
-        elif not case["id"].endswith("/show_canvas/page"):
-            assert "inline" not in metadata
-        if case["id"].endswith("/show_canvas/page"):
-            _assert_page_preview(case)
-        else:
-            assert "raw" not in metadata.get("canvas", {})
-            assert "width" not in metadata.get("canvas", {})
-            assert "libraries" not in metadata.get("canvas", {})
+        _assert_canvas_presentation(case)
         if case["id"].endswith("/show_canvas/update"):
             replacement = case["replacement"]["content"]
             assert replacement["m.relates_to"] == {"rel_type": "m.replace", "event_id": case["event"]["event_id"]}
@@ -132,7 +136,8 @@ async def test_contract_exports_every_action_for_room_and_thread_scope(tmp_path:
 
 @pytest.mark.asyncio
 async def test_legacy_members_notice_does_not_use_the_catalog_label(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A new discovery label must not change the fixture used by older Chat checkouts."""
     validate = chat_ui.validate_ui_destination
@@ -165,7 +170,9 @@ async def test_contract_rejects_unmapped_registered_action(tmp_path: Path, monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_destinations", [False, True])
 async def test_contract_serialization_is_deterministic_and_formatter_compatible(
-    tmp_path: Path, *, include_destinations: bool
+    tmp_path: Path,
+    *,
+    include_destinations: bool,
 ) -> None:
     """Independent exports must produce the same canonical pretty-printed JSON bytes."""
     first = serialize_chat_ui_contract(

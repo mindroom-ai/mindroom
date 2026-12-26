@@ -24,8 +24,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ValidatedDestination",
-    "load_ui_destination_catalog",
-    "parse_ui_destination_catalog",
     "search_ui_destinations",
     "validate_ui_destination",
 ]
@@ -193,7 +191,7 @@ def _format_url(destination: str, params: Mapping[str, str]) -> str:
     return f"{UI_DESTINATION_SCHEME}{destination}" + (f"?{query}" if query else "")
 
 
-def parse_ui_destination_catalog(source: str) -> _Catalog:
+def _parse_catalog(source: str) -> _Catalog:
     """Read a v1 export and reject ambiguous paths, broken patterns, or invalid wire declarations."""
     catalog = TypeAdapter(_Catalog).validate_json(source, strict=True)
     ids: set[str] = set()
@@ -304,10 +302,10 @@ def _check_pattern(pattern: _DestinationPattern) -> None:
 
 
 @cache
-def load_ui_destination_catalog() -> _Catalog:
+def _load_catalog() -> _Catalog:
     """Load the wheel's checked-in static data once, with no access to a client or network."""
     resource = files("mindroom.custom_tools").joinpath(_CATALOG_FILE)
-    return parse_ui_destination_catalog(resource.read_text(encoding="utf-8"))
+    return _parse_catalog(resource.read_text(encoding="utf-8"))
 
 
 def validate_ui_destination(destination: object, params: object = None) -> ValidatedDestination:
@@ -319,7 +317,7 @@ def validate_ui_destination(destination: object, params: object = None) -> Valid
         msg = "Use at most eight bounded string parameters."
         raise ValueError(msg)
     values: dict[str, str] = dict(params) if params is not None else {}
-    catalog = load_ui_destination_catalog()
+    catalog = _load_catalog()
     if destination == "settings" and "setting" in values:
         # The root can focus a setting, but the emitted action names its actual owning page.
         focused = next(
@@ -399,7 +397,10 @@ def _search_metadata(entry: _Declaration) -> dict[str, object]:
         "scope": entry.scope,
         "title": entry.title,
         "description": entry.description,
-        "availability": asdict(entry.availability),
+        "availability": {
+            "platforms": entry.availability.platforms,
+            "requires": entry.availability.requires,
+        },
         "auto_openable": entry.auto_openable,
         "params": [{key: value for key, value in asdict(spec).items() if value is not None} for spec in entry.params],
     }
@@ -414,7 +415,7 @@ def search_ui_destinations(
     thread_id: str | None = None,
 ) -> dict[str, object]:
     """Return a bounded list of copyable Markdown links and optional enabled-plugin templates."""
-    catalog = load_ui_destination_catalog()
+    catalog = _load_catalog()
     words = _words(query)
     ranked = [
         (score, entry)

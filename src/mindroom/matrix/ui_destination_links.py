@@ -51,7 +51,11 @@ def is_mindroom_ui_href(href: str) -> bool:
         return False
     try:
         pairs = parse_qsl(
-            query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=_MAX_PARAMS
+            query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            errors="strict",
+            max_num_fields=_MAX_PARAMS,
         )
     except ValueError:
         return False
