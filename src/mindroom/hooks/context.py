@@ -447,6 +447,7 @@ class MessageEnvelope:
     hook_source: str | None = None
     message_received_depth: int = 0
     dispatch_policy_source_kind: str | None = None
+    replayed_queued_stop: bool = False
 
     def __post_init__(self) -> None:
         """Validate runtime invariants not enforced by dataclass typing."""

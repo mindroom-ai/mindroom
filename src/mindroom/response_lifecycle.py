@@ -577,6 +577,11 @@ class QueuedHumanNoticeReservation:
         return (entry := self._entry) is not None and entry.followed_response
 
     @property
+    def source_event_id(self) -> str:
+        """Return the exact waiting source that owns this reservation."""
+        return self._source_event_id
+
+    @property
     def stopped_reply(self) -> bool:
         """Return whether this message steered or was judged unable to wait, even after lock acquisition."""
         if self._closed_stop is not None:
@@ -847,7 +852,8 @@ class ResponseLifecycleCoordinator:
     def _is_news(self, response_envelope: MessageEnvelope) -> bool:
         """Return whether a waiting message may tell the active turn that a newer message arrived."""
         return (
-            self._should_signal_queued_message(response_envelope)
+            not response_envelope.replayed_queued_stop
+            and self._should_signal_queued_message(response_envelope)
             and response_envelope.source_event_id not in self.continued_replies
         )
 

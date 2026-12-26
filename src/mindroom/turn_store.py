@@ -254,6 +254,11 @@ class TurnStore:
         """Return the turn one source or alias answers to: a completed owner first, then its own turn."""
         return await self.deps.turn_records.read(turn_rows.get_turn_record, event_id)
 
+    async def command_has_checkpoint(self, event_id: str) -> bool:
+        """Distinguish started command work from an election that only named its owner."""
+        record = await self.get_turn_record(event_id)
+        return record is not None and record.command_execution_started
+
     async def get_turn_record_after_writes(self, original_event_id: str) -> TurnRecord | None:
         """Return the turn a message belongs to, ordered after every write already queued in this process."""
         return await self.deps.turn_records.write(turn_rows.get_turn_record, original_event_id)

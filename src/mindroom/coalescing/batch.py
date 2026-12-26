@@ -592,7 +592,10 @@ def build_prepared_turn(
         ),
         coalescing_key=key,
         active_follow_up=active_follow_up,
-        stopped_reply=any(event.notice.stopped_reply for event in ordered_pending_events if event.notice is not None),
+        stopped_reply=any(
+            item.event.replayed_queued_stop or (item.notice is not None and item.notice.stopped_reply)
+            for item in ordered_pending_events
+        ),
         payload=_batch_payload_metadata(ordered_pending_events),
         current_prompt_is_structured=prompt_rendering.is_structured,
         media_events=tuple(

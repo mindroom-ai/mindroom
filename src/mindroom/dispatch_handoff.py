@@ -68,6 +68,7 @@ class PreparedIngress:
     payload_trusted: bool = False
     # Set by the gate when the event queued behind its conversation's running response.
     active_follow_up: bool = False
+    replayed_queued_stop: bool = False
     turn_dispatch_recovery: bool = False
     raw_event: MediaDispatchEvent | None = None
     # Whom it mentions: ``None`` nobody, ``False`` this agent, ``True`` only other agents or people.

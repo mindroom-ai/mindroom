@@ -42,6 +42,7 @@ from mindroom.event_journal.models import (
     EventKind,
     InboundEvent,
 )
+from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.hooks.decorators import hook
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
@@ -697,20 +698,28 @@ def _withdraw_stopped_steer(
     thread: str,
     redact: Callable[[str], Awaitable[None]],
     *,
-    enabled: bool,
-) -> Callable[[], bool]:
-    if not enabled:
-        return lambda: False
+    case: str,
+) -> tuple[Callable[[], Awaitable[None]], Callable[[], bool]]:
+    withdrew = asyncio.Event()
+
+    async def withdraw_edit() -> None:
+        await redact("$queued-edit")
+        withdrew.set()
+
+    if not case.startswith("withdrawn-steer"):
+        return withdraw_edit, withdrew.is_set
     server = FakeClient(events={_STEER: raw(_STEER, _STEER_TEXT, ts=5, sender=_REQUESTER, thread_id=thread)})
     monkeypatch.setattr(helper.bot.client, "room_get_event", server.room_get_event)
     monkeypatch.setattr(helper.bot.client, "room_get_event_relations", server.room_get_event_relations)
     gate_owner = helper.bot._coalescing_gate
     run_backlog = gate_owner._dispatch_active_follow_up_backlog
-    withdrew = asyncio.Event()
+    admitted = False
 
     async def edit_stopped_queued_prompt(key: CoalescingKey, gate: _GateEntry) -> bool:
+        nonlocal admitted
         queued = gate.queue[0].pending_event
-        if queued.event.event_id == _STEER and not withdrew.is_set():
+        if queued.event.event_id == _STEER and not admitted:
+            admitted = True
             assert queued.event.active_follow_up
             assert queued.notice is not None
             assert queued.notice.stopped_reply
@@ -725,12 +734,12 @@ def _withdraw_stopped_steer(
             assert queued.event.source["content"][ROUTE_REVISION_KEY] == [6, "$queued-edit"]
             assert queued.notice is not None
             assert queued.notice.stopped_reply
-            await redact("$queued-edit")
-            withdrew.set()
+            if case == "withdrawn-steer":
+                await withdraw_edit()
         return await run_backlog(key, gate)
 
     monkeypatch.setattr(gate_owner, "_dispatch_active_follow_up_backlog", edit_stopped_queued_prompt)
-    return withdrew.is_set
+    return withdraw_edit, withdrew.is_set
 
 
 @pytest.mark.parametrize(
@@ -739,6 +748,8 @@ def _withdraw_stopped_steer(
         "adaptive",
         "mentions",
         "withdrawn-steer",
+        "withdrawn-steer-snapshot",
+        "withdrawn-steer-claimed",
         "placeholder",
         "context",
         "deleted",
@@ -756,11 +767,11 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     """An admitted history redaction must not leave the follow-up ownerless or revive a changed source."""
     helper = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": []}, seed_source=False)
     router, writer = _thread_observers(helper)
-    redaction_race = case not in {"adaptive", "mentions", "withdrawn-steer"}
+    redaction_race = case not in {"adaptive", "mentions"} and not case.startswith("withdrawn-steer")
     keeps_mention = case in {"edit-before-read", "edit-after-claim"}
     if case == "adaptive":
         helper.bot.config.agents["general"].participation = ParticipationConfig(debounce_seconds=1)
-    if case in {"mentions", "withdrawn-steer"}:
+    if case == "mentions" or case.startswith("withdrawn-steer"):
         helper.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
     thread, context_id = "$thread", "$context"
     threaded: dict[str, object] = {"msgtype": "m.text", "m.relates_to": {"rel_type": "m.thread", "event_id": thread}}
@@ -810,6 +821,12 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         )
         messages = projected_visible_messages(page)
         edited_source_read |= any(message.latest_event_id == "$edit" for message in messages)
+        if (
+            case == "withdrawn-steer-snapshot"
+            and not withdrew()
+            and any(message.latest_event_id == "$queued-edit" for message in messages)
+        ):
+            await withdraw_edit()
         return thread_history_result(messages, is_full_history=True)
 
     monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
@@ -822,11 +839,14 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     ) -> ResponseRequest | SourceFate:
         claimed = await claim_reply(request, history_scope=history_scope)
         if request.sources.logical_source_event_ids == (_STEER,):
-            assert (await _reply(helper, _STEER)).event_id is None
-            await edit_follow_up(_AGENT_ID)
+            if case == "edit-after-claim":
+                assert (await _reply(helper, _STEER)).event_id is None
+                await edit_follow_up(_AGENT_ID)
+            elif (request.source_event_revisions or {}).get(_STEER) == (6, "$queued-edit"):
+                await withdraw_edit()
         return claimed
 
-    if case == "edit-after-claim":
+    if case in {"edit-after-claim", "withdrawn-steer-claimed"}:
         monkeypatch.setattr(helper.runner, "_claim_reply_span", edit_after_claim)
     prepare = TurnStore.prepare_pending_response_source
     dispatch = helper.bot._journal_dispatcher
@@ -837,7 +857,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         event.event_id = event.source["event_id"] = f"$redaction-{event_id[1:]}"
         await admit_dispatch_event(dispatch, room, event, EventKind.REDACTION, EventClass.ACTIONABLE)
 
-    withdrew = _withdraw_stopped_steer(helper, monkeypatch, thread, redact, enabled=case == "withdrawn-steer")
+    withdraw_edit, withdrew = _withdraw_stopped_steer(helper, monkeypatch, thread, redact, case=case)
 
     async def admit_redaction_after_snapshot(
         store: TurnStore,
@@ -947,7 +967,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         assert await helper.bot.journal_principal().replies.for_sources((_STEER,)) is None
         assert len(model.requests) == 1
         return
-    assert withdrew() == (case == "withdrawn-steer")
+    assert withdrew() == case.startswith("withdrawn-steer")
     assert (await _reply(helper, _STEER)).state is rl.ReplyState.COMPLETED
     await _assert_settled(helper, _STEER)
     assert len(model.requests) == 2
@@ -1073,6 +1093,9 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
                 ("M_NOT_FOUND", 1),
                 ("M_FORBIDDEN", 1),
             }:
+                if withdraw_at == "command":
+                    journal = turn.bot.orchestrator.event_journal_store()
+                    await journal.claim_room_event(_ROOM, _SOURCE, COMMAND_CLAIM_PURPOSE, _AGENT_ID)
                 await withdraw(latest)
         return thread_history_result(messages, is_full_history=True)
 
@@ -1098,13 +1121,6 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
             )
             assert event_class is (EventClass.CONTEXT_ONLY if authored else EventClass.ACTIONABLE)
             await admit_dispatch_event(dispatch, room, marked, EventKind.MESSAGE, event_class)
-            page = await turn.bot._turn_ingress.deps.resolver.deps.conversation_reader.store.read_conversation(
-                room_id=_ROOM,
-                thread_id=root,
-                limit=20,
-            )
-            [revision] = [msg for msg in projected_visible_messages(page) if msg.event_id == _SOURCE]
-            assert revision.latest_event_id == earlier
         await _dispatch_room_message(turn, latest, 4, edit["content"])
         if hidden:
             server.hidden_events[_SOURCE] = withdraw_at

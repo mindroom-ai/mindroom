@@ -655,14 +655,20 @@ class TurnDispatcher:
         room_id = turn.room.room_id
         if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
             return False
+        if turn.command is not None and await self.deps.turn_store.command_has_checkpoint(turn.event.event_id):
+            return False
+        await self._remember_queued_stops(turn.notices)
         if turn.command is not None:
-            if await self.deps.turn_policy.has_command_claim(room_id, turn.event.event_id):
-                return False
             # Direct command ingress would otherwise report this early return as terminal.
             msg = "Queued command revision changed before dispatch"
             raise RevisionSnapshotChangedError(msg)
         self.deps.turn_store.retry_when_claim_releases(room_id, turn.handled_turn.source_event_ids)
         return True
+
+    async def _remember_queued_stops(self, notices: tuple[QueuedHumanNoticeReservation, ...]) -> None:
+        await self.deps.pending_turns.record_queued_reply_stops(
+            tuple(notice.source_event_id for notice in notices if notice.stopped_reply),
+        )
 
     @with_ai_policy_scope(
         lambda *, self, _action, **_: entity_ai_policy_scope(
@@ -881,8 +887,7 @@ class TurnDispatcher:
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
             # A command ends here without going through the plan's revision check.
-            if await self._retry_withdrawn_edits(prepared.turn):
-                return True
+            await self._retry_withdrawn_edits(prepared.turn)
             facts = prepared.turn.facts
             command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
@@ -1441,6 +1446,8 @@ class TurnDispatcher:
             attachment_ids=turn.payload.attachment_ids,
             active_follow_up=turn.active_follow_up,
         )
+        if event.replayed_queued_stop:
+            envelope = replace(envelope, replayed_queued_stop=True)
         emit_elapsed_timing(
             "dispatch_handoff.prepare_dispatch.build_message_envelope",
             envelope_start,
@@ -1637,6 +1644,11 @@ class TurnDispatcher:
                     selected_revision_ids=queued_edit_ids,
                 ),
             )
-            fate = await run_response_action(self.deps.response_runner, response_request, action)
+            try:
+                fate = await run_response_action(self.deps.response_runner, response_request, action)
+            except RevisionSnapshotChangedError:
+                if queued_edit_ids:
+                    await self._remember_queued_stops(notices)
+                raise
             # A reply's records settle the sources it took and record the turn answered; the rest settle here.
             await self.deps.visible_responses.settle_turn_fate(fate, handled_turn, room_id=dispatch.target.room_id)

@@ -45,6 +45,7 @@ from .identity import agent_of_principal, decode_thread_id, encode_thread_id
 from .membership_state import claim_active_membership_epoch as claim_active
 from .membership_state import claim_membership_epoch, current_membership_epoch, projection_generation
 from .models import (
+    QUEUED_REPLY_STOP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     WORKFLOW_CONTROL_FOLLOW_UP_ID_PREFIX,
@@ -93,6 +94,7 @@ __all__ = [
     "pending_thread_events_after",
     "read_generation",
     "record_follow_up_turn_restrictions",
+    "record_queued_reply_stops",
     "redact_for_agent",
     "revise_pending",
     "room_history_recovery",
@@ -1488,10 +1490,27 @@ def revise_pending(transaction: Transaction, principal_id: str, event_id: str, c
     """
     stored = load(transaction, principal_id, event_id)
     if stored is not None:
-        transaction.execute(
-            "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
-            (json.dumps({**stored.source, "content": content}), principal_id, event_id),
-        )
+        _replace_pending_source(transaction, principal_id, event_id, {**stored.source, "content": content})
+
+
+def record_queued_reply_stops(transaction: Transaction, principal_id: str, event_ids: tuple[str, ...]) -> None:
+    """Preserve which pending direct messages actually stopped a reply while waiting."""
+    for event_id in event_ids:
+        stored = load(transaction, principal_id, event_id)
+        if stored is not None and stored.kind in (EventKind.MESSAGE, EventKind.MEDIA):
+            _replace_pending_source(transaction, principal_id, event_id, {**stored.source, QUEUED_REPLY_STOP_KEY: True})
+
+
+def _replace_pending_source(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+    source: Mapping[str, object],
+) -> None:
+    transaction.execute(
+        "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
+        (json.dumps(source), principal_id, event_id),
+    )
 
 
 def record_follow_up_turn_restrictions(

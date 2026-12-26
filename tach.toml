@@ -12159,14 +12159,12 @@ depends_on = [
     "mindroom.coalescing.cleanup",
     "mindroom.coalescing.ingress_lanes",
     "mindroom.coalescing.policy",
-    "mindroom.dispatch_handoff",
     "mindroom.dispatch_recovery_context",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.runtime_shutdown",
     "mindroom.timing",
-    "mindroom.turns.facts",
 ]
 
 [[modules]]

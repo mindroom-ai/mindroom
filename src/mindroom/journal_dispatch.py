@@ -27,6 +27,7 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import is_silent_wake_content
 from mindroom.event_journal.models import (
+    QUEUED_REPLY_STOP_KEY,
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     EventKind,
@@ -338,6 +339,11 @@ class JournalDispatcher:
             return settles
         finally:
             _RUNNING_EVENT.reset(token)
+
+    def queued_reply_was_stopped(self, event_id: str) -> bool:
+        """Read stop evidence for this callback's exact admitted source, not its Matrix payload."""
+        event = _RUNNING_EVENT.get()
+        return event is not None and event.event_id == event_id and event.source.get(QUEUED_REPLY_STOP_KEY) is True
 
     def semantic_consumer(self) -> SemanticConsumer | None:
         """Return the durable consumer already claimed for the running event."""

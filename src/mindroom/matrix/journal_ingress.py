@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
-from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import QUEUED_REPLY_STOP_KEY, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent, thread_root, visible_content
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
@@ -271,6 +271,7 @@ def _event_source(event: _MatrixEvent) -> dict[str, object]:
     """
     source = dict(event.source)
     source.pop(_SECURITY_METADATA_KEY, None)
+    source.pop(QUEUED_REPLY_STOP_KEY, None)
     if isinstance(event, nio.Event) and event.decrypted:
         source[_SECURITY_METADATA_KEY] = {
             "decrypted": True,
@@ -372,6 +373,7 @@ def parse_journal_event(stored: JournalEvent) -> nio.Event:
     """Rebuild one typed nio event from its stored replay payload."""
     source = dict(stored.source)
     security_metadata = source.pop(_SECURITY_METADATA_KEY, None)
+    source.pop(QUEUED_REPLY_STOP_KEY, None)
     # What marks a message as a route is written only by the dispatch of a route event, so no stored event keeps a
     # mark of its own: not beside its content, and not in the content of anything but a route.
     for marker in ROUTE_SOURCE_MARKS:

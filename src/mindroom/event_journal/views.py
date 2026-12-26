@@ -191,6 +191,11 @@ class PendingTurnView(PrincipalRows):
 
     __slots__ = ()
 
+    async def record_queued_reply_stops(self, event_ids: tuple[str, ...]) -> None:
+        """Keep stop evidence on the pending receipts that will be retried."""
+        if event_ids:
+            await self._write(journal.record_queued_reply_stops, event_ids)
+
     async def pending_thread_events_after(
         self,
         *,

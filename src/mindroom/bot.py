@@ -834,7 +834,6 @@ class AgentBot:
         lifecycle = self._response_runner.lifecycle_coordinator
         self._coalescing_gate = CoalescingGate(
             dispatch_turn=self._turn_dispatcher.handle_prepared_turn,
-            prepare_pending_event=lambda pending: self._turn_ingress.prepare_queued_revision(pending),
             debounce_seconds=lambda: self.config.defaults.coalescing.debounce_ms / 1000,
             is_shutting_down=lambda: not self._accepting_work,
             wait_for_thread_response_idle=lifecycle.wait_for_thread_idle,
@@ -868,6 +867,7 @@ class AgentBot:
                 dispatcher=self._turn_dispatcher,
                 selections=self._interactive_selections,
                 voice=self._voice_ingress,
+                queued_reply_was_stopped=self._journal_dispatcher.queued_reply_was_stopped,
                 semantic_consumer=self._journal_dispatcher.semantic_consumer,
                 claim_semantic_consumer=self._journal_dispatcher.claim_semantic_consumer,
                 personal_room_command=self._personal_room_lifecycle.handle_command,
