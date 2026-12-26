@@ -640,6 +640,7 @@ async def test_encrypted_room_hint_explains_the_gateway_limit(tmp_path: Path, se
             function="matrix_user_read",
             arguments={"action": "messages", "room_id": ROOM},
         )
+        assert "result" in result
         assert json.loads(result["result"])["encrypted_rooms"] == (
             "Encrypted rooms work only in a chat with the agent, not through the MCP gateway."
         )
