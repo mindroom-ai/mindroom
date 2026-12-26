@@ -313,6 +313,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
     same_origin_redirects_only = False
+    reject_redirects = False
     _process_shutdown_transport_fenced = False
     _transport_failure_logged = False
     cross_signed_device_id: str | None = None
@@ -537,7 +538,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
         self._assert_transport_open()
         # aiohttp can replay custom headers and request bodies on cross-origin redirects.
         # Do not let either aiohttp or our manual redirect policy leave the strict state endpoint.
-        reject_redirects = bool(query) and _FILTERED_STATE_QUERY_PARAM in parse_qs(query, keep_blank_values=True)
+        reject_redirects = self.reject_redirects or (
+            bool(query) and _FILTERED_STATE_QUERY_PARAM in parse_qs(query, keep_blank_values=True)
+        )
         allow_redirects = not (
             custom_headers
             or self.same_origin_redirects_only
