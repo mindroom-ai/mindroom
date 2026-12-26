@@ -655,7 +655,10 @@ class TurnDispatcher:
         room_id = turn.room.room_id
         if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
             return False
-        if turn.command is not None and await self.deps.turn_store.command_has_checkpoint(turn.event.event_id):
+        if turn.command is not None and await self.deps.turn_policy.command_has_checkpoint(
+            room_id,
+            turn.event.event_id,
+        ):
             return False
         await self._remember_queued_stops(turn.notices)
         if turn.command is not None:
@@ -856,8 +859,6 @@ class TurnDispatcher:
         *,
         dispatch_timing: DispatchPipelineTiming | None,
     ) -> _PreparedTextDispatch | None:
-        if await self._retry_withdrawn_edits(turn):
-            return None
         if dispatch_timing is not None:
             dispatch_timing.mark("dispatch_start")
         dispatch_started_at = time.monotonic()
@@ -1316,10 +1317,8 @@ class TurnDispatcher:
             active_follow_up=turn.active_follow_up,
         )
         if await self._message_received_hook_settles_turn(
-            room=room,
-            envelope=envelope,
-            handled_turn=handled_turn,
-            routed=bool(facts.routed_event_ids),
+            turn,
+            envelope,
         ):
             return True
         self.deps.logger.debug(
@@ -1338,33 +1337,32 @@ class TurnDispatcher:
 
     async def _message_received_hook_settles_turn(
         self,
-        *,
-        room: nio.MatrixRoom,
+        turn: PreparedTurn,
         envelope: MessageEnvelope,
-        handled_turn: TurnRecord,
-        routed: bool,
+        *,
         or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Run the authorized ingress hook and settle when it blocks dispatch."""
+        room_id = turn.room.room_id
         hooks_start = time.monotonic()
         async with self.deps.ingress.admitted_reply_decision(
             envelope.requester_id,
-            room.room_id,
-            unanswered=handled_turn.source_event_ids,
+            room_id,
+            unanswered=turn.handled_turn.source_event_ids,
             or_routed=True,
             or_desktop_disconnect=or_desktop_disconnect,
         ) as allowed:
-            if not allowed:
+            if not allowed or await self._retry_withdrawn_edits(turn):
                 return True
             # Routing and revoking a Desktop pairing grant neither chat access nor access to its hooks.
             suppressed = self.deps.turn_policy.can_reply_to_sender_in_room(
                 envelope.requester_id,
-                room.room_id,
+                room_id,
             ) and await self.deps.ingress_hook_runner.emit_message_received_hooks(
                 envelope=envelope,
                 correlation_id=envelope.source_event_id,
                 policy=hook_ingress_policy(envelope),
-                routed=routed,
+                routed=bool(turn.facts.routed_event_ids),
             )
         emit_elapsed_timing(
             "dispatch_handoff.prepare_dispatch.emit_message_received_hooks",
@@ -1373,7 +1371,7 @@ class TurnDispatcher:
         )
         if not suppressed:
             return False
-        await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
+        await self.deps.visible_responses.settle_source_events_ignored(turn.handled_turn)
         return True
 
     async def _prepare_dispatch(self, turn: PreparedTurn) -> PreparedDispatch | None:
@@ -1454,10 +1452,8 @@ class TurnDispatcher:
             source_kind=envelope.source_kind,
         )
         if await self._message_received_hook_settles_turn(
-            room=room,
-            envelope=envelope,
-            handled_turn=handled_turn,
-            routed=bool(facts.routed_event_ids),
+            turn,
+            envelope,
             or_desktop_disconnect=self._desktop_disconnect_admission(turn),
         ):
             return None

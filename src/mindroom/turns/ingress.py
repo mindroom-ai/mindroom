@@ -483,9 +483,15 @@ class TurnIngress:
             mention_names=edited_facts.mention_names,
             aimed_at_owner=edited_facts.aimed_at_owner,
         )
+        notice = pending_event.notice
         self._renew_queued_notice(room, key, pending_event)
         # The edit settles here, so after a crash only the message replays: the journal keeps it as edited.
-        await self.deps.interactive_questions.revise_pending(original_event_id, pending_event.event.source["content"])
+        # A released notice still records whether this source stopped a reply before the edit retargeted it.
+        await self.deps.interactive_questions.revise_pending(
+            original_event_id,
+            pending_event.event.source["content"],
+            stopped_reply=notice is not None and pending_event.notice is None and notice.stopped_reply,
+        )
         return True
 
     def _renew_queued_notice(self, room: nio.MatrixRoom, key: CoalescingKey, pending_event: PendingEvent) -> None:
@@ -762,7 +768,10 @@ class TurnIngress:
         deleted = await self.deps.turn_store.redacted_event_ids(event.room_id, (event.event_id, revision[1]))
         if event.event_id in deleted:
             return None
-        if revision[1] not in deleted or await self.deps.turn_store.command_has_checkpoint(event.event_id):
+        if revision[1] not in deleted or await self.deps.turn_policy.command_has_checkpoint(
+            event.room_id,
+            event.event_id,
+        ):
             return event
         hydrator = self.deps.resolver.deps.conversation_reader.hydrator
         surviving = await hydrator.read_queued_revision(
@@ -786,9 +795,7 @@ class TurnIngress:
         updated.pop(ROUTE_REVISION_KEY, None)
         if surviving.event_id != event.event_id:
             updated[ROUTE_REVISION_KEY] = [surviving.origin_server_ts, surviving.event_id]
-        journal = self.deps.interactive_questions
-        await journal.revise_pending(event.event_id, updated)
-        return await journal.load_event(event.event_id) if await journal.is_pending(event.event_id) else None
+        return await self.deps.interactive_questions.revise_pending(event.event_id, updated)
 
     async def handle_text_event(self, room: nio.MatrixRoom, event: nio.RoomMessageFormatted) -> TurnDispatchOutcome:
         """Handle one inbound text event from its journal callback.

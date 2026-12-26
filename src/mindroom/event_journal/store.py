@@ -379,6 +379,10 @@ class EventJournalStore:
         """Return the owner saved for one room event's purpose, saving none."""
         return await self.backend.read(lambda t: room_claims.saved_owner(t, room_id, event_id, purpose))
 
+    async def command_has_checkpoint(self, room_id: str, event_id: str) -> bool:
+        """Return whether any agent started the command, without exposing that agent's turn data."""
+        return await self.backend.read(lambda t: turn_rows.command_has_checkpoint(t, room_id, event_id))
+
     async def command_events_among(self, room_id: str, event_ids: tuple[str, ...]) -> frozenset[str]:
         """Return claimed command events in this history, regardless of which bot owned them."""
         if not event_ids:

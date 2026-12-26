@@ -119,9 +119,15 @@ class ReplayView(PrincipalRows):
         """Return whether one event has already settled."""
         return await self._read(journal.is_settled, event_id)
 
-    async def revise_pending(self, event_id: str, content: Mapping[str, object]) -> None:
-        """Store the content its sender edited a pending message to, which a replay of the message then reads."""
-        await self._write(journal.revise_pending, event_id, content)
+    async def revise_pending(
+        self,
+        event_id: str,
+        content: Mapping[str, object],
+        *,
+        stopped_reply: bool = False,
+    ) -> JournalEvent | None:
+        """Store and return the updated pending message, if it still awaits dispatch."""
+        return await self._write(journal.revise_pending, event_id, content, stopped_reply=stopped_reply)
 
     async def settle(self, event_id: str) -> tuple[str, ...]:
         """Mark one event's semantic work terminal; return the replies that ends, as ``settle_many`` does."""

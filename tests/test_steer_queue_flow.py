@@ -37,6 +37,7 @@ from mindroom.constants import (
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
+from mindroom.event_journal import turn_rows
 from mindroom.event_journal.models import (
     EventClass,
     EventKind,
@@ -44,6 +45,7 @@ from mindroom.event_journal.models import (
 )
 from mindroom.event_journal.room_claims import COMMAND_CLAIM_PURPOSE
 from mindroom.hooks.decorators import hook
+from mindroom.hooks.ingress import IngressHookRunner
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
 from mindroom.llm.provider import Capabilities, ModelSelected, ReasoningDelta, StreamProgress, TextDelta, UsageReported
 from mindroom.llm.runs import RunStatus, run_tool_executions
@@ -114,7 +116,7 @@ if TYPE_CHECKING:
     from mindroom.coalescing.gate import _GateEntry
     from mindroom.event_journal.goals import Goal
     from mindroom.history.types import HistoryScope
-    from mindroom.hooks.context import AfterResponseContext
+    from mindroom.hooks.context import AfterResponseContext, MessageEnvelope
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -722,8 +724,11 @@ def _withdraw_stopped_steer(
             admitted = True
             assert queued.event.active_follow_up
             assert queued.notice is not None
+            assert queued.notice.active
             assert queued.notice.stopped_reply
-            replacement = {"msgtype": "m.text", "body": "Withdrawn steer text"}
+            replacement: dict[str, object] = {"msgtype": "m.text", "body": "Withdrawn steer text"}
+            if case == "withdrawn-steer":
+                replacement["m.mentions"] = {"user_ids": [_RELAY_SENDER]}
             relation = {"rel_type": "m.replace", "event_id": _STEER}
             await _dispatch_room_message(
                 helper,
@@ -732,9 +737,9 @@ def _withdraw_stopped_steer(
                 replacement | {"m.new_content": replacement, "m.relates_to": relation},
             )
             assert queued.event.source["content"][ROUTE_REVISION_KEY] == [6, "$queued-edit"]
-            assert queued.notice is not None
-            assert queued.notice.stopped_reply
             if case == "withdrawn-steer":
+                assert queued.event.for_another_participant is True
+                assert queued.notice is None
                 await withdraw_edit()
         return await run_backlog(key, gate)
 
@@ -981,6 +986,39 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
     assert helper.homeserver.bodies[-1] == delivered
 
 
+async def _elect_queued_command(turn: _Turn, *, started_elsewhere: bool) -> None:
+    journal = turn.bot.orchestrator.event_journal_store()
+    owner = _RELAY_SENDER if started_elsewhere else _AGENT_ID
+    await journal.claim_room_event(_ROOM, _SOURCE, COMMAND_CLAIM_PURPOSE, owner)
+    if started_elsewhere:
+        rows = journal.turn_records("writer")
+        pending = await rows.write(
+            turn_rows.record_pending_turn,
+            TurnRecord.create([_SOURCE], completed=False),
+            room_id=_ROOM,
+        )
+        assert isinstance(pending, turn_rows.PendingTurn)
+        assert pending.record.turn_key is not None
+        await rows.write(turn_rows.record_command_started, turn_key=pending.record.turn_key)
+
+
+def _record_snapshot_hook_bodies(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    withdraw_at: str,
+    edited_body: str,
+) -> list[str]:
+    bodies: list[str] = []
+
+    async def suppress_withdrawn(_self: IngressHookRunner, *, envelope: MessageEnvelope, **_kwargs: object) -> bool:
+        bodies.append(envelope.body)
+        return envelope.body == edited_body
+
+    if withdraw_at == "snapshot":
+        monkeypatch.setattr(IngressHookRunner, "emit_message_received_hooks", suppress_withdrawn)
+    return bodies
+
+
 @pytest.mark.parametrize(
     ("withdraw_at", "expected"),
     [
@@ -988,6 +1026,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         ("queued", "Original question"),
         ("snapshot", "Original question"),
         ("command", "Original question"),
+        ("command-started-elsewhere", None),
         ("mentions", "Original question"),
         ("sidecar", "Original question"),
         ("claimed", "Original question"),
@@ -1026,7 +1065,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
     mentions = {"user_ids": [_AGENT_ID]}
     original["content"]["m.mentions"] = mentions
-    edited_body = "!help" if withdraw_at == "command" else "Latest question"
+    edited_body = "!help" if withdraw_at.startswith("command") else "Latest question"
     edit = raw(latest, edited_body, ts=4, sender=_REQUESTER, replaces=_SOURCE)
     if withdraw_at == "mentions":
         turn.bot.config.rooms[_ROOM] = RoomConfig(reply_mode="mentions")
@@ -1063,6 +1102,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
     async def withdraw(target: str) -> None:
         await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
 
+    hook_bodies = _record_snapshot_hook_bodies(monkeypatch, withdraw_at=withdraw_at, edited_body=edited_body)
     prompt_summary = AsyncMock()
     if root is None:
         turn.bot.config.defaults.thread_summary_first_threshold = 1
@@ -1088,14 +1128,14 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
             if (withdraw_at, selected_reads) in {
                 ("snapshot", 1),
                 ("command", 1),
+                ("command-started-elsewhere", 1),
                 ("mentions", 1),
                 ("claimed", 2),
                 ("M_NOT_FOUND", 1),
                 ("M_FORBIDDEN", 1),
             }:
-                if withdraw_at == "command":
-                    journal = turn.bot.orchestrator.event_journal_store()
-                    await journal.claim_room_event(_ROOM, _SOURCE, COMMAND_CLAIM_PURPOSE, _AGENT_ID)
+                if withdraw_at.startswith("command"):
+                    await _elect_queued_command(turn, started_elsewhere=withdraw_at == "command-started-elsewhere")
                 await withdraw(latest)
         return thread_history_result(messages, is_full_history=True)
 
@@ -1136,6 +1176,7 @@ async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: C901, P
             await dispatch.drain_once()
         await drain_coalescing(turn.bot)
 
+    assert hook_bodies == (["Original question"] if withdraw_at == "snapshot" else [])
     if hidden or expected is None:
         assert not await turn.bot.journal_principal().is_pending(_SOURCE)
         assert await turn.bot.journal_principal().replies.for_sources((_SOURCE,)) is None

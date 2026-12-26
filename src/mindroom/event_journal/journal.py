@@ -1483,14 +1483,26 @@ def load(
     return None if row is None else _journal_event(row)
 
 
-def revise_pending(transaction: Transaction, principal_id: str, event_id: str, content: Mapping[str, object]) -> None:
+def revise_pending(
+    transaction: Transaction,
+    principal_id: str,
+    event_id: str,
+    content: Mapping[str, object],
+    *,
+    stopped_reply: bool = False,
+) -> JournalEvent | None:
     """Store the content its sender edited a pending message to, which names that edit under ``ROUTE_REVISION_KEY``.
 
     Its row keeps the kind it was admitted as, which a redelivery is matched against.
     """
     stored = load(transaction, principal_id, event_id)
-    if stored is not None:
-        _replace_pending_source(transaction, principal_id, event_id, {**stored.source, "content": content})
+    if stored is None:
+        return None
+    source = {**stored.source, "content": content}
+    if stopped_reply:
+        source[QUEUED_REPLY_STOP_KEY] = True
+    row = _replace_pending_source(transaction, principal_id, event_id, source)
+    return None if row is None else _journal_event(row)
 
 
 def record_queued_reply_stops(transaction: Transaction, principal_id: str, event_ids: tuple[str, ...]) -> None:
@@ -1506,9 +1518,12 @@ def _replace_pending_source(
     principal_id: str,
     event_id: str,
     source: Mapping[str, object],
-) -> None:
-    transaction.execute(
-        "UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'",
+) -> Row | None:
+    return transaction.fetchone(
+        f"""
+        UPDATE journal_events SET source_json = ? WHERE principal_id = ? AND event_id = ? AND state = 'pending'
+        RETURNING {_JOURNAL_COLUMNS}
+        """,  # noqa: S608
         (json.dumps(source), principal_id, event_id),
     )
 

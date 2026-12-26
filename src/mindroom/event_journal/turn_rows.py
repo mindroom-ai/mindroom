@@ -537,6 +537,19 @@ def get_turn_record(transaction: Transaction, agent_name: str, event_id: str) ->
     return None if turn is None else _record(transaction, agent_name, turn.turn_key)
 
 
+def command_has_checkpoint(transaction: Transaction, room_id: str, event_id: str) -> bool:
+    """Check command execution for an exact room and source, regardless of its elected owner."""
+    row = transaction.fetchone(
+        """
+        SELECT 1 FROM turn_sources s JOIN turns t ON t.agent_name = s.agent_name AND t.turn_key = s.turn_key
+        WHERE t.room_id = ? AND s.event_id = ? AND t.command_execution_started
+        LIMIT 1
+        """,
+        (room_id, event_id),
+    )
+    return row is not None
+
+
 def load_turn(transaction: Transaction, agent_name: str, turn_key: str) -> TurnRecord | None:
     """Return one turn by its key, as an edit that captured it reads it again."""
     rows = _load_rows(transaction, agent_name, (turn_key,)).get(turn_key)
@@ -1901,6 +1914,7 @@ __all__ = [
     "RevisionRegistration",
     "TurnRecordStore",
     "bind_final_delivery",
+    "command_has_checkpoint",
     "complete_bound_delivery",
     "complete_turn_of",
     "deleted_events",
