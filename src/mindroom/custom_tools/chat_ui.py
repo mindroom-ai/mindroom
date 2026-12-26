@@ -432,7 +432,7 @@ class ChatUITools(Toolkit):
 
     @tool(offer_background_after=False, read_only=True)
     async def find_ui(self, query: str = "", kind: str | None = None, limit: int = 10) -> str:
-        """Find Chat destinations and ready-to-use Markdown links. Does not open anything.
+        """Find Chat destinations and ready-to-use Markdown links, e.g. for Connections models. Does not open anything.
 
         Args:
             query: Words or a destination ID.
@@ -452,7 +452,7 @@ class ChatUITools(Toolkit):
 
     @tool(offer_background_after=False)
     async def open_ui(self, destination: str, params: dict[str, str] | None = None) -> str:
-        """Ask Chat to open a destination now for the requester. No settings change.
+        """Ask Chat to open a destination now for the requester. No settings change. Success = request sent, not opened.
 
         Args:
             destination: Chat destination ID, not its URL.
@@ -462,7 +462,7 @@ class ChatUITools(Toolkit):
         return await self._open_destination(destination, params, source="open_ui")
 
     async def open_settings(self, section: str = "general", setting: str | None = None) -> str:
-        """Open Chat Settings at a section and optionally focus a setting, without changing it."""
+        """Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened."""
         return await self._open_destination(
             f"settings/{section}",
             {"setting": setting} if setting is not None else None,
@@ -470,7 +470,7 @@ class ChatUITools(Toolkit):
         )
 
     async def open_panel(self, panel: _SidePanel = "members") -> str:
-        """Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically.
+        """Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.
 
         Args:
             panel: members or computer.

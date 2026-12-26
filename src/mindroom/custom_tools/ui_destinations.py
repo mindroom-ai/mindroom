@@ -308,6 +308,21 @@ def _load_catalog() -> _Catalog:
     return _parse_catalog(resource.read_text(encoding="utf-8"))
 
 
+def _active_settings_target(catalog: _Catalog, params: Mapping[str, str]) -> str:
+    if not params:
+        # An active request needs a definite page, not the client's last-viewed Settings section.
+        return "settings/general"
+    # Use the focused tile's owning page only for an exact match; otherwise validate against the root.
+    return next(
+        (
+            entry.target_destination
+            for entry in catalog.destinations
+            if entry.kind == "setting" and entry.fixed_params == params
+        ),
+        "settings",
+    )
+
+
 def validate_ui_destination(destination: object, params: object = None) -> ValidatedDestination:
     """Validate tool arguments and resolve a target; client-specific availability is checked in Chat."""
     if not is_ui_destination_id(destination):
@@ -318,14 +333,8 @@ def validate_ui_destination(destination: object, params: object = None) -> Valid
         raise ValueError(msg)
     values: dict[str, str] = dict(params) if params is not None else {}
     catalog = _load_catalog()
-    if destination == "settings" and "setting" in values:
-        # The root can focus a setting, but the emitted action names its actual owning page.
-        focused = next(
-            (entry for entry in catalog.destinations if entry.kind == "setting" and entry.fixed_params == values),
-            None,
-        )
-        if focused is not None:
-            destination = focused.target_destination
+    if destination == "settings":
+        destination = _active_settings_target(catalog, values)
     for entry in catalog.destinations:
         if not entry.fixed_params and (destination == entry.id or destination in entry.aliases):
             _validate_params(entry, values)

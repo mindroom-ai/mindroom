@@ -35,9 +35,6 @@ def _resolve_call(destination: object, params: object) -> ValidatedDestination |
 def _settings_sections(resolved: ValidatedDestination, *, supplied: str | None = None) -> tuple[str, ...]:
     if resolved.legacy_tool != "open_settings":
         return ()
-    if resolved.destination == "settings":
-        # The settings root opens at the legacy default when it does not focus a tile.
-        resolved = validate_ui_destination("settings/general")
     # Focused tiles do not emit a legacy action, but their owning page can name its legacy section.
     wire = validate_ui_destination(resolved.destination).wire if "setting" in resolved.params else resolved.wire
     sections = tuple(path.removeprefix("settings/") for path in (resolved.destination, *resolved.aliases))

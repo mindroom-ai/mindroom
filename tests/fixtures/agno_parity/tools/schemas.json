@@ -2867,7 +2867,7 @@
     "functions": [
       {
         "name": "find_ui",
-        "description": "Find Chat destinations and ready-to-use Markdown links. Does not open anything.",
+        "description": "Find Chat destinations and ready-to-use Markdown links, e.g. for Connections models. Does not open anything.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2892,7 +2892,7 @@
       },
       {
         "name": "open_ui",
-        "description": "Ask Chat to open a destination now for the requester. No settings change.",
+        "description": "Ask Chat to open a destination now for the requester. No settings change. Success = request sent, not opened.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2921,7 +2921,7 @@
       },
       {
         "name": "open_settings",
-        "description": "Open Chat Settings at a section and optionally focus a setting, without changing it.",
+        "description": "Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -2940,7 +2940,7 @@
       },
       {
         "name": "open_panel",
-        "description": "Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically.",
+        "description": "Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.",
         "parameters": {
           "type": "object",
           "properties": {

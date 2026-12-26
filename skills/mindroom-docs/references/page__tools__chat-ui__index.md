@@ -31,6 +31,7 @@ Use `find_ui(query="message spacing")` to look up a supported destination ID, it
 A link is usually enough, for example when explaining where to find a setting or the **Usage** page to check AI spend.
 Use `open_ui(destination, params=None)` when the user wants the view opened now, passing the ID from `find_ui` rather than its URL.
 For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` focuses Message Spacing without changing it.
+`open_ui("settings")` opens the default Appearance section (called General in older clients), while a passive Settings link can restore the most recently viewed section.
 Success means Chat was asked to open the view, not that the user saw it.
 Views or focused settings that need a newer Chat client still produce a readable notice on older clients.
 

@@ -83,6 +83,13 @@ def test_fixed_setting_discovery_only_offers_its_value() -> None:
     assert setting["enum"] == ("model",)
 
 
+def test_settings_root_keeps_its_passive_discovery_link() -> None:
+    """Only an active request replaces the Settings root with a definite section."""
+    (result,) = search_ui_destinations("settings", kind="settings_root")["results"]
+    assert result["destination"] == "settings"
+    assert result["url"] == "mindroom://ui/settings"
+
+
 def test_discovery_preserves_platform_restrictions() -> None:
     """Discovery reports platform requirements without claiming the client meets them."""
     (result,) = search_ui_destinations("settings/thisMac", kind="settings_page", limit=1)["results"]
@@ -123,6 +130,7 @@ def test_legacy_wire_does_not_claim_newer_settings() -> None:
 @pytest.mark.parametrize(
     ("path", "params", "canonical"),
     [
+        ("settings", {}, "settings/appearance"),
         ("settings/general", {}, "settings/appearance"),
         ("settings", {"setting": "notificationSound"}, "settings/notifications"),
         ("connections/agents", {"server": "https://example.org:8448", "agent": "researcher"}, "connections/agents"),
@@ -169,6 +177,9 @@ def test_connections_preserves_supported_origins(server: str) -> None:
     [
         ("page/unknown", {}),
         ("dialog/tour", {"level": "quick", "step": "snooze"}),
+        ("settings", {"unknown": "true"}),
+        ("settings", {"setting": "noSuchSetting"}),
+        ("settings", {"setting": "messageSpacing", "unknown": "true"}),
         ("settings/appearance", {"setting": "notificationSound"}),
         ("settings/notifications", {"unknown": "true"}),
         ("room/panel/members", {"room": "https://example.org"}),

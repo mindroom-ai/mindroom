@@ -2091,6 +2091,7 @@ async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Pat
     ("destination", "params", "wire_fields"),
     [
         ("settings/notifications", None, {"action": "open_settings", "section": "notifications"}),
+        ("settings", None, {"action": "open_settings", "section": "general"}),
         ("settings/appearance", None, {"action": "open_settings", "section": "general"}),
         ("settings/general", None, {"action": "open_settings", "section": "general"}),
         ("settings/privacy", None, {"action": "open_settings", "section": "devices"}),
@@ -2102,14 +2103,17 @@ async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Pat
         ("settings/mindroom", None, {"action": "open_destination", "destination": "settings/mindroom"}),
         ("settings/computers", None, {"action": "open_destination", "destination": "settings/mindroom"}),
         ("room/panel/members", {"room": ROOM_ID, "thread": THREAD_ID}, {"action": "open_panel", "panel": "members"}),
-        (
-            "settings/appearance",
-            {"setting": "messageSpacing"},
-            {
-                "action": "open_destination",
-                "destination": "settings/appearance",
-                "params": {"setting": "messageSpacing"},
-            },
+        *(
+            (
+                destination,
+                {"setting": "messageSpacing"},
+                {
+                    "action": "open_destination",
+                    "destination": "settings/appearance",
+                    "params": {"setting": "messageSpacing"},
+                },
+            )
+            for destination in ("settings", "settings/appearance")
         ),
         (
             "room/panel/plugin/acme/inspector",
