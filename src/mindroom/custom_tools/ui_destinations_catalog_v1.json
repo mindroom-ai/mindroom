@@ -235,7 +235,8 @@
           "enum": [
             "all",
             "rooms",
-            "actions"
+            "actions",
+            "messages"
           ],
           "name": "mode",
           "required": false
