@@ -1204,6 +1204,10 @@ async def test_steer_follow_up_has_one_owner(  # noqa: C901, PLR0912, PLR0915
         "numbered-answer",
         "numbered-caption",
         "numbered-edit",
+        "numbered-answer-solo-before-output",
+        "numbered-answer-solo-after-output",
+        "numbered-caption-solo-before-output",
+        "numbered-caption-solo-after-output",
         "unreadable-after-stop",
         "multi-human-after-stop",
         "steward-first",
@@ -1218,13 +1222,15 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
     explicit_steer: bool,
 ) -> None:
     """Stop a real reply and count who completes the follow-up, including any steward relay."""
+    case, _, solo_timing = case.partition("-solo-")
     dm = case == "denied-dm-team"
     adaptive = case.startswith("adaptive-")
     writer_judges = case in {"adaptive-writer-declines", "adaptive-writer-joins"}
     numbered = case.startswith("numbered-")
     caption = case == "numbered-caption"
     edited = case == "numbered-edit"
-    multi_human = adaptive or numbered or case == "multi-human-after-stop"
+    after_output = edited or solo_timing == "after-output"
+    multi_human = adaptive or (numbered and not solo_timing) or case == "multi-human-after-stop"
     general = await _turn(
         tmp_path,
         monkeypatch,
@@ -1371,7 +1377,7 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
     general_model, writer_model = general.models["default"], general.models["writer-model"]
     first_model = writer_model if dm else general_model
     first_model.turns.append(
-        [*_FIRST_BATCH[:-1], Await(deliver), _FIRST_BATCH[-1]] if edited else [Await(arrive_before_output)],
+        [*_FIRST_BATCH[:-1], Await(deliver), _FIRST_BATCH[-1]] if after_output else [Await(arrive_before_output)],
     )
     if writer_judges:
         action = "respond" if case == "adaptive-writer-joins" else "stay_silent"
@@ -1386,9 +1392,11 @@ async def test_real_steer_preserves_the_reply_owner(  # noqa: C901, PLR0912, PLR
                 await drain_coalescing(observer.bot)
         await _dispatch_room_message(primary, _SOURCE, 4, initial)
         await drain_coalescing(primary.bot)
-        if edited:
+        if after_output:
             original = await primary.reply()
-            assert _completed_run_metadata(_last_edit(primary, original.event_id))["ended_for"] == "steer"
+            final = _last_edit(primary, original.event_id)
+            assert _completed_run_metadata(final)["ended_for"] == "steer"
+            assert "Looking." in final["body"]
         else:
             assert delivery is not None
             await delivery

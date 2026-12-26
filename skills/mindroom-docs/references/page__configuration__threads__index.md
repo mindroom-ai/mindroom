@@ -139,7 +139,7 @@ The rules are:
 2. **Non-thread messages**: a single eligible agent or team can auto-respond, regardless of how many humans are present.
 3. **Threads with one human**: a single eligible participant continues directly.
    If several eligible responders have replied, the [room steward chooses](https://docs.mindroom.chat/configuration/router/#how-routing-works) who should answer the follow-up.
-4. **Threads with two or more humans**: explicit targeting is required except for adaptive participation and the Steer fallback below.
+4. **Threads with two or more humans**: explicit targeting is required except for adaptive participation and [Steer](#steer-queue-and-auto).
 5. **Mentioning another joined room participant**: if a message tags only joined users who are neither agents, teams, nor configured bot accounts, agents and teams stay silent.
 
 MindRoom reads a message's mentions from `m.mentions.user_ids`, or when that is empty from HTML mention pills in `formatted_body`, or otherwise from plain `@name` text in the body, so bridged messages without mention metadata still count.
@@ -148,8 +148,9 @@ Mentioning someone who has not joined the room, even if invited, does not suppre
 An agent you can address outside the room may still count toward an explicit [ad hoc team request](https://docs.mindroom.chat/configuration/teams/#ad-hoc-teams); a command explicitly addressed to an absent agent is not run by another agent.
 If another agent answers, it receives a note when the message mentions an absent agent or team you can use.
 
-A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, is not continued from an untagged message when the room has more than one possible responder, unless an agent is still answering there; mention the agent or team to continue it.
-In a `mentions` room such a thread needs a mention even when the room has one possible responder.
+A thread MindRoom cannot read in full, because it holds more than 2,000 messages or 16 MiB of stored content or because reading it failed, usually needs a mention to continue when the room has more than one possible responder.
+In a `mentions` room, this applies even when the room has only one possible responder.
+An agent can still continue without a mention if it is already answering there or if your [Steer](#steer-queue-and-auto) stopped its reply.
 
 ### Bot accounts
 
@@ -312,6 +313,7 @@ Other Steer messages are handled as Auto, including an upload without text or a 
 If the model has not started producing output or doing work, Steer can stop the reply immediately; otherwise it lets the current tool batch finish.
 A reply cut short keeps its text and tool calls so far, with no wrap-up notice or summary.
 If you do not address anyone, the agent you stopped answers unless the room steward routes the message or the usual [reply rules](#reply-mode) give the thread to another agent or team.
+When one Steer stops replies from several agents, each answers it under the same rule so each cut-short reply can carry on.
 An agent with [adaptive participation](#adaptive-participation) can still join in.
 When routing a Steer, the room steward can prefer an eligible agent that stopped for it or is already answering you there, but only if exactly one eligible agent matches.
 If the same agent answers in the same conversation, it can carry on using earlier tool calls and results within your [history limits](https://docs.mindroom.chat/configuration/history/).

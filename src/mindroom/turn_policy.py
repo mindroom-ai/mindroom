@@ -793,8 +793,7 @@ class TurnPolicy:
             has_active_response_for_target=has_active_response_for_target,
         ):
             requester = dispatch.requester_user_id
-            stopped = not is_router and self._unaddressed_stop(dispatch)
-            if stopped and self.can_reply_to_sender_in_room(requester, room.room_id):
+            if self._unaddressed_stop(dispatch) and self.can_reply_to_sender_in_room(requester, room.room_id):
                 candidates = await self.responder_candidates_for_room(room, requester)
                 if self.deps.matrix_id in candidates:
                     return DispatchPlan(kind="respond", response_action=ResponseAction(kind="individual"))
@@ -1179,13 +1178,15 @@ class TurnPolicy:
                 )
             )
             if active_follow_up or (
-                explicit_members is None
-                and self._unaddressed_stop(dispatch)
+                self._unaddressed_stop(dispatch)
                 and (
                     reason == "multiple_non_agent_users_in_thread"
                     or (
                         reason in ("multiple_agents_in_thread", "not_single_responder")
-                        and not self._routing_admits(requester_user_id, room.room_id, observed_room=room)
+                        and (
+                            not self._routing_admits(requester_user_id, room.room_id, observed_room=room)
+                            or await self._is_interactive_text_answer(dispatch, available_responders_in_room)
+                        )
                     )
                 )
             ):
