@@ -37,7 +37,12 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import TEXTUAL_MESSAGE_EVENT_TYPE, JournalCorruptionError, parse_journal_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
-from mindroom.matrix_content_keys import ROUTE_EVENT_TYPE, ROUTE_PROMPT_FILE_KEY, SILENT_SCHEDULE_EVENT_TYPE
+from mindroom.matrix_content_keys import (
+    ROUTE_EVENT_TYPE,
+    ROUTE_PROMPT_FILE_KEY,
+    ROUTE_REVISION_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+)
 from mindroom.pending_event_worker import PendingEventWorker
 from mindroom.router.route_event import parse_route_payload, route_context_extra_content
 from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
@@ -107,6 +112,8 @@ class JournalCallbacks:
     before_room_event: Callable[[str], Awaitable[object]] | None = None
     # Whether the owner of a runtime source takes it only once its runtime accepts work again.
     runtime_source_parked: Callable[[JournalEvent], bool] = lambda _event: False
+    # Repair the authored content before choosing the callback for an edited pending message.
+    recover_queued_edit: Callable[[JournalEvent], Awaitable[JournalEvent | None]] | None = None
 
 
 @dataclass
@@ -270,6 +277,16 @@ class JournalDispatcher:
 
     async def _parse_and_invoke(self, event: JournalEvent, *, needs_turn_replay: bool) -> bool:
         """Rebuild the admitted Matrix event and run its callback; an unreplayable one settles."""
+        if (
+            self.callbacks.recover_queued_edit is not None
+            and event.kind in (EventKind.MESSAGE, EventKind.MEDIA)
+            and isinstance(content := event.source.get("content"), dict)
+            and ROUTE_REVISION_KEY in content
+        ):
+            recovered = await self.callbacks.recover_queued_edit(event)
+            if recovered is None:
+                return True
+            event = recovered
         try:
             matrix_event = parse_journal_event(event)
         except JournalCorruptionError:

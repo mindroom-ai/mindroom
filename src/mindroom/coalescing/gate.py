@@ -12,11 +12,9 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import request_task_cancel
-from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import VOICE_SOURCE_KIND, source_kind_bypasses_coalescing
 from mindroom.logging_config import get_logger
-from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import (
     GENERIC_SHUTDOWN,
@@ -34,6 +32,7 @@ from .batch import (
     active_follow_up_coalescing_key,
     build_prepared_turn,
     coalescing_owner_log_label,
+    edited_source_content,
     is_active_follow_up_coalescing_key,
     pending_event_addressing,
     split_reply_segment,
@@ -329,14 +328,7 @@ class CoalescingGate:
                     or event.raw_event is not None
                 ):
                     continue
-                content = dict(new_content)
-                # An edit changes neither the original send choices nor whether audio was transcribed.
-                original_content = event.source.get("content", {})
-                composer_keys = ("m.relates_to", MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, THREAD_MODEL_CONTENT_KEY)
-                for kept_key in (*composer_keys, VOICE_RAW_AUDIO_FALLBACK_KEY):
-                    content.pop(kept_key, None)
-                    if kept_key in original_content:
-                        content[kept_key] = original_content[kept_key]
+                content = edited_source_content(event.source.get("content", {}), new_content)
                 pending_event.event = replace(
                     event,
                     body=body,

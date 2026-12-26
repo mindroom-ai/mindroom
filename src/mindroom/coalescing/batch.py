@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 from mindroom.attachments.ids import merge_attachment_ids
+from mindroom.constants import MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY, VOICE_RAW_AUDIO_FALLBACK_KEY
 from mindroom.dispatch_handoff import (
     DispatchPayloadMetadata,
     MediaDispatchEvent,
@@ -55,6 +56,7 @@ __all__ = [
     "build_prepared_turn",
     "coalesced_prompt",
     "coalescing_owner_log_label",
+    "edited_source_content",
     "is_active_follow_up_coalescing_key",
     "pending_event_addressing",
     "requester_coalescing_key",
@@ -111,6 +113,22 @@ def coalescing_owner_log_label(owner: CoalescingOwner) -> str:
     if isinstance(owner, RequesterCoalescingOwner):
         return owner.requester_user_id
     return "active_follow_up"
+
+
+def edited_source_content(original: Mapping[str, object], edit: Mapping[str, object]) -> dict[str, object]:
+    """Replace a queued text body without moving its source or changing its send choices."""
+    content = dict(edit)
+    for key in (
+        "m.relates_to",
+        MID_TURN_MODE_KEY,
+        SUBMISSION_CONTENT_KEY,
+        THREAD_MODEL_CONTENT_KEY,
+        VOICE_RAW_AUDIO_FALLBACK_KEY,
+    ):
+        content.pop(key, None)
+        if key in original:
+            content[key] = original[key]
+    return content
 
 
 @dataclass

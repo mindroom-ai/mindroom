@@ -13,6 +13,7 @@ from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
     build_prepared_turn,
+    edited_source_content,
     requester_coalescing_key,
 )
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
@@ -72,7 +73,7 @@ from mindroom.timing import (
     event_timing_scope,
     get_dispatch_pipeline_timing,
 )
-from mindroom.turn_record import TurnRecord, canonicalize_turn_record
+from mindroom.turn_record import RevisionSnapshotChangedError, TurnRecord, canonicalize_turn_record
 from mindroom.turns.facts import command_for, is_voice_echo
 from mindroom.turns.queued_notice import mark_waiting_for_approval
 
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks.context import MessageEnvelope
     from mindroom.ingress_validation import IngressValidator
@@ -742,6 +744,39 @@ class TurnIngress:
             source_kind=facts.source_kind,
             timing_scope=event_timing_scope(event.event_id),
         )
+
+    async def recover_queued_edit(self, event: JournalEvent) -> JournalEvent | None:
+        """Replay a withdrawn edit from surviving Matrix content, before classifying the source."""
+        content = event.source.get("content")
+        if (
+            not isinstance(content, dict)
+            or not isinstance(revision := content.get(ROUTE_REVISION_KEY), list)
+            or len(revision) != 2
+            or not isinstance(revision[1], str)
+        ):
+            return event
+        deleted = await self.deps.turn_store.redacted_event_ids(event.room_id, (event.event_id, revision[1]))
+        if event.event_id in deleted:
+            return None
+        if revision[1] not in deleted:
+            return event
+        hydrator = self.deps.resolver.deps.conversation_reader.hydrator
+        surviving = await hydrator.read_surviving_revision(event.room_id, event.event_id, previous_edit_id=revision[1])
+        if surviving is None:
+            return None
+        deleted = await self.deps.turn_store.redacted_event_ids(event.room_id, (event.event_id, surviving.event_id))
+        if event.event_id in deleted:
+            return None
+        if surviving.sender != event.sender or surviving.event_id in deleted:
+            msg = "Could not recover the surviving queued message revision"
+            raise RevisionSnapshotChangedError(msg)
+        updated = edited_source_content(content, surviving.content)
+        updated.pop(ROUTE_REVISION_KEY, None)
+        if surviving.event_id != event.event_id:
+            updated[ROUTE_REVISION_KEY] = [surviving.origin_server_ts, surviving.event_id]
+        journal = self.deps.interactive_questions
+        await journal.revise_pending(event.event_id, updated)
+        return await journal.load_event(event.event_id) if await journal.is_pending(event.event_id) else None
 
     async def handle_text_event(self, room: nio.MatrixRoom, event: nio.RoomMessageFormatted) -> TurnDispatchOutcome:
         """Handle one inbound text event from its journal callback.

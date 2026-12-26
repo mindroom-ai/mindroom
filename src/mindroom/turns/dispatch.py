@@ -494,6 +494,13 @@ class TurnDispatchDeps:
     visible_voice_echo: VisibleVoiceEchoLifecycle
 
 
+def _queued_edit_ids(turn: PreparedTurn) -> tuple[str, ...]:
+    """Name the direct edits frozen into the batch's prompt, not revisions owned by a route."""
+    if turn.facts.routed_event_ids:
+        return ()
+    return tuple(revision_id for _, revision_id in (turn.handled_turn.source_event_revisions or {}).values())
+
+
 @dataclass
 class TurnDispatcher:
     """Own one turn from the coalescing gate's exit to its recorded outcome."""
@@ -641,6 +648,15 @@ class TurnDispatcher:
                 held.release()
             if timing_scope_token is not None:
                 timing_scope_context.reset(timing_scope_token)
+
+    async def _retry_withdrawn_edits(self, turn: PreparedTurn) -> bool:
+        """Reclassify surviving content through journal ingress before planning from stale mentions."""
+        selected = _queued_edit_ids(turn)
+        room_id = turn.room.room_id
+        if not selected or not await self.deps.turn_store.redacted_event_ids(room_id, selected):
+            return False
+        self.deps.turn_store.retry_when_claim_releases(room_id, turn.handled_turn.source_event_ids)
+        return True
 
     @with_ai_policy_scope(
         lambda *, self, _action, **_: entity_ai_policy_scope(
@@ -826,6 +842,8 @@ class TurnDispatcher:
         *,
         dispatch_timing: DispatchPipelineTiming | None,
     ) -> _PreparedTextDispatch | None:
+        if await self._retry_withdrawn_edits(turn):
+            return None
         if dispatch_timing is not None:
             dispatch_timing.mark("dispatch_start")
         dispatch_started_at = time.monotonic()
@@ -1066,6 +1084,7 @@ class TurnDispatcher:
                 dispatch_started_at=prepared.dispatch_started_at,
                 handled_turn=handled_turn,
                 source_event_revisions=turn.handled_turn.source_event_revisions,
+                queued_edit_ids=_queued_edit_ids(turn),
                 matrix_run_metadata=matrix_run_metadata,
                 on_lifecycle_reserved=lifecycle_reserved
                 if handoff_on_reservation or claim.replay_preparations
@@ -1495,6 +1514,7 @@ class TurnDispatcher:
         dispatch_started_at: float,
         handled_turn: TurnRecord,
         source_event_revisions: Mapping[str, SourceEventRevision] | None = None,
+        queued_edit_ids: tuple[str, ...] = (),
         matrix_run_metadata: dict[str, Any] | None = None,
         on_lifecycle_reserved: Callable[[], None] | None = None,
         on_lifecycle_lock_acquired: Callable[[], None] | None = None,
@@ -1600,6 +1620,7 @@ class TurnDispatcher:
                     target=dispatch.target,
                     source_event_ids=handled_turn.source_event_ids,
                     thread_history=history,
+                    selected_revision_ids=queued_edit_ids,
                 ),
             )
             fate = await run_response_action(self.deps.response_runner, response_request, action)

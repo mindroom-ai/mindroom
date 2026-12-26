@@ -12122,6 +12122,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.coalescing.batch"
 depends_on = [
+    "mindroom.constants",
     "mindroom.matrix_content_keys",
     "mindroom.matrix.event_info",
     "mindroom.mid_turn",
@@ -12157,9 +12158,7 @@ depends_on = [
     "mindroom.coalescing.cleanup",
     "mindroom.coalescing.ingress_lanes",
     "mindroom.coalescing.policy",
-    "mindroom.constants",
     "mindroom.dispatch_recovery_context",
-    "mindroom.model_selection",
     "mindroom.response_admission",
     "mindroom.dispatch_source",
     "mindroom.logging_config",

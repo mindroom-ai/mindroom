@@ -76,6 +76,7 @@ from tests.support.delivery import parsed_route
 from tests.support.turn_deps import install_runtime_journal_support, unwrap_extracted_collaborator
 from tests.support.turn_inputs import drain_coalescing, make_ingress_facts, message_origin
 from tests.support.turn_mocks import install_model_providers, make_visible_message
+from tests.test_conversation_hydration import FakeClient, raw
 from tests.test_media_delivery import image_bytes
 from tests.test_reply_endings_characterization import (
     _REQUESTER,
@@ -789,6 +790,7 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         target: MessageTarget,
         source_event_ids: tuple[str, ...],
         thread_history: Sequence[ResolvedVisibleMessage] = (),
+        selected_revision_ids: tuple[str, ...] = (),
     ) -> SourcePreparation:
         first_check = source_event_ids == (_STEER,) and not errors
         if first_check:
@@ -800,7 +802,13 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
             assert removed in {message.event_id for message in thread_history}
             await redact(removed)
         try:
-            return await prepare(store, target=target, source_event_ids=source_event_ids, thread_history=thread_history)
+            return await prepare(
+                store,
+                target=target,
+                source_event_ids=source_event_ids,
+                thread_history=thread_history,
+                selected_revision_ids=selected_revision_ids,
+            )
         except RevisionSnapshotChangedError as exc:
             errors.append(str(exc))
             if first_check and case == "deleted":
@@ -895,6 +903,103 @@ async def test_steered_follow_up_survives_stale_history(  # noqa: C901, PLR0915 
         assert not await helper.bot.journal_principal().is_pending("$route")
     assert helper.homeserver.statuses.count("completed") == 1
     assert helper.homeserver.bodies[-1] == delivered
+
+
+@pytest.mark.parametrize(
+    ("withdraw_at", "expected"),
+    [
+        ("never", "Latest question"),
+        ("queued", "Original question"),
+        ("snapshot", "Original question"),
+        ("claimed", "Original question"),
+        ("earlier", "Earlier revision"),
+        ("deleted", None),
+    ],
+)
+async def test_queued_edit_answers_only_the_surviving_revision(  # noqa: PLR0915 - script journal intake and model start
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    withdraw_at: str,
+    expected: str | None,
+) -> None:
+    """Replay a withdrawn edit using the surviving source, never a second reply."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Done.")]}, seed_source=False)
+    room = _room()
+    client = turn.bot.client
+    client.rooms[_ROOM] = room
+    turn.bot.config.agents["general"].thread_mode = "thread"
+    dispatch = turn.bot._journal_dispatcher
+    root, latest, earlier = "$thread", "$latest", "$earlier"
+    original = raw(_SOURCE, "Original question", ts=2, sender=_REQUESTER, thread_id=root)
+    mentions = {"user_ids": [_AGENT_ID]}
+    original["content"]["m.mentions"] = mentions
+    edit = raw(latest, "Latest question", ts=4, sender=_REQUESTER, replaces=_SOURCE)
+    edit["content"]["m.new_content"]["m.mentions"] = mentions
+    previous = raw(earlier, "Earlier revision", ts=3, sender=_REQUESTER, replaces=_SOURCE)
+    previous["content"]["m.new_content"]["m.mentions"] = mentions
+    # The server deliberately does not bundle m.replace in the original event.
+    server = FakeClient(events={_SOURCE: original}, relations={_SOURCE: [previous] if withdraw_at == "earlier" else []})
+    monkeypatch.setattr(client, "room_get_event", server.room_get_event)
+    monkeypatch.setattr(client, "room_get_event_relations", server.room_get_event_relations)
+    monkeypatch.setattr(TurnIngress, "_adaptive_text_debounce_seconds", AsyncMock(return_value=60.0))
+
+    async def withdraw(target: str) -> None:
+        await admit_dispatch_event(dispatch, room, _redaction(target), EventKind.REDACTION, EventClass.ACTIONABLE)
+
+    selected_reads = 0
+
+    async def read_projection(
+        resolver: ConversationResolver,
+        room_id: str,
+        thread_id: str,
+        **_kwargs: object,
+    ) -> ThreadHistoryResult:
+        nonlocal selected_reads
+        reader = resolver.deps.conversation_reader
+        page = await reader.store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
+        if page.refresh_pending:
+            await reader.hydrator.resolve_refreshes(page.refresh_pending)
+            page = await reader.store.read_conversation(room_id=room_id, thread_id=thread_id, limit=20)
+        messages = projected_visible_messages(page)
+        if any(msg.latest_event_id == latest for msg in messages):
+            selected_reads += 1
+            if (withdraw_at, selected_reads) in {("snapshot", 1), ("claimed", 2)}:
+                await withdraw(latest)
+        return thread_history_result(messages, is_full_history=True)
+
+    monkeypatch.setattr(ConversationResolver, "_read_thread_messages", read_projection)
+    async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
+        await _dispatch_room_message(
+            turn,
+            root,
+            1,
+            {"msgtype": "m.text", "body": "Context"},
+            event_class=EventClass.CONTEXT_ONLY,
+        )
+        await _dispatch_room_message(turn, _SOURCE, 2, original["content"])
+        assert turn.bot._coalescing_gate.has_pending_source_event(_SOURCE)
+        if withdraw_at == "earlier":
+            await _dispatch_room_message(turn, earlier, 3, previous["content"])
+        await _dispatch_room_message(turn, latest, 4, edit["content"])
+        if withdraw_at in {"queued", "earlier", "deleted"}:
+            await withdraw(_SOURCE if withdraw_at == "deleted" else latest)
+        await drain_coalescing(turn.bot)
+        await dispatch.drain_once()
+        if retry := dispatch._worker._room_retries.get(_ROOM):
+            await retry.task
+            await dispatch.drain_once()
+        await drain_coalescing(turn.bot)
+
+    requests = turn.models["default"].requests
+    assert len(requests) == (0 if expected is None else 1)
+    assert not await turn.bot.journal_principal().is_pending(_SOURCE)
+    if expected is not None:
+        contents = "\n".join(_contents(requests[0]))
+        bodies = ("Original question", "Earlier revision", "Latest question")
+        assert {body for body in bodies if body in contents} == {expected}
+        await _assert_settled(turn, _SOURCE)
+    else:
+        assert await turn.bot.journal_principal().replies.for_sources((_SOURCE,)) is None
 
 
 @pytest.mark.usefixtures("tools")

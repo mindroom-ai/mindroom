@@ -581,6 +581,7 @@ class AgentBot:
                 replies_ended=self._replies_ended,
                 on_runtime_source=lambda event: self._response_runner.handoff_runtime_source(event),
                 before_room_event=self._refresh_room_settings,
+                recover_queued_edit=lambda event: self._turn_ingress.recover_queued_edit(event),
                 runtime_source_parked=lambda event: self._response_runner.runtime_source_parked(event),
             ),
             room_for_id=self._room_for_journal_event,
