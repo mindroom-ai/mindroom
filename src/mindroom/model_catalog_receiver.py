@@ -180,7 +180,7 @@ class _Receiver:
             joined = sender in membership.joined_user_ids
         else:
             joined = (member := room.users.get(sender)) is not None and not member.invited
-        if not joined and (membership is not None or room.members_synced):
+        if not joined and room.members_synced:
             raise ToDeviceDroppedError(reason="not_joined")
 
         snapshot = self.catalog.snapshot(config, upload_icons=joined)

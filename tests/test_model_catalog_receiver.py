@@ -417,39 +417,44 @@ async def test_unknown_requester_reuses_published_icons(tmp_path: Path, monkeypa
     client.upload.assert_awaited_once()
 
 
-@pytest.mark.parametrize("joined", [False, True], ids=["snapshot-not-joined", "snapshot-joined"])
+@pytest.mark.parametrize(
+    ("cached_joined", "live_joined"),
+    [(False, False), (False, True), (True, True)],
+    ids=["not-joined", "recently-joined", "cached-join"],
+)
 @pytest.mark.asyncio
 async def test_membership_snapshot_supersedes_projection_for_icon_uploads(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    joined: bool,
+    cached_joined: bool,
+    live_joined: bool,
 ) -> None:
-    """The newest cached joined list decides whether preparation may publish local icons."""
+    """The cached snapshot gates uploads; only the live joined list decides whether to reply."""
     callback, client, current, sent, router, agent = receiver_setup(tmp_path, monkeypatch)
     Image.new("RGB", (1, 1)).save(tmp_path / "icon.png")
     current[0].models["default"].icon = "icon.png"
-    client.upload.return_value = nio.UploadResponse("mxc://localhost/image"), None
+    uri = "mxc://localhost/image"
+    client.upload.return_value = nio.UploadResponse(uri), None
     room = client.rooms[ROOM]
     room.members_synced = False
-    if joined:
-        room.remove_member(USER)
-    else:
+    if live_joined:
+        room.remove_member(USER)  # The bot has not seen the join in sync.
+    if not cached_joined:
         client.joined_members.return_value = joined_response(router, agent)
     assert await ensure_room_membership_synced(client, room, sender_id=USER)
     client.joined_members.reset_mock()
+    if live_joined:
+        client.joined_members.return_value = joined_response(router, agent, USER)
 
     with capture_logs() as logs:
         await callback(request())
 
-    if joined:
-        client.upload.assert_awaited_once()
-        client.joined_members.assert_awaited_once_with(ROOM)
+    client.joined_members.assert_awaited_once_with(ROOM)
+    assert client.upload.await_count == int(cached_joined)
+    if live_joined:
         sent.assert_awaited_once()
-        assert sent.call_args.kwargs["content"]["models"][0]["icon_url"] == "mxc://localhost/image"
+        assert sent.call_args.kwargs["content"]["models"][0].get("icon_url") == (uri if cached_joined else None)
     else:
-        client.upload.assert_not_awaited()
-        client.room_get_event.assert_not_awaited()
-        client.joined_members.assert_not_awaited()
         sent.assert_not_awaited()
         assert dropped(logs) == ["not_joined"]
 
