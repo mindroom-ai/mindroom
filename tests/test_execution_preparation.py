@@ -840,7 +840,7 @@ async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
                 "candidates": [
                     {
                         "index": 0,
-                        "content": {"role": "model", "parts": [{"text": "Release notes discussed."}]},
+                        "content": {"role": "model", "parts": [{"text": "## Goal\nRelease notes discussed."}]},
                         "finishReason": "STOP",
                     },
                 ],
@@ -885,7 +885,7 @@ async def test_no_tools_turn_forces_compaction_without_gemini_grounding(
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "Release notes discussed."
+    assert persisted.summary.text == "## Goal\nRelease notes discussed."
 
 
 @pytest.mark.asyncio

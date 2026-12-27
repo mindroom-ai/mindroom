@@ -832,7 +832,7 @@ async def test_thread_messages_a_mid_turn_fold_summarized_stay_out_of_the_next_t
         [calls(tool_call("touch", "call_1", label="a"), metrics=usage(1_000_000, 1)), second_reply, answer("Slot 7.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model("## Goal\nSUMMARY")})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",
@@ -885,7 +885,7 @@ async def test_the_next_turn_reads_a_run_local_fold_s_summary_in_place_of_what_i
         [calls(tool_call("touch", "call_1", label="a"), metrics=usage(1_000_000, 1)), second_reply, answer("Slot 7.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model("## Goal\nSUMMARY")})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",
@@ -1823,7 +1823,7 @@ async def test_a_reply_posts_its_mid_turn_compaction_notices_and_seeds_no_earlie
         [calls(tool_call("touch", "call_1", label="a"), metrics=usage(1_000_000, 1)), answer("done")],
         context_window=4000,
     )
-    summarizer = summary_model("SUMMARY")
+    summarizer = summary_model("## Goal\nSUMMARY")
     install_model_providers(monkeypatch, {"summary": summarizer})
     lifecycle = RecordingCompactionLifecycle()
     seeded = {COMPACTED_REQUESTS_METADATA_KEY: [{"input_tokens": 10}], "room_topic": "kept"}
@@ -1863,7 +1863,7 @@ async def test_an_interrupted_record_leaves_out_the_calls_an_earlier_attempt_of_
         tools=(PROBE_TOOL, "thread_model"),
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model("## Goal\nSUMMARY")})
 
     with pytest.raises(asyncio.CancelledError):
         await _stream(reply)

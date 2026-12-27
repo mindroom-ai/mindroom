@@ -537,7 +537,7 @@ async def test_lazy_compaction_fallback_build_uses_live_policy(
         raise refusal
 
     primary = summary_model([Await(refuse_after_reload)], model_id="primary", provider="OpenAI")
-    backup = summary_model("Backup summary", model_id="backup", provider="OpenAI")
+    backup = summary_model("## Goal\nBackup summary", model_id="backup", provider="OpenAI")
     adapters = {provider.identity.id: provider for provider in (primary, backup)}
 
     def build(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
@@ -564,7 +564,7 @@ async def test_lazy_compaction_fallback_build_uses_live_policy(
         assert not route.eligible()
         runs = [_completed_run("old", agent_id="agent")]
         if change == "allow-existing-tag":
-            assert await summarize_runs(summarizer, None, runs) == ("Backup summary", "backup")
+            assert await summarize_runs(summarizer, None, runs) == ("## Goal\nBackup summary", "backup")
             assert route.eligible()
             assert built == ["primary", "backup"]
             assert len(backup.requests) == 1
