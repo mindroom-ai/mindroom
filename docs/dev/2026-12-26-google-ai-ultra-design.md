@@ -28,7 +28,7 @@ The draft is text and function only, without media uploads, grounding, prompt ca
 Auxiliary callers such as composer, compaction, room titles, judgments and background or scheduled work are outside this draft; do not treat an Ultra alias as a general-purpose default.
 Configured provider fallbacks cannot enter or leave Ultra, and Ultra cannot be a budget fallback or inherit a paid alias's price.
 The quota reason strings are synthetic, with no allowance discovery or live quota verification.
-Automatic switches outside the provider fallback chain, such as cold-cache model selection, have not been qualified for this route.
+Cold-cache model selection cannot use Ultra as either the current or cheap model because the route has no prompt caching.
 
 ## Before any activation
 

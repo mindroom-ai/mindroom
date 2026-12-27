@@ -83,8 +83,9 @@ def mid_turn_judgment(config: Config, settings: MidTurnConfig) -> JudgmentConfig
 
 
 def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_name: str) -> str | None:
-    """Reject substitutions that change Codex connections or shrink the agent's context."""
-    if cheap_model_name not in config.models:
+    """Reject substitutions involving Ultra, a different Codex connection, or less context."""
+    target = config.models.get(cheap_model_name)
+    if target is None:
         label = f"cheap_model for agent {agent_name!r}"
         if reason := unsupported_level_message(config.models, cheap_model_name):
             return f"{label}: {reason}"
@@ -93,7 +94,9 @@ def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_na
     if cheap_model_name == agent_model:
         return f"cheap_model must differ from the model of agent {agent_name!r}"
     source = config.models.get(agent_model)
-    if source is not None and source.codex_connection != config.models[cheap_model_name].codex_connection:
+    if target.uses_google_ai_ultra or (source is not None and source.uses_google_ai_ultra):
+        return f"cheap_model {cheap_model_name!r} for agent {agent_name!r} cannot switch to or from Google AI Ultra"
+    if source is not None and source.codex_connection != target.codex_connection:
         return f"cheap_model {cheap_model_name!r} cannot switch Codex connections for agent {agent_name!r}"
     cheap_window = config.get_model_context_window(cheap_model_name)
     agent_window = config.get_model_context_window(agent_model)

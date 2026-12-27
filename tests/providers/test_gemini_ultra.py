@@ -12,13 +12,14 @@ from typer.testing import CliRunner
 from mindroom.cli import google_ai_ultra
 from mindroom.cli.doctor import _check_providers
 from mindroom.cli.main import app
+from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.policy import GOOGLE_AI_ULTRA_OAUTH_SERVICE, credential_service_policy
 from mindroom.providers import credentials, key_checks
 from mindroom.providers.identity import model_identity
-from mindroom.providers.registry import check_extra_kwargs, supports_tool_free_requests
+from mindroom.providers.registry import check_extra_kwargs, configured_model, supports_tool_free_requests
 from mindroom.usage.provider_accounts import discover_accounts
 
 if TYPE_CHECKING:
@@ -81,6 +82,29 @@ def test_no_model_fallback_either_way(*, from_ultra: bool) -> None:
         Config.model_validate({"models": {"default": primary | {"fallbacks": ["other"]}, "other": fallback}})
 
 
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "inherited"])
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        pytest.param(_ULTRA, _PAID, id="ultra-to-paid"),
+        pytest.param(_PAID, _ULTRA, id="paid-to-ultra"),
+        pytest.param(_ULTRA, _ULTRA, id="ultra-to-ultra"),
+    ],
+)
+@pytest.mark.usefixtures("_synthetic_partner")
+def test_no_cold_cache_switch_with_ultra(source: dict[str, Any], target: dict[str, Any], *, explicit: bool) -> None:
+    """Explicit switches are rejected and inherited switches skip Ultra without judging."""
+    agent: dict[str, Any] = {"display_name": "Assistant"}
+    data = {"models": {"default": source, "cheap": target}, "agents": {"assistant": agent}}
+    settings = {"cheap_model": "cheap", "cold_cache": {}}
+    if explicit:
+        agent.update(settings)
+        with pytest.raises(ValidationError, match="Google AI Ultra"):
+            Config.model_validate(data)
+    else:
+        assert cold_cache(Config.model_validate(data | {"defaults": settings}), "assistant") is None
+
+
 @pytest.mark.parametrize("command", ["login", "status", "logout"])
 def test_disabled_cli(command: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The group is hidden and every subcommand reports that the build is disabled."""
@@ -127,7 +151,13 @@ def test_subscription_and_paid_credential_discovery_stay_separate(
     monkeypatch.setattr("mindroom.cli.doctor.provider_key_with_source", lookup)
     assert _check_providers(config, paths) == (0, 0, 0)
     lookup.assert_not_called()
-    config.models["paid"] = ModelConfig.model_validate(_PAID)
+    dashboard_lookup = Mock(return_value="dashboard-key")
+    monkeypatch.setattr(credentials, "dashboard_api_key", dashboard_lookup)
+    assert configured_model(config, paths, "default").api_key is None
+    dashboard_lookup.assert_not_called()
+    config.models["paid"] = ModelConfig.model_validate(_PAID | {"api_key": "configured-key"})
+    assert configured_model(config, paths, "paid").api_key == "dashboard-key"
+    dashboard_lookup.assert_called_once_with("paid", paths)
     [account] = discover_accounts(config, paths)
     assert account.model_keys == ("paid",)
     assert account.usage_keys == {("Google", "gemini-4-neon")}
