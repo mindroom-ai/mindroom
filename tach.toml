@@ -15422,7 +15422,7 @@ visibility = ["mindroom.cli.google_ai_ultra", "mindroom.providers.gemini.ultra"]
 
 [[modules]]
 path = "mindroom.providers.gemini.ultra_registration"
-depends_on = []
+depends_on = ["mindroom.model_defaults"]
 visibility = [
     "mindroom.cli.google_ai_ultra",
     "mindroom.config.models",

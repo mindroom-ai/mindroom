@@ -27,6 +27,7 @@ __all__ = (
     "ELEVENLABS_TTS",
     "FAL_VIDEO",
     "GEMINI_DECISIONS_MODEL",
+    "GOOGLE_GEMINI_HELIUM",
     "GOOGLE_IMAGE",
     "GOOGLE_VEO",
     "GROQ_HOST_DEFAULT",
@@ -120,7 +121,7 @@ GEMINI_DECISIONS_MODEL = "gemini-decision-2"
 OPENAI_AVATAR_PROMPT = _OPENAI_GPT
 _AZURE_OPENAI_DEFAULT_DEPLOYMENT = "your-azure-openai-deployment"
 
-_GOOGLE_GEMINI_HELIUM = "gemini-helium"
+GOOGLE_GEMINI_HELIUM = "gemini-helium"
 GOOGLE_IMAGE = "gemini-nano-banana-3"
 GOOGLE_VEO = "veo-3.1-generate-001"
 
@@ -150,7 +151,7 @@ _OPENROUTER_CLAUDE_SONNET = "anthropic/claude-sonnet-5.6"
 # the ids are literal, unmoved by the preferred defaults.
 OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5", "anthropic/claude-opus-5.6"})
 _OPENROUTER_CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
-_OPENROUTER_GEMINI_HELIUM = f"google/{_GOOGLE_GEMINI_HELIUM}"
+_OPENROUTER_GEMINI_HELIUM = f"google/{GOOGLE_GEMINI_HELIUM}"
 _OPENROUTER_OPENAI_GPT = f"openai/{_OPENAI_GPT}"
 _OPENROUTER_OPENAI_SOL = f"openai/{_OPENAI_GPT_SOL}"
 _OPENROUTER_OPENAI_LUNA = f"openai/{_OPENAI_GPT_LUNA}"

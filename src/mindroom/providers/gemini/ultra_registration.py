@@ -3,10 +3,12 @@
 from dataclasses import dataclass, field
 from typing import Final
 
+from mindroom.model_defaults import GOOGLE_GEMINI_HELIUM
+
 ULTRA_AUTH_MODE = "google_ai_ultra"
 ULTRA_MODELS = frozenset(
     {
-        "gemini-helium",
+        GOOGLE_GEMINI_HELIUM,
         "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-4-hydrogen",
