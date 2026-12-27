@@ -40,9 +40,10 @@ class MatrixUserRefused(Exception):  # noqa: N818 - it names a refusal, not a fa
 
 
 def matrix_user_actor(config: Config, runtime_paths: RuntimePaths) -> MatrixUserActor:
-    """Return the running call's canonical human requester, who must own a generated personal agent.
+    """Return the running call's canonical human requester.
 
-    Only a chat turn or an MCP gateway call qualifies, and a chat turn not in one of the agent's contact rooms.
+    For a generated personal agent that requester must be the owner.
+    Only an MCP gateway call or a chat turn outside a contact conversation qualifies.
     """
     identity = current_execution_identity()
     context = get_tool_runtime_context()
