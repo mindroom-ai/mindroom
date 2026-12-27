@@ -166,6 +166,7 @@ def _make_config(
                     compaction=CompactionOverrideConfig(enabled=True),
                 ),
             },
+            prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=CompactionConfig()),
             models={
                 "default": ModelConfig(provider="openai", id="test-model", context_window=context_window),

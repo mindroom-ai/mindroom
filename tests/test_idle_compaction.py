@@ -296,6 +296,7 @@ class _Environment:
 
 def _config(**idle: object) -> Config:
     return Config(
+        prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
         agents={"agent": AgentConfig(display_name="Agent", role="Help with a fictional project")},
         defaults={
             "compaction": {"model": "summary", "reserve_tokens": 500, "idle": {"threshold_tokens": 2000, **idle}},

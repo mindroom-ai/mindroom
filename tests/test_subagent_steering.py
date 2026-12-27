@@ -258,7 +258,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
         return tool_result
 
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
-    summary = summary_model("Intermediate report summary")
+    summary = summary_model("## Goal\nIntermediate report summary")
     report_call = tool_call("write_report", "report")
     with registered_report_tool() as reports:
         monkeypatch.setattr(reports, "write_report", write_report)

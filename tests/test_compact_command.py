@@ -111,6 +111,7 @@ def _config(tmp_path: Path, *, context_window: int | None = 48_000) -> tuple[Con
                 "secret": AgentConfig(display_name="Secret", access=ResponderAccessConfig(users=["@bob:example.test"])),
             },
             teams={"squad": TeamConfig(display_name="Squad", role="Pair up", agents=["code", "docs"], access=alice)},
+            prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=CompactionConfig()),
             memory=MemoryConfig(backend="none"),
             models={"default": ModelConfig(provider="openai", id="test-model", context_window=context_window)},

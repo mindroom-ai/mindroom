@@ -1016,7 +1016,7 @@ async def _run_participation_decision(root: Path) -> ScenarioOutput:
 
 
 _COMPACT_PROMPT = "Please compact our conversation before we continue."
-_COMPACTION_SUMMARY_TEXT = "Alice asked the assistant to compact the conversation; it scheduled compaction."
+_COMPACTION_SUMMARY_TEXT = "## Goal\nAlice asked the assistant to compact the conversation; it scheduled compaction."
 
 
 def answer_compaction(call: ModelCall) -> OwnedMessage:

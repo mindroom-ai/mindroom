@@ -211,6 +211,7 @@ def _resumable(
     authored: dict[str, Any] = {
         "agents": {"test_agent": {"display_name": "Test Agent", "tools": tools}},
         "defaults": {"tools": [], "compaction": {"model": "summary", "reserve_tokens": 500}},
+        "prompts": {"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
         "memory": {"backend": "none"},
         "models": {
             "default": {"provider": "openai", "id": "test-model", "context_window": context_window},

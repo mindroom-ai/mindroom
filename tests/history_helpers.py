@@ -311,6 +311,8 @@ def _make_config(
                 ),
             },
             teams=teams or {},
+            # These tests script free-form summaries.
+            prompts={"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
             defaults=DefaultsConfig(tools=[], compaction=defaults_compaction),
             models=(
                 models
