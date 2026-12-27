@@ -153,6 +153,18 @@ Each Secret reference resolves in its release's namespace.
 When both releases share a namespace, they can reference the same Secret and key.
 For different namespaces, copy the token value into a Secret in the runtime release's namespace and set `matrix.registrationToken.existingSecret` and `matrix.registrationToken.key` to that local Secret and key.
 
+For [personal Matrix login](../../../docs/connections-portal.md#matrix-account), turn on Tuwunel's built-in sign-in here, unless `tuwunel.oidc` already does:
+
+```yaml
+tuwunel:
+  settings:
+    authentication:
+      oidc:
+        native_auth: true
+```
+
+Then set the runtime chart's `matrix.publicHomeserverUrl` to `tuwunel.clientBaseUrl`, and its credentials encryption key as that page describes.
+
 ## Well-Known Delegation
 
 Tuwunel serves `/.well-known/matrix/client` and `/.well-known/matrix/server` from the rendered `[global.well_known]` section on its own listener.

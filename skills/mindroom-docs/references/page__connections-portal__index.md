@@ -99,6 +99,7 @@ If remote revocation fails, remove the device in your Matrix client.
 If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
 Agents you can use only through `access.current_room_members` do not open Connections.
 The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
+Tuwunel supports this with `well_known.client` set and either `authentication.oidc.native_auth` or an identity provider; Synapse has no built-in device login.
 If `MATRIX_HOMESERVER` is an internal address, set [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) to the homeserver URL browsers can reach, for example `http://localhost:8008` for a local Compose stack.
 When the OAuth issuer uses that public origin, the browser still opens the public verification link while MindRoom sends credentials to the internal homeserver.
 An issuer on a separate origin still receives its own OAuth requests directly.
