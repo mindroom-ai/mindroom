@@ -496,6 +496,7 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
+    "mindroom.tool_system.tool_environment",
 ]
 visibility = [
     "mindroom.agent_cli.response_owner",
@@ -3137,6 +3138,11 @@ depends_on = []
 visibility = ["mindroom.api.client_api", "mindroom.api.main", "mindroom.api.plugin_origins"]
 
 [[modules]]
+path = "mindroom.asgi_scope"
+depends_on = []
+visibility = ["mindroom.api.plugin_routes", "mindroom.matrix.http_asgi", "mindroom.tool_system.plugins"]
+
+[[modules]]
 path = "mindroom.http_validation"
 depends_on = []
 visibility = [
@@ -4906,6 +4912,7 @@ depends_on = [
     "mindroom.script_runs.models",
     "mindroom.script_runs.store",
     "mindroom.script_runs.broker",
+    "mindroom.config.worker_backend",
 ]
 
 [[interfaces]]
@@ -7332,6 +7339,7 @@ depends_on = [
     "mindroom.history.replay",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
+    "mindroom.history.types",
     "mindroom.knowledge.utils",
     "mindroom.llm",
     "mindroom.loop_hooks",
@@ -8806,8 +8814,10 @@ expose = [
     "ERROR_CODES",
     "EXPIRY_GRACE_MS",
     "HELLO_TIMEOUT_MS",
+    "HTTP_CANCEL_TYPE",
     "HTTP_HELLO_REQUEST_TYPE",
     "HTTP_HELLO_RESPONSE_TYPE",
+    "HTTP_INGRESS_TYPES",
     "HTTP_PROTOCOL_VERSION",
     "HTTP_REQUEST_TYPE",
     "HTTP_RESPONSE_TYPE",
@@ -8879,6 +8889,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.http_asgi"
 depends_on = [
+    "mindroom.asgi_scope",
     "mindroom.matrix.authenticated_user",
     "mindroom.matrix.http_protocol",
 ]
@@ -10637,7 +10648,6 @@ path = "mindroom.scheduling.scheduled_tool_calls"
 depends_on = [
     "mindroom.approval.manager",
     "mindroom.approval.tool_approval",
-    "mindroom.config.worker_backend",
     "mindroom.delegation.state",
     "mindroom.json_utils",
     "mindroom.scheduling.errors",
@@ -10765,8 +10775,6 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.runtime_context"
 depends_on = [
-    "mindroom.requester_identity",
-    "mindroom.turn_origin",
     "mindroom.message_target",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.context_bound_streams",
@@ -11651,7 +11659,6 @@ depends_on = [
     "mindroom.workers.command_files",
     "mindroom.ai_policy",
     "mindroom.egress_broker.env",
-    "mindroom.requester_identity",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.progress",
@@ -11858,6 +11865,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.asgi_scope",
     "mindroom.config.resolution",
     "mindroom.command_registry",
     "mindroom.egress_broker.env",
@@ -13518,6 +13526,7 @@ expose = [
     "FunctionDisableRule",
     "SetupType",
     "SupportsPrimaryCallPlacement",
+    "SupportsPrimaryShellEnvironment",
     "ToolAuthoredOverrideValidator",
     "ToolCategory",
     "ToolExecutionTarget",
@@ -14964,6 +14973,7 @@ depends_on = [
     "mindroom.delegation.forking",
     "mindroom.logging_config",
     "mindroom.redaction",
+    "mindroom.workers.named",
     "mindroom.workers.placements",
     "mindroom.tool_system.context_scope",
     "mindroom.session_storage.checkpoint",
@@ -15903,6 +15913,7 @@ path = "mindroom.api.plugin_routes"
 depends_on = [
     "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
+    "mindroom.asgi_scope",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]
@@ -17086,6 +17097,7 @@ depends_on = [
     "mindroom.response_turn",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_access",
     "mindroom.agent_cli.minimal_agent",
@@ -22873,6 +22885,7 @@ depends_on = [
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_system.context_scope",
+    "mindroom.config.worker_backend",
 ]
 
 [[modules]]

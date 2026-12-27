@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from mindroom.api import config_lifecycle
 from mindroom.api.client_sessions import authenticated_client_user_id
+from mindroom.asgi_scope import ROUTE_TEMPLATE_SCOPE_KEY
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, config_plugins
 
@@ -69,11 +70,10 @@ class _PluginRoutesApp:
         # Without the outer app's ``router`` the plugin's own takes its place, and ``app_root_path`` is where
         # ``request.url_for`` and ``request.base_url`` start, so URLs a plugin generates reach its own routes.
         sub_scope = {key: value for key, value in scope.items() if key != "router"}
-        await routes_app(
-            {**sub_scope, "root_path": plugin_root, "app_root_path": plugin_root, PLUGIN_NAME_SCOPE_KEY: name},
-            receive,
-            send,
-        )
+        sub_scope.update(root_path=plugin_root, app_root_path=plugin_root, **{PLUGIN_NAME_SCOPE_KEY: name})
+        await routes_app(sub_scope, receive, send)
+        if ROUTE_TEMPLATE_SCOPE_KEY in sub_scope:
+            scope[ROUTE_TEMPLATE_SCOPE_KEY] = sub_scope[ROUTE_TEMPLATE_SCOPE_KEY]
 
     def _routes_app(self, name: str) -> ASGIApp | None:
         plugins = published_plugins(self._app)

@@ -783,7 +783,9 @@ async def build_call_tools(
                 knowledge=knowledge_resolution.knowledge,
                 plugins=context.plugins,
                 include_interactive_questions=False,
-                tool_function_filter=lambda fn: not fn.requires_native_run and call_function_filter(fn),
+                tool_function_filter=lambda fn: (
+                    not fn.requires_native_run and fn.name != "run_worker_command" and call_function_filter(fn)
+                ),
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
