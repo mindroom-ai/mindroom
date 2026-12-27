@@ -17,6 +17,7 @@ __all__ = [
     "load",
     "newest_reply_id_for_sources",
     "record_tool_call",
+    "record_tool_calls",
     "save",
     "tool_calls",
     "tool_calls_by_span",
@@ -240,6 +241,26 @@ def record_tool_call(
         """,
         (principal_id, span_id, call_id, entry_json, now_ns),
     )
+
+
+def record_tool_calls(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    span_id: str,
+    calls: tuple[tuple[str, str], ...],
+    now_ns: int,
+) -> None:
+    """Record one span's batch atomically."""
+    for call_id, entry_json in calls:
+        record_tool_call(
+            transaction,
+            principal_id,
+            span_id=span_id,
+            call_id=call_id,
+            entry_json=entry_json,
+            now_ns=now_ns,
+        )
 
 
 def tool_calls(transaction: Transaction, principal_id: str, span_ids: tuple[str, ...]) -> tuple[str, ...]:

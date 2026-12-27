@@ -1109,6 +1109,10 @@ class ReplyStore(PrincipalRows):
             now_ns=now_ns,
         )
 
+    async def record_tool_calls(self, *, span_id: str, calls: tuple[tuple[str, str], ...], now_ns: int) -> None:
+        """Record one span's call entries together, including presentation-only handoffs."""
+        await self._write(reply_spans.record_tool_calls, span_id=span_id, calls=calls, now_ns=now_ns)
+
     async def tool_calls(self, span_ids: tuple[str, ...]) -> tuple[str, ...]:
         """Return the recorded tool calls of these spans, in the order they started."""
         return await self._read(reply_spans.tool_calls, span_ids)

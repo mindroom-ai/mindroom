@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import State
 
+from mindroom import ai
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import main
@@ -23,18 +24,24 @@ from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
+from mindroom.llm.events import ToolCompleted
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.redaction import REDACTED
+from mindroom.response_turn import ResponseTurnContext
+from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.construction import tool_config_signature
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.api.conftest import publish_api_config
-from tests.identity_helpers import entity_ids
+from tests.delegation_helpers import turn_tool_context
+from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.matrix_http import matrix_identity
 from tests.tool_job_helpers import start_job, tool_job_journal
@@ -75,6 +82,7 @@ async def client_and_jobs(
             "agents": {
                 name: {
                     "display_name": name,
+                    "memory_backend": "file",
                     "tools": ["shell"],
                     "private": {"per": "user"},
                     "access": {"users": [_ALICE, _BOB]},
@@ -84,6 +92,7 @@ async def client_and_jobs(
         },
     )
     publish_api_config(main.app, config)
+    persist_entity_accounts(config, paths)
     responders = {name: identity.full_id for name, identity in entity_ids(config, paths).items()}
 
     async def members(_room: str) -> dict[str, str]:
@@ -171,7 +180,7 @@ def _spec(
 
 
 async def _result(text: str) -> BackgroundOutcome:
-    return BackgroundOutcome("completed", text)
+    return BackgroundOutcome("completed", text, inspection_preview_safe=True)
 
 
 async def test_inspection_leaves_collection_and_cold_storage_alone(
@@ -305,3 +314,80 @@ async def test_inspection_filters_jobs_and_omits_unsafe_output(
         else:
             assert REDACTED in response.json()["result_preview"]
         await runtime.release_wait(job_id, waited.claim)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "extra_arguments", "preview"),
+    [
+        (0, {}, "Example output."),
+        (0, {"tail": 1}, None),
+        (0, {"mindroom_output_path": "example.txt"}, None),
+        (7, {"mindroom_output_path": "example.txt"}, None),
+    ],
+    ids=["plain", "tailed", "redirected", "failed-redirect"],
+)
+async def test_inspection_only_previews_plain_managed_shell_output(
+    client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
+    monkeypatch: pytest.MonkeyPatch,
+    exit_code: int,
+    extra_arguments: dict[str, str | int],
+    preview: str | None,
+) -> None:
+    """Only complete plain text is previewed; actual redirects stay collectible on either transport."""
+    client, coordinator = client_and_jobs
+    config, paths, runtime = coordinator.config_provider(), coordinator.runtime_paths, coordinator.runtime
+    provider = ScriptedProvider(
+        steps=[
+            [
+                (
+                    SHELL_FUNCTION,
+                    {
+                        "args": f"printf 'Example output.'; exit {exit_code}",
+                        "background_after": 0,
+                        **extra_arguments,
+                    },
+                ),
+            ],
+            "done",
+        ],
+    )
+    provider.install(monkeypatch)
+    ctx = ResponseTurnContext(
+        entity_label="helper",
+        session_id=create_session_id(_ROOM, _THREAD),
+        run_id=None,
+        prompt="Save the example output.",
+        correlation_id="inspection-test",
+        reply_to_event_id=None,
+        matrix_run_metadata=None,
+        execution_identity=_OWNER,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        requester_id=_ALICE,
+        supports_native_tool_approval=True,
+    )
+    with tool_runtime_context(turn_tool_context(config, paths, _OWNER)):
+        (receipt,) = [
+            event.call.result
+            async for event in ai.stream_agent_response(ctx, paths, config)
+            if isinstance(event, ToolCompleted) and event.call.tool_name == SHELL_FUNCTION
+        ]
+    assert receipt is not None
+    job_id = json.loads(receipt)["job_id"]
+    waited = await runtime.wait(job_id, owner=_OWNER, depth=0)
+    assert waited.claim is not None
+    assert waited.job.result is not None
+    assert not waited.job.summary_truncated
+    if "mindroom_output_path" in extra_arguments:
+        assert "example.txt" in waited.job.result
+        workspace = resolve_agent_runtime("helper", config, paths, execution_identity=_OWNER).workspace
+        assert workspace is not None
+        assert "Example output." in (workspace.root / "example.txt").read_text()
+    expected = {"job_id": job_id, "tool": "shell", "status": "failed" if exit_code else "completed", "truncated": False}
+    if preview is not None:
+        expected["result_preview"] = preview
+    try:
+        assert (await client.get(_path(job_id), params=_params(coordinator))).json() == expected
+    finally:
+        await runtime.acknowledge_wait(job_id, waited.claim)
+    assert (await client.get(_path(job_id), params=_params(coordinator))).json() == expected

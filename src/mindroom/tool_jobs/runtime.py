@@ -186,6 +186,7 @@ _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _FULL_JOB_ID = re.compile(rf"[a-f0-9]{{{JOB_ID_LENGTH}}}(?:[a-f0-9]{{{64 - JOB_ID_LENGTH}}})?")
 _JOB_SUMMARY_MAX_CHARS = 500
+_INSPECTION_PREVIEW_SAFE = "inspection_preview_safe"
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
 SOURCE_TURN_KEY = "source_turn"
@@ -259,6 +260,7 @@ class BackgroundOutcome:
     result: str | None = None
     # The adapter's full result, saved beside the job; the job keeps only a summary of `result`.
     result_payload: EncodedResultPayload | None = None
+    inspection_preview_safe: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -598,6 +600,25 @@ def validate_job_list_bounds(limit: int, offset: int) -> None:
     if not 1 <= limit <= 100 or offset < 0:
         msg = "Job listing requires a limit from 1 to 100 and a non-negative offset."
         raise ValueError(msg)
+
+
+def _inspection_view(job: BackgroundJob) -> BackgroundJobInspection:
+    """Project only terminal text whose provenance and complete redaction input are known."""
+    view = BackgroundJobInspection(job_id=job.job_id, tool="shell", status=job.status, truncated=False)
+    if job.is_terminal:
+        view["truncated"] = job.summary_truncated
+        # A stored prefix can end partway through a credential, before enough context to mask it.
+        if (
+            job.adapter.get(_INSPECTION_PREVIEW_SAFE) is True
+            and not job.summary_truncated
+            and isinstance(job.result, str)
+            and job.result
+        ):
+            preview, unsafe = redact_document_text(job.result, max_input_chars=_JOB_SUMMARY_MAX_CHARS)
+            if not unsafe:
+                view["truncated"] = len(preview) > _JOB_SUMMARY_MAX_CHARS
+                view["result_preview"] = truncate_review_text(preview, _JOB_SUMMARY_MAX_CHARS)
+    return view
 
 
 def job_summary(job: BackgroundJob) -> dict[str, Any]:
@@ -1344,16 +1365,7 @@ class ToolJobRuntime:
                 or not job_visible_to_current_follow_up(job)
             ):
                 return None
-            view = BackgroundJobInspection(job_id=job.job_id, tool="shell", status=job.status, truncated=False)
-            if job.is_terminal:
-                view["truncated"] = job.summary_truncated
-                # A stored prefix can end partway through a credential, before enough context to mask it.
-                if not job.summary_truncated and isinstance(job.result, str) and job.result:
-                    preview, unsafe = redact_document_text(job.result, max_input_chars=_JOB_SUMMARY_MAX_CHARS)
-                    if not unsafe:
-                        view["truncated"] = len(preview) > _JOB_SUMMARY_MAX_CHARS
-                        view["result_preview"] = truncate_review_text(preview, _JOB_SUMMARY_MAX_CHARS)
-            return view
+            return _inspection_view(job)
 
     async def _conversation_candidates(
         self,
@@ -1483,9 +1495,12 @@ class ToolJobRuntime:
             summary_truncated=text is not None and len(text) > _JOB_SUMMARY_MAX_CHARS,
             has_result_payload=outcome.result_payload is not None,
         )
+        # Keep the optional provenance in the existing adapter so older runtimes can still read the job.
+        preview = {_INSPECTION_PREVIEW_SAFE: True} if outcome.inspection_preview_safe else {}
         try:
-            await self._publish(entry, job, outcome.result_payload)
+            await self._publish(entry, job, outcome.result_payload, adapter_patch=preview)
         except Exception:
+            job = replace(job, adapter={**job.adapter, **preview}) if preview else job
             self._apply_published(entry, job, saved=False, payload=outcome.result_payload)
             self.changed.set()
             raise

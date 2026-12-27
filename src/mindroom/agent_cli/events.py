@@ -45,19 +45,24 @@ class _ShellForwarder:
             self.pending.pop(call_id, None)
         self.sink(event)
 
-    def seal(self) -> None:
+    def seal(self) -> tuple[ToolCompleted, ...]:
         self.sealed = True
-        if self.sink is not None:
-            for start in self.pending.values():
-                self.sink(ToolCompleted(replace(start.call, background_job_id=self.job_id), origin=start.origin))
+        handoffs = tuple(
+            ToolCompleted(replace(start.call, background_job_id=self.job_id), origin=start.origin)
+            for start in self.pending.values()
+        )
         self.pending.clear()
+        if self.sink is not None:
+            for event in handoffs:
+                self.sink(event)
+        return handoffs
 
 
 _SHELL_FORWARDER: ContextVar[_ShellForwarder | None] = ContextVar("cli_shell_forwarder", default=None)
 
 
 @contextmanager
-def managed_shell_events(job_id: str) -> Iterator[Callable[[], None]]:
+def managed_shell_events(job_id: str) -> Iterator[Callable[[], tuple[ToolCompleted, ...]]]:
     """Give the admitted shell (and its CLI window) a revocable path to this reply's event sink."""
     forwarder = _ShellForwarder(_SINK.get(), job_id)
     token = _SHELL_FORWARDER.set(forwarder)

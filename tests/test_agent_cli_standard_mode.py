@@ -31,6 +31,7 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.history.interrupted_replay import stopped_attempt_account
 from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
@@ -38,6 +39,9 @@ from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolS
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
+from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, render_body
+from mindroom.reply_scope import SpanHandle
+from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_jobs.control import pending_human_messages_context
@@ -68,6 +72,7 @@ from tests.minimal_agent_fixtures import (
     settled_receipt,
     shell_cli_owner,
 )
+from tests.reply_span_helpers import reply_span
 from tests.runtime_fixture_helpers import flush_tool_call_logs, test_runtime_paths
 from tests.support.plugins import publish_hook_plugin
 from tests.test_agent_cli_authority import _runtime_context, _turn_context
@@ -594,23 +599,60 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PL
     )
     presentation = CollectedStreamPresentation(show_tool_calls=True)
     jobs = await tool_job_runtime(tmp_path)
+    assert ctx.room_id is not None
+    sources = ResponseSources(("$source",), ("$source",))
+    principal = jobs.journal.principal("helper")
     try:
-        with (
-            tool_runtime_context(runtime),
-            background_runtime_scope(runtime.runtime_paths, jobs),
-            pending_human_messages_context(steer),
-        ):
-            async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
-                presentation.apply_chunk(event)
-                if isinstance(event, ToolStarted) and event.call.tool_call_id == str(child_id):
-                    steer.set()
-                if isinstance(event, ToolCompleted) and event.call.tool_call_id == "provider-1-0":
-                    job_id = json.loads(str(event.call.result))["job_id"]
-                    child = presentation.tool_trace[2]
-                    assert child.type == "tool_call_completed"
-                    assert child.background_job_id == job_id
-                    release_child.set()
-                    await shell_finished.wait()
+        async with reply_span(
+            principal,
+            source_event_id="$source",
+            room_id=ctx.room_id,
+            thread_id=ctx.thread_id,
+            placeholder_event_id="$answer",
+        ) as span:
+            with (
+                tool_runtime_context(runtime),
+                background_runtime_scope(runtime.runtime_paths, jobs),
+                pending_human_messages_context(steer),
+            ):
+                async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
+                    presentation.apply_chunk(event)
+                    if isinstance(event, ToolStarted) and event.call.tool_call_id == str(child_id):
+                        pending = Segment(
+                            "answer",
+                            presentation.response_text,
+                            span.span_id,
+                            tuple(presentation.tool_trace),
+                        )
+                        assert "⏳" in pending.text
+                        assert (
+                            await span.runtime.write_ahead(span, Presentation(segments=(pending,)))
+                            is ProgressPermission.SEND
+                        )
+                        steer.set()
+                    if isinstance(event, ToolCompleted) and event.call.tool_call_id == "provider-1-0":
+                        job_id = json.loads(str(event.call.result))["job_id"]
+                        child = presentation.tool_trace[2]
+                        assert child.type == "tool_call_completed"
+                        assert child.background_job_id == job_id
+                        release_child.set()
+                        await shell_finished.wait()
+        restarted = replace(span.runtime, generation="restarted")
+        await restarted.start()
+        async with restarted.span_scope():
+            replay = await restarted.claim(sources=sources, room_id=ctx.room_id, thread_id=ctx.thread_id)
+            assert isinstance(replay, SpanHandle)
+            body, (*_, restored_child) = render_body(replay.base)
+            assert "⏳" not in body
+            assert restored_child.background_job_id == job_id
+            assert restored_child.result_preview is None
+            assert not restored_child.is_error
+            assert restored_child.args_preview == "args=child"
+            assert restored_child.tool_call_id == str(child_id)
+            recorded = await restarted.interrupted_tool_calls(replay)
+            guidance, account = stopped_attempt_account(recorded, partial_text="")
+            assert job_id in account
+            assert "args=child" not in guidance + account
     finally:
         await jobs.shutdown()
 
