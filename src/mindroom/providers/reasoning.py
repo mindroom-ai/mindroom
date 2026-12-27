@@ -13,7 +13,9 @@ if TYPE_CHECKING:
 
 __all__ = ["apply_reasoning_level"]
 
-_EFFORT_ROUTES = frozenset({"openai", "codex", "azure", "openrouter", "llama_cpp", "kimi", "github_copilot"})
+_EFFORT_ROUTES = frozenset(
+    {"openai", "codex", "azure", "openrouter", "trustedrouter", "llama_cpp", "kimi", "github_copilot"},
+)
 _CLAUDE_ROUTES = frozenset({"anthropic", "vertexai_claude", "bedrock_claude"})
 
 

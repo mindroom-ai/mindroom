@@ -19,6 +19,7 @@
   "openai_codex",
   "openrouter",
   "synthetic",
+  "trustedrouter",
   "vertexai_claude",
   "zai"
 ]

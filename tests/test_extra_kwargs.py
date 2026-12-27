@@ -1062,13 +1062,14 @@ def test_copilot_rejects_unknown_efforts_without_revealing_credentials() -> None
 
 
 _MODELS_DOC = Path(__file__).resolve().parents[1] / "docs" / "configuration" / "models.md"
-_CHAT_COMPLETIONS_KEYS_ROW = "`zai` (standard Chat Completions keys)"
+_CHAT_COMPLETIONS_KEYS_ROW = "`zai`, `trustedrouter` (standard Chat Completions keys)"
 
 
 @pytest.mark.parametrize(
     ("row", "provider"),
     [
         (_CHAT_COMPLETIONS_KEYS_ROW, "zai"),
+        (_CHAT_COMPLETIONS_KEYS_ROW, "trustedrouter"),
         ("`llama_cpp`", "llama_cpp"),
         ("`openai` with Chat Completions", "openai"),
         ("`groq`", "groq"),
@@ -1076,7 +1077,7 @@ _CHAT_COMPLETIONS_KEYS_ROW = "`zai` (standard Chat Completions keys)"
         ("`claude_code`", "claude_code"),
         ("`github_copilot`", "github_copilot"),
     ],
-    ids=["zai", "llama_cpp", "openai-chat", "groq", "cerebras", "claude_code", "github_copilot"],
+    ids=["zai", "trustedrouter", "llama_cpp", "openai-chat", "groq", "cerebras", "claude_code", "github_copilot"],
 )
 def test_the_models_page_lists_the_keys_each_provider_accepts(tmp_path: Path, row: str, provider: str) -> None:
     """The accepted-keys table of the models page names exactly the ``extra_kwargs`` keys the route accepts."""

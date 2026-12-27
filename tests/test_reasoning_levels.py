@@ -70,7 +70,7 @@ def test_a_route_that_takes_no_level_rejects_the_block(provider: str, runtime_pa
 def test_every_route_with_a_level_key_accepts_the_block_at_every_level(runtime_paths: RuntimePaths) -> None:
     levels = {"levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "default": "low"}
     providers = ["openai", "codex", "azure", "openrouter", "deepseek", "llama_cpp", "kimi", "anthropic"]
-    providers += ["vertexai_claude", "bedrock_claude", "google", "ollama"]
+    providers += ["trustedrouter", "vertexai_claude", "bedrock_claude", "google", "ollama"]
     models = {provider: {"provider": provider, "id": "m", "reasoning": levels} for provider in providers}
     # Z.ai has no typed thinking setting to turn off, so it takes every level but ``off``.
     models["zai"] = {"provider": "zai", "id": "m", "reasoning": {**levels, "levels": levels["levels"][1:]}}
@@ -246,6 +246,7 @@ def _applied(provider: str, level: str, extra_kwargs: dict[str, Any] | None = No
         ("openai_codex", "off", {"reasoning_effort": "none"}),
         ("azure", "low", {"reasoning_effort": "low"}),
         ("openrouter", "max", {"reasoning_effort": "max"}),
+        ("trustedrouter", "off", {"reasoning_effort": "none"}),
         ("zai", "high", {"reasoning_effort": "high"}),
         ("llama_cpp", "medium", {"reasoning_effort": "medium"}),
         ("kimi", "high", {"reasoning_effort": "high"}),

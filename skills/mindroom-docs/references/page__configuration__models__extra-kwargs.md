@@ -18,7 +18,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 
 | Provider | Accepted keys |
 |----------|---------------|
-| `zai` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
+| `zai`, `trustedrouter` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
 | `llama_cpp` | The Chat Completions keys, plus `replay_reasoning_content` |
 | `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention`, `replay_reasoning_content` |
 | `azure` | The Chat Completions keys, plus `api_version`, `azure_endpoint`, `azure_deployment`, and `azure_ad_token` |

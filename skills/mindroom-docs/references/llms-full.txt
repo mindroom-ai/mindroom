@@ -531,7 +531,7 @@ When no config exists and MindRoom runs in a terminal, it checks for local login
    Detected logins, keys, and running Ollama models appear at the top; when both Claude Code and Codex are signed in, `Claude + Codex` is offered as the recommended combined preset and lets you pick `Mind`'s default model (`Claude Sonnet 5.6`, `Codex Sol`, or `Claude Opus 5.6`).
    When nothing is detected, the default menu starts with OpenAI.
 3. Finish provider setup when needed:
-   - For Anthropic, OpenAI, or OpenRouter, paste the API key (input is hidden).
+   - For Anthropic, OpenAI, OpenRouter, or TrustedRouter, paste the API key (input is hidden).
      MindRoom verifies it with a cheap, non-billable check (unless a custom endpoint variable such as `OPENAI_BASE_URL` is set) and lets you retry or press Enter to skip, then connect later through the [dashboard](https://docs.mindroom.chat/dashboard/#connect-your-ai-provider) or by editing `~/.mindroom/.env` and restarting `mindroom run`.
      MindRoom does not ask when the key is already set in your environment.
    - For Codex, start MindRoom, then open **Admin Dashboard → Credentials → Shared Model Connections** and choose **Connect Codex**.
@@ -728,6 +728,7 @@ MATRIX_HOMESERVER=https://matrix.example.com
 OPENAI_API_KEY=your_openai_key
 # ANTHROPIC_API_KEY=your_anthropic_key
 # OPENROUTER_API_KEY=your_openrouter_key
+# TRUSTEDROUTER_API_KEY=your_trustedrouter_key
 
 # Dashboard API key; generate one with `openssl rand -hex 32`.
 # `mindroom run` listens on every network interface by default, so keep this key set;
@@ -1090,10 +1091,10 @@ See [Authorization](https://docs.mindroom.chat/authorization/#dashboard-configur
 
 When the router, an agent, or a team uses a model whose provider has no API key, every dashboard page shows a **Connect your AI provider** banner.
 Keys in `.env`, keys saved per model on the **Models** tab, and provider keys saved under their environment variable name (for example `OPENROUTER_API_KEY`) all count as set.
-Select **Connect provider**, choose OpenRouter, Anthropic, or OpenAI, and paste a key.
-MindRoom checks the key with the provider without using credits and saves it as the `openrouter`, `anthropic`, or `openai` credential only if the provider accepts it.
+Select **Connect provider**, choose OpenRouter, TrustedRouter, Anthropic, or OpenAI, and paste a key.
+MindRoom checks the key with the provider without using credits and saves it as the `openrouter`, `trustedrouter`, `anthropic`, or `openai` credential only if the provider accepts it.
 OpenRouter is recommended for the hosted default setup, where one key covers chat, memory, and voice.
-If you connect Anthropic or OpenAI while your models still use OpenRouter, the dialog lists the affected models so you can switch them on the **Models** tab.
+If you connect TrustedRouter, Anthropic, or OpenAI while your models still use OpenRouter, the dialog lists the affected models so you can switch them on the **Models** tab.
 When an agent cannot reply because no provider key is set, it answers in chat with a pointer to this setup step, including the dashboard address when `MINDROOM_PUBLIC_URL` is set.
 
 ## Dashboard Tabs
@@ -2162,7 +2163,7 @@ These settings are global-only:
 
 The `models` section names the AI providers and model IDs that agents, teams, and the router use.
 This page covers model fields, provider credentials, provider-specific setup, request tuning, and switching models from chat.
-The same model can have different IDs on different providers; check the [OpenAI](https://developers.openai.com/api/docs/models), [Claude](https://platform.claude.com/docs/en/models/overview), [Gemini](https://ai.google.dev/gemini-api/docs/models), and [OpenRouter](https://openrouter.ai/api/v1/models) catalogs.
+The same model can have different IDs on different providers; check the [OpenAI](https://developers.openai.com/api/docs/models), [Claude](https://platform.claude.com/docs/en/models/overview), [Gemini](https://ai.google.dev/gemini-api/docs/models), [OpenRouter](https://openrouter.ai/api/v1/models), and [TrustedRouter](https://trustedrouter.com/models?utm_source=mindroom) catalogs.
 
 ## Supported Providers
 
@@ -2180,6 +2181,7 @@ The same model can have different IDs on different providers; check the [OpenAI]
 - `llama_cpp` - Local models through an OpenAI-compatible llama.cpp server
 - `groq` - Groq-hosted models (fast inference)
 - `openrouter` - OpenRouter-hosted models (access to many providers)
+- `trustedrouter` - TrustedRouter-hosted models (access to many providers)
 - `cerebras` - Cerebras-hosted models
 - `deepseek` - DeepSeek models
 - `zai` - Z.ai GLM models
@@ -2305,6 +2307,11 @@ models:
     provider: openrouter
     id: anthropic/claude-sonnet-5.6
 
+  # TrustedRouter (access to many model providers)
+  trustedrouter:
+    provider: trustedrouter
+    id: anthropic/claude-sonnet-5.6
+
   # Groq (fast inference; Qwen3.8 is a preview model)
   groq:
     provider: groq
@@ -2392,6 +2399,7 @@ OPENAI_API_KEY=sk-...
 GOOGLE_API_KEY=...
 GROQ_API_KEY=...
 OPENROUTER_API_KEY=...
+TRUSTEDROUTER_API_KEY=...
 CEREBRAS_API_KEY=...
 DEEPSEEK_API_KEY=...
 ZAI_API_KEY=...
@@ -2960,7 +2968,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 
 | Provider | Accepted keys |
 |----------|---------------|
-| `zai` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
+| `zai`, `trustedrouter` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
 | `llama_cpp` | The Chat Completions keys, plus `replay_reasoning_content` |
 | `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention`, `replay_reasoning_content` |
 | `azure` | The Chat Completions keys, plus `api_version`, `azure_endpoint`, `azure_deployment`, and `azure_ad_token` |
@@ -3177,7 +3185,7 @@ MindRoom sends the level in the setting the provider reads, and the block wins o
 
 | Provider | A level `L` | `off` |
 |----------|-------------|-------|
-| `openai`, `codex`, `azure`, `openrouter`, `llama_cpp`, `kimi`, `github_copilot` | `reasoning_effort: L` | `reasoning_effort: none` |
+| `openai`, `codex`, `azure`, `openrouter`, `trustedrouter`, `llama_cpp`, `kimi`, `github_copilot` | `reasoning_effort: L` | `reasoning_effort: none` |
 | `zai` | `reasoning_effort: L` | no `off` level |
 | `deepseek` | `reasoning_effort: L`, `use_thinking: true` | `use_thinking: false` |
 | `anthropic`, `vertexai_claude`, `bedrock_claude` | `output_config.effort: L`, and an authored `thinking: {type: disabled}` is dropped | `thinking: {type: disabled}`, and an authored `output_config.effort` is dropped |
@@ -4436,14 +4444,14 @@ When the embedder rejects its credential, semantic memory search reports the cau
 ### Memory LLM
 
 `memory.llm` sets the model Mem0 uses to extract memories.
-Supported providers are `ollama`, `openai`, `openrouter`, and `anthropic`.
+Supported providers are `ollama`, `openai`, `openrouter`, `trustedrouter`, and `anthropic`.
 When `memory.llm` is omitted, MindRoom uses `gemma4` on the Ollama server set by `OLLAMA_HOST` (default `http://localhost:11434`).
 With `provider: ollama`, `config.host` names the Ollama server only when no `OLLAMA_HOST` is configured, unlike a model's `host`; without either, extraction uses `http://localhost:11434`, and other providers ignore `host`.
 With `provider: openai`, use `gpt-6-luna`; other GPT-5 and GPT-6 models that support Chat Completions also work.
 With `provider: openai`, `config.openai_base_url` sets the server; without it, extraction uses [`OPENAI_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else OpenAI's API.
 With `provider: anthropic`, `config.anthropic_base_url` sets the server; without it, extraction uses [`ANTHROPIC_BASE_URL`](https://docs.mindroom.chat/configuration/#model-providers), else Anthropic's API.
 With `provider: anthropic`, Mem0 sends no `temperature`, `top_p`, or `top_k`, which Claude API version `2026-10-21` rejects on every model, so `config` sampling values have no effect.
-For GPT-5 and GPT-6 models, with `provider: openai` or as `openai/<model>` with `provider: openrouter`, Mem0 sends no `temperature`, `top_p`, or `max_tokens` from `config` unless `config.is_reasoning_model` is `false`; set `config.reasoning_effort`, for example `low`, to choose their reasoning effort.
+For GPT-5 and GPT-6 models, with `provider: openai` or as `openai/<model>` with `provider: openrouter` or `provider: trustedrouter`, Mem0 sends no `temperature`, `top_p`, or `max_tokens` from `config` unless `config.is_reasoning_model` is `false`; set `config.reasoning_effort`, for example `low`, to choose their reasoning effort.
 
 ```yaml
 memory:
@@ -20481,7 +20489,7 @@ Use it to supply credentials from the environment or seeds, encrypt the credenti
 
 ### Credentials from the Environment
 
-MindRoom reads these variables from the process environment or the config-adjacent `.env` as shared credentials: `ANTHROPIC_API_KEY`, `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `CEREBRAS_API_KEY`, `GROQ_API_KEY`, `ZAI_API_KEY`, `OLLAMA_HOST`, `GITHUB_TOKEN` (as service `github_private`), `EMBEDDER_API_KEY` (as `embedder`), and `GOOGLE_APPLICATION_CREDENTIALS` (as `google_vertex_adc`).
+MindRoom reads these variables from the process environment or the config-adjacent `.env` as shared credentials: `ANTHROPIC_API_KEY`, `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `TRUSTEDROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `CEREBRAS_API_KEY`, `GROQ_API_KEY`, `ZAI_API_KEY`, `OLLAMA_HOST`, `GITHUB_TOKEN` (as service `github_private`), `EMBEDDER_API_KEY` (as `embedder`), and `GOOGLE_APPLICATION_CREDENTIALS` (as `google_vertex_adc`).
 Every one of these except `GOOGLE_APPLICATION_CREDENTIALS` also accepts a [`_FILE` variant](https://docs.mindroom.chat/configuration/models/#file-based-secrets).
 Services declared through [Credential Seeds](#credential-seeds) are supplied the same way.
 A credential saved for the same service in the dashboard wins over the variable; deleting that saved credential makes the variable apply again.
@@ -32733,7 +32741,7 @@ Create a starter `config.yaml` and `.env` with the personal Mind agent, starter 
 | --- | --- |
 | `--path`, `-p` | Where to write `config.yaml`; `.env` goes in the same directory. Defaults to the auto-detected location, usually `~/.mindroom/config.yaml`. |
 | `--matrix-server` | Where MindRoom creates Matrix users and rooms: `mindroom.chat` (hosted, default) or `self-hosted` (your own homeserver). Omitting it in an interactive terminal (without `--provider`, `--no-input`, or `--print`) prompts you to choose between `mindroom.chat` and a custom Matrix server; passing `--matrix-server self-hosted` interactively prompts for your homeserver URL, server name, and registration or pairing settings. |
-| `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
+| `--provider` | Default model provider: `anthropic`, `azure`, `bedrock_claude`, `claude_code`, `codex`, `github_copilot`, `kimi`, `llama.cpp`, `ollama`, `openai`, `openrouter`, `trustedrouter`, or `vertexai_claude`. Omitting it in an interactive terminal (without `--no-input` or `--print`) runs the provider auto-detection wizard for both `mindroom.chat` and `self-hosted`; piped `self-hosted` still prompts for the preset, while non-interactive `mindroom.chat` defaults to `openai`. |
 | `--print` | Print the generated `config.yaml` with syntax highlighting without writing `config.yaml`, `.env`, or starter workspace files. |
 | `--no-input` | Never prompt: keep an existing `config.yaml` unchanged, create anything missing, and use `openai` unless `--provider` is given. |
 | `--force` | Overwrite without asking: replaces `config.yaml`, `.env` (including API keys and pairing credentials), the Mind starter workspace files such as `MEMORY.md` and `USER.md`, and the `AGENTS.md` beside the config; back up anything you want to keep first. |

@@ -72,7 +72,7 @@ def install_mem0_usage_capture(llm: Any, provider: str) -> None:  # noqa: ANN401
 
         return counted_call
 
-    if provider in {"openai", "openrouter"}:
+    if provider in {"openai", "openrouter", "trustedrouter"}:
         completions = llm.client.chat.completions
         completions.create = counted(completions.create, _openai_usage)
     elif provider == "anthropic":

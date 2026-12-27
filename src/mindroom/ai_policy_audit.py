@@ -438,7 +438,13 @@ def _mem0_llm_target(config: Config) -> _Target:
     if (llm := config.memory.llm) is None:
         return _Target("ollama/default", "ollama", [], None)
     host = llm.config.get(f"{llm.provider}_base_url")
-    if not host and (alternate_host := {"ollama": "host", "openrouter": "openai_base_url"}.get(llm.provider)):
+    if not host and (
+        alternate_host := {
+            "ollama": "host",
+            "openrouter": "openai_base_url",
+            "trustedrouter": "openai_base_url",
+        }.get(llm.provider)
+    ):
         host = llm.config.get(alternate_host)
     model = llm.config.get("model")
     return _Target(

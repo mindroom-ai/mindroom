@@ -77,6 +77,11 @@ describe("provider setup helpers", () => {
       defaultProviderChoice([{ provider: "anthropic", models: ["sonnet"] }]),
     ).toBe("anthropic");
     expect(
+      defaultProviderChoice([
+        { provider: "trustedrouter", models: ["default"] },
+      ]),
+    ).toBe("trustedrouter");
+    expect(
       defaultProviderChoice([{ provider: "groq", models: ["fast"] }]),
     ).toBe("openrouter");
   });
@@ -157,6 +162,47 @@ describe("ProviderSetupBanner", () => {
     await waitFor(() =>
       expect(screen.queryByText("Connect your AI provider.")).toBeNull(),
     );
+  });
+
+  it("connects TrustedRouter with a key from its own console", async () => {
+    const missing = [{ provider: "trustedrouter", models: ["default"] }];
+    mockFetch((url) =>
+      url === "/api/provider-setup/connect"
+        ? jsonResponse({ service: "trustedrouter", missing: [] })
+        : jsonResponse({ missing }),
+    );
+
+    renderBanner();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect provider" }),
+    );
+    expect(
+      screen.getByRole("radio", { name: /TrustedRouter/ }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      screen.getAllByRole("link").map((link) => link.getAttribute("href")),
+    ).toContain(
+      "https://trustedrouter.com/console/api-keys?utm_source=mindroom",
+    );
+    fireEvent.change(screen.getByLabelText("TrustedRouter API key"), {
+      target: { value: "sk-tr-v1-test" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Verify and save" }));
+
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith({
+        title: "TrustedRouter connected",
+        description: "Your agents can reply now.",
+      }),
+    );
+    const connect = fetchCalls().find(
+      ([url]) => url === "/api/provider-setup/connect",
+    );
+    expect(JSON.parse(String(connect?.[1]?.body))).toEqual({
+      provider: "trustedrouter",
+      api_key: "sk-tr-v1-test",
+    });
   });
 
   it("shows the provider rejection without closing", async () => {

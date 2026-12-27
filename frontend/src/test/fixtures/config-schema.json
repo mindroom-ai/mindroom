@@ -7560,7 +7560,7 @@
         },
         "provider": {
           "default": "ollama",
-          "description": "LLM provider (ollama, openai, openrouter, anthropic)",
+          "description": "LLM provider (ollama, openai, openrouter, trustedrouter, anthropic)",
           "title": "Provider",
           "type": "string"
         },

@@ -32,6 +32,8 @@ from mindroom.model_defaults import (
     OPENAI_BASE_URL_DEFAULT,
     OPENROUTER_BASE_URL_DEFAULT,
     OPENROUTER_SYSTEM_UPDATE_MODELS,
+    TRUSTEDROUTER_APP_HEADERS,
+    TRUSTEDROUTER_BASE_URL_DEFAULT,
     ZAI_BASE_URL_DEFAULT,
     claude_rejects_sampling_controls,
     openai_rejects_sampling_controls,
@@ -134,6 +136,8 @@ class _ChatRoute:
     omitted_media: frozenset[MediaKind] = frozenset({"video"})
     # The runtime env variable that sets the endpoint when the config sets none.
     base_url_variable: str | None = None
+    # Headers sent to ``base_url`` itself, never to another endpoint; configured headers win.
+    default_headers: Mapping[str, str] | None = None
 
 
 _CHAT_ROUTES: dict[str, _ChatRoute] = {
@@ -153,6 +157,11 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
         api_key_env=PROVIDER_ENV_KEYS["openrouter"],
         accepted=CHAT_FIELDS | {"models", "extended_cache_time"},
         omitted_media=frozenset(),
+    ),
+    "trustedrouter": _ChatRoute(
+        base_url=TRUSTEDROUTER_BASE_URL_DEFAULT,
+        api_key_env=PROVIDER_ENV_KEYS["trustedrouter"],
+        default_headers=TRUSTEDROUTER_APP_HEADERS,
     ),
     "deepseek": _ChatRoute(
         base_url=DEEPSEEK_BASE_URL_DEFAULT,
@@ -377,6 +386,8 @@ def _chat_client_factory(
     route = _CHAT_ROUTES[route_key]
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)
+    if route.default_headers and base_url.rstrip("/") == route.base_url:
+        options["default_headers"] = merge_headers(route.default_headers, settings.default_headers)
     if route_key == "kimi":
 
         def kimi_client() -> AsyncOpenAI:
@@ -501,7 +512,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     check_extra_kwargs_values(extra_kwargs)
     _preload_sdk_endpoint("chat")
     api_key = _configured_key(route_key, model_config, runtime)
-    if route_key in {"openrouter", "zai"} and not api_key:
+    if route_key in {"openrouter", "trustedrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
     base_url = _route_base_url(route_key, settings.client_params, settings.base_url, runtime.runtime_paths)
     endpoint = (

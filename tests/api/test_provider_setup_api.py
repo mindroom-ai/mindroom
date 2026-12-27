@@ -222,6 +222,35 @@ def test_connect_verifies_key_and_saves_canonical_service(
     assert _credentials(client).load_credentials("openrouter") == {"api_key": _OPENROUTER_KEY, "_source": "ui"}
 
 
+def test_connect_checks_a_trustedrouter_key_with_trustedrouter(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A TrustedRouter key goes to TrustedRouter's key endpoint and is saved under ``trustedrouter``."""
+    config = _hosted_config()
+    config.models["default"].provider = "trustedrouter"
+    publish_api_config(app, config)
+    requests: list[httpx.Request] = []
+
+    def trustedrouter(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"data": {}})
+
+    _mock_provider(monkeypatch, trustedrouter)
+
+    response = client.post(
+        "/api/provider-setup/connect",
+        json={"provider": "trustedrouter", "api_key": "sk-tr-v1-test"},
+    )
+
+    assert response.json() == {"service": "trustedrouter", "missing": []}
+    assert [(str(request.url), request.headers["Authorization"]) for request in requests] == [
+        ("https://api.trustedrouter.com/v1/key", "Bearer sk-tr-v1-test"),
+    ]
+    assert _credentials(client).load_credentials("trustedrouter") == {"api_key": "sk-tr-v1-test", "_source": "ui"}
+    assert _credentials(client).load_credentials("openrouter") is None
+
+
 @pytest.mark.parametrize("blocked_by", ["policy", "host", "base_url", "client_params", "runtime_endpoint"])
 def test_connect_refuses_without_an_allowed_default_endpoint(
     client: TestClient,

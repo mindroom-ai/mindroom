@@ -1919,7 +1919,7 @@ def _provider_env_template(  # noqa: C901, PLR0911
 
     required_env_key = preset_api_key_env(provider_preset)
     provider_lines: list[str] = ["# AI provider API keys (set the uncommented keys for this preset)"]
-    for env_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+    for env_key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TRUSTEDROUTER_API_KEY"):
         if env_key == required_env_key:
             provider_lines.append(f"{env_key}={provider_api_key or ENV_TEMPLATE_PLACEHOLDERS[env_key]}")
         else:

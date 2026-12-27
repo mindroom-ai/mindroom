@@ -310,7 +310,7 @@ contentBundles: []
 # (for example OPENAI_API_KEY); the runtime reads it as that provider's shared
 # credential without storing a copy.
 # Supported providers mirror PROVIDER_ENV_KEYS in src/mindroom/constants.py:
-# anthropic, azure, openai, google, openrouter, deepseek, cerebras, groq, zai, ollama.
+# anthropic, azure, openai, google, openrouter, trustedrouter, deepseek, cerebras, groq, zai, ollama.
 providerCredentials: []
 # Example:
 # providerCredentials:

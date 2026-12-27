@@ -272,8 +272,8 @@ You need:
 
 ```bash
 uvx mindroom run
-# First run: choose a model provider; anthropic, openai, and openrouter
-# also ask for an API key (Enter skips).
+# First run: choose a model provider; anthropic, openai, openrouter, and
+# trustedrouter also ask for an API key (Enter skips).
 # MindRoom writes ~/.mindroom/config.yaml and ~/.mindroom/.env with hosted
 # defaults, then prints a link and QR code: approve it with your MindRoom Chat
 # account, or enter the code in MindRoom Chat -> Settings -> Local MindRoom.

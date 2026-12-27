@@ -54,6 +54,8 @@ __all__ = (
     "OPENROUTER_SYSTEM_UPDATE_MODELS",
     "REPLICATE_VIDEO",
     "SENTENCE_TRANSFORMERS_DEFAULT",
+    "TRUSTEDROUTER_APP_HEADERS",
+    "TRUSTEDROUTER_BASE_URL_DEFAULT",
     "ZAI_BASE_URL_DEFAULT",
     "ModelPreset",
     "claude_rejects_sampling_controls",
@@ -176,6 +178,9 @@ GROQ_HOST_DEFAULT = "https://api.groq.com"
 CEREBRAS_HOST_DEFAULT = "https://api.cerebras.ai"
 ZAI_BASE_URL_DEFAULT = "https://api.z.ai/api/paas/v4"
 OPENROUTER_BASE_URL_DEFAULT = "https://openrouter.ai/api/v1"
+TRUSTEDROUTER_BASE_URL_DEFAULT = "https://api.trustedrouter.com/v1"
+# Sent to TrustedRouter's own endpoint only; it names the app and carries no user data.
+TRUSTEDROUTER_APP_HEADERS: Mapping[str, str] = MappingProxyType({"X-Title": "MindRoom"})
 
 OLLAMA_GEMMA = "gemma4"
 OLLAMA_QWEN = "qwen3.8:27b"
@@ -229,6 +234,8 @@ CONFIG_INIT_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
         "ollama": ModelPreset("ollama", OLLAMA_GEMMA, _OLLAMA_CONTEXT_WINDOW),
         "openai": ModelPreset("openai", _OPENAI_GPT, 1_050_000),
         "openrouter": ModelPreset("openrouter", _OPENROUTER_CLAUDE_SONNET, 1_000_000),
+        # TrustedRouter lists these models under OpenRouter's ids.
+        "trustedrouter": ModelPreset("trustedrouter", _OPENROUTER_CLAUDE_SONNET, 1_000_000),
         "vertexai_claude": ModelPreset("vertexai_claude", _ANTHROPIC_SONNET, 1_000_000),
     },
 )
@@ -262,6 +269,20 @@ CONFIG_INIT_MODEL_ALTERNATIVES: Mapping[str, tuple[tuple[str, ModelPreset], ...]
             ("kimi", ModelPreset("openrouter", _OPENROUTER_KIMI, 1_048_576)),
             ("tencent_hy4", ModelPreset("openrouter", _OPENROUTER_TENCENT_HY4, 1_048_576)),
             ("nemotron", ModelPreset("openrouter", _OPENROUTER_NEMOTRON, 1_048_576)),
+        ),
+        "trustedrouter": (
+            ("astra", ModelPreset("trustedrouter", _OPENROUTER_OPENAI_GPT, 1_050_000)),
+            ("sol", ModelPreset("trustedrouter", _OPENROUTER_OPENAI_SOL, 1_050_000)),
+            ("luna", ModelPreset("trustedrouter", _OPENROUTER_OPENAI_LUNA, 1_050_000)),
+            ("fable", ModelPreset("trustedrouter", _OPENROUTER_CLAUDE_FABLE, 1_000_000)),
+            ("opus", ModelPreset("trustedrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000)),
+            ("haiku", ModelPreset("trustedrouter", _OPENROUTER_CLAUDE_HAIKU, 1_000_000)),
+            ("gemini_helium", ModelPreset("trustedrouter", _OPENROUTER_GEMINI_HELIUM, 1_048_576)),
+            ("deepseek", ModelPreset("trustedrouter", _OPENROUTER_DEEPSEEK, 1_048_576)),
+            ("glm", ModelPreset("trustedrouter", _OPENROUTER_GLM, 1_048_576)),
+            ("kimi", ModelPreset("trustedrouter", _OPENROUTER_KIMI, 1_048_576)),
+            ("tencent_hy4", ModelPreset("trustedrouter", _OPENROUTER_TENCENT_HY4, 1_048_576)),
+            ("nemotron", ModelPreset("trustedrouter", _OPENROUTER_NEMOTRON, 1_048_576)),
         ),
         "vertexai_claude": (
             ("fable", ModelPreset("vertexai_claude", _ANTHROPIC_FABLE, 1_000_000)),
