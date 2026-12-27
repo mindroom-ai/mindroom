@@ -313,6 +313,8 @@ def test_expired_user_login_without_refresh_token_is_preserved(
         pytest.param(httpx.Response(400, json={"error_code": "refresh_token_expired"}), True, id="error-code"),
         pytest.param(httpx.Response(400, json={"code": "token_revoked"}), True, id="code"),
         pytest.param(httpx.Response(401), True, id="unauthorized"),
+        pytest.param(httpx.Response(403, json={"error": "invalid_grant"}), True, id="forbidden-invalid-grant"),
+        pytest.param(httpx.Response(403), False, id="bare-forbidden"),
         pytest.param(httpx.Response(503, json={"error": "invalid_grant"}), False, id="unavailable"),
     ],
 )
