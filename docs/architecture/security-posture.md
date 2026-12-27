@@ -114,6 +114,7 @@ Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, c
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
 Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
+With `MATRIX_PUBLIC_HOMESERVER` or its fallback `MINDROOM_DESKTOP_MATRIX_HOMESERVER` set to a homeserver URL, plain HTTP is allowed to the operator-configured internal `MATRIX_HOMESERVER`, so that network must be trusted because it carries people's Matrix tokens unencrypted.
 Agent access is checked when a turn is admitted, so a turn already running when access is revoked can finish using the requester’s own Matrix login.
 A pending sign-in is bound to the authenticated owner and homeserver when it starts, and the homeserver must confirm the exact account and device before MindRoom saves the grant.
 The orderly process shutdown closer cancels pending attempts, drains them, and tries to revoke any grant they received but did not save.

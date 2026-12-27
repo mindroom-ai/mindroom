@@ -23601,6 +23601,7 @@ visibility = ["mindroom.api.connections_matrix_account", "mindroom.custom_tools.
 [[modules]]
 path = "mindroom.matrix.account_oauth"
 depends_on = [
+    "mindroom.constants",
     "mindroom.origins",
     "mindroom.tls_trust",
 ]
