@@ -24,7 +24,7 @@ from mindroom.config.models import (
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.errors import AuthenticationFailed, InvalidRequest
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -134,7 +134,9 @@ def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: st
 
 
 def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool:
-    """Check local configuration for routes that cannot honor ``tool_choice="none"``."""
+    """Check whether a configured route can serve tool-free composer requests."""
+    if model.uses_google_ai_ultra:
+        return False
     route = provider_route(model.provider)
     if route in OPENAI_FAMILY_PROVIDERS:
         return openai_supports_tool_free_requests(model, paths)
@@ -559,13 +561,27 @@ def _build_single_provider(
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
     )
-    adapter = _build_adapter(
-        model_config,
-        config,
-        runtime_paths,
-        execution_identity=execution_identity,
-        codex_requester_id=codex_owner,
-    )
+    if model_config.uses_google_ai_ultra:
+        if purpose != "chat" or fallback:
+            msg = "Google AI Ultra is only supported as a primary local chat model."
+            raise InvalidRequest(msg, provider=model_identity(model_config).provider)
+        from mindroom.providers.gemini.ultra import build_provider as build_ultra_provider  # noqa: PLC0415
+
+        adapter: ModelProvider = build_ultra_provider(
+            model_name,
+            model_config,
+            config,
+            runtime_paths,
+            execution_identity=execution_identity,
+        )
+    else:
+        adapter = _build_adapter(
+            model_config,
+            config,
+            runtime_paths,
+            execution_identity=execution_identity,
+            codex_requester_id=codex_owner,
+        )
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -595,6 +611,7 @@ def _build_single_provider(
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
+        prepare_media=not model_config.uses_google_ai_ultra,
     )
     return WrappedProvider(provider, policy_guard)
 
@@ -638,6 +655,8 @@ def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -
 
     Config load calls this before building any models, without loading provider SDKs.
     """
+    if model_config.uses_google_ai_ultra:
+        return  # ModelConfig validates this route without the Gemini SDK settings.
     provider = provider_route(model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
         allowed = openai_accepted_extra_kwargs(model_config, runtime_paths)

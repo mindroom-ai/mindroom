@@ -87,6 +87,7 @@ __all__ = [
     "decrypt_credentials_payload",
     "delete_scoped_credentials",
     "encrypt_credentials_payload",
+    "encrypted_primary_requester_store",
     "get_runtime_credentials_manager",
     "get_runtime_shared_credentials_manager",
     "load_scoped_credentials",
@@ -881,6 +882,18 @@ def read_primary_runtime_requester_credentials(
     except _UNREADABLE_CREDENTIALS_ERRORS as exc:
         msg = f"Stored credentials for {service} could not be loaded"
         raise CredentialsUnreadableError(msg) from exc
+
+
+def encrypted_primary_requester_store(runtime_paths: RuntimePaths, requester_id: str) -> CredentialsManager:
+    """Open an encrypted owner scope without initializing the shared or worker credential layers."""
+    key = _runtime_env_policy.credentials_encryption_key_value(
+        runtime_paths.env_value(_runtime_env_policy.CREDENTIALS_ENCRYPTION_KEY_ENV),
+    )
+    if key is None:
+        msg = "Encrypted credentials storage is required"
+        raise ValueError(msg)
+    directory = _primary_runtime_requester_credentials_dir(runtime_paths.storage_root.resolve(), requester_id, None)
+    return CredentialsManager(base_path=directory, encryption_key=key)
 
 
 def get_runtime_credentials_manager(runtime_paths: RuntimePaths) -> CredentialsManager:

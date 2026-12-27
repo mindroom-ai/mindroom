@@ -396,6 +396,7 @@ _.set_cdata_mode  # HTMLParser override preventing raw-text mode for disallowed 
 _.is_conditional  # LEGACY_COMPAT Pydantic field preserving byte-identical workflow serialization (src/mindroom/scheduling/tasks.py)
 _._validate_codex_connection  # Pydantic model validator (src/mindroom/config/models.py)
 _._validate_included_usage_guard  # Pydantic model validator (src/mindroom/config/models.py)
+_._validate_google_ai_ultra  # Pydantic model validator (src/mindroom/config/models.py)
 _.reported_tokens_7d  # FastAPI response field (src/mindroom/usage/codex_connections.py)
 _._get_firing  # Store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _._pending_responses  # Internal journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)

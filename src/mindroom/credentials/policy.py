@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Literal
 
 __all__ = [
+    "GOOGLE_AI_ULTRA_OAUTH_SERVICE",
     "OAUTH_CREDENTIAL_FIELDS",
     "OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY",
     "OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY",
@@ -27,6 +28,7 @@ __all__ = [
 
 _WorkerScope = Literal["shared", "user", "user_agent"]
 
+GOOGLE_AI_ULTRA_OAUTH_SERVICE = "google_ai_ultra_oauth"
 RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY = "_oauth_client_runtime_bootstrap"
 OAUTH_DYNAMIC_CLIENT_REGISTRATION_SOURCE = "oauth_dynamic_client_registration"
 OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY = "_oauth_dynamic_client_registered_redirect_uri"
@@ -175,7 +177,7 @@ def credential_service_policy(
             or egress_service
             or service in _UNSUPPORTED_WORKER_GRANTABLE_CREDENTIALS
         ),
-        leasable=not egress_service,
+        leasable=not egress_service and service != GOOGLE_AI_ULTRA_OAUTH_SERVICE,
     )
 
 

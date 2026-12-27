@@ -100,7 +100,11 @@ def configured_prompt_cache_policy(model_config: ModelConfig) -> PromptCachePoli
         )
         ttl = claude.effective_cache_ttl()
         return {"1h": EXTENDED_PROMPT_CACHE, "5m": FIXED_5M_PROMPT_CACHE, None: None}[ttl]
-    if route in {"claude_code", "github_copilot", "synthetic"} or not cache_system_prompt:
+    if (
+        route in {"claude_code", "github_copilot", "synthetic"}
+        or not cache_system_prompt
+        or model_config.uses_google_ai_ultra
+    ):
         return None
     if route == "openrouter" and model_config.api != "responses":
         chat = ChatSettings(cache_system_prompt=cache_system_prompt, extended_cache_time=extended_cache_time)

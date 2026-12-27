@@ -584,7 +584,7 @@ def _check_providers(config: Config, runtime_paths: RuntimePaths) -> tuple[int, 
     """Print the providers by route and validate their API keys. Returns (passed, failed, warnings)."""
     routes: dict[str, dict[str, ModelConfig]] = defaultdict(dict)
     for name, model in config.models.items():
-        if not _probe_skipped(config, "chat", f"models.{name}", model.tags):
+        if not model.uses_google_ai_ultra and not _probe_skipped(config, "chat", f"models.{name}", model.tags):
             routes[provider_route(model.provider)][name] = model
     if not routes:
         return 0, 0, 0

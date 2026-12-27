@@ -37,6 +37,7 @@ def wrap_provider(
     idle_timeout_seconds: float | None,
     media_fallback_prompt: str,
     request_log: RequestLog,
+    prepare_media: bool = True,
 ) -> ModelProvider:
     """Return ``adapter`` with the full request pipeline around its ``stream``."""
     provider = WrappedProvider(adapter, partial(logged_stream, log=request_log))
@@ -44,12 +45,13 @@ def wrap_provider(
     provider = WrappedProvider(provider, refusal_stream)
     provider = WrappedProvider(provider, retrying_stream)
     provider = WrappedProvider(provider, guidance_retry_stream)
-    provider = WrappedProvider(provider, remote_media_stream)
-    provider = WrappedProvider(
-        provider,
-        partial(media_fallback_stream, fallback_prompt=media_fallback_prompt),
-        media_fallback_projection(media_fallback_prompt),
-    )
+    if prepare_media:
+        provider = WrappedProvider(provider, remote_media_stream)
+        provider = WrappedProvider(
+            provider,
+            partial(media_fallback_stream, fallback_prompt=media_fallback_prompt),
+            media_fallback_projection(media_fallback_prompt),
+        )
     provider = WrappedProvider(
         provider,
         portable_tool_search_stream,

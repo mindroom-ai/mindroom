@@ -1707,7 +1707,12 @@ depends_on = ["mindroom.providers.cache_ladder", "mindroom.providers.names", "mi
 
 [[modules]]
 path = "mindroom.providers.identity"
-depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaults"]
+depends_on = [
+    "mindroom.providers.gemini.ultra_registration",
+    "mindroom.llm",
+    "mindroom.providers.names",
+    "mindroom.model_defaults",
+]
 
 # Provider key probes and how configured endpoints relate to them.
 [[modules]]
@@ -2332,6 +2337,7 @@ visibility = [
     "mindroom.oauth.service",
     "mindroom.plugin_http",
     "mindroom.providers.credentials",
+    "mindroom.providers.gemini.ultra_auth",
     "mindroom.providers.openai",
     "mindroom.reactive_triggers.github_pr",
     "mindroom.slack.event_source",
@@ -2368,6 +2374,11 @@ expose = [
     "scoped_credentials_path",
     "update_stored_service_credentials",
 ]
+
+[[interfaces]]
+from = ["mindroom.credentials.manager"]
+expose = ["encrypted_primary_requester_store"]
+visibility = ["mindroom.providers.gemini.ultra_auth"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -7495,6 +7506,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.models"
 depends_on = [
+    "mindroom.providers.gemini.ultra_registration",
     "mindroom.config.ai_policy",
     "mindroom.config.cold_cache",
     "mindroom.config.mid_turn",
@@ -10359,8 +10371,19 @@ depends_on = ["mindroom.cli.headless_runs", "mindroom.cli.headless_turn", "mindr
 visibility = ["mindroom.cli.headless"]
 
 [[modules]]
+path = "mindroom.cli.google_ai_ultra"
+depends_on = [
+    "mindroom.cli.config",
+    "mindroom.llm",
+    "mindroom.providers.gemini.ultra_auth",
+    "mindroom.providers.gemini.ultra_registration",
+]
+visibility = ["mindroom.cli.main"]
+
+[[modules]]
 path = "mindroom.cli.main"
 depends_on = [
+    "mindroom.cli.google_ai_ultra",
     "mindroom.storage_format",
     "mindroom.ai_policy",
     "mindroom.origins",
@@ -13792,7 +13815,7 @@ exclusive = true
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
 expose = ["runtime_tenant_id"]
-visibility = ["mindroom.oauth.google_platform_relay"]
+visibility = ["mindroom.oauth.google_platform_relay", "mindroom.providers.gemini.ultra_auth"]
 
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
@@ -15313,6 +15336,7 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.providers.gemini.ultra",
     "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
@@ -15375,6 +15399,47 @@ depends_on = [
     "mindroom.token_counting.requests",
     "mindroom.providers.model_families",
     "mindroom.providers.wire_options",
+]
+
+[[modules]]
+path = "mindroom.providers.gemini.ultra"
+depends_on = [
+    "mindroom.llm",
+    "mindroom.providers.assistant_turn",
+    "mindroom.providers.gemini.ultra_auth",
+    "mindroom.providers.gemini.ultra_registration",
+    "mindroom.providers.identity",
+    "mindroom.token_counting.families",
+    "mindroom.token_counting.requests",
+    "mindroom.tool_system.runtime_context",
+]
+visibility = ["mindroom.providers.registry"]
+
+[[modules]]
+path = "mindroom.providers.gemini.ultra_auth"
+depends_on = [
+    "mindroom.constants",
+    "mindroom.credentials.manager",
+    "mindroom.credentials.policy",
+    "mindroom.file_locks",
+    "mindroom.llm",
+    "mindroom.origins",
+    "mindroom.providers.gemini.ultra_registration",
+    "mindroom.requester_identity",
+    "mindroom.runtime_env_policy",
+    "mindroom.tool_system.worker_routing",
+]
+visibility = ["mindroom.cli.google_ai_ultra", "mindroom.providers.gemini.ultra"]
+
+[[modules]]
+path = "mindroom.providers.gemini.ultra_registration"
+depends_on = ["mindroom.model_defaults"]
+visibility = [
+    "mindroom.cli.google_ai_ultra",
+    "mindroom.config.models",
+    "mindroom.providers.gemini.ultra",
+    "mindroom.providers.gemini.ultra_auth",
+    "mindroom.providers.identity",
 ]
 
 [[modules]]

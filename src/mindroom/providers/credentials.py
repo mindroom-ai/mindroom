@@ -72,7 +72,7 @@ def dashboard_api_key(model_name: str, runtime_paths: RuntimePaths) -> str | Non
 
 def model_with_dashboard_key(model_name: str, model_config: ModelConfig, runtime_paths: RuntimePaths) -> ModelConfig:
     """Return the model with the key the dashboard saved for it as its ``api_key``, which beats a configured one."""
-    if dashboard_key := dashboard_api_key(model_name, runtime_paths):
+    if not model_config.uses_google_ai_ultra and (dashboard_key := dashboard_api_key(model_name, runtime_paths)):
         return model_config.model_copy(update={"api_key": dashboard_key})
     return model_config
 
@@ -142,6 +142,8 @@ def resolve_api_key_reference(model_config: ModelConfig, runtime_paths: RuntimeP
 
 def gemini_uses_vertexai(model_config: ModelConfig, runtime_paths: RuntimePaths) -> bool:
     """Return whether authored settings or the runtime env select Vertex AI for Gemini."""
+    if model_config.uses_google_ai_ultra:
+        return False
     authored = authored_gemini_vertexai(model_config)
     return authored if authored is not None else runtime_paths.env_flag("GOOGLE_GENAI_USE_VERTEXAI")
 
@@ -154,7 +156,7 @@ def uses_alternative_auth(model_config: ModelConfig, runtime_paths: RuntimePaths
     """
     provider = provider_route(model_config.provider)
     if provider == "google":
-        return gemini_uses_vertexai(model_config, runtime_paths)
+        return model_config.uses_google_ai_ultra or gemini_uses_vertexai(model_config, runtime_paths)
     extra_kwargs = model_config.extra_kwargs or {}
     client_params = _client_params(model_config)
     return any(client_params.get(name, extra_kwargs.get(name)) for name in _ALTERNATIVE_AUTH_KWARGS.get(provider, ()))
@@ -165,6 +167,8 @@ def model_api_key(model_config: ModelConfig, runtime_paths: RuntimePaths) -> str
 
     A model that authenticates another way (``uses_alternative_auth``) never receives the shared key.
     """
+    if model_config.uses_google_ai_ultra:
+        return None
     configured = own_api_key(model_config)
     if configured is not None or uses_alternative_auth(model_config, runtime_paths):
         return configured

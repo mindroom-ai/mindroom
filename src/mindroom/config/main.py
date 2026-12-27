@@ -587,6 +587,9 @@ class Config(BaseModel):
                     available = ", ".join(sorted(self.models))
                     msg = f"models.{name}.fallbacks: unknown model {fallback!r}. Configured models: {available}"
                     raise ValueError(msg)
+                if model.uses_google_ai_ultra or self.models[fallback].uses_google_ai_ultra:
+                    msg = "Google AI Ultra cannot be used with model fallbacks in either direction"
+                    raise ValueError(msg)
             if len(set(model.fallbacks)) != len(model.fallbacks):
                 msg = f"models.{name}.fallbacks must not repeat a model"
                 raise ValueError(msg)
@@ -625,6 +628,9 @@ class Config(BaseModel):
             raise ValueError(msg)
         # An automatic budget substitution must not enter a named login or leave one for another Codex login.
         chain = (self.models[fallback], *(self.models[ref] for ref in fallback_references(self.models, fallback)))
+        if any(candidate.uses_google_ai_ultra for candidate in chain):
+            msg = "Google AI Ultra cannot be a budget fallback"
+            raise ValueError(msg)
         priced = {identity for identity, _, _ in configured_model_prices(self.models)}
         if any(candidate.codex_connection is not None for candidate in chain) or (
             any(provider_route(candidate.provider) == "codex" for candidate in chain)
