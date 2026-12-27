@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any
@@ -16,6 +17,8 @@ from mindroom.origins import is_loopback_host, normalized_origin
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.constants import RuntimePaths
 
 __all__ = [
@@ -23,6 +26,7 @@ __all__ = [
     "MatrixAccountError",
     "MatrixAccountUnavailableError",
     "MatrixGrant",
+    "MatrixRefreshRefusedError",
     "discover",
     "http_client",
     "poll",
@@ -32,6 +36,8 @@ __all__ = [
     "whoami_matches",
 ]
 
+# Homeservers allowlist this exact redirect; the device flow never opens it.
+_DEVICE_REDIRECT = "http://127.0.0.1/mindroom-device-login"
 _DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 _NO_DEVICE = "The homeserver does not offer Matrix device login and revocation."
 _EXPIRED = "The Matrix login code expired. Start again in Connections."
@@ -45,6 +51,10 @@ class MatrixAccountError(RuntimeError):
 
 class MatrixAccountUnavailableError(MatrixAccountError):
     """The configured homeserver does not currently allow this device login."""
+
+
+class MatrixRefreshRefusedError(MatrixAccountError):
+    """The server definitively refused this saved grant."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +159,7 @@ async def start_device(client: httpx.AsyncClient, metadata: _Metadata) -> _Pendi
         metadata.registration_endpoint,
         json={
             "client_name": "MindRoom",
-            "redirect_uris": ["http://127.0.0.1/"],
+            "redirect_uris": [_DEVICE_REDIRECT],
             "application_type": "native",
             "token_endpoint_auth_method": "none",
             "response_types": ["code"],
@@ -215,23 +225,31 @@ class MatrixGrant(BaseModel):
         _endpoint(self.revocation_endpoint, origin)
 
 
+async def _wait_for_poll(
+    deadline: float,
+    interval: int,
+    cancelled: asyncio.Event,
+    is_current: Callable[[], bool],
+) -> bool:
+    next_poll = min(deadline, time.monotonic() + interval)
+    while is_current() and (remaining := next_poll - time.monotonic()) > 0:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(min(remaining, 0.5)):
+                await cancelled.wait()
+    return is_current() and time.monotonic() < deadline
+
+
 async def poll(
     client: httpx.AsyncClient,
     pending: _PendingDevice,
     cancelled: asyncio.Event,
+    is_current: Callable[[], bool],
     homeserver: str,
     user_id: str,
 ) -> MatrixGrant | None:
     """Poll respecting the server's interval, expiry and RFC 8628 slow_down response."""
     interval = pending.device.interval
-    while (remaining := pending.deadline - time.monotonic()) > 0:
-        try:
-            async with asyncio.timeout(min(remaining, interval)):
-                await cancelled.wait()
-                return None
-        except TimeoutError:
-            if time.monotonic() >= pending.deadline:
-                break
+    while await _wait_for_poll(pending.deadline, interval, cancelled, is_current):
         try:
             response = await client.post(
                 pending.metadata.token_endpoint,
@@ -272,6 +290,8 @@ async def poll(
             case _:
                 msg = "The homeserver did not complete Matrix sign-in."
                 raise MatrixAccountError(msg)
+    if not is_current():
+        return None
     raise MatrixAccountError(_EXPIRED)
 
 
@@ -297,6 +317,16 @@ async def refresh(client: httpx.AsyncClient, grant: MatrixGrant) -> MatrixGrant:
         grant.token_endpoint,
         data={"grant_type": "refresh_token", "client_id": grant.client_id, "refresh_token": grant.refresh_token},
     )
+    if response.status_code == 401:
+        raise MatrixRefreshRefusedError
+    if 400 <= response.status_code < 500 and response.status_code not in {408, 429}:
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("error") in (
+            "invalid_grant",
+            "invalid_client",
+            "unauthorized_client",
+        ):
+            raise MatrixRefreshRefusedError
     response.raise_for_status()
     reply = _TokenReply.model_validate_json(response.content)
     return grant.model_copy(

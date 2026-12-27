@@ -28,6 +28,8 @@ from mindroom.api.connections_session_cookie import (
 from mindroom.api.report_publishing import sign_in_landing
 from mindroom.constants import RuntimePaths
 from mindroom.logging_config import get_logger
+from mindroom.matrix.account_login import MATRIX_LOGINS
+from mindroom.matrix_identifiers import split_matrix_user_id
 from mindroom.matrix_openid import (
     MatrixOpenIDError,
     MatrixOpenIDToken,
@@ -40,6 +42,7 @@ from mindroom.origins import (
     connections_sign_in_page,
     deployment_origin,
 )
+from mindroom.requester_identity import canonical_human_requester_id, runtime_matrix_domain
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
@@ -51,6 +54,8 @@ __all__ = [
     "SignInRoute",
     "current_session",
     "hand_off",
+    "is_local_connections_owner",
+    "require_connections_portal_user",
     "require_visible_connections_user",
     "router",
     "sign_in",
@@ -141,15 +146,44 @@ async def _verified_connections_user(openid_token: MatrixOpenIDToken, request: R
         matrix_user_id = await verify_matrix_openid(openid_token, paths, request_origin=str(request.base_url))
     except MatrixOpenIDError as error:
         raise HTTPException(error.status_code, error.detail, headers=CONNECTIONS_HEADERS) from error
-    require_visible_connections_user(request, matrix_user_id)
+    await require_connections_portal_user(request, matrix_user_id)
     return matrix_user_id
 
 
-def require_visible_connections_user(request: Request, matrix_user_id: str) -> ConnectionUserContext:
+async def require_connections_portal_user(request: Request, user_id: str) -> None:
+    """Open the portal for a visible agent or the user's own saved Matrix login."""
+    snapshot = config_lifecycle.bind_current_request_snapshot(request)
+    local = is_local_connections_owner(user_id, snapshot)
+    if local and await MATRIX_LOGINS.has_saved(snapshot.runtime_paths, user_id):
+        return
+    require_visible_connections_user(request, user_id, include_current_rooms=local)
+
+
+def is_local_connections_owner(user_id: str, snapshot: config_lifecycle.ApiSnapshot) -> bool:
+    """Only the exact local human identity, never a bridged alias, may manage a Matrix login."""
+    config, paths = snapshot.runtime_config, snapshot.runtime_paths
+    return (
+        config is not None
+        and canonical_human_requester_id(user_id, config, paths) == user_id
+        and split_matrix_user_id(user_id)[1] == runtime_matrix_domain(paths)
+    )
+
+
+def require_visible_connections_user(
+    request: Request,
+    matrix_user_id: str,
+    *,
+    include_current_rooms: bool = False,
+) -> ConnectionUserContext:
     """Resolve the current Connections user and require at least one visible agent."""
     app_state = get_app_state(request.app)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
-    user = resolve_connection_user(snapshot, matrix_user_id, membership_index=app_state.runtime.agent_reply_memberships)
+    user = resolve_connection_user(
+        snapshot,
+        matrix_user_id,
+        membership_index=app_state.runtime.agent_reply_memberships,
+        include_current_rooms=include_current_rooms,
+    )
     if not user.visible_agent_names:
         raise HTTPException(403, "No connections are available for this account", headers=CONNECTIONS_HEADERS)
     return user

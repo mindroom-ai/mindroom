@@ -3595,6 +3595,9 @@ visibility = [
 [[modules]]
 path = "mindroom.api.connections_session"
 depends_on = [
+    "mindroom.matrix.account_login",
+    "mindroom.matrix_identifiers",
+    "mindroom.requester_identity",
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
@@ -3610,6 +3613,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.connection_agents"
 depends_on = [
+    "mindroom.entity_resolution",
     "mindroom.api.auth",
     "mindroom.mcp_gateway.types",
     "mindroom.origins",
@@ -12514,6 +12518,7 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.config.models",
     "mindroom.providers.model_families",
     "mindroom.providers.login_notices",
@@ -23547,13 +23552,13 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.connections_matrix_account"
 depends_on = [
+    "mindroom.constants",
     "mindroom.api.config_lifecycle",
     "mindroom.api.app_state",
     "mindroom.api.connection_agents",
     "mindroom.api.connections_api_session",
+    "mindroom.api.connections_session",
     "mindroom.matrix.account_login",
-    "mindroom.matrix_identifiers",
-    "mindroom.requester_identity",
 ]
 visibility = ["mindroom.api.main"]
 
@@ -23570,7 +23575,7 @@ depends_on = [
     "mindroom.runtime_shutdown",
     "mindroom.tls_trust",
 ]
-visibility = ["mindroom.api.connections_matrix_account", "mindroom.custom_tools.matrix_user"]
+visibility = ["mindroom.api.connections_session", "mindroom.api.connections_matrix_account", "mindroom.custom_tools.matrix_user"]
 
 [[modules]]
 path = "mindroom.matrix.account_oauth"

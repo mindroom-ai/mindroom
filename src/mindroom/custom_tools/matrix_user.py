@@ -22,7 +22,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     search_messages,
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
-from mindroom.matrix.account_login import MATRIX_LOGINS, MatrixLoginReconnectError
+from mindroom.matrix.account_login import MATRIX_LOGINS, MatrixLoginReconnectError, MatrixLoginTemporaryError
 from mindroom.matrix.owner_devices import get_owner_devices
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
 from mindroom.origins import configured_public_url
@@ -183,7 +183,7 @@ class MatrixUserTools(Toolkit):
                     encrypted_hint = _NO_ENCRYPTED_LOGIN
                     return self._payload("ok", action=action, **await with_hint(client, actor))
             return await self._masquerade(action, with_hint, actor)
-        except MatrixLoginReconnectError as failed:
+        except (MatrixLoginReconnectError, MatrixLoginTemporaryError) as failed:
             return self._payload("error", action=action, message=str(failed))
         except REQUEST_FAILURES as failed:
             fields: dict[str, object] = {"message": request_failure(failed)}

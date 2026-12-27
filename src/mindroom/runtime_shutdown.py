@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable
 
     from mindroom.cancellation import TaskCancelSource
 
@@ -27,9 +27,11 @@ __all__ = [
     "RuntimeShutdownIntent",
     "ShutdownBudget",
     "StopReason",
+    "begin_process_shutdown",
     "close_at_process_shutdown",
     "gather_shutdown_phase",
     "restart_reason_category_for",
+    "run_fenced_shutdown_closers",
     "run_process_shutdown_closers",
 ]
 
@@ -52,17 +54,40 @@ async def gather_shutdown_phase(
         return list(await phase), cancellation
 
 
+_FENCED_SHUTDOWN_CLOSERS: list[tuple[Callable[[], None], Callable[[], Awaitable[object]]]] = []
 _PROCESS_SHUTDOWN_CLOSERS: list[Callable[[], Awaitable[object]]] = []
 
 
-def close_at_process_shutdown(closer: Callable[[], Awaitable[object]]) -> None:
-    """Have the runtime's orderly shutdown await ``closer`` once its agents stopped, such as to end a tool's sessions."""
-    _PROCESS_SHUTDOWN_CLOSERS.append(closer)
+def close_at_process_shutdown(
+    closer: Callable[[], Awaitable[object]],
+    *,
+    begin: Callable[[], None] | None = None,
+) -> None:
+    """Drain fenced resources before stopping the runtime; other closers run after its agents stop."""
+    if begin is None:
+        _PROCESS_SHUTDOWN_CLOSERS.append(closer)
+    else:
+        _FENCED_SHUTDOWN_CLOSERS.append((begin, closer))
+
+
+def begin_process_shutdown() -> None:
+    """Synchronously close admission for resources drained later."""
+    for fence, _ in _FENCED_SHUTDOWN_CLOSERS:
+        fence()
+
+
+async def run_fenced_shutdown_closers() -> None:
+    """Drain resources whose admission closed at shutdown entry."""
+    await _run_closers(closer for _, closer in _FENCED_SHUTDOWN_CLOSERS)
 
 
 async def run_process_shutdown_closers() -> None:
-    """Await every closer ``close_at_process_shutdown`` registered; one that fails does not skip the rest."""
-    for closer in _PROCESS_SHUTDOWN_CLOSERS:
+    """Close the remaining resources after the runtime stops."""
+    await _run_closers(_PROCESS_SHUTDOWN_CLOSERS)
+
+
+async def _run_closers(closers: Iterable[Callable[[], Awaitable[object]]]) -> None:
+    for closer in closers:
         try:
             await closer()
         except Exception:

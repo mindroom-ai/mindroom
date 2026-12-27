@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 import httpx
 
 from mindroom import __version__
+from mindroom.background_tasks import drain_tasks
 from mindroom.config.models import valid_codex_connection
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
@@ -336,7 +337,7 @@ class _CodexLoginManager:
         if (login := self._active.get(owner)) is not None:
             if not login.saving and not login.task.cancelling():
                 login.task.cancel()
-            await asyncio.shield(asyncio.gather(login.task, return_exceptions=True))
+            await drain_tasks((login.task,))
         self._recent.pop(owner, None)
 
     async def disconnect(self, runtime_paths: RuntimePaths, user_id: str, connection: str | None = None) -> bool:

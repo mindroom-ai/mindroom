@@ -95,7 +95,9 @@ from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
     ORDERLY_SHUTDOWN,
+    begin_process_shutdown,
     gather_shutdown_phase,
+    run_fenced_shutdown_closers,
     run_process_shutdown_closers,
 )
 from mindroom.runtime_state import (
@@ -2093,6 +2095,7 @@ class _MultiAgentOrchestrator:
     def begin_shutdown(self) -> None:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
         self._stopping = True
+        begin_process_shutdown()
         for bot in self.agent_bots.values():
             bot.begin_call_shutdown()
         self.reactive_triggers.begin_shutdown()
@@ -2571,6 +2574,8 @@ async def _finish_runtime_shutdown(
     """Finish one runtime cleanup sequence without duplicating partial teardown."""
     if orchestrator is not None:
         orchestrator.begin_shutdown()
+    else:
+        begin_process_shutdown()
     await _cancel_task_if_pending(shutdown_wait_task)
     if api_task is not None:
         # Every exit has set shutdown_requested, which stops the server, so a failed run's API gets a signal's window.
@@ -2578,6 +2583,7 @@ async def _finish_runtime_shutdown(
     await _cancel_task_if_pending(api_task)
     try:
         try:
+            await run_fenced_shutdown_closers()
             await _cancel_task_if_pending(orchestrator_task)
         finally:
             if orchestrator is not None:

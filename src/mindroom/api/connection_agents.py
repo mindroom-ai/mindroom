@@ -13,6 +13,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api.auth import require_same_origin
 from mindroom.authorization import is_sender_allowed_for_agent_credential_management, is_sender_allowed_for_responder
 from mindroom.config.resolution import agent_policy
+from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.matrix.identity import try_parse_historical_matrix_user_id
 from mindroom.mcp_gateway.types import GatewayOwner
 from mindroom.origins import deployment_origin, is_local_origin
@@ -159,6 +160,7 @@ def resolve_connection_user(
     *,
     account_id: str | None = None,
     membership_index: AgentReplyMembershipIndex | None = None,
+    include_current_rooms: bool = False,
 ) -> ConnectionUserContext:
     """Resolve current agent eligibility without constructing execution targets."""
     paths = snapshot.runtime_paths
@@ -176,10 +178,19 @@ def resolve_connection_user(
         )
     requester_id = resolve_human_requester_alias(authenticated_user_id, config, paths)
     memberships = membership_index if membership_index is not None else AgentReplyMembershipIndex()
+    rooms = {}
+    if include_current_rooms:
+        cojoined = memberships.cojoined_rooms_by_user_id(requester_id, config)
+        if cojoined:
+            rooms = {
+                name: cojoined[mxid]
+                for mxid, name in prepared_entity_names_by_user_id(config, paths).items()
+                if mxid in cojoined
+            }
     usable = tuple(
         name
         for name in config.agents
-        if is_sender_allowed_for_responder(requester_id, name, None, config, paths, memberships)
+        if is_sender_allowed_for_responder(requester_id, name, rooms.get(name), config, paths, memberships)
     )
     personal_agent_name = agent_name if agent_name in usable else None
     # Users manage their own connections on every agent they may use; shared ones need explicit authority.
