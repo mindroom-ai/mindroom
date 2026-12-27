@@ -67,6 +67,7 @@ from mindroom.llm.runs import PROVIDER_CALLS_INCOMPLETE, RunRecord, RunStatus, T
 from mindroom.logging_config import get_logger
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
@@ -382,7 +383,7 @@ def mid_turn_compaction_hook(
 
 
 def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Return a run's metadata for seeding a new run, without the usage and prepared context that belong to that run.
+    """Return a run's metadata for seeding a new run, without its usage, prepared context or replay bound.
 
     That is the usage of the requests its mid-turn folds carried out of its messages, the usage its turn spent before
     it (``with_prior_usage``), its provider-call integrity marker, and the prepared context it published.
@@ -390,6 +391,7 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
     if metadata is None:
         return None
     seeded = {key: value for key, value in metadata.items() if key not in _RUN_USAGE_METADATA_KEYS}
+    seeded.pop(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY, None)
     ai_run = seeded.get(AI_RUN_METADATA_KEY)
     if isinstance(ai_run, dict):
         seeded[AI_RUN_METADATA_KEY] = {key: value for key, value in ai_run.items() if key != "prepared_context"}

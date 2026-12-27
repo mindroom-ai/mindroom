@@ -26,6 +26,7 @@ from mindroom.dispatch_source import hook_source_from_content
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.history.conversation_text import own_thread_message, thread_context_note
 from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history, with_media
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import (
@@ -34,7 +35,7 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.storage import read_scope_seen_event_ids
-from mindroom.history.types import NO_STORED_HISTORY
+from mindroom.history.types import NO_STORED_HISTORY, PreparedHistoryState
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.matrix.client_visible_messages import replace_visible_message
@@ -58,6 +59,7 @@ from mindroom.reply_presentation import (
     clean_partial_reply_text,
     is_interrupted_partial_reply,
 )
+from mindroom.run_metadata_keys import APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.timing import timed
 from mindroom.token_counting.requests import file_tokens_within_budget
@@ -70,9 +72,10 @@ if TYPE_CHECKING:
 
     from mindroom.attachments.storage import AttachmentRecord
     from mindroom.config.main import Config
+    from mindroom.dispatch_source import ScheduledHistoryBudget
+    from mindroom.history.interrupted_replay import TurnInput
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import (
-        PreparedHistoryState,
         ResolvedHistorySettings,
         ResolvedReplayPlan,
         ScopeSummary,
@@ -88,9 +91,9 @@ __all__ = [
     "PreparedExecutionContext",
     "ThreadHistoryRenderLimits",
     "prepare_execution_context",
-    "prepared_history_with_scheduled_limit",
     "render_current_prompt",
     "render_prepared_messages_text",
+    "restore_prepared_history",
     "transient_turn_messages",
 ]
 
@@ -723,7 +726,7 @@ def _replayed_scope_history(
     return replayed_history(scope_context.session, scope_context.scope, history_settings, replay_plan)
 
 
-def prepared_history_with_scheduled_limit(
+def _prepared_history_with_scheduled_limit(
     prepared_history: PreparedHistoryState,
     max_persisted_messages: int,
 ) -> PreparedHistoryState:
@@ -748,6 +751,58 @@ def prepared_history_with_scheduled_limit(
         replays_persisted_history=replays_history,
         allow_tool_output_pruning=False,
     )
+
+
+def _intersect_saved_replay_bound(plan: ResolvedReplayPlan, bound: object) -> ResolvedReplayPlan:
+    """Apply a saved restriction without widening the current plan, ignoring unreadable metadata."""
+    if not plan.add_history_to_context or not isinstance(bound, dict):
+        return plan
+    replay, cut_to_fit = bound.get("replay"), bound.get("cut_to_fit")
+    runs, messages = bound.get("runs"), bound.get("messages")
+    if not isinstance(replay, bool) or not isinstance(cut_to_fit, bool):
+        return plan
+    if any(limit is not None and (type(limit) is not int or limit < 0) for limit in (runs, messages)):
+        return plan
+    if not replay:
+        return NO_STORED_HISTORY
+    if runs is None and messages is None:
+        return plan
+    runs = min((n for n in (runs, plan.num_history_runs) if n is not None), default=None)
+    messages = min((n for n in (messages, plan.num_history_messages) if n is not None), default=None)
+    return replace(
+        plan,
+        mode="disabled" if 0 in (runs, messages) else "limited",
+        num_history_runs=runs,
+        num_history_messages=messages,
+        cut_to_fit=cut_to_fit,
+    )
+
+
+def restore_prepared_history(
+    history_settings: ResolvedHistorySettings,
+    metadata: Mapping[str, object] | None,
+    turn_input: TurnInput,
+    *,
+    replay_history: bool = True,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
+) -> PreparedHistoryState:
+    """Restore the paused request's replay bound before any resume consumer can widen it."""
+    plan = configured_replay_plan(
+        history_settings=history_settings,
+        estimated_tokens=0,
+        add_history_to_context=replay_history,
+    )
+    plan = _intersect_saved_replay_bound(plan, (metadata or {}).get(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY))
+    history = PreparedHistoryState(
+        replay_plan=plan,
+        replays_persisted_history=plan.add_history_to_context,
+        native_history=None,
+    )
+    if scheduled_history_budget is not None:
+        # A stored summary is run-local: the fold replaced inline context that already spent the budget.
+        remaining = 0 if turn_input.summary else scheduled_history_budget.limit - len(turn_input.context)
+        history = _prepared_history_with_scheduled_limit(history, remaining)
+    return history
 
 
 @timed("system_prompt_assembly.history_prepare.finalize")
@@ -1023,7 +1078,7 @@ async def prepare_execution_context(
         pipeline_timing=pipeline_timing,
     )
     if scheduled_history_budget is not None:
-        prepared_history = prepared_history_with_scheduled_limit(
+        prepared_history = _prepared_history_with_scheduled_limit(
             prepared_history,
             max(0, scheduled_history_budget.limit - len(final_messages.context)),
         )

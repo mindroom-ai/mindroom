@@ -5807,6 +5807,7 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.history.conversation_text",
     "mindroom.history.policy",
+    "mindroom.history.replay",
     "mindroom.history.request_messages",
     "mindroom.history.request_size",
     "mindroom.history.runtime",
@@ -5825,6 +5826,7 @@ depends_on = [
     "mindroom.media_inputs",
     "mindroom.timing",
     "mindroom.reply_presentation",
+    "mindroom.run_metadata_keys",
     "mindroom.memory.prompting",
 ]
 
@@ -7323,10 +7325,8 @@ depends_on = [
     "mindroom.history.interrupted_replay",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
-    "mindroom.history.replay",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
-    "mindroom.history.types",
     "mindroom.knowledge.utils",
     "mindroom.llm",
     "mindroom.loop_hooks",
@@ -15174,6 +15174,7 @@ depends_on = [
     "mindroom.logging_config",
 ]
 visibility = [
+    "mindroom.execution_preparation",
     "mindroom.plugin_loop_hooks",
     "mindroom.history.context_gauge",
     "mindroom.history.native_checkpoint",
@@ -15185,7 +15186,6 @@ visibility = [
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.native",
     "mindroom.history.summarizer",
-    "mindroom.teams",
 ]
 
 [[modules]]
