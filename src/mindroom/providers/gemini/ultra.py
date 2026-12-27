@@ -57,12 +57,13 @@ def _text_step(text: str, kind: str) -> dict[str, Any]:
     return {"type": kind, "content": [{"type": "text", "text": text}]}
 
 
-def _check_approval_generation(messages: Sequence[Message], generation: str | None) -> None:
+def _check_approval_generation(messages: Sequence[Message], generation: str | None) -> str:
     answer = next((message for message in reversed(messages) if is_own_model_message(message)), None)
     replay = _object((answer.provider_data or {}).get(ULTRA_AUTH_MODE)) if answer is not None else {}
     if generation is None or replay.get("generation") != generation:
         msg = "The Google AI Ultra login changed or expired; start a new turn."
         raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
+    return generation
 
 
 def _input(messages: Sequence[Message], identity: ModelIdentity, generation: str) -> list[dict[str, Any]]:
@@ -333,11 +334,14 @@ class UltraProvider:
         """Estimate the portable text and tool context without credential access."""
         return route_request_tokens(self.token_counter, request, start, plain_request_parts, media_messages=())
 
-    def validate_approval_resume(self, messages: Sequence[Message]) -> None:
+    def validate_approval_resume(self, messages: Sequence[Message], *, dispatch: bool) -> None:
         """Use the paused answer's saved replay generation to authorize the resume, not just the next request."""
         _authorize(self.model_name, self.config, self.paths, self.execution_identity)
         current = self.login.generation()
         _check_approval_generation(messages, current if current == self.generation else None)
+        if dispatch:
+            self.login.validate_generation(self.generation)
+            _authorize(self.model_name, self.config, self.paths, self.execution_identity)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream text, thought summaries and completed function calls without server-side state."""
@@ -465,7 +469,9 @@ def validate_live_approval_resume(
         msg = "The Google AI Ultra route changed; start a new turn."
         raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
     _authorize(name, config, paths, execution_identity)
-    _check_approval_generation(messages, OwnerLogin.open(config, paths).generation())
+    login = OwnerLogin.open(config, paths)
+    login.validate_generation(_check_approval_generation(messages, login.generation()))
+    _authorize(name, config, paths, execution_identity)
 
 
 __all__ = ["UltraProvider", "build_provider", "validate_live_approval_resume"]

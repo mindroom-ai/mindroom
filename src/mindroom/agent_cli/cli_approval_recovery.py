@@ -28,6 +28,7 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
+from mindroom.providers.registry import validate_ultra_approval_resume
 from mindroom.response_turn import (
     CompletedApprovalRun,
     PausedAnswer,
@@ -127,6 +128,13 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
         msg = "CLI payload no longer matches its exact native approval"
         raise ValueError(msg)
     call_approved = any(call.tool_call_id == call_id for call in approved)
+    await validate_ultra_approval_resume(
+        build.spec.model,
+        persisted,
+        dispatch=call_approved
+        and call_id != payload.parent_bash_call_id
+        and not runtime_context.turn_restrictions.no_tools,
+    )
     active_model_name = build.model_name or continuation.runtime_model_name
     run = RunContext(
         run_id=continuation.run_id,

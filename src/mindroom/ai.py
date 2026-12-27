@@ -1422,7 +1422,6 @@ async def _prepare_paused_agent_run(
     ) -> AsyncIterator[RunEvent]:
         if paused.before_resume is not None:
             await paused.before_resume(build)
-        await provider_registry.validate_ultra_approval_resume(inputs.spec.model, record)
         validate_approval_tool_owners(
             tool_owners_by_agent(build),
             tuple(call for call in paused.calls if call.approved),
@@ -1430,6 +1429,11 @@ async def _prepare_paused_agent_run(
             runtime_paths,
         )
         decisions = approval_decisions(paused.calls, record.requirements, runtime_paths)
+        await provider_registry.validate_ultra_approval_resume(
+            inputs.spec.model,
+            record,
+            dispatch=bool(decisions.approved) and (tool_context is None or not tool_context.turn_restrictions.no_tools),
+        )
         return resume_from_session(
             inputs.spec,
             record,

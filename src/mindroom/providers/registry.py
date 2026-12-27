@@ -148,8 +148,8 @@ def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool
     return True
 
 
-async def validate_ultra_approval_resume(provider: ModelProvider, paused: AnyRunRecord) -> None:
-    """Reject an approval resume that crosses into or out of Ultra, or changes its model or login."""
+async def validate_ultra_approval_resume(provider: ModelProvider, paused: AnyRunRecord, *, dispatch: bool) -> None:
+    """Check route and login continuity, refreshing a due grant only before a tool dispatch."""
     identity = provider.identity
     if ULTRA_AUTH_MODE not in (paused.model_provider, identity.provider):
         return
@@ -162,7 +162,7 @@ async def validate_ultra_approval_resume(provider: ModelProvider, paused: AnyRun
     if saved_route != (identity.provider, identity.id) or not isinstance(provider, UltraProvider):
         msg = "The Google AI Ultra route changed; start a new turn."
         raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
-    await asyncio.to_thread(provider.validate_approval_resume, paused.messages)
+    await asyncio.to_thread(provider.validate_approval_resume, paused.messages, dispatch=dispatch)
 
 
 def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family

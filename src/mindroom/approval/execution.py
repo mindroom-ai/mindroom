@@ -37,7 +37,6 @@ from mindroom.owner_run_options import (
     restore_owner_run,
     resume_owner_run,
 )
-from mindroom.providers.registry import validate_ultra_approval_resume
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -597,7 +596,6 @@ class AgentApprovalExecution:
             owner_effects=owner_effects,
             required_tool_names=required_tool_names,
         )
-        await validate_ultra_approval_resume(build.spec.model, persisted)
         ctx = replace(ctx, agent_mode=build.surface.mode)
         expected_worker_target = tool_context.resolve_worker_target()
         with helper_usage_context(scope), receiving_subagent_cost(subagent_cost):

@@ -287,8 +287,19 @@ class OwnerLogin:
         with advisory_file_lock(self.lock):
             self.store.delete_credentials(_SERVICE)
 
+    def validate_generation(self, generation: str) -> None:
+        """Verify and refresh a pinned grant before an approved tool can run."""
+        self._active_grant(generation)
+
     def headers(self, generation: str, endpoint: str) -> dict[str, str]:
         """Refresh under the owner lock, never switching a turn to a replacement login."""
+        grant, key = self._active_grant(generation)
+        return {
+            "Authorization": f"DPoP {grant.access_token}",
+            "DPoP": _proof(key, endpoint, access=grant.access_token),
+        }
+
+    def _active_grant(self, generation: str) -> tuple[_Grant, ec.EllipticCurvePrivateKey]:
         with advisory_file_lock(self.lock):
             grant = self._read()
             now = time.time()
@@ -312,10 +323,7 @@ class OwnerLogin:
                     raise
                 grant = grant.model_copy(update=_token_fields(payload, grant))
                 self.store.save_credentials(_SERVICE, grant.model_dump())
-            return {
-                "Authorization": f"DPoP {grant.access_token}",
-                "DPoP": _proof(key, endpoint, access=grant.access_token),
-            }
+            return grant, key
 
 
 __all__ = ["OwnerLogin", "PartnerClient", "request_owner", "require_partner"]
