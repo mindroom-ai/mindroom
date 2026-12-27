@@ -80,9 +80,11 @@ from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, Too
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
+from tests.auxiliary_shell_helpers import scratch_runtime_paths
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.fakes.token_counter import fake_token_counter
@@ -2501,6 +2503,36 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
     )
 
     assert _tool_names(tooling.tools) == ["safe"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_call_offers_ordinary_shell_but_not_named_workers(tmp_path: Path) -> None:
+    """Named workers need a responder turn, not direct realtime tool dispatch."""
+    runtime_paths = scratch_runtime_paths(tmp_path)
+    config = _ollama_config(
+        runtime_paths,
+        tools=["shell"],
+        worker_tools=[],
+        named_workers=2,
+        include_default_tools=False,
+    )
+    config.defaults.allow_shell_without_worker = True
+    context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
+    with idle_worker_cleanup_owner(auxiliary_scratch=True):
+        assert "run_worker_command" in _cached_call_build(config, runtime_paths, context).spec.model_functions
+        tooling = await build_call_tools(
+            agent_name=AGENT,
+            config=config,
+            runtime_paths=runtime_paths,
+            tool_support=_tool_support(config, runtime_paths),  # type: ignore[arg-type]
+            room_id="!room:example.org",
+            requester_id=REQUESTER,
+            authorize_operation=_authorized_call_operation,
+        )
+
+    names = _tool_names(tooling.tools)
+    assert "run_shell_command" in names
+    assert "run_worker_command" not in names
 
 
 @pytest.mark.asyncio

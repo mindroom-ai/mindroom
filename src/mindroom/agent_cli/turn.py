@@ -1217,14 +1217,13 @@ class LiveTurnTools(TurnToolBridge):
                         "shell",
                         config.resolve_agent(agent).tools.worker_tools,
                     )
-                    with self.catalog.tool_scope():
-                        reason = named_shell_refusal(
-                            agent,
-                            config,
-                            paths,
-                            routed=routed,
-                            identity=context.execution_identity,
-                        )
+                    reason = named_shell_refusal(
+                        agent,
+                        config,
+                        paths,
+                        routed=routed,
+                        identity=context.execution_identity,
+                    )
                     if reason is not None:
                         result, refused = reason, True
         except (ValueError, PermissionError):

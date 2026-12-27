@@ -314,6 +314,7 @@ Starting empty is a default, not a security boundary: any shell can send text it
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply or job runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
+Realtime voice calls do not offer `run_worker_command`.
 Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mount_read_only` to control isolation and mounting; scratch calls are always sandboxed and do not accept mount options.
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
 When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
@@ -352,6 +353,8 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   Inputs may be hidden (for example, `.env`); outputs may not.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
 - In off-cluster and auxiliary scratch, `pass_env: ["BUILD_TOKEN"]` sends a named variable from the trusted local shell for this command only.
+  `pass_env` is unavailable while the local OS sandbox is active.
+  The worker keeps its own `MINDROOM_KUBERNETES_POD_CPU_LIMIT` and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` values rather than importing them from the local shell.
   If the shell does not have the variable or the runner does not support scratch exports, the call is refused without running the command.
   Use variable names rather than putting values in a command; approvals bind the names, not the values.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.

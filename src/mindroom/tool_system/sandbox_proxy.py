@@ -1480,7 +1480,6 @@ def _resolve_named_shell_dispatch(
         raise NamedWorkerError(msg)
     worker_target = stand_ins.worker_target
     runtime_paths = stand_ins.runtime_paths
-    config = stand_ins.runtime_config
     name = arguments.get("worker")
     auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
     context = get_tool_runtime_context()
@@ -1488,7 +1487,7 @@ def _resolve_named_shell_dispatch(
         identity, config = _live_auxiliary_shell(stand_ins)
     else:
         # A retained toolkit can outlive its agent's named worker grant.
-        config = live_runtime_config() or config
+        config = live_runtime_config() or stand_ins.runtime_config
     call = current_tool_call()
     if call is not None and call.context.approved_worker_digest is not None and call.context.worker_approval_options:
         inherited = {

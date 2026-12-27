@@ -79,7 +79,7 @@ from tests.agent_loop import helpers as loop
 from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
-from tests.auxiliary_shell_helpers import scratch_runtime_paths
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
@@ -2433,8 +2433,6 @@ async def test_assembled_scheduled_worker_uses_its_own_live_grant(  # noqa: C901
     monkeypatch.setattr(backend, "ensure_worker", provision)
     posts = _route_through(monkeypatch, backend, respond)
     if mode == "auxiliary":
-        from tests.auxiliary_shell_helpers import route_scratch  # noqa: PLC0415
-
         route_scratch(monkeypatch, backend)
     try:
         with (
