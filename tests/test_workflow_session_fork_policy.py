@@ -366,7 +366,7 @@ async def test_fork_compaction_uses_only_pinned_destinations(
     )
     config.models["summary-backup"] = ModelConfig(provider="openai", id="backup-model", context_window=16_000)
     config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
-    summary = summary_model("Condensed finding", default=None)
+    summary = summary_model("## Goal\nCondensed finding", default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     live = config
     stack.context = replace(stack.context, config_provider=lambda: live)

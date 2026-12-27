@@ -360,7 +360,7 @@ def _enable_compaction(stack: WorkflowStack, monkeypatch: pytest.MonkeyPatch) ->
     config.models["default"] = ModelConfig(provider="openai", id="child-model", context_window=12_000)
     config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
     config.defaults.compaction = CompactionConfig(model="summary", replay_window_tokens=4_000, reserve_tokens=0)
-    summary = summary_model("Report summary", default=None)
+    summary = summary_model("## Goal\nReport summary", default=None)
     install_model_providers(monkeypatch, {"summary": summary})
     return summary
 

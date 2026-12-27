@@ -1934,7 +1934,7 @@ async def test_a_silent_turn_reads_memory_an_earlier_one_saw_added(
     runtime_paths = test_runtime_paths(tmp_path)
     bot = _bot(config, runtime_paths, journal_store.principal("agent@scribe"))
     model = ScriptedModel([answer(""), answer("")])
-    install_model_providers(monkeypatch, {"default": model, "summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"default": model, "summary": summary_model("## Goal\nSUMMARY")})
     listen = config.agents["scribe"].listen
     assert listen is not None
 
@@ -1974,7 +1974,7 @@ async def test_a_silent_turn_that_folds_mid_turn_keeps_no_summary(
     model = ScriptedModel(
         [calls(tool_call("react", "call-1", event_id="$a", emoji="👍"), metrics=usage(1_000_000, 1)), answer("Done.")],
     )
-    summaries = summary_model("SUMMARY")
+    summaries = summary_model("## Goal\nSUMMARY")
     install_model_providers(monkeypatch, {"default": model, "summary": summaries})
     listen = config.agents["scribe"].listen
     assert listen is not None
