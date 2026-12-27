@@ -23754,6 +23754,7 @@ Set top-level `model_stage` to `plugin:<manifest name>` to enable one model stag
 The default is `null` (no stage).
 The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
 A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
+A knowledge refresh child that is already running may finish with the model stage it started with.
 
 The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
 MindRoom only loads a model module for the selected stage; a module used for another plugin capability still loads for that capability.

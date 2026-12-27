@@ -502,3 +502,107 @@ async def test_malformed_model_binding_refuses_instead_of_skipping_fallback(
         assert len(wire.requests) == 1
     finally:
         release_plugins(generation)
+
+
+@pytest.mark.parametrize("family", ["gemini", "anthropic"])
+@pytest.mark.asyncio
+async def test_chained_model_stage_error_stays_terminal_at_dispatch(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+) -> None:
+    """A terminal callback failure does not become a transport retry or a fallback."""
+    data, paths = raw
+    spec = FAMILIES[family]
+    data["models"] = {"default": {**spec.config, "fallbacks": ["backup"]}, "backup": spec.config}
+    wire = Wire(spec.reply())
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    config = Config.model_validate(data)
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    error = ModelStageError("Rejected before send")
+    attempts = 0
+
+    async def reject_first(_body: Mapping[str, Any]) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise error from TimeoutError
+
+    try:
+        provider = build_model_provider(config, paths)
+        request = ModelRequest(messages=[Message(role="user", content="Hello")], on_send=reject_first)
+        with pytest.raises(ModelStageError) as refused:
+            await complete(provider, request)
+        assert refused.value is error
+        assert attempts == 1
+        assert not wire.requests
+    finally:
+        release_plugins(generation)
+
+
+@pytest.mark.parametrize("failure", ["rewrite", "inputs", "stream"])
+@pytest.mark.asyncio
+async def test_stage_callback_failure_never_sends_to_an_unstaged_fallback(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Projection failures stop sizing; an ordinary stream failure already propagates as-is."""
+    data, paths = raw
+    callback = {"rewrite": "fail, None", "inputs": "rewrite, fail", "stream": "rewrite, None"}[failure]
+    (tmp_path / "plugin" / "stage.py").write_text(f"""\
+from mindroom.plugin_api import RequestProjection
+
+def create_model_stage(settings, state_root):
+    def fail(inner, request):
+        raise ValueError("callback detail")
+
+    def rewrite(inner, request):
+        return request
+
+    def stream(inner, request):
+        return inner.stream(request)
+
+    def bind(name, *_):
+        if name != "broken":
+            return None
+        return {"fail" if failure == "stream" else "stream"}, RequestProjection({callback})
+
+    return bind
+""")
+    spec = FAMILIES["openai_chat"]
+    data["models"].update(
+        default={**spec.config, "fallbacks": ["broken", "other"]},
+        broken={**spec.config, "context_window": 100_000},
+        other=spec.config,
+    )
+    wire = Wire(
+        httpx.Response(429, json={"error": {"message": "Quota exhausted", "code": "insufficient_quota"}}),
+        spec.reply(),
+    )
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    config = Config.model_validate(data)
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    request = ModelRequest(messages=[Message(role="user", content="Hello")])
+    try:
+        if failure == "inputs":
+            provider = build_model_provider(config, paths, "broken")
+            with pytest.raises(ModelStageError, match="could not project") as refused:
+                provider.context_key(request)
+            assert "callback detail" not in str(refused.value)
+            assert not wire.requests
+        else:
+            provider = build_model_provider(config, paths)
+            if failure == "rewrite":
+                with pytest.raises(ModelStageError, match="could not project") as refused:
+                    await complete(provider, request)
+                assert "callback detail" not in str(refused.value)
+            else:
+                with pytest.raises(ValueError, match="callback detail"):
+                    await complete(provider, request)
+            assert len(wire.requests) == 1
+    finally:
+        release_plugins(generation)

@@ -22,6 +22,7 @@ from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.config.memory import MemorySearchConfig
 from mindroom.config.models import ModelConfig
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.knowledge import utils as knowledge_utils
 from mindroom.knowledge.availability import KnowledgeAvailability
@@ -684,6 +685,61 @@ async def test_queued_refreshes_use_published_policy_and_keep_runtime_overlay(
             assert isinstance(result, AIPolicyError)
             assert result.hint == "AI destinations or policy changed; retry after reload."
     finally:
+        await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["enabled", "settings", "disabled", "route", "missing-base"])
+async def test_queued_refresh_rechecks_the_published_model_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """An eligible queued refresh uses the live selection and settings, even without an AI policy."""
+    saved = published = _config(tmp_path)
+    saved.knowledge_bases["docs"].chunk_context_model = "default"
+    saved.plugins = [PluginEntryConfig(path="example-stage", settings={"marker": "old"})]
+    if change in {"settings", "disabled"}:
+        saved.model_stage = "plugin:example-stage"
+    paths = test_runtime_paths(tmp_path)
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published, max_concurrent_refreshes=1)
+    started, finish = asyncio.Event(), asyncio.Event()
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+    received: list[Config] = []
+
+    async def refresh(_base_id: str, *, config: Config, **_kwargs: object) -> KnowledgeRefreshResult:
+        received.append(config)
+        started.set()
+        await finish.wait()
+        return ready
+
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    try:
+        overlay = saved.with_runtime_knowledge_base_overlay("other", saved.knowledge_bases["docs"])
+        scheduler.schedule_refresh("other", config=overlay, runtime_paths=paths)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        queued = asyncio.create_task(scheduler.refresh_now("docs", config=saved, runtime_paths=paths))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        published = saved.model_copy(deep=True)
+        published.model_stage = None if change == "disabled" else "plugin:example-stage"
+        published.plugins[0].settings["marker"] = "new"
+        if change == "route":
+            published.models["default"].id = "changed-model"
+        elif change == "missing-base":
+            published.knowledge_bases = {}
+        finish.set()
+        if change == "route":
+            with pytest.raises(ValueError, match="Knowledge refresh configuration changed; retry after reload"):
+                await asyncio.wait_for(queued, timeout=5)
+        elif change == "missing-base":
+            with pytest.raises(ValueError, match="Knowledge base 'docs' is not configured"):
+                await asyncio.wait_for(queued, timeout=5)
+        else:
+            assert await asyncio.wait_for(queued, timeout=5) == ready
+        assert received == ([overlay] if change in {"route", "missing-base"} else [overlay, published])
+    finally:
+        finish.set()
         await scheduler.shutdown()
 
 

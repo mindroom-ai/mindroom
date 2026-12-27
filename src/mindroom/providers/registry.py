@@ -25,7 +25,7 @@ from mindroom.config.models import (
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.llm.errors import AuthenticationFailed, ModelStageError
+from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -565,7 +565,18 @@ def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelSt
         valid = isinstance(projection, RequestProjection) and callable(projection.rewrite)
         inputs = getattr(projection, "inputs", None)
         if valid and callable(stream) and (inputs is None or callable(inputs)):
-            return result
+
+            def project[**P, T](callback: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+                try:
+                    return callback(*args, **kwargs)
+                except (ModelStageError, ProviderError):
+                    raise
+                except Exception:
+                    detail = f"Selected model stage {binding[0][2]} could not project the request"
+                    raise ModelStageError(detail) from None
+
+            checked_inputs = partial(project, inputs) if inputs is not None else None
+            return stream, RequestProjection(partial(project, projection.rewrite), checked_inputs)
     raise ModelStageError(msg)
 
 
