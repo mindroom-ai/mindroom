@@ -7778,6 +7778,20 @@
         "reference": "model"
       }
     },
+    "model_stage": {
+      "anyOf": [
+        {
+          "pattern": "^plugin:[a-z0-9_-]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Plugin model stage to apply to configured model requests",
+      "title": "Model Stage"
+    },
     "plugins": {
       "default": [],
       "description": "Plugin entries",

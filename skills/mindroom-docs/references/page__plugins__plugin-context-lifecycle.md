@@ -97,3 +97,31 @@ A start or stop that raises or takes longer than 10 seconds logs `Plugin lifespa
 A lifecycle module that fails to import or defines no `lifespan` logs `Plugin lifecycle module failed to load; running no lifespan` with the reason, and `mindroom plugins check` fails on it.
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
+
+## Model stages
+
+Set top-level `model_stage` to `plugin:<manifest name>` to enable one model stage for configured model calls, including helper calls and fallback models.
+The default is `null` (no stage).
+The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
+A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
+A knowledge refresh child that is already running may finish with the model stage it started with.
+
+The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
+At runtime, MindRoom loads a model module only for the selected stage unless another plugin capability uses the same module.
+`mindroom plugins check` imports the declared model module and validates the factory signature without calling it.
+The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
+Use string mapping keys in plugin settings, since a knowledge refresh child receives them as JSON.
+Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
+The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
+A bound stage also defaults Responses requests to `store: false` for explicit replay when `store` is not set.
+The stage is responsible for projecting the history it passes to the adapter.
+A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
+`RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
+Pass `inputs` when state affects the rewrite.
+A rewrite of an earlier message must not depend on later messages unless `inputs` returns those dependencies, because usage anchors can reuse the earlier prefix without rechecking its rewritten text.
+The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
+Only `ModelStageError` guarantees refusal without retry or failover.
+Convert only the stage's own unexpected failures in its stream and `on_send` to `ModelStageError` with safe text; let errors from `inner.stream(request)` through unchanged so provider retries and failover still work.
+Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
+The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.

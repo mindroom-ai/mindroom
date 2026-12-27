@@ -36,6 +36,7 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
 )
@@ -98,6 +99,38 @@ _OTHER = ToolSpec(name="other", description="Another tool.", parameters=LOOKUP.p
 
 async def _closed() -> None:
     await wait_for_background_tasks(owner=SESSIONS)
+
+
+async def test_launch_checks_dispatch_after_preparation_before_spawning_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Unexpected reply.")]})
+    error = ModelStageError("Selected stage changed")
+    prepare = session_module._prepare
+    changed = False
+
+    def prepare_and_change(
+        root: Path,
+        system: str,
+        provider: str,
+        target: ClaudeCodeTarget,
+    ) -> tuple[Path, Path | None, Path]:
+        nonlocal changed
+        prepared = prepare(root, system, provider, target)
+        changed = True
+        return prepared
+
+    def refuse() -> None:
+        if changed:
+            raise error
+
+    monkeypatch.setattr(session_module, "_prepare", prepare_and_change)
+    request = ModelRequest(messages=[_SYSTEM, user("Hi!")], tools=[LOOKUP], check_dispatch=refuse)
+    with pytest.raises(ModelStageError) as failure:
+        await complete(cli.provider(), request)
+    assert failure.value is error
+    assert not cli.events("spawn")
 
 
 async def _resting_process_breaks() -> None:
@@ -1393,11 +1426,15 @@ async def test_a_claude_code_that_does_not_say_which_tools_it_connected_is_a_ret
     seconds: float,
 ) -> None:
     monkeypatch.setattr(session_module, "_READY_SECONDS", seconds)
+    cli = fake_cli(tmp_path, {**status, "turns": [text_turn("never")]})
+    sends = []
 
-    error = await _failure(tmp_path, {**status, "turns": [text_turn("never")]}, asked=False)
+    async def observe(body: dict[str, Any]) -> None:
+        sends.append(body)
 
-    assert isinstance(error, ProviderUnavailable)
-    assert "did not start" in str(error)
+    with pytest.raises(ProviderUnavailable, match="did not start"):
+        await complete(cli.provider(), ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP], on_send=observe))
+    assert not sends
 
 
 async def test_a_process_that_starts_over_holds_the_slot_of_the_one_it_replaces_all_along(

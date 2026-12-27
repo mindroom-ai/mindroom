@@ -55,6 +55,10 @@ TLS_CERTIFICATE_ERROR = "tls_certificate_error"
 _MODEL_SAFEGUARD_REFUSAL_MESSAGE = "The model's safeguards refused the response"
 
 
+class ModelStageError(RuntimeError):
+    """A selected model stage rejected a request or could not run; never retry or fail over."""
+
+
 class ProviderError(Exception):
     """A model provider rejected or failed a request.
 
@@ -290,6 +294,7 @@ __all__ = [
     "InvalidRequest",
     "ModelOutputLimitError",
     "ModelSafeguardRefusal",
+    "ModelStageError",
     "ProviderError",
     "ProviderUnavailable",
     "RateLimited",

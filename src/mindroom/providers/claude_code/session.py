@@ -29,7 +29,7 @@ from mindroom import __version__
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.claude_sdk_process import ClaudeProcess, user_message
 from mindroom.constants import CLAUDE_CODE_PARKED_TTL_SECONDS
-from mindroom.llm.errors import AuthenticationFailed, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError, ProviderUnavailable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.claude_code.bridge import ToolBridge, tool_names
@@ -39,7 +39,7 @@ from mindroom.providers.live_sessions import SWEEP_INTERVAL_SECONDS, LiveProcess
 from mindroom.usage.limit_store import record_claude_rate_limit
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from claude_agent_sdk import ClaudeSDKClient, RateLimitInfo
 
@@ -296,6 +296,7 @@ async def _launch(
     system: str,
     tools: Sequence[ToolSpec],
     options: dict[str, Any],
+    check_dispatch: Callable[[], None] | None,
 ) -> LiveSession:
     """Launch the CLI and close it if verification fails."""
     session = prompt = None
@@ -329,7 +330,7 @@ async def _launch(
                 server = bridge.server(tools)
                 sdk_options.mcp_servers = {SERVER_NAME: {"type": "sdk", "name": SERVER_NAME, "instance": server}}
                 sdk_options.allowed_tools = [f"{TOOL_PREFIX}*"]
-            process = await ClaudeProcess.open(sdk_options, messages=bridge.messages)
+            process = await ClaudeProcess.open(sdk_options, messages=bridge.messages, check_dispatch=check_dispatch)
             session = LiveSession(process, bridge, provider, target)
             async with asyncio.timeout(_READY_SECONDS):
                 await _refuse_unless_ready(process.client, bridge, provider, target)
@@ -343,7 +344,7 @@ async def _launch(
         if isinstance(error, CLINotFoundError):
             raise AuthenticationFailed(_NOT_FOUND, provider=provider) from (None if target.profile else error)
         # The SDK raises a plain exception for a request about its state that Claude Code rejects.
-        if isinstance(error, Exception) and not isinstance(error, ProviderError):
+        if isinstance(error, Exception) and not isinstance(error, (ModelStageError, ProviderError)):
             msg = f"Claude Code did not start: {target.redact(str(error) or type(error).__name__)}"
             raise ProviderUnavailable(msg, provider=provider) from (None if target.profile else error)
         raise
@@ -360,6 +361,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
         system: str = "",
         tools: Sequence[ToolSpec] = (),
         replaces: LiveSession | None = None,
+        check_dispatch: Callable[[], None] | None = None,
         **options: Any,  # noqa: ANN401 - fields of ``ClaudeAgentOptions``
     ) -> LiveSession:
         """Start and verify a process, reusing its predecessor's slot when replacing it."""
@@ -368,7 +370,7 @@ class _ClaudeSessions(SessionRegistry[LiveSession]):
             raise AuthenticationFailed(msg, provider=provider)
         session = await self.open(
             provider,
-            partial(_launch, provider, storage_root, target, system, tools, options),
+            partial(_launch, provider, storage_root, target, system, tools, options, check_dispatch),
             storage_root=storage_root,
             replaces=replaces,
         )
