@@ -26,7 +26,10 @@ A managed active probe replaces the displayed reading; only an active snapshot s
 Do not redeem resets, rotate logins, buy credits or change sign-in flows.
 
 Verified primary exhaustion has its own non-retryable, reroutable error code; generic quota exhaustion describes a provider rejection, not an admission decision.
-Unverified results, sign-out at the usage endpoint, spend controls, unknown plans and additional-only exhaustion are terminal, so the fallback and compaction paths cannot turn uncertain admission into a send elsewhere.
+A usage preflight `401 Unauthorized` is evidence of a rejected access token, so it permits one managed-login refresh and requires a fresh allowance check before dispatch.
+A missing or definitively rejected refresh token, or another `401` after refresh, yields `AuthenticationFailed` and permits configured failover without granting allowance to the rejected login.
+A transient refresh failure preserves the login and remains a `ProviderUnavailable` error, which can also fail over.
+HTTP `403`, HTTP `429` rate limits, spend controls, unknown plans, additional-only exhaustion and all other unverified allowance results are terminal under `CODEX_INCLUDED_USAGE_BLOCKED`, so neither fallback nor compaction can turn uncertain admission into a send elsewhere.
 The fallback pipeline alone demotes the exhausted route until its earliest relevant positive reset hint (or for two minutes without one).
 Do not cache denials in the allowance guard: the last available route must still be able to probe, and reconnect must have only one cooldown to invalidate.
 Configured compaction fallbacks follow the same distinction between verified exhaustion and uncertain admission; implicit reuse of the active turn still requires the same connection and guard setting.
