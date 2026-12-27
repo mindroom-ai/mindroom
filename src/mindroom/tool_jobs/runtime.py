@@ -13,11 +13,12 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from mindroom.active_runs import without_active_run
+from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.receipt_readers import without_approval_receipt
 from mindroom.background_tasks import (
@@ -52,6 +53,8 @@ from mindroom.event_journal.tool_jobs import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
+from mindroom.redaction import redact_document_text, truncate_review_text
+from mindroom.session_ids import create_session_id
 from mindroom.shell.background_scope import bind_shell_background_scope
 from mindroom.tool_jobs.background_after import validate_wait_seconds
 from mindroom.tool_jobs.control import (
@@ -81,6 +84,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from pathlib import Path
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.delegation.steering import SteeringChannel
@@ -99,6 +103,7 @@ __all__ = [
     "SOURCE_TURN_KEY",
     "AcknowledgeWait",
     "BackgroundJob",
+    "BackgroundJobInspection",
     "BackgroundOutcome",
     "EncodedResultPayload",
     "JobAccessError",
@@ -143,6 +148,16 @@ type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "int
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
+class BackgroundJobInspection(TypedDict):
+    """The requester-visible status and optional bounded summary of an owning shell job."""
+
+    job_id: str
+    tool: Literal["shell"]
+    status: _BackgroundStatus
+    truncated: bool
+    result_preview: NotRequired[str]
+
+
 JOB_ID_LENGTH = 16
 
 
@@ -169,6 +184,7 @@ _SUBAGENT_START_SLOTS = 4
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
+_FULL_JOB_ID = re.compile(rf"[a-f0-9]{{{JOB_ID_LENGTH}}}(?:[a-f0-9]{{{64 - JOB_ID_LENGTH}}})?")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
@@ -996,10 +1012,12 @@ class ToolJobRuntime:
         source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
         workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
+        inspection_grant: Callable[[BackgroundJob, Config], JobGrant] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
         self._store = store
         self._grant = grant
+        self._inspection_grant = inspection_grant
         # Rechecks a retained function's current authority immediately before application entry; raises if revoked.
         self.authorize_execution = authorize_execution
         self._cancel = cancel
@@ -1284,6 +1302,58 @@ class ToolJobRuntime:
             return entry
         saved = await self._store.load_by_id(job_id, cold_only=True)
         return None if saved is None else _Entry(_parse_saved_job(saved))
+
+    async def inspect_shell_job(
+        self,
+        job_id: str,
+        *,
+        room_id: str,
+        thread_id: str | None,
+        access_config: Callable[[ToolExecutionIdentity], Config | None],
+    ) -> BackgroundJobInspection | None:
+        """Read one visible shell job in place, checking current authority after any cold storage wait."""
+        if self._inspection_grant is None or _FULL_JOB_ID.fullmatch(job_id) is None:
+            return None
+        async with self._lock:
+            if self._shutting_down or self._closed:
+                return None
+            try:
+                entry = await self._find_exact_entry(job_id)
+            except ValueError:  # Invalid saved snapshot.
+                return None
+            if entry is None or _returned_inline(entry):
+                return None
+            job = entry.job
+            owner = job.owner
+            # The job stores the authored entry (possibly a preset); its construction names the real toolkit.
+            authority = job.adapter.get("authority")
+            construction = authority.get("construction") if isinstance(authority, dict) else None
+            toolkit = construction.get("name") if isinstance(construction, dict) else None
+            if (
+                owner.channel != "matrix"
+                or owner.room_id != room_id
+                or owner.resolved_thread_id != thread_id
+                or owner.session_id != create_session_id(room_id, thread_id)
+                or job.kind != "tool"
+                or job.depth != 0
+                or job.silent
+                or not is_shell_command(toolkit, job.tool_name)
+                or (config := access_config(owner)) is None
+                or self._grant(job) != "allowed"
+                or self._inspection_grant(job, config) != "allowed"
+                or not job_visible_to_current_follow_up(job)
+            ):
+                return None
+            view = BackgroundJobInspection(job_id=job.job_id, tool="shell", status=job.status, truncated=False)
+            if job.is_terminal:
+                view["truncated"] = job.summary_truncated
+                # A stored prefix can end partway through a credential, before enough context to mask it.
+                if not job.summary_truncated and isinstance(job.result, str) and job.result:
+                    preview, unsafe = redact_document_text(job.result, max_input_chars=_JOB_SUMMARY_MAX_CHARS)
+                    if not unsafe:
+                        view["truncated"] = len(preview) > _JOB_SUMMARY_MAX_CHARS
+                        view["result_preview"] = truncate_review_text(preview, _JOB_SUMMARY_MAX_CHARS)
+            return view
 
     async def _conversation_candidates(
         self,

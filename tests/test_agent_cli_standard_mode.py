@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
+from mindroom.agent_cli.events import emit_cli_tool_event, managed_shell_events, stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
@@ -33,7 +34,7 @@ from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
-from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
@@ -42,6 +43,7 @@ from mindroom.runtime_state import clear_api_server_address, set_api_server_addr
 from mindroom.tool_jobs.control import pending_human_messages_context
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
@@ -49,6 +51,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import get_call_progress_sink, note_call_refusal, tool_runtime_context
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -628,6 +631,54 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PL
         ("failed", "Controlled failure"),
         ("completed", "child finished"),
         ("completed", "late finished"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_handoff_seals_only_its_own_shell_and_not_a_child_stream() -> None:
+    """One shell's seal leaves sibling invocations and separately owned streams alone."""
+    released = asyncio.Event()
+    sibling_started = asyncio.Event()
+    key = ToolKey("demo", "demo")
+
+    async def sibling() -> None:
+        with managed_shell_events("b" * 16):
+            call = ReportedCall("sibling", "demo", {})
+            emit_cli_tool_event(AgentToolCallStep("started", key, call), "other-shell")
+            sibling_started.set()
+            await released.wait()
+            emit_cli_tool_event(AgentToolCallStep("completed", key, replace(call, result="worked")), "other-shell")
+
+    async def distinct_stream() -> AsyncIterator[None]:
+        call = ReportedCall("descendant", "demo", {})
+        emit_cli_tool_event(AgentToolCallStep("started", key, call), "child-shell")
+        yield None
+
+    async def source() -> AsyncIterator[None]:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(sibling())
+            await sibling_started.wait()
+            with managed_shell_events("a" * 16) as seal:
+                call = ReportedCall("handed-off", "demo", {})
+                emit_cli_tool_event(AgentToolCallStep("started", key, call), "shell")
+                seal()
+                released.set()
+                late = ReportedCall("late", "demo", {})
+                emit_cli_tool_event(AgentToolCallStep("started", key, late), "shell")
+                child_events = [event async for event in stream_cli_events(distinct_stream())]
+                assert len(child_events) == 1
+                assert isinstance(child_events[0], ToolStarted)
+                assert child_events[0].call.tool_call_id == "descendant"
+        yield None
+
+    events = [event async for event in stream_cli_events(source()) if isinstance(event, ToolCompleted | ToolStarted)]
+    assert [
+        (type(event), event.call.tool_call_id, event.call.background_job_id, event.call.result) for event in events
+    ] == [
+        (ToolStarted, "sibling", None, None),
+        (ToolStarted, "handed-off", None, None),
+        (ToolCompleted, "handed-off", "a" * 16, None),
+        (ToolCompleted, "sibling", None, "worked"),
     ]
 
 

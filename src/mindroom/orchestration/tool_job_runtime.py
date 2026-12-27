@@ -348,6 +348,7 @@ class ToolJobRuntimeCoordinator:
                 source_turn=current_source_turn,
                 reply_stopped=self._reply_stopped,
                 workflow_cost=self._reconcile_workflow_job_cost,
+                inspection_grant=self._grant_for_config,
             )
         self._initialized = True
 
@@ -424,7 +425,10 @@ class ToolJobRuntimeCoordinator:
 
     def _grant(self, job: BackgroundJob) -> JobGrant:
         """Recheck current delegation, team membership, and requester reply access."""
-        config = self.config_provider()
+        return self._grant_for_config(job, self.config_provider())
+
+    def _grant_for_config(self, job: BackgroundJob, config: Config) -> JobGrant:
+        """Check a published policy too when a client save has not yet reached the applied runtime."""
         owner = job.owner
         if owner.channel != "matrix" or owner.requester_id is None or owner.room_id is None:
             return "denied"

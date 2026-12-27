@@ -2214,7 +2214,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert delivery.result is None
 
     @pytest.mark.parametrize("existing_event_id", [None, "$placeholder"], ids=["message", "edit"])
-    async def test_completed_reply_waits_for_its_sidecar_without_losing_the_answer(
+    async def test_completed_reply_waits_for_its_sidecar_without_losing_the_answer(  # noqa: PLR0915 - one ordered recovery through the durable outbox.
         self,
         tmp_path: Path,
         alice: PrincipalStore,
@@ -2241,7 +2241,14 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert original["body"] == request.response_text
         if existing_event_id is None:
             assert "new_text" not in pending.response_intent
-        assert original[TOOL_TRACE_CONTENT_KEY]["events"][0]["result_preview"] == "Sample detail. " * 3900
+        trace = original[TOOL_TRACE_CONTENT_KEY]["events"]
+        assert trace[0]["result_preview"] == "Sample detail. " * 3900
+        assert trace[1] == {
+            "type": "tool_call_completed",
+            "tool_name": "demo",
+            "tool_call_id": "nested",
+            "background_job_id": "0123456789abcdef",
+        }
         poisoned.upload.assert_awaited_once()
         poisoned.room_send.assert_not_awaited()
 
@@ -2557,7 +2564,13 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             tool_name="shell",
             result_preview="Sample detail. " * 3900,
         )
-        return replace(self._final_request(body), tool_trace=[tool_call])
+        handed_off = ToolTraceEntry(
+            type="tool_call_completed",
+            tool_name="demo",
+            tool_call_id="nested",
+            background_job_id="0123456789abcdef",
+        )
+        return replace(self._final_request(body), tool_trace=[tool_call, handed_off])
 
     @staticmethod
     async def _enqueue_ready_in_another_room(alice: PrincipalStore, client: AsyncMock) -> None:

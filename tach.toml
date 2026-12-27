@@ -580,6 +580,7 @@ expose = [
 path = "mindroom.agent_cli.shell_contract"
 depends_on = []
 visibility = [
+    "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.execution",
     "mindroom.custom_tools.code_mode",
     "mindroom.config.runtime",
@@ -3797,6 +3798,7 @@ visibility = ["mindroom.api.client_api"]
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
+    "mindroom.api.background_jobs",
     "mindroom.api.secret_requests",
     "mindroom.matrix.http_asgi",
     "mindroom.api.personal_status",
@@ -16594,6 +16596,9 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.agent_cli.shell_contract",
+    "mindroom.redaction",
+    "mindroom.session_ids",
     "mindroom.delegation.steering",
     "mindroom.active_runs",
     "mindroom.workflow_constants",
@@ -16620,6 +16625,7 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
+    "mindroom.api.background_jobs",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.execution",
@@ -16653,6 +16659,7 @@ visibility = ["mindroom.tool_jobs.runtime", "mindroom.tool_system.events", "mind
 path = "mindroom.tool_jobs.instances"
 depends_on = []
 visibility = [
+    "mindroom.api.background_jobs",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom._headless_workflow",
     "mindroom.headless",
@@ -23524,6 +23531,21 @@ depends_on = [
     "mindroom.agent_activity.classify",
     "mindroom.logging_config",
 ]
+
+[[modules]]
+path = "mindroom.api.background_jobs"
+depends_on = [
+    "mindroom.api.client_sessions",
+    "mindroom.api.config_lifecycle",
+    "mindroom.config.personal_agents",
+    "mindroom.entity_resolution",
+    "mindroom.plugin_http",
+    "mindroom.requester_identity",
+    "mindroom.room_agent_access",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_jobs.runtime",
+]
+visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.agent_activity"
