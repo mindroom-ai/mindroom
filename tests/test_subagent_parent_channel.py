@@ -14,6 +14,7 @@ from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.ai_policy import _narrow_ai_policy_scope
 from mindroom.attachments.storage import register_local_attachment
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.job import JobTools
@@ -190,27 +191,39 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("caller_zone", "target_zone", "outer", "inherits"),
+    ("caller_zone", "target_zone", "outer", "policy", "inherits"),
     [
-        (None, None, None, True),
-        (["local", "remote"], ["local"], None, True),
-        (["local"], ["remote"], None, False),
-        (["local"], "any", None, False),
-        (None, ["local", "remote"], ["local"], False),
+        (None, None, None, None, True),
+        (["local", "remote"], ["local"], None, None, True),
+        (["local"], ["remote"], None, None, False),
+        (["local"], "any", None, None, False),
+        (None, ["local", "remote"], ["local"], None, False),
+        (["local"], "any", None, AIPolicyConfig(default=["local"]), True),
+        (["local"], "any", None, AIPolicyConfig(default=["local"], purposes={"embedding": ["local", "remote"]}), False),
     ],
-    ids=["no-zones", "narrower", "other", "wider", "wider-than-outer-scope"],
+    ids=[
+        "no-zones",
+        "narrower",
+        "other",
+        "wider",
+        "wider-than-outer-scope",
+        "equal-under-instance-policy",
+        "wider-under-purpose-override",
+    ],
 )
 async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
     tmp_path: Path,
     caller_zone: list[str] | None,
     target_zone: list[str] | str | None,
     outer: list[str] | None,
+    policy: AIPolicyConfig | None,
     *,
     inherits: bool,
 ) -> None:
     """Only another agent's child whose zone allows more than its caller's misses the files its caller's turn registered."""
     paths = _runtime_paths(tmp_path)
     config, owner, child = _prepared_child(paths)
+    config.ai_policy = policy
     config.agents["leader"].allow_ai_tags = caller_zone
     config.agents["code"].allow_ai_tags = target_zone
     copy = prepare_child_turn(

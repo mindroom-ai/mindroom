@@ -251,11 +251,16 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
 - **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
   The zone governs where the subagent's AI calls go, not what it can read.
-  It starts with only the caller's task and messages, but `matrix_message` reads through the caller's account: every thread of the room it was started from, and any other room the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member.
-  It also gets the attachments of the caller's turn, and `matrix_user` acts as the requester's own account.
-  When the subagent's zone allows a destination the caller's run may not use, it does not get the files the caller's turn registered, such as downloads or screenshots.
+  The child gets the caller's task and messages, not its conversation history, and a standard-mode child also recalls its own memory, including memory from teams it belongs to.
+  If the child's agent has `matrix_message`, it reads through the bot account running the calling turn, which for a nested child is the outermost turn's bot.
+  It can read any thread in the starting room and other rooms that both the bot and the requester are in, if the child's agent admits the requester there, even if that agent's own bot is not in the room.
+  The child can use inbound attachments through tools, but they are not inlined into its model request, and `matrix_user` acts as the requester's own account.
+  The child does not inherit files the caller's turn registered, such as downloads or screenshots, if it can use a destination for a purpose that the caller's run cannot use for that same purpose under the live instance policy.
   Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
-  To keep a narrow-zone agent's work inside its zone, remove every agent with a wider zone from its `delegate_to`.
+  `delegate_to` limits direct delegation only; a child can delegate again through its own list.
+  The [`workflow` tool](tools/workflows.md) can run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
+  Check the zones along every delegation chain and which agents workflows can reach given room membership and requester access.
+  Only the instance `ai_policy` sets a ceiling on governed AI calls for every agent.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).
@@ -304,6 +309,7 @@ The **Ungoverned egress** section is informational: it lists known network and c
 
 The audit checks `reranker` and `voice.intelligence.model` against the instance policy only, not each agent's zone.
 A mixed setup can pass `--strict` even if MindRoom skips cloud reranking for a restricted agent or uses the raw transcript for inbound voice in its room.
+`--strict` does not list `allowed_subagent_models` for targets a caller can reach only through a workflow.
 
 When policy is active, startup, hot reload, and `mindroom config validate` report non-blocking findings for blocked destinations and unused tags.
 For runtime denials, look for the structured log event `ai_policy_blocked`, which names the site, purpose, destination, its tags, the allowed tags, the consequence, and any restricting scope.

@@ -50,12 +50,13 @@ If the receiver has ended, ask its starter to continue it.
 
 ### Agent Delegation
 
-Set `delegate_to` on the calling agent to the agent names it may run as subagents; the dashboard labels this list **Allowed subagents**.
+Set `delegate_to` on the calling agent to the agent names it may run directly as subagents; the dashboard labels this list **Allowed subagents**.
 MindRoom adds the `delegate` tool automatically when `delegate_to` is non-empty, so you do not list it in `tools:`.
 Every target must be a configured agent, or the config fails to load.
 An agent may run a fresh copy of itself only when its own name is in `delegate_to`.
 For a personal agent template, see [Personal Agents](../personal-agents.md#configuration).
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
+The [`workflow` tool](workflows.md) can also run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
 
 ```yaml
 agents:
@@ -108,10 +109,12 @@ continue_subagent(
 ) -> str
 ```
 
-The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
-Include the relevant facts, constraints, and expected output in `task`, because the child starts without the caller's history, although its tools, such as `matrix_message`, can still read the conversation.
+Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
+The child keeps its own configured tools, workspace, and tool policy, and in standard mode it recalls its own memory, including memory from teams it belongs to.
+If the child's agent has [`matrix_message`](matrix-message.md), it can read the conversation through the bot running the calling turn, which is the outermost turn's bot for nested children.
+Inbound attachments are available to tools, not inlined into the child's model request.
 A child of another agent runs under that agent's own [trust zone](../ai-policy.md#agent-trust-zones-allow_ai_tags).
-When that zone allows a destination the caller's run may not use, the child does not get the files the caller's turn registered, such as downloads or screenshots, though it still gets the conversation's attachments.
+If the child can use a destination the caller's run cannot under the instance policy, it does not inherit files the caller's turn registered, such as downloads or screenshots.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
 Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](../configuration/models.md#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.

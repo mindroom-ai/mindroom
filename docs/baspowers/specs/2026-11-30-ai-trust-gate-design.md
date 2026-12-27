@@ -235,13 +235,16 @@ Two subtle call sites handled explicitly:
 `AgentConfig.allow_ai_tags` governs where MindRoom-governed AI requests on behalf of this execution may go, evaluated against live config.
 A destination needs at least one tag in the intersection of the instance's allowlist for that purpose, the executing agent's allowlist, and any active in-process restriction.
 For a configured or ad hoc team, use the intersection of all participating members' allowlists for every member, the coordinator, mode selection, and team summaries.
-A subagent of another agent uses only that agent's live allowlist, replacing the caller's and any active parent or team scope.
+A subagent of another agent uses that agent's live allowlist under the instance policy, replacing the caller's and any active parent or team scope.
 No taint follows data across turns, so the caller's allowlist was no boundary for what it hands over in the task, and intersecting with it only blocked delegation to a wider zone.
 A copy of the caller (or an unknown target) keeps the active scope intersected with the caller's allowlist.
-The subagent still gets the caller turn's attachments, and its `matrix_message` reads through the caller's account every thread of the starting room (the current-room check ignores the thread) and rooms its own agent is not in; this is not a data boundary.
-When its allowlist admits a tag the caller's active scope does not, it does not inherit the files its caller's turn registered, which narrows the automatic handoff only, not filesystem access on a shared worker.
+The child's model request does not include the caller's conversation history, but a standard-mode child recalls its own memory, including memory from teams it belongs to.
+Inbound attachments are available to tools, not inlined into the model request.
+If the child's agent has `matrix_message`, it can read any thread in the starting room and other authorized rooms through the bot running the calling turn, which is the outermost turn's bot for nested children.
+If the child can use a destination its caller cannot under the instance policy for a purpose, it does not inherit files the caller's turn registered, but this does not limit filesystem access on a shared worker.
 `null` and `"any"` inherit; `[]` denies all AI destinations, even without a global `ai_policy`.
-A narrower execution scope can never widen the instance policy, nor an outer scope except at that subagent boundary.
+Only the instance policy caps governed AI calls for every agent.
+Operators must check agents reachable through each `delegate_to` in the chain and through `workflow`, which can run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
 Detached workflows and scripts use their executing identity's live scope, and approval continuations use the live scope of the entity and recorded team members.
 Worker requests receive the effective intersection in their config snapshot, not a saved tag ancestry.
 

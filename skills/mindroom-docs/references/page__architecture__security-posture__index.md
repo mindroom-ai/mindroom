@@ -153,7 +153,11 @@ The sidecar can create an unreserved root for a configured private agent under a
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
-Another agent's subagent runs under that agent's own trust zone; when that zone is wider than its caller's, it does not inherit the attachments its caller's turn registered, but its `matrix_message` still reads every thread of the starting room, and other rooms, through the caller's Matrix account, and a shared worker still exposes the caller's workspace files.
+Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
+Only the instance `ai_policy` caps governed AI calls for every agent.
+When the child can use a destination its caller cannot under the instance policy, it does not inherit files the caller's turn registered, but a shared worker still exposes the caller's workspace files.
+Inbound attachments are available to the child's tools, not inlined into its model request.
+If the child's agent has `matrix_message`, it can read any thread in the starting room and other authorized rooms through the bot running the calling turn, which is the outermost turn's bot for nested children.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.

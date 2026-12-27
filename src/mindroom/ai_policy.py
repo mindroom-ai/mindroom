@@ -10,7 +10,7 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
-from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.ai_policy import AI_PURPOSES, AIPolicyConfig
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
@@ -166,8 +166,13 @@ def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name
     )
     if caller_allowed is None:
         return False
-    allowed = intersect_allowlists(agent.allow_ai_tags)
-    return allowed is None or not allowed <= caller_allowed
+    for purpose in AI_PURPOSES:
+        instance_allowed = allowed_tags(config.ai_policy, purpose, include_active_scope=False)
+        caller_cap = intersect_allowlists(instance_allowed, caller_allowed)
+        child_cap = intersect_allowlists(instance_allowed, agent.allow_ai_tags)
+        if caller_cap is not None and (child_cap is None or not child_cap <= caller_cap):
+            return True
+    return False
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:

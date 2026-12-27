@@ -18477,12 +18477,13 @@ If the receiver has ended, ask its starter to continue it.
 
 ### Agent Delegation
 
-Set `delegate_to` on the calling agent to the agent names it may run as subagents; the dashboard labels this list **Allowed subagents**.
+Set `delegate_to` on the calling agent to the agent names it may run directly as subagents; the dashboard labels this list **Allowed subagents**.
 MindRoom adds the `delegate` tool automatically when `delegate_to` is non-empty, so you do not list it in `tools:`.
 Every target must be a configured agent, or the config fails to load.
 An agent may run a fresh copy of itself only when its own name is in `delegate_to`.
 For a personal agent template, see [Personal Agents](https://docs.mindroom.chat/personal-agents/#configuration).
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
+The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can also run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
 
 ```yaml
 agents:
@@ -18535,10 +18536,12 @@ continue_subagent(
 ) -> str
 ```
 
-The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
-Include the relevant facts, constraints, and expected output in `task`, because the child starts without the caller's history, although its tools, such as `matrix_message`, can still read the conversation.
+Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
+The child keeps its own configured tools, workspace, and tool policy, and in standard mode it recalls its own memory, including memory from teams it belongs to.
+If the child's agent has [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/), it can read the conversation through the bot running the calling turn, which is the outermost turn's bot for nested children.
+Inbound attachments are available to tools, not inlined into the child's model request.
 A child of another agent runs under that agent's own [trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
-When that zone allows a destination the caller's run may not use, the child does not get the files the caller's turn registered, such as downloads or screenshots, though it still gets the conversation's attachments.
+If the child can use a destination the caller's run cannot under the instance policy, it does not inherit files the caller's turn registered, such as downloads or screenshots.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
 Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](https://docs.mindroom.chat/configuration/models/#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.
@@ -20183,11 +20186,16 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
 - **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
   The zone governs where the subagent's AI calls go, not what it can read.
-  It starts with only the caller's task and messages, but `matrix_message` reads through the caller's account: every thread of the room it was started from, and any other room the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member.
-  It also gets the attachments of the caller's turn, and `matrix_user` acts as the requester's own account.
-  When the subagent's zone allows a destination the caller's run may not use, it does not get the files the caller's turn registered, such as downloads or screenshots.
+  The child gets the caller's task and messages, not its conversation history, and a standard-mode child also recalls its own memory, including memory from teams it belongs to.
+  If the child's agent has `matrix_message`, it reads through the bot account running the calling turn, which for a nested child is the outermost turn's bot.
+  It can read any thread in the starting room and other rooms that both the bot and the requester are in, if the child's agent admits the requester there, even if that agent's own bot is not in the room.
+  The child can use inbound attachments through tools, but they are not inlined into its model request, and `matrix_user` acts as the requester's own account.
+  The child does not inherit files the caller's turn registered, such as downloads or screenshots, if it can use a destination for a purpose that the caller's run cannot use for that same purpose under the live instance policy.
   Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
-  To keep a narrow-zone agent's work inside its zone, remove every agent with a wider zone from its `delegate_to`.
+  `delegate_to` limits direct delegation only; a child can delegate again through its own list.
+  The [`workflow` tool](https://docs.mindroom.chat/tools/workflows/) can run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.
+  Check the zones along every delegation chain and which agents workflows can reach given room membership and requester access.
+  Only the instance `ai_policy` sets a ceiling on governed AI calls for every agent.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).
@@ -20236,6 +20244,7 @@ The **Ungoverned egress** section is informational: it lists known network and c
 
 The audit checks `reranker` and `voice.intelligence.model` against the instance policy only, not each agent's zone.
 A mixed setup can pass `--strict` even if MindRoom skips cloud reranking for a restricted agent or uses the raw transcript for inbound voice in its room.
+`--strict` does not list `allowed_subagent_models` for targets a caller can reach only through a workflow.
 
 When policy is active, startup, hot reload, and `mindroom config validate` report non-blocking findings for blocked destinations and unused tags.
 For runtime denials, look for the structured log event `ai_policy_blocked`, which names the site, purpose, destination, its tags, the allowed tags, the consequence, and any restricting scope.
@@ -21368,7 +21377,11 @@ The sidecar can create an unreserved root for a configured private agent under a
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
-Another agent's subagent runs under that agent's own trust zone; when that zone is wider than its caller's, it does not inherit the attachments its caller's turn registered, but its `matrix_message` still reads every thread of the starting room, and other rooms, through the caller's Matrix account, and a shared worker still exposes the caller's workspace files.
+Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
+Only the instance `ai_policy` caps governed AI calls for every agent.
+When the child can use a destination its caller cannot under the instance policy, it does not inherit files the caller's turn registered, but a shared worker still exposes the caller's workspace files.
+Inbound attachments are available to the child's tools, not inlined into its model request.
+If the child's agent has `matrix_message`, it can read any thread in the starting room and other authorized rooms through the bot running the calling turn, which is the outermost turn's bot for nested children.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
