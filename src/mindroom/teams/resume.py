@@ -384,8 +384,10 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
             replays_persisted_history=True,
             native_history=None,
         )
+        prompt_id = None
         if scheduled_history_budget is not None:
             turn_input = stored_turn_input(persisted.messages)
+            prompt_id = turn_input.prompt.id if turn_input.prompt is not None else None
             # A stored team's summary is run-local only when its fold had persisted replay disabled.
             remaining = 0 if turn_input.summary else scheduled_history_budget.limit - len(turn_input.context)
             history = prepared_history_with_scheduled_limit(history, remaining)
@@ -432,7 +434,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
                     model_name=model_name,
                     storage=storage,
                     replay_plan=plan,
-                    prompt_id=None,
+                    prompt_id=prompt_id,
                     execution_identity=execution_identity,
                     checkpoints=False,
                     allow_tool_output_pruning=history.allow_tool_output_pruning,

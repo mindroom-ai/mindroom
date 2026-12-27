@@ -3300,34 +3300,34 @@ def _shown(bot: AgentBot) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("limit", "replayed_runs", "folded"),
-    [(3, 1, False), (1, 0, False), (1, 0, True), (0, 0, False), (None, 2, False)],
-    ids=["available", "spent", "folded-spent", "zero", "unrestricted"],
+    ("limit", "replayed_runs", "fold_after_request"),
+    [(3, 1, None), (1, 0, None), (1, 0, 1), (1, 0, 2), (0, 0, None), (None, 2, None)],
+    ids=["available", "spent", "folded-spent", "folded-after-approval", "zero", "unrestricted"],
 )
 async def test_team_approval_keeps_the_scheduled_history_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     limit: int | None,
     replayed_runs: int,
-    *,
-    folded: bool,
+    fold_after_request: int | None,
 ) -> None:
-    """Inline context spends a slot even if it is folded before the pause."""
+    """Folding inline context before or after approval neither refunds its slot nor replaces the task."""
     leader = [delegate("call-team", "checker", "Check it"), answer("Consensus.")]
-    if folded:
+    if fold_after_request is not None:
         write = tool_call("delegate_task_to_member", "call-writer", member_id="writer", task="Draft it")
-        leader.insert(0, calls(write, metrics=usage(1_000_000, 1)))
+        leader.insert(fold_after_request - 1, calls(write, metrics=usage(1_000_000, 1)))
+    folding = fold_after_request is not None
     team = squad_turn(
         tmp_path,
         monkeypatch,
         leader=leader,
-        writer=[answer("Draft.")] if folded else (),
+        writer=[answer("Draft.")] if folding else (),
         checker=[calls(tool_call("touch", "call-touch", label="sample")), answer("Checked.")],
         approval_rules=_TOUCH_NEEDS_APPROVAL,
-        context_window=4000 if folded else None,
+        context_window=4000 if folding else None,
     )
     summary = "Folded earlier context."
-    if folded:
+    if folding:
         install_model_providers(monkeypatch, {"summary": summary_model(summary)})
     team.config.teams["squad"].num_history_runs = 2
     past = [_completed_team_run(f"past-{i}", team_id="squad") for i in range(3)]
@@ -3346,21 +3346,21 @@ async def test_team_approval_keeps_the_scheduled_history_budget(
         continuation = await bot.journal_principal().approvals.approval_continuation_for_source(EVENT_ID)
         assert continuation is not None
         assert (continuation.state, continuation.scheduled_history_budget) == ("waiting", budget)
+        assert len(team.models["default"].requests) == (2 if fold_after_request == 1 else 1)
         await _approve(bot, "$card-1")
 
-    *before_fold, paused, resumed = team.models["default"].requests
-    assert len(before_fold) == int(folded)
-    if folded:
-        [first] = before_fold
-        assert any("older text" in message.get_content_string() for message in first.messages)
+    requests = team.models["default"].requests
+    assert len(requests) == (3 if folding else 2)
     expected = [message.get_content_string() for run in past[len(past) - replayed_runs :] for message in run.messages]
-    for phase, sent in (("paused", paused), ("resumed", resumed)):
+    for number, sent in enumerate(requests, start=1):
+        phase = f"leader request {number}"
+        folded = fold_after_request is not None and number > fold_after_request
         text = "\n".join(message.get_content_string() for message in sent.messages if message.role != "system")
-        assert text.count("older text") == (0 if limit == 0 or folded else 1), phase
-        assert request.prompt in text
         summaries = [message.meta.compaction_summary for message in sent.messages if message.meta.compaction_summary]
         assert summaries == (["run"] if folded else []), phase
         assert text.count(summary) == int(folded), phase
+        assert request.prompt in text, phase
+        assert text.count("older text") == (0 if limit == 0 or folded else 1), phase
         history = [message.get_content_string() for message in sent.messages if message.from_history]
         assert history == expected, phase
 
