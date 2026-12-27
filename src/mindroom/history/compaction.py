@@ -187,6 +187,7 @@ async def emit_compaction_hook(
     compacted_at: str | None = None,
     compacted_run_count: int | None = None,
     workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
+    before_observer: Callable[[], Awaitable[None]] | None = None,
 ) -> Path | _UnsetWorkspaceRoot | None:
     """Emit a compaction observer hook when registered, resolving and returning ``workspace_root`` lazily."""
     runtime_context = get_tool_runtime_context()
@@ -221,7 +222,7 @@ async def emit_compaction_hook(
         compacted_run_count=compacted_run_count,
         requester_id=runtime_context.requester_id,
     )
-    await emit(runtime_context.hooks.registry, event_name, context)
+    await emit(runtime_context.hooks.registry, event_name, context, before_observer=before_observer)
     return resolved_workspace
 
 
@@ -235,7 +236,7 @@ def compaction_hooks_registered(*event_names: str) -> bool:
 
 
 @timed("system_prompt_assembly.history_prepare.compaction")
-async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and reporting
+async def compact_scope_history(  # noqa: C901, PLR0915 - shared chunk lifecycle and reporting
     *,
     storage: ConversationStore,
     session: ConversationSession,
@@ -254,7 +255,7 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
     on_commit: Callable[[], None] | None = None,
     keep_recent_runs: int = 0,
     validate_chunk: Callable[[SummaryChunk], None] | None = None,
-    before_store: Callable[[], Awaitable[None]] | None = None,
+    scrub_redactions: Callable[[], Awaitable[bool]] | None = None,
 ) -> CompactionOutcome | None:
     """Compact the scope owning ``session`` by appending summary rows that fold its oldest runs, chunk by chunk.
 
@@ -281,11 +282,13 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
 
     summary_row_id: int | None = None
 
+    async def ensure_unchanged() -> None:
+        if scrub_redactions is not None and await scrub_redactions():
+            raise ConversationChangedError
+
     async def before_persist(included_runs: Sequence[AnyRunRecord]) -> None:
         nonlocal resolved_workspace
         if before_hook_registered:
-            if before_store is not None:
-                await before_store()  # Do not disclose events redacted while the summary request was outstanding.
             resolved_workspace = await emit_compaction_hook(
                 event_name=EVENT_COMPACTION_BEFORE,
                 scope=scope,
@@ -295,9 +298,9 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
                 kind=kind,
                 mode=mode,
                 workspace_root=resolved_workspace,
+                before_observer=ensure_unchanged if scrub_redactions is not None else None,
             )
-        if before_store is not None:
-            await before_store()
+        await ensure_unchanged()
 
     def on_chunk_committed(chunk: SummaryChunk) -> None:
         nonlocal summary_row_id
@@ -336,17 +339,24 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
 
     outcome = None
 
+    async def summary_is_current() -> bool:
+        return (
+            summary_row_id is not None
+            and await asyncio.to_thread(latest_summary_row_id, storage, session) == summary_row_id
+        )
+
+    async def ensure_summary_survives() -> None:
+        if not await summary_is_current():
+            raise ConversationChangedError
+        assert scrub_redactions is not None
+        await scrub_redactions()
+        if session.summary is None or session.summary.row_id != summary_row_id:
+            raise ConversationChangedError
+
     async def report(chunk: SummaryChunk, compacted_run_count: int, *, failed: bool = False) -> None:
         nonlocal outcome
         after_tokens = await asyncio.to_thread(estimate_tokens, session=session)
-        if (
-            kind == "idle"
-            and fork is None
-            and (
-                summary_row_id is None
-                or await asyncio.to_thread(latest_summary_row_id, storage, session) != summary_row_id
-            )
-        ):
+        if kind == "idle" and fork is None and not await summary_is_current():
             return
         logger.info(
             "Compaction summary generated",
@@ -355,7 +365,7 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
             compacted_runs=compacted_run_count,
             model=chunk.model_id,
         )
-        outcome = await _report_committed(
+        report_committed = _report_committed(
             CompactionOutcome(
                 mode=mode,
                 session_id=session.session_id,
@@ -380,7 +390,13 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
             complete=None if failed and kind != "idle" else complete,
             kind=kind,
             workspace_root=resolved_workspace,
+            before_observer=ensure_summary_survives if scrub_redactions is not None else None,
         )
+        try:
+            outcome = await report_committed
+        except ConversationChangedError:
+            if scrub_redactions is None:
+                raise
 
     try:
         await _rewrite_working_session_for_compaction(
@@ -770,6 +786,7 @@ async def _report_committed(
     kind: CompactionKind,
     hook_mode: CompactionMode | None = None,
     workspace_root: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT,
+    before_observer: Callable[[], Awaitable[None]] | None = None,
 ) -> CompactionOutcome:
     """Report the stored result to hooks, then to the lifecycle if one owns this compaction."""
     await emit_compaction_hook(
@@ -786,8 +803,13 @@ async def _report_committed(
         compacted_at=outcome.compacted_at,
         compacted_run_count=hook_run_count,
         workspace_root=workspace_root,
+        before_observer=before_observer,
     )
-    return await complete(outcome) if complete is not None else outcome
+    if complete is None:
+        return outcome
+    if before_observer is not None:
+        await before_observer()
+    return await complete(outcome)
 
 
 def iso_utc_now() -> str:

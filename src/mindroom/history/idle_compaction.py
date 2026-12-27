@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from itertools import takewhile
 from typing import TYPE_CHECKING, Literal
@@ -37,7 +38,7 @@ from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import ConversationChangedError, PendingIdleCompaction, owner_scope
+from mindroom.history.types import ConversationChangedError, PendingIdleCompaction, ScopeSummary, owner_scope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
@@ -59,7 +60,7 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
@@ -247,7 +248,7 @@ def _scheduled_replay_budgets(  # noqa: C901 - one pass across modern windows an
                 "compaction": {
                     "limit_tokens": int(input_limit),
                     "replay_plan": {
-                        "mode": "configured" | "limited" | "disabled" as mode,
+                        "mode": "configured" | "limited" | "disabled",
                         "estimated_tokens": int(history),
                     },
                     **decision,
@@ -256,8 +257,13 @@ def _scheduled_replay_budgets(  # noqa: C901 - one pass across modern windows an
                 static = total - history
                 if windows is not None:
                     trigger = decision.get("trigger_tokens")
-                    if type(trigger) is int and mode != "disabled":
-                        # Keep the latest sizing per effective window. Replace history, not the static prompt.
+                    if (
+                        type(trigger) is int
+                        and trigger > 0
+                        and input_limit > 0
+                        and decision.get("reason") not in ("scheduled_history_disabled", "missing_session")
+                    ):
+                        # A fitted summary-only replay still measured this consumer's static prompt.
                         windows[trigger, input_limit] = _replay_fit_target(trigger, input_limit, static) - static
                 elif history and input_limit > 0 and decision.get("reason") != "scheduled_history_disabled":
                     # LEGACY_COMPAT: Pre-upgrade scheduled runs did not persist their numeric raw cap.
@@ -660,19 +666,19 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
     static_tokens = limit - history_budget
     estimate = partial(estimate_prompt_visible_history_tokens, history_settings=inputs.history_settings, model=model)
 
-    def estimate_current_replay() -> int:
+    def estimate_replay(projected: ConversationSession, visible: Sequence[AnyRunRecord]) -> int:
         native = configure_native_history(
             model,
             plan=plan,
             history_settings=inputs.history_settings,
-            session=session,
+            session=projected,
             allowed=True,
-            runs=runs,
+            runs=visible,
             static_tokens=static_tokens,
         )
-        return estimate(session=session, template=with_native_history(ModelRequest(messages=()), native))
+        return estimate(session=projected, template=with_native_history(ModelRequest(messages=()), native))
 
-    before = await asyncio.to_thread(estimate_current_replay)
+    before = await asyncio.to_thread(estimate_replay, session, runs)
     if before <= trigger:
         return None
 
@@ -715,22 +721,32 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
     scope = owner_scope(session)
 
     def validate_chunk(chunk: SummaryChunk) -> None:
-        # Read only the newest runs past the proposed fold, not the full remaining backlog.
         folded_through = chunk.included_runs[-1].run_id
-        remaining = takewhile(lambda run: run.run_id != folded_through, reversed(session.runs))
-        # One extra conversation message keeps a truncated window from importing the leading replay stem.
-        retained = _cold_retained_runs((run for run in remaining if replays_in_scope(run, scope)), scheduled_limit + 1)
+        suffix = takewhile(lambda run: run.run_id != folded_through, reversed(session.runs))
+        remaining: Iterator[AnyRunRecord] = (run for run in suffix if replays_in_scope(run, scope))
+        if before <= history_budget:
+            ordinary = list(remaining)
+            ordinary.reverse()
+            projected = replace(session, runs=ordinary, summary=ScopeSummary(chunk.summary, datetime.now(UTC)))
+            if estimate_replay(projected, ordinary) > history_budget:
+                msg = "The summary and post-chunk tail may exceed the ordinary reply's input limit."
+                raise SummaryBudgetExceededError(msg)
+            remaining = reversed(ordinary)
+        if not budgets:
+            return
+        # Keep the backlog scan bounded for oversized scopes; the extra message prevents a false leading stem.
+        retained = _cold_retained_runs(remaining, scheduled_limit + 1)
         headroom = _scheduled_summary_headroom(replace(session, runs=retained), inputs.history_settings, budgets)
         if headroom is not None and _scheduled_summary_bound(chunk.summary) > headroom:
             msg = "The summary and post-chunk tail may exceed a capped schedule's replay budget."
             raise SummaryBudgetExceededError(msg)
 
-    async def scrub() -> None:
-        if redactions is not None and await remove_history_of_redacted_events(storage, session, redactions):
-            raise ConversationChangedError
+    async def scrub_redactions() -> bool:
+        return redactions is not None and bool(await remove_history_of_redacted_events(storage, session, redactions))
 
     async def cold_send(_body: Mapping[str, object]) -> None:
-        await scrub()
+        if await scrub_redactions():
+            raise ConversationChangedError
         if on_dispatch is not None:
             on_dispatch()
         elif before_request is not None:
@@ -743,6 +759,6 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
         max_summary_tokens=cap,
         before_tokens=before,
         keep_recent_runs=keep_recent_runs,
-        validate_chunk=validate_chunk if budgets else None,
-        before_store=scrub,
+        validate_chunk=validate_chunk if budgets or before <= history_budget else None,
+        scrub_redactions=scrub_redactions if redactions is not None else None,
     )

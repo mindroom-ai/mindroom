@@ -3063,6 +3063,142 @@ async def test_cold_idle_reports_only_its_surviving_chunk(  # noqa: C901, PLR091
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovers", [False, True])
+async def test_cold_idle_uses_the_latest_measured_summary_only_schedule(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    recovers: bool,
+) -> None:
+    """A positive cap with no fitting raw runs still measures how much summary the next tick can replay."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    case.config.models["schedule"].context_window = 2_100
+    schedule = ScriptedModel(
+        [],
+        identity=model_identity(case.config.models["schedule"]),
+        token_counter=TokenCounter(estimate=utf8_byte_bound),
+    )
+    prior_text, new_text = "Past recap.", "Detailed recap. " * 26
+    session = _stored(store)
+    compact_runs(store, session, [session.runs[0].run_id], prior_text)
+    raw = "Recent detail. " * 14
+    session.runs[-1].messages[0].content = raw
+    assert store.save_interrupted_record(session, session.runs[-1]) == "written"
+    tight = "x" * (1_600 - estimate_summary_text_tokens(prior_text, schedule) - 80)
+    prompts = (tight, "Check") if recovers else ("Check", tight)
+    case.compaction.enabled = False  # Exercise the real replay fitter without a foreground text fold.
+    for index, prompt in enumerate(prompts):
+        tick = await _prepare_tick(case, schedule, "schedule", 2, prompt=prompt)
+        assert tick.summary is not None
+        assert bool(tick.history) is (prompt != tight)
+        replay = tick.prepared_history.replay_plan
+        assert replay is not None
+        if prompt == tight:
+            assert replay.mode == "disabled"
+            assert replay.estimated_tokens > 0
+        run = _run(f"same-task-{index}", raw, at=_T0 + 11 + index)
+        run.model_name = "schedule"
+        _stamp_prepared_tick(run, tick, limit=2, task_id="same-task")
+        assert store.save_run(session, run, record_usage=False) == "written"
+
+    case.compaction.enabled = True
+    case.xml.turns[:] = [summary_steps(new_text)]
+    await case.run_after_quiet(60)
+    case.compaction.enabled = False
+    repeat = await _prepare_tick(case, schedule, "schedule", 2, prompt=prompts[-1])
+    assert repeat.summary is not None
+    assert repeat.summary.text == (new_text.strip() if recovers else prior_text)
+    assert len(case.xml.requests) == int(recovers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_oversized", [False, True])
+async def test_cold_idle_keeps_a_fitting_ordinary_replay_within_the_hard_limit_between_chunks(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    already_oversized: bool,
+) -> None:
+    """An intermediate fold must not overflow a fitting ordinary request just because the final suffix will fit."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch, older_runs=1)
+    case.compaction.threshold_tokens = 4_000
+    case.config.models["summary"].context_window = 6_000
+    session = _stored(store)
+    stem, bulk, _latest = session.runs
+    stem.messages[0].content = "Old unimportant detail. " * 50
+    bulk.messages[0].content = _LARGE * 2
+    assert store.save_interrupted_record(session, bulk) == "written"
+    before = estimate_prompt_visible_history_tokens(
+        session=session,
+        history_settings=case.config.resolve_scope("agent").history_settings,
+        model=case.model,
+    )
+    static = 11_500 - before + (100 if already_oversized else -100)
+    stem.model_name = "default"
+    assert stem.metadata is not None
+    stem.metadata[AI_RUN_METADATA_KEY] = {
+        "prepared_context": {"tokens": static},
+        "compaction": {"replay_plan": {"mode": "configured", "estimated_tokens": 0}},
+    }
+    assert store.save_interrupted_record(session, stem) == "written"
+    # An already-over-limit pass can commit a useful reduction shorter than the first run's replay.
+    summary = "Recap." if already_oversized else "Long intermediate recap. " * 100
+
+    async def stop_before_next_commit() -> None:
+        msg = "Synthetic second-chunk failure"
+        raise RuntimeError(msg)
+
+    case.xml.turns[:] = [summary_steps(summary), [Await(stop_before_next_commit)]]
+    await case.run_after_quiet(60)
+    first_request = str(case.xml.requests[0].messages[-1].content)
+    assert "Old unimportant detail" in first_request
+    assert "fictional project" not in first_request
+    saved = _stored(store)
+    assert (saved.summary.text if saved.summary else None) == (summary if already_oversized else None)
+    assert (read_scope_state(saved).pending_idle_compaction is not None) is already_oversized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["before", "after", "unrelated-tail", "last-observer"])
+async def test_cold_idle_rechecks_redactions_between_observers(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    """Two real observers cannot both see a source erased while the first observer is running."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    event = EVENT_COMPACTION_BEFORE if boundary == "before" else EVENT_COMPACTION_AFTER
+    delivered: list[bool] = []
+
+    @hook(event)
+    async def first(ctx: CompactionHookContext) -> None:
+        delivered.append(any("Old unimportant detail" in line.text for line in ctx.transcript))
+        await asyncio.sleep(0)
+        if boundary != "last-observer":
+            deleted = "$event-latest" if boundary == "unrelated-tail" else "$event-warm"
+            case.bot.redactions[deleted] = None
+
+    @hook(event)
+    async def following(ctx: CompactionHookContext) -> None:
+        delivered.append(any("Old unimportant detail" in line.text for line in ctx.transcript))
+
+        if boundary == "last-observer":
+            case.bot.redactions["$event-warm"] = None
+
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("observer", [first, following])]))
+    await case.run_after_quiet(60)
+
+    survives = boundary == "unrelated-tail"
+    assert delivered == ([True, True] if survives or boundary == "last-observer" else [True])
+    saved = _stored(store)
+    assert (saved.summary is not None) is survives
+    assert (read_scope_state(saved).pending_idle_compaction is not None) is survives
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("folded", "malformed"), [(False, False), (True, False), (True, True)])
 async def test_cold_idle_keeps_both_task_budgets_on_the_same_alias(
     idle_compaction_env: _Environment,
