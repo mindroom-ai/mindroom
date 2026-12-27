@@ -956,9 +956,16 @@ async def test_real_response_keeps_configured_tools_behind_bash_after_deferred_c
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="optional long role " * 500,
-        tools=["shell", "thread_model", {"calculator": {"defer": defer}}, {"code_mode": {"defer": True}}],
+        tools=[
+            "shell",
+            "thread_model",
+            {"calculator": {"defer": defer}},
+            {"code_mode": {"defer": True}},
+            {"compact_context": {"defer": True}},
+        ],
         memory_backend="file",
     )
+    runtime.config.models["default"].context_window = 200_000
     persist_entity_accounts(runtime.config, runtime.runtime_paths)
     runtime.config.models["other"] = runtime.config.models["default"].model_copy(update={"id": "other-model"})
     owners = []
@@ -1025,6 +1032,7 @@ async def test_real_response_keeps_configured_tools_behind_bash_after_deferred_c
     assert "done" in result.text
     first_prompt = system_text(models["default"].requests[0].messages)
     assert "code_mode" not in first_prompt
+    assert "You can also compact sooner with `compact_context`" in first_prompt
     prefix = "Toolkits callable through mindroom-agent: "
     roster = next(line.removeprefix(prefix) for line in first_prompt.splitlines() if line.startswith(prefix))
     assert {"shell", "calculator", "thread_model"} <= set(roster.split(", "))
