@@ -81,6 +81,7 @@ from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_responder_access
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
 )
@@ -2506,17 +2507,24 @@ async def test_build_call_tools_hides_offered_functions_needing_text_chat(
 
 
 @pytest.mark.asyncio
-async def test_realtime_call_offers_ordinary_shell_but_not_named_workers(tmp_path: Path) -> None:
-    """Named workers need a responder turn, not direct realtime tool dispatch."""
+async def test_realtime_call_offers_named_workers_only_to_its_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct tools have no turn owner, but a subagent started by the call owns its turn."""
     runtime_paths = scratch_runtime_paths(tmp_path)
     config = _ollama_config(
         runtime_paths,
         tools=["shell"],
         worker_tools=[],
         named_workers=2,
+        delegate_to=[AGENT],
         include_default_tools=False,
     )
     config.defaults.allow_shell_without_worker = True
+    with_responder_access(config, AGENT, users=[REQUESTER])
+    child = ScriptedModel([answer("Child finished.")])
+    install_model_providers(monkeypatch, {"default": child})
     context = _runtime_context(config=config, runtime_paths=runtime_paths, target=_room_target())
     with idle_worker_cleanup_owner(auxiliary_scratch=True):
         assert "run_worker_command" in _cached_call_build(config, runtime_paths, context).spec.model_functions
@@ -2529,10 +2537,14 @@ async def test_realtime_call_offers_ordinary_shell_but_not_named_workers(tmp_pat
             requester_id=REQUESTER,
             authorize_operation=_authorized_call_operation,
         )
+        tools = dict(zip(_tool_names(tooling.tools), tooling.tools, strict=True))
+        assert "run_shell_command" in tools
+        assert "run_worker_command" not in tools
+        result = await tools["run_subagent"]({"agent_name": AGENT, "task": "Check the build."})
 
-    names = _tool_names(tooling.tools)
-    assert "run_shell_command" in names
-    assert "run_worker_command" not in names
+    assert "Child finished." in result
+    [request] = child.requests
+    assert "run_worker_command" in {tool.name for tool in request.tools}
 
 
 @pytest.mark.asyncio

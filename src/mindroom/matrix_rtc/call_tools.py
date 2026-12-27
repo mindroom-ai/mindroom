@@ -682,12 +682,7 @@ async def build_call_tools(
         TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
     )
     active_model_name = turn_model.model_name
-    call_function_filter = functools.partial(
-        _function_available_during_call,
-        config=config,
-        agent_name=agent_name,
-        realtime=not enable_responder,
-    )
+    call_function_filter = functools.partial(_function_available_during_call, config=config, agent_name=agent_name)
     context = replace(context, active_model_name=active_model_name, tool_function_filter=call_function_filter)
     execution_identity = context.execution_identity
     resolved_instructions_room_id = instructions_room_id or room_id
@@ -788,7 +783,9 @@ async def build_call_tools(
                 knowledge=knowledge_resolution.knowledge,
                 plugins=context.plugins,
                 include_interactive_questions=False,
-                tool_function_filter=lambda fn: not fn.requires_native_run and call_function_filter(fn),
+                tool_function_filter=lambda fn: (
+                    not fn.requires_native_run and fn.name != "run_worker_command" and call_function_filter(fn)
+                ),
                 refresh_scheduler=refresh_scheduler,
                 eager_deferred_tools=True,
                 inline_tools=True,
@@ -1383,11 +1380,8 @@ def _function_available_during_call(
     *,
     config: Config,
     agent_name: str,
-    realtime: bool,
 ) -> bool:
-    """Keep functions that can complete without text UI or, in realtime, a responder turn."""
-    if realtime and function.name == "run_worker_command":
-        return False
+    """Keep only functions whose execution can complete without text UI."""
     unavailable = _function_requires_text_chat(function, config, agent_name=agent_name)
     if unavailable:
         logger.debug("call_tool_hidden_needs_text_chat", tool=function.name, agent=agent_name)
