@@ -51,13 +51,18 @@ def _no_connection() -> HTTPException:
     return HTTPException(404, "No Matrix account connection is available", headers=CONNECTIONS_HEADERS)
 
 
+def _project_availability(status: MatrixAccountStatus, can_connect: bool) -> MatrixAccountStatus:
+    return status if can_connect else replace(status, available=False)
+
+
 @router.get("")
 async def matrix_account(owner: _CurrentOwner) -> MatrixAccountStatus:
     """Read this person's login status and any pending device code."""
     paths, user_id = owner.runtime_paths, owner.owner.authenticated_user_id
-    if not _can_connect(owner) and not await MATRIX_LOGINS.has_login(paths, user_id):
+    can_connect = _can_connect(owner)
+    if not can_connect and not await MATRIX_LOGINS.has_login(paths, user_id):
         raise _no_connection()
-    return await MATRIX_LOGINS.snapshot(paths, user_id)
+    return _project_availability(await MATRIX_LOGINS.snapshot(paths, user_id), can_connect)
 
 
 @router.post("")
@@ -77,7 +82,8 @@ async def cancel_pending(
 ) -> MatrixAccountStatus:
     """Cancel this person's pending login without touching any saved grant."""
     require_connections_api_mutation(request)
-    return await MATRIX_LOGINS.cancel_pending(owner.runtime_paths, owner.owner.authenticated_user_id)
+    status = await MATRIX_LOGINS.cancel_pending(owner.runtime_paths, owner.owner.authenticated_user_id)
+    return _project_availability(status, _can_connect(owner))
 
 
 @router.delete("")
@@ -88,4 +94,4 @@ async def disconnect(request: Request, owner: _CurrentOwner, _body: EmptyMutatio
         status = await MATRIX_LOGINS.disconnect(owner.runtime_paths, owner.owner.authenticated_user_id)
     except OSError:
         raise HTTPException(503, "Could not delete the saved Matrix login.", headers=CONNECTIONS_HEADERS) from None
-    return status if _can_connect(owner) else replace(status, available=False)
+    return _project_availability(status, _can_connect(owner))

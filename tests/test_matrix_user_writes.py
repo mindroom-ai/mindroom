@@ -84,7 +84,7 @@ REACTION_KEY = "emoji must be one emoji, at most 8 characters and without spaces
 MEGOLM = {"algorithm": "m.megolm.v1.aes-sha2"}
 # What a send to Bob, who has no DM with the owner, answers.
 NO_DM = (
-    f"There is no DM with {BOB} yet. Your owner can start one in their Matrix client, "
+    f"There is no DM with {BOB} yet. The requester can start one in their Matrix client, "
     "or you can make a room with create_room, invite them, and send to that room."
 )
 ROOM_UNCONFIRMED = (

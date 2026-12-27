@@ -484,7 +484,10 @@ async def test_isolation_no_fallback_for_rejected_login_and_failed_revoke(
 
 
 @pytest.mark.asyncio
-async def test_gate_cancel_and_saved_entry(portal: tuple[httpx.AsyncClient, RuntimePaths]) -> None:
+async def test_gate_cancel_and_saved_entry(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+) -> None:
     client, paths = portal
     assert (await client.get(_PATH)).status_code == 401
     assert (await client.get(f"{_PATH}?user_id={_BOB}", headers=_identity(_ALICE))).status_code == 400
@@ -499,10 +502,17 @@ async def test_gate_cancel_and_saved_entry(portal: tuple[httpx.AsyncClient, Runt
     assert (await client.delete(_PENDING, headers=_identity(_ALICE))).json()["state"] == "disconnected"
     await _login(client)
     assert (await client.delete(_PENDING, headers=_identity(_ALICE))).json()["state"] == "connected"
+    homeserver.refresh_error = 401
+    assert "Reconnect" in (await _tool(paths))["message"]
     _publish(paths, toolkit=False)
     assert (await client.get(_PATH, headers=_identity(_BOB))).status_code == 404
-    assert (await _get(client))["state"] == "connected"
+    status = await _get(client)
+    assert status["state"] == "reconnect"
+    assert not status["available"]
     assert (await client.post(_PATH, headers=_identity(_ALICE), json={})).status_code == 404
+    cancelled = (await client.delete(_PENDING, headers=_identity(_ALICE))).json()
+    assert cancelled["state"] == "reconnect"
+    assert not cancelled["available"]
     status = (await client.delete(_PATH, headers=_identity(_ALICE))).json()
     assert status["state"] == "disconnected"
     assert not status["available"]

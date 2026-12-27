@@ -636,7 +636,7 @@ async def _direct_room(client: nio.AsyncClient, person: str, them: str) -> str:
         if isinstance(room_id, str) and await _only_the_two(client, room_id, person, them):
             return room_id
     msg = (
-        f"There is no DM with {them} yet. Your owner can start one in their Matrix client, "
+        f"There is no DM with {them} yet. The requester can start one in their Matrix client, "
         "or you can make a room with create_room, invite them, and send to that room."
     )
     raise MatrixRequestError(msg)
