@@ -1460,6 +1460,61 @@ def test_retired_chat_ui_approval_requires_equivalent_open_ui_policy(tmp_path: P
     assert [rule.match for rule in config.tool_approval.rules] == ["open_settings", "open_panel", "open_ui"]
 
 
+@pytest.mark.parametrize(
+    ("match", "argument", "value", "retired", "destination"),
+    [
+        ("open_*", "panel", "computer", "open_panel", "room/panel/computer"),
+        ("open_*", "section", "account", "open_settings", "settings/account"),
+        (["open_panel", "open_ui"], "panel", "computer", "open_panel", "room/panel/computer"),
+    ],
+    ids=["wildcard-panel", "wildcard-section", "list-panel"],
+)
+def test_retired_chat_ui_approval_arguments_require_destination(
+    tmp_path: Path,
+    match: str | list[str],
+    argument: str,
+    value: str,
+    retired: str,
+    destination: str,
+) -> None:
+    """A shared name match does not preserve approval filters on retired arguments."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    raw["tool_approval"] = {
+        "rules": [
+            {"match": "find_ui", "action": "auto_approve"},
+            {"match": match, "arguments": {argument: value}, "action": "require_approval"},
+        ],
+    }
+    with pytest.raises(
+        ConfigRuntimeValidationError,
+        match=rf"tool_approval\.rules\[1\].*{retired}.*{argument}.*open_ui.*"
+        + re.escape(f"arguments: {{destination: {destination}}}"),
+    ):
+        _validated_config(tmp_path, raw)
+
+
+@pytest.mark.parametrize("destination", ["room/panel/computer", "settings/account"])
+def test_chat_ui_approval_accepts_destination_and_unrelated_panel_filters(tmp_path: Path, destination: str) -> None:
+    """Destination rules work, and filters that cannot target the old built-ins remain valid."""
+    raw = _base_config_data()
+    raw["agents"]["code"]["tools"] = ["chat_ui"]  # type: ignore[index]
+    raw["tool_approval"] = {
+        "rules": [
+            {"match": "open_ui", "arguments": {"destination": destination}, "action": "require_approval"},
+            {"match": ["open_ui", "plugin_panel"], "arguments": {"panel": "computer"}, "action": "require_approval"},
+            {
+                "match": "open_*",
+                "arguments": {"panel": "computer"},
+                "mcp_read_only": True,
+                "action": "require_approval",
+            },
+        ],
+    }
+    rule, *_ = _validated_config(tmp_path, raw).tool_approval.rules
+    assert rule.fixed_arguments_match({"destination": destination}) == "full"
+
+
 def test_excluding_a_disabled_chat_ui_function_keeps_the_toolkit(tmp_path: Path) -> None:
     """An operator may exclude show_canvas defensively; that must not drop the other chat_ui functions."""
     raw = _base_config_data()
