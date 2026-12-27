@@ -18291,6 +18291,7 @@ depends_on = [
     "mindroom.skill_learning.library",
     "mindroom.skill_learning.transcript",
     "mindroom.tool_system.skill_usage",
+    "mindroom.config.model_policy",
     "mindroom.tool_system.skills",
 ]
 visibility = ["mindroom.cli.skills", "mindroom.skill_learning.auto_compact"]
