@@ -22233,7 +22233,7 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.75 adds [model stages](#model-stages).
+Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
 
@@ -23742,11 +23742,13 @@ Invalid settings fail preparation without replacing the published generation; pl
 The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
 A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
 The stage is responsible for projecting the history it passes to the adapter.
-A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values.
-The projection must apply the same deterministic request rewrite for sizing and identity, without performing network I/O; use `inputs` when state affects that rewrite.
+A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
+`RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
+Pass `inputs` when state affects the rewrite.
 The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
 Raise `ModelStageError` to refuse a request without retry or failover.
 Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
+The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.
 
 ## Memory backends
 
