@@ -154,10 +154,13 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/) for invocation form
 
 ## Run commands in named workers
 
-`workers run` runs one command in a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) of the current reply, so one shell script can spread work over several workers.
+`workers run` runs one command in a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) of the current run, so one shell script can spread work over several workers.
 It calls the agent's `run_worker_command` with the same eligibility and approval rules.
 Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
 Repeat `--input PATH` or `--output PATH` for [explicit workspace files](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers); those files travel separately from stdin, stdout, and stderr.
+For an empty off-cluster or auxiliary scratch worker, repeat `--env NAME` to send selected exported variables from the calling shell for that command only.
+Only the names go in tool arguments and approval cards.
+If the calling shell is lost while waiting for approval, the saved call cannot recover its exports; submit a fresh command from a shell that has them.
 
 With `--output`, the CLI reports a zero command exit only after all requested files reach the workspace; a nonzero command exit does not publish them.
 If collecting or publishing a file fails after a successful command exit, `workers run` exits with `255` and reports `Command ended, but file transfer failed:` with the reason and call ID on stderr.
@@ -165,7 +168,7 @@ If publication fails partway through, the diagnostic lists the paths already pub
 The CLI does not automatically rerun the command or retry delivery; check the workspace and reconcile any command side effects before retrying.
 
 ```bash
-mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--environment ALIAS] [--input PATH]... [--output PATH]... [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
+mindroom-agent workers run NAME [--resource-profile small|standard|large] [--sandbox] [--mount-dir DIR] [--mount-read-only] [--environment ALIAS] [--input PATH]... [--output PATH]... [--env NAME]... [--timeout SECONDS] [--tail LINES] -- COMMAND [ARG...]
 ```
 
 The command is everything after `--`. Multiple arguments run as the exact argument list. A single argument runs as an executable unless it contains whitespace or shell syntax, in which case Bash interprets it as a command line.
@@ -188,7 +191,7 @@ Cancelling a command that is waiting for approval does not withdraw its approval
 | --- | --- |
 | The command's exit code | The command ran in the named worker; a command a signal killed exits with 128 plus the signal's number, such as `137` |
 | `124` | The command was stopped at `--timeout`; `mindroom-agent: stopped after Ns` is on stderr |
-| `125` | Refused before any command ran: the CLI could not send the command (it runs in a background script, or has no MindRoom authority in its environment), the submission was answered with any `4xx` (also a `408` or `429` from a proxy in front of MindRoom), or the call was a named-worker refusal (a limit, scope, or size conflict, a call outside a reply, or an agent that named workers are not offered to); the reason is on stderr |
+| `125` | Refused before any command ran: the CLI could not send the command (it runs in a background script, or has no MindRoom authority in its environment), the submission was answered with any `4xx` (also a `408` or `429` from a proxy in front of MindRoom), or the call was a named-worker refusal (a limit, scope, or size conflict, a call without a live shell grant, or an agent that named workers are not offered to); the reason is on stderr |
 | `126` | The command's program is in the named worker but may not be executed (no execute bit, or a directory), or its path goes through a file; stderr says `PROGRAM: Permission denied` or `PROGRAM: Not a directory` |
 | `127` | The command's program was not found in the named worker, or a file it needs to start, such as a script's interpreter, is missing; stderr says `NAME: command not found`, `PATH: No such file or directory`, or `PROGRAM: cannot execute: required file not found` |
 | `255` | Output delivery failed after the command ended, or the command's outcome may be unknown after submission (for example, a failed or cancelled receipt, projection failure, or lost output stream); the reason and call ID are on stderr |

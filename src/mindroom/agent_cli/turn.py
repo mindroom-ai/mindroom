@@ -82,6 +82,7 @@ from mindroom.tool_system.runtime_context import (
     retained_runtime_attachment_ids,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
+from mindroom.tool_system.tool_environment import worker_env_scope
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.workers.named import named_shell_refusal
@@ -1165,6 +1166,7 @@ class LiveTurnTools(TurnToolBridge):
             async with display_progress(partial(self._show_progress, call), limit=_MAX_PROGRESS_LENGTH) as report:
                 with (
                     structured as metadata,
+                    worker_env_scope(operation.worker_env),
                     call_progress_sink_scope(
                         report,
                         on_refused=mark_refused,

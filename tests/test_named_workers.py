@@ -1799,7 +1799,7 @@ def test_a_minimal_agent_is_told_of_named_workers_only_when_it_may_run_them(
     if off_cluster and named_workers:
         assert "empty Kubernetes scratch" in prompt
         assert "Mounts are unavailable" in prompt
-        assert "Supply inputs explicitly" in prompt
+        assert "Use `--input` for files and `--env` for exported variables" in prompt
         assert "ordinary Bash commands stay local" in prompt
 
 
@@ -3386,6 +3386,7 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
         (("--environment", "other"), "configured", 125, b"locked"),
         (("--output", "never.txt"), "read-only", 125, b"outputs"),
         (("--environment", "tools"), "configured", 255, b"stream failed"),
+        (("--env", "EXAMPLE_CLI_EXPORT"), "cli-exports", 255, b"stream failed"),
         ((), "plugin-veto", 255, b"Shell guard denied this command"),
         (("--sandbox",), "plugin-isolated", 255, b"stream failed"),
     ],
@@ -3395,6 +3396,7 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
         "conflicting-alias",
         "read-only-output",
         "no-runner-exit",
+        "cli-exports",
         "plugin-veto",
         "plugin-isolated",
     ],
@@ -3444,9 +3446,9 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
                 ),
             },
         )
-    if lane == "read-only":
+    if lane in {"read-only", "cli-exports"}:
         paths = scratch_paths
-        shell, config = _scratch_shell(paths, read_only=True)
+        shell, config = _scratch_shell(paths, read_only=lane == "read-only")
     else:
         config = _CONFIG
         shell, _target = _worker_shell(paths, config)
@@ -3470,6 +3472,8 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
     plugins = HookRegistry.from_plugins([_plugin("guard", [guard, environment])])
     policy = detached_policy(plugins, config=config, runtime_paths=paths)
     catalog.authority = _tool_context(paths, config=config)
+    if lane == "cli-exports":
+        monkeypatch.setenv("EXAMPLE_CLI_EXPORT", "value-only-in-calling-shell")
     if lane.startswith("plugin-"):
         catalog.middleware = (policy,)
         catalog.authority = replace(catalog.authority, hooks=HookBindings(registry=plugins))
@@ -3529,6 +3533,12 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
                 assert (len(backend.specs), len(posts)) == tuple(n + expected_dispatches for n in before)
                 if lane == "plugin-veto":
                     assert seen == [("before", "w"), ("before", "native")]
+                if lane == "cli-exports":
+                    request = posts[-1][1]
+                    assert request["execution_env"] == {"EXAMPLE_CLI_EXPORT": "value-only-in-calling-shell"}
+                    assert request["environment"]["set_names"] == ["EXAMPLE_CLI_EXPORT"]
+                    assert "value-only-in-calling-shell" not in repr(request["kwargs"])
+                    assert "value-only-in-calling-shell" not in repr(owner._calls)
                 if lane == "plugin-isolated":
                     assert seen == [("before", "w"), ("environment", "w")]
                     assert backend.specs[-1].sandbox is not None

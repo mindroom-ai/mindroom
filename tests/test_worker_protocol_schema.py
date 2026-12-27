@@ -195,11 +195,20 @@ def test_a_call_that_opts_in_carries_its_field_which_an_older_peer_refuses() -> 
 
 @pytest.mark.parametrize(
     "paths",
-    [["../outside"], ["nested/.hidden"], ["/absolute"], ["same", "same"], ["dir", "dir/file"]],
+    [["../outside"], ["/absolute"], ["same", "same"], ["dir", "dir/file"]],
 )
 def test_worker_file_selection_refuses_unconfined_or_conflicting_names(paths: list[str]) -> None:
     """Both transfer directions accept only distinct workspace-relative filenames."""
-    with pytest.raises(ValidationError, match="Transfer paths"):
+    for direction in ("inputs", "outputs"):
+        with pytest.raises(ValidationError, match="Transfer paths"):
+            protocol.WorkerFileSelection.model_validate({direction: paths})
+
+
+def test_worker_file_selection_accepts_hidden_inputs_but_not_hidden_outputs() -> None:
+    """Dot-prefixed paths are transferable only from the authorized workspace to scratch."""
+    paths = [".env", ".config/settings"]
+    assert protocol.WorkerFileSelection(inputs=paths).inputs == paths
+    with pytest.raises(ValidationError, match="Output paths must not be hidden"):
         protocol.WorkerFileSelection(outputs=paths)
 
 

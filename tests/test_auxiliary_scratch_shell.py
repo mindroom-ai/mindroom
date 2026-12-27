@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import queue
 import subprocess
 import sys
@@ -106,40 +107,23 @@ def test_unsafe_auxiliary_config_cannot_lease_any_backend(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("overrides", "workflow_owner"),
-    [
-        ({"_matrix_reply_available": False}, False),
-        ({"_interactive_reply_author": None}, False),
-        ({"_delegated_child": True}, False),
-        ({"automation_origin": "scheduled"}, False),
-        ({"requester_id": "@someone-else:example.org"}, False),
-        ({}, True),
-        (None, False),  # detached; the retained toolkit still has its original requester and agent
-    ],
-)
-async def test_retained_shell_refuses_named_dispatch_without_the_reply_capability(
+@pytest.mark.parametrize("detached", [False, True])
+async def test_retained_shell_refuses_dispatch_without_live_grant(
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
-    overrides: dict[str, object] | None,
-    workflow_owner: bool,
+    detached: bool,
 ) -> None:
-    """A retained function cannot start scratch from a synthetic, delegated, automated, or detached call."""
+    """A retained function is not authority, whether or not the caller has a live runtime context."""
     lease = Mock(side_effect=AssertionError("no worker manager should be leased"))
     monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lease)
-    context = None if overrides is None else replace(reply, **overrides)
     with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(reply):
         run = _offered_entrypoint(_shell(paths, config), "run_worker_command")
         async with execution_resources(response=True):
-            with (
-                tool_runtime_context(context),
-                named.named_worker_owner("workflow-synthetic-shell") if workflow_owner else nullcontext(),
-            ):
-                with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
+            with tool_runtime_context(None if detached else replace(reply, _matrix_reply_available=False)):
+                with pytest.raises((named.NamedWorkerError, PermissionError), match="live"):
                     await run(args="printf wrong", worker="backend")
-                assert toolkit_function(_shell(paths, config), "run_worker_command") is None
     lease.assert_not_called()
 
 
@@ -528,7 +512,7 @@ async def test_stop_retains_an_auxiliary_command_that_requested_output(  # noqa:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unavailable", ["auth", "cleanup", "non-interactive"])
+@pytest.mark.parametrize("unavailable", ["auth", "cleanup", "opt-out"])
 async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
     paths: RuntimePaths,
     config: Config,
@@ -540,8 +524,8 @@ async def test_unavailable_auxiliary_selectors_do_not_become_local_commands(
     if unavailable == "auth":
         paths = replace(paths, process_env={**paths.process_env, "MINDROOM_SCRATCH_WORKER_AUTH_TOKEN": ""})
         reply = replace(reply, runtime_paths=paths)
-    if unavailable == "non-interactive":
-        reply = replace(reply, _interactive_reply_author=None)
+    if unavailable == "opt-out":
+        config.agents["code"].named_workers = 0
     mark = tmp_path / "refused"
     selectors = [
         *({"worker": value} for value in ("backend", "null", "none", " Null ", False)),
@@ -657,12 +641,13 @@ def test_stalled_auxiliary_reply_retirement_does_not_hold_process_shutdown(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_explicit_files_use_the_authorized_workspace_and_require_success(
+async def test_explicit_files_use_the_authorized_workspace_and_require_success(  # noqa: PLR0915 - transfers share one live runner
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The authenticated shell exchange stages bytes and collects exactly what was requested on success."""
     from tests.terminal.conftest import RUNNER_TOKEN, serve_runner  # noqa: PLC0415
@@ -678,28 +663,54 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success(
 
     monkeypatch.setattr(backend, "ensure_worker", reach)
     workspace = reply.agent_workspace_root(create=True)
-    (workspace / "sample").write_bytes(b"\0\xff\n")
+    (workspace / ".sample").write_bytes(b"\0\xff\n")
     (workspace / "empty").touch()
+    value = "invented-test-value"
+    paths = replace(paths, process_env={**paths.process_env, "SCRATCH_TEST_VALUE": value, "RUNTIME_ONLY": value})
+    reply = replace(reply, runtime_paths=paths)
     try:
         with (
             idle_worker_cleanup_owner(auxiliary_scratch=True),
             tool_runtime_context(reply),
             background_runtime_scope(paths, runtime),
         ):
-            shell = _shell(paths, config)
+            shell = _shell(paths, config, extra_env_passthrough="SCRATCH_TEST_VALUE")
             actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
             async with execution_resources(response=True, jobs_enabled=False):
+                empty = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {"worker": "copy", "args": 'test ! -e .sample && test -z "${SCRATCH_TEST_VALUE+x}"'},
+                )
+                assert not empty.is_error, empty.content
+                missing_env = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {"worker": "copy", "args": "true", "pass_env": ["RUNTIME_ONLY"]},
+                )
+                assert missing_env.is_error
+                assert "RUNTIME_ONLY" in missing_env.content
                 good = await call_job_tool(
                     actor,
                     "run_worker_command",
                     {
                         "worker": "copy",
-                        "args": "cp sample result; cp empty zero",
-                        "inputs": ["sample", "empty"],
+                        "args": (
+                            'test "$(printf %s "$SCRATCH_TEST_VALUE" | sha256sum | cut -d" " -f1)" '
+                            f" = {hashlib.sha256(value.encode()).hexdigest()} && cp .sample result && cp empty zero"
+                        ),
+                        "inputs": [".sample", "empty"],
+                        "pass_env": ["SCRATCH_TEST_VALUE"],
                         "outputs": ["result", "zero"],
                     },
                 )
                 assert not good.is_error, good.content
+                again = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {"worker": "copy", "args": 'test -z "${SCRATCH_TEST_VALUE+x}"'},
+                )
+                assert not again.is_error, again.content
                 failed = await call_job_tool(
                     actor,
                     "run_worker_command",
@@ -744,6 +755,7 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success(
         await runtime.shutdown()
         server.should_exit = True
         await serving
+    assert value not in caplog.text
     assert (workspace / "result").read_bytes() == b"\0\xff\n"
     assert (workspace / "zero").read_bytes() == b""
     assert not (workspace / "refuse").exists()

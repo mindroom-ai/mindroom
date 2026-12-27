@@ -10,6 +10,7 @@ import hashlib
 import inspect
 import math
 import os
+import re
 import secrets
 import weakref
 from contextlib import contextmanager, nullcontext, suppress
@@ -36,7 +37,6 @@ from mindroom.constants import (
 )
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.runtime_env_policy import (
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     scrub_active_service_venv_env,
@@ -44,8 +44,13 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
+from mindroom.terminal.session import SupportsTerminalLaunch
 from mindroom.timing import reply_timing_binding
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.context_scope import (
+    current_tool_call,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+)
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
@@ -54,6 +59,7 @@ from mindroom.tool_system.progress import report_tool_metadata, structured_resul
 from mindroom.tool_system.runtime_context import (
     WorkerProgressEvent,
     WorkerProgressPump,
+    current_execution_identity,
     get_call_output_stream,
     get_call_progress_sink,
     get_worker_progress_pump,
@@ -62,7 +68,7 @@ from mindroom.tool_system.runtime_context import (
     note_call_refusal,
 )
 from mindroom.tool_system.sync_entrypoint import run_sync_tool_entrypoint
-from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
+from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment, current_worker_env
 from mindroom.tool_system.tool_function import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutcome,
@@ -83,6 +89,7 @@ from mindroom.tool_system.worker_proxy_client import (
 )
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
+    ToolExecutionIdentity,
     build_agent_toolkit_worker_target,
     normal_worker_key,
     placement_worker_key,
@@ -108,7 +115,6 @@ from mindroom.workers.models import (
 from mindroom.workers.named import (
     NamedWorkerCall,
     NamedWorkerError,
-    auxiliary_scratch_reply,
     ensure_named_worker,
     named_shell_refusal,
     named_worker_call,
@@ -146,7 +152,6 @@ if TYPE_CHECKING:
     from mindroom.timing import ReplyTimingBinding
     from mindroom.tool_system.placement import SandboxProxyConfig
     from mindroom.tool_system.registry import ToolRegistry
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
     from mindroom.workers.runtime import PrimaryWorkerManagerLease
@@ -1115,6 +1120,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
     named: NamedWorkerCall | None = None,
     required_placement: WorkerPlacement | None = None,
     files: WorkerFileSelection | None = None,
+    pass_env: object = None,
 ) -> object:
     runtime_paths = stand_ins.runtime_paths
     tool_name = stand_ins.tool_name
@@ -1130,7 +1136,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         _check_live_named_shell,
         stand_ins,
         auxiliary_scratch=auxiliary_scratch,
-        require_grant=files is not None,
+        require_grant=files is not None or bool(pass_env),
     )
     if named is not None and files is None:
         authorize_named_shell()
@@ -1144,6 +1150,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         if files is not None
         else (None, None)
     )
+    env = _named_shell_env(stand_ins, pass_env)
     wire_args, wire_kwargs = _worker_call_arguments(args, kwargs)
     # A streamed reply shows the worker's warmup; a streamed or collected reply keeps how long the call waited for it.
     pump = get_worker_progress_pump()
@@ -1188,6 +1195,11 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         if transfer is not None:
             assert admitted_sandbox == WorkerSandboxConfig()
             request = request.model_copy(update={"files": transfer})
+        if env:
+            assert admitted_sandbox == WorkerSandboxConfig()
+            request = request.model_copy(
+                update={"execution_env": env, "environment": CallEnvironment(set_names=sorted(env))},
+            )
         if request.sandbox:
             report_tool_metadata(sandbox=True)
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
@@ -1316,7 +1328,7 @@ def _dispatch_proxy_sync(
                     },
                 )
             except ValueError:
-                msg = "Invalid transfer paths; use up to eight distinct non-hidden relative file paths per direction."
+                msg = "Invalid transfer paths; use up to eight distinct relative file paths per direction (hidden inputs only)."
                 raise NamedWorkerError(msg) from None
             return _dispatch_named_shell_sync(
                 stand_ins,
@@ -1339,6 +1351,31 @@ _SHELL_EXECUTION_ARGUMENTS = frozenset({"args", "workdir", "tail", "kill_after",
 _SCRIPT_PLACEMENT_ARGUMENTS = frozenset({"worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"})
 
 
+def _named_shell_env(stand_ins: WorkerStandIns, names: object) -> dict[str, str]:
+    if names is None or names == []:
+        return {}
+    if not isinstance(names, list) or not all(
+        isinstance(name, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name) for name in names
+    ):
+        msg = "pass_env must be a list of shell variable names."
+        raise NamedWorkerError(msg)
+    primary = stand_ins.primary_placement() if stand_ins.primary_placement is not None else None
+    if not isinstance(primary, SupportsTerminalLaunch) or not (
+        auxiliary_scratch_selected(stand_ins.runtime_paths) or scratch_workers_enabled(stand_ins.runtime_paths)
+    ):
+        msg = "Passing environment variables requires a trusted local shell and an empty scratch worker."
+        raise NamedWorkerError(msg)
+    source = current_worker_env()
+    if source is None:
+        launch, _ = primary.command_launch("true", process_environ=None)
+        source = launch.env
+    for name in names:
+        if name not in source:
+            msg = f"Shell environment variable {name!r} is not set."
+            raise NamedWorkerError(msg)
+    return {name: source[name] for name in names}
+
+
 def _dispatch_named_shell_sync(
     stand_ins: WorkerStandIns,
     arguments: dict[str, object],
@@ -1347,7 +1384,11 @@ def _dispatch_named_shell_sync(
     required_placement: WorkerPlacement | None = None,
     files: WorkerFileSelection | None = None,
 ) -> object:
-    stand_ins, named = _resolve_named_shell_dispatch(stand_ins, arguments, isolated=files is not None)
+    stand_ins, named = _resolve_named_shell_dispatch(
+        stand_ins,
+        arguments,
+        isolated=files is not None or bool(arguments.get("pass_env")),
+    )
     return _call_proxy_sync(
         stand_ins=stand_ins,
         function_name="run_shell_command",
@@ -1357,14 +1398,15 @@ def _dispatch_named_shell_sync(
         named=named,
         required_placement=required_placement,
         files=files,
+        pass_env=arguments.get("pass_env"),
     )
 
 
 def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool, require_grant: bool) -> None:
     """Recheck live routing and grants; transfers and auxiliary scratch cannot proceed without an exact grant."""
     if auxiliary_scratch:
-        context, config = _live_auxiliary_shell_reply(stand_ins)
-        agent_name = context.agent_name
+        identity, config = _live_auxiliary_shell(stand_ins)
+        agent_name = identity.agent_name
     else:
         config = live_runtime_config() or stand_ins.runtime_config
         agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
@@ -1382,21 +1424,24 @@ def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: boo
     _check_named_shell_authority(require_live=auxiliary_scratch or require_grant)
 
 
-def _live_auxiliary_shell_reply(stand_ins: WorkerStandIns) -> tuple[ToolRuntimeContext, Config]:
-    agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
-    context = auxiliary_scratch_reply(agent_name)
+def _live_auxiliary_shell(stand_ins: WorkerStandIns) -> tuple[ToolExecutionIdentity, Config]:
+    runtime = get_tool_runtime_context() or get_detached_requester_context()
+    identity = current_execution_identity()
     config = live_runtime_config()
+    primary = stand_ins.primary_placement() if stand_ins.primary_placement is not None else None
     if (
-        context is None
-        or context.runtime_paths != stand_ins.runtime_paths
+        runtime is None
+        or runtime.runtime_paths != stand_ins.runtime_paths
         or config is None
-        or stand_ins.primary_placement is None
-        or (author := context._interactive_reply_author) is None
-        or canonical_human_requester_id(author[0], config, stand_ins.runtime_paths) != author[1]
+        or identity is None
+        or stand_ins.worker_target is None
+        or identity.agent_name != stand_ins.worker_target.routing_agent_name
+        or primary is None
+        or not primary.runs_on_primary("run_shell_command", {})
     ):
-        msg = "Auxiliary scratch shells require a live top-level interactive reply with a trusted local shell."
+        msg = "Auxiliary scratch requires a live run with a trusted local shell."
         raise NamedWorkerError(msg)
-    return context, config
+    return identity, config
 
 
 def _check_named_shell_authority(*, require_live: bool) -> None:
@@ -1416,7 +1461,7 @@ def _resolve_named_shell_dispatch(
     *,
     isolated: bool,
 ) -> tuple[WorkerStandIns, NamedWorkerCall]:
-    """Resolve the named worker and its routing from a single live reply snapshot before provisioning."""
+    """Resolve the named worker and its routing from a single live run snapshot before provisioning."""
     if arguments.get("worker") is None:
         msg = "run_worker_command requires a worker name."
         raise NamedWorkerError(msg)
@@ -1425,10 +1470,10 @@ def _resolve_named_shell_dispatch(
     config = stand_ins.runtime_config
     name = arguments.get("worker")
     auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
+    context = get_tool_runtime_context()
     if auxiliary_scratch:
-        context, config = _live_auxiliary_shell_reply(stand_ins)
+        identity, config = _live_auxiliary_shell(stand_ins)
     else:
-        context = get_tool_runtime_context()
         # A retained toolkit can outlive its agent's named worker grant.
         config = live_runtime_config() or config
     call = current_tool_call()
@@ -1446,24 +1491,23 @@ def _resolve_named_shell_dispatch(
         agent_name=worker_target.routing_agent_name if worker_target is not None else None,
         config=config,
         runtime_paths=runtime_paths,
-        turn_id=context.turn_id if context is not None else None,
+        turn_id=context.turn_id if context is not None else call.context.run_id if auxiliary_scratch and call else None,
         auxiliary_scratch=auxiliary_scratch,
         environment=arguments.get("environment"),
         isolated=isolated,
     )
 
     if auxiliary_scratch:
-        assert context is not None
         _check_named_shell_authority(require_live=True)
-        # Use only this reply's live requester and agent for the scratch key, never changing toolkit placement.
+        # Charge the live requester and agent, regardless of its ordinary worker scope.
         stand_ins = replace(
             stand_ins,
             runtime_config=config,
             worker_target=build_agent_toolkit_worker_target(
                 "user_agent",
-                context.agent_name,
+                identity.agent_name,
                 is_private=False,
-                execution_identity=context.execution_identity,
+                execution_identity=identity,
                 runtime_paths=runtime_paths,
             ),
         )

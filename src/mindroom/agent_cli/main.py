@@ -173,8 +173,9 @@ def _add_workers_run(groups: argparse._SubParsersAction[argparse.ArgumentParser]
         ),
     ).add_subparsers(dest="action", required=True)
     run = workers.add_parser("run", usage="mindroom-agent workers run NAME [options] -- COMMAND [ARG ...]")
-    workers.add_parser("list-environments", help="List the named worker software available to this reply")
+    workers.add_parser("list-environments", help="List the named worker software available to this run")
     run.add_argument("--environment", help="Operator-defined software alias")
+    run.add_argument("--env", action="append", help="Send a named variable from this shell (repeatable)")
     run.add_argument(
         "--input",
         action="append",
@@ -638,7 +639,7 @@ def _workers(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_in_worker(args: argparse.Namespace) -> int:
+def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - relay, cancellation, and exit reporting
     """Run one command in a named worker with its output streamed as it arrives, and return its exit code.
 
     The command is a call of the agent's own shell tool that names the worker, so it runs under the same rules as
@@ -647,13 +648,15 @@ def _run_in_worker(args: argparse.Namespace) -> int:
     under the signal handlers it started with.
     """
     stderr = _WorkerStderr()
-    if os.environ.get(RUN_ID_ENV):
-        stderr.note(
-            "mindroom-agent: A named worker belongs to a reply in a conversation; "
-            "it cannot run from a background script.",
-        )
-        return _EXIT_NOT_RUN
     arguments = _worker_run_arguments(args)
+    worker_env = {}
+    if args.env:
+        for name in args.env:
+            if name not in os.environ:
+                stderr.note(f"mindroom-agent: environment variable {name!r} is not set")
+                return _EXIT_NOT_RUN
+            worker_env[name] = os.environ[name]
+        arguments["pass_env"] = list(worker_env)
     call_id = str(uuid4())
     client: AgentCliClient | None = None
     result: dict[str, object] | None = None
@@ -675,6 +678,7 @@ def _run_in_worker(args: argparse.Namespace) -> int:
                             "call_id": call_id,
                             "arguments": arguments,
                             "stream": True,
+                            **({"worker_env": worker_env} if worker_env else {}),
                         },
                     )
                     client = submitting

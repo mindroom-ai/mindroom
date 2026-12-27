@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.constants import RuntimePaths
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.llm.runs import AnyRunRecord
@@ -57,8 +58,14 @@ def _config(tmp_path: Path) -> Config:
     )
 
 
-def _bot(tmp_path: Path, *, journal_store: EventJournalStore | None = None) -> AgentBot:
-    config = _config(tmp_path)
+def _bot(
+    tmp_path: Path,
+    *,
+    journal_store: EventJournalStore | None = None,
+    config: Config | None = None,
+    runtime_paths: RuntimePaths | None = None,
+) -> AgentBot:
+    config = config or _config(tmp_path)
     agent_user = AgentMatrixUser(
         agent_name="general",
         password=TEST_PASSWORD,
@@ -68,6 +75,7 @@ def _bot(tmp_path: Path, *, journal_store: EventJournalStore | None = None) -> A
     bot = make_test_agent_bot(
         agent_user,
         config,
+        runtime_paths,
         rooms=["!room:localhost"],
         journal_store=journal_store,
     )

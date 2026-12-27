@@ -677,7 +677,7 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     tool_init_overrides: dict[str, Any] = Field(default_factory=dict)
     # The call's own values (None for a removal), which its shell applies over the worker's environment, and the
     # directories it puts first on the command's PATH.
-    call_environment: dict[str, str | None] = Field(default_factory=dict)
+    call_environment: dict[str, str | None] = Field(default_factory=dict, repr=False)
     call_path_prepend: list[str] = Field(default_factory=list)
     runtime_overrides: dict[str, Any] = Field(default_factory=dict)
     tool_output_workspace_root: str | None = None
@@ -1268,6 +1268,15 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     # A kept name takes its value as the worker composed it, so its own PATH entries stay around a hook's PATH.
     call_environment: dict[str, str | None] = {name: execution_env[name] for name in kept_set_names}
     call_environment.update(dict.fromkeys(removed_names))
+    # Empty named scratch can receive explicit per-command exports, never the primary's ambient execution env.
+    if request.sandbox and request.named_shell == "named" and request.base_dir is None and request.tool_name == "shell":
+        call_environment.update(
+            {
+                name: request.execution_env[name]
+                for name in request.environment.set_names
+                if name in request.execution_env
+            },
+        )
     try:
         trusted_overlay = sandbox_env_assembly.build_request_execution_env(
             request_workspace=route.workspace if request.tool_name in EXECUTION_ENV_TOOL_NAMES else None,

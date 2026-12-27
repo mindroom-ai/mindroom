@@ -1,4 +1,4 @@
-"""Only a live, authorized human reply may send a command to auxiliary scratch."""
+"""Auxiliary scratch follows the live, authorized shell grant."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_loop.spec import RunContext
 from mindroom.ai import ai_response
+from mindroom.approval.placement import _approval_tool_digest
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.authorization import is_sender_allowed_for_responder
@@ -50,7 +51,6 @@ from mindroom.tool_system.runtime_context import ToolRuntimeSupport, tool_runtim
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.tools import shell as shell_module
-from mindroom.workers import named
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import (
@@ -85,7 +85,6 @@ from tests.test_event_journal_store import admit
 from tests.test_ingress_validation import _route, _text
 from tests.test_named_workers import _FakeBackend, _retired
 from tests.test_sandbox_proxy import (
-    _offered_entrypoint,
     _recording_client_class,
     _runner_routes_responder,
 )
@@ -101,36 +100,20 @@ if TYPE_CHECKING:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-@pytest.mark.parametrize(
-    ("source", "reload"),
-    [
-        ("bot", None),
-        ("person", None),
-        ("steward", None),
-        ("scheduled-relay", None),
-        ("visible-router-relay", None),
-        ("alias", None),
-        ("alias", "remove-before"),
-        ("alias", "remap-during"),
-        ("alias", "bot-during"),
-        ("alias", "requester-bot-before"),
-    ],
-)
-async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
+@pytest.mark.parametrize("source", ["bot", "person", "steward", "scheduled-relay", "visible-router-relay", "alias"])
+async def test_auxiliary_scratch_follows_admitted_matrix_turns(
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
-    reload: str | None,
 ) -> None:
-    """Ordinary access allows bots and relays, but scratch binds to the direct human author."""
+    """Once a turn is admitted, its live shell grant does not depend on its transport author."""
     bot, person = "@bot:example.org", "@user:localhost"
     sender = person
     if source == "alias":
         sender = "@bridge-user:localhost"
         config.authorization.aliases = {person: [sender]}
-        config.background_tool_jobs.enabled = False
     config.bot_accounts = [bot]
     config.agents["sender"] = AgentConfig(display_name="Sender")
     with_responder_access(config, "code", users=[bot, person])
@@ -185,25 +168,29 @@ async def test_auxiliary_reply_requires_human_authorship_at_matrix_ingress(
         idle_worker_cleanup_owner(auxiliary_scratch=True),
         tool_runtime_context(replace(context, _matrix_reply_available=True)),
     ):
-        offered = toolkit_function(_shell(paths, config), "run_worker_command")
-        allowed = source in {"person", "alias"}
-        assert (offered is not None) is allowed
-        if not allowed:
-            with tool_runtime_context(reply):
-                retained = _offered_entrypoint(_shell(paths, config), "run_worker_command")
-            with pytest.raises(named.NamedWorkerError, match="live top-level interactive reply"):
-                await retained(args="true", worker="backend")
-            if source == "steward":
-                assert facts.human_route
-                assert (
-                    await _offered_entrypoint(_shell(paths, config), "run_shell_command")(args="printf local")
-                    == "local"
-                )
+        assert toolkit_function(_shell(paths, config), "run_worker_command") is not None
         if source == "alias":
             assert facts.run_requester_id == person
-            retained_reply = named.auxiliary_scratch_reply("code")
-            assert retained_reply is not None
-            await _assert_retained_alias_dispatch(retained_reply, monkeypatch, author=sender, reload=reload)
+        backend = _FakeBackend()
+        posts = []
+        route_scratch(monkeypatch, backend)
+        monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+        coordinator = runtime.orchestrator._tool_job_runtime
+        coordinator.publish_authorizer()
+        try:
+            build = build_agent(paths, config, context)
+            async with execution_resources(response=True):
+                result = await run_tool_call(
+                    build.spec.functions["run_worker_command"],
+                    {"args": "printf remote", "worker": "backend"},
+                    _run_context(context).call_context("scratch"),
+                    middleware=agent_tool_middleware(build),
+                )
+            assert result.succeeded, result.failure_text
+            assert len(posts) == 1
+            assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
+        finally:
+            coordinator.release_instance()
 
 
 def _reply_support(runtime: BotRuntimeState, reply: ToolRuntimeContext) -> ToolRuntimeSupport:
@@ -231,70 +218,6 @@ def _reply_support(runtime: BotRuntimeState, reply: ToolRuntimeContext) -> ToolR
         Mock(bindings=lambda: reply.hooks),
         Mock(),
     )
-
-
-async def _assert_retained_alias_dispatch(
-    reply: ToolRuntimeContext,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    author: str,
-    reload: str | None,
-) -> None:
-    """Change the binding without revoking the canonical requester's ordinary reply grant."""
-    config, paths = reply.config, reply.runtime_paths
-    coordinator = reply.orchestrator._tool_job_runtime
-    reloaded = config.model_copy(deep=True)
-    if reload == "remove-before":
-        reloaded.authorization.aliases = {}
-    elif reload == "remap-during":
-        reloaded.authorization.aliases = {"@other:localhost": [author]}
-    elif reload == "bot-during":
-        reloaded.bot_accounts.append(author)
-    elif reload == "requester-bot-before":
-        reloaded.bot_accounts.append(reply.requester_id)
-    backend = _FakeBackend()
-    posts = []
-
-    def reclassify() -> None:
-        reply.orchestrator.config = reloaded
-        assert reply.current_config is reloaded
-        assert reply.interactive_reply  # The proof of authorship belongs to the retained turn.
-        assert is_sender_allowed_for_responder(
-            reply.requester_id,
-            "code",
-            reply.room_id,
-            reloaded,
-            paths,
-            reply.require_agent_reply_memberships(),
-        )
-
-    route_scratch(monkeypatch, backend)
-    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
-    coordinator.publish_authorizer()
-    before_warmup = reload is not None and reload.endswith("before")
-    try:
-        build = build_agent(paths, config, reply)
-        if before_warmup:
-            reclassify()
-        elif reload is not None:
-            backend.after_listing = reclassify
-        async with execution_resources(response=True):
-            result = await run_tool_call(
-                build.spec.functions["run_worker_command"],
-                {"args": "printf never", "worker": "backend"},
-                _run_context(reply).call_context("reclassified"),
-                middleware=agent_tool_middleware(build),
-            )
-        assert result.succeeded == (reload is None), posts
-        if reload is not None:
-            assert "live top-level interactive reply" in result.failure_text
-            assert not posts
-        else:
-            assert len(posts) == 1
-        assert len(backend.specs) == (0 if before_warmup else 1)
-        assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
-    finally:
-        coordinator.release_instance()
 
 
 def _run_context(reply: ToolRuntimeContext) -> RunContext:
@@ -431,13 +354,15 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize(("minimal", "author_becomes_bot"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("minimal", [False, True])
+@pytest.mark.parametrize("author_becomes_bot", [False, True])
 async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # noqa: PLR0915 - native and CLI share the same paused/rebuilt fleet assertions
     paths: RuntimePaths,
     config: Config,
     reply: ToolRuntimeContext,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
     minimal: bool,
     author_becomes_bot: bool,
 ) -> None:
@@ -445,7 +370,12 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     author = "@bridge-user:localhost"
     config.authorization.aliases = {reply.requester_id: [author]}
     config.background_tool_jobs.enabled = False
-    config.agents["code"].tools = [{"shell": {"shell_path_prepend": "/local-only/bin"}}]
+    value = "invented-approval-export"
+    paths = replace(paths, process_env={**paths.process_env, "SCRATCH_APPROVAL_EXPORT": value})
+    reply = replace(reply, runtime_paths=paths)
+    config.agents["code"].tools = [
+        {"shell": {"shell_path_prepend": "/local-only/bin", "extra_env_passthrough": "SCRATCH_APPROVAL_EXPORT"}},
+    ]
     config.tool_approval = ToolApprovalConfig(
         rules=[
             ApprovalRuleConfig(
@@ -472,7 +402,20 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
             responder=_runner_routes_responder(runner),
         ),
     )
-    initial = {"args": "printf approved > flag", "worker": "backend", "resource_profile": "large"}
+    initial: dict[str, object] = {"args": "printf approved > flag", "worker": "backend", "resource_profile": "large"}
+    if not minimal:
+        initial["pass_env"] = ["SCRATCH_APPROVAL_EXPORT"]
+        assert _approval_tool_digest(
+            "run_worker_command",
+            initial,
+            paths,
+            toolkit_name="shell",
+        ) != _approval_tool_digest(
+            "run_worker_command",
+            initial | {"pass_env": ["OTHER_EXPORT"]},
+            paths,
+            toolkit_name="shell",
+        )
     followup = {"args": "cat flag", "worker": "backend"}
 
     async def suspend(paused: PausedAttempt) -> tuple[RunRequirement, ...]:
@@ -560,6 +503,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 room_id=reply.room_id,
                 thread_id=reply.resolved_thread_id,
             )
+            assert value not in repr((paused, plan))
             continuation = approval_continuation(
                 run_id=paused.run_id,
                 session_id=reply.session_id,
@@ -618,12 +562,6 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 system_enrichment_items=(),
                 cli_approval_scope=resume_cli() if minimal else None,
             )
-            if author_becomes_bot:
-                with pytest.raises(RuntimeError, match="no longer has its original toolkit"):
-                    await continuation_run
-                assert not backend.specs
-                assert not posts
-                return
             result = await continuation_run
     finally:
         coordinator.release_instance()
@@ -640,7 +578,10 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     assert not first.private_agent_names
     assert first.state_scope_worker_key == "v1:default:user_agent:~@alice:example.org:code"
     assert config.resolve_agent("code").policy.effective_execution_scope == "shared"
-    assert all(body["sandbox"] and not body["execution_env"] and body["base_dir"] is None for _, body in posts)
+    assert all(body["sandbox"] and body["base_dir"] is None for _, body in posts)
+    assert posts[0][1]["execution_env"] == ({} if minimal else {"SCRATCH_APPROVAL_EXPORT": value})
+    assert not posts[1][1]["execution_env"]
+    assert value not in caplog.text
     assert "/local-only/bin" not in repr(posts)
     assert "approved" in str(model.requests[-1].messages[-1].content)
     if minimal:

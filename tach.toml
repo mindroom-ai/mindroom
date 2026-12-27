@@ -496,6 +496,7 @@ depends_on = [
     "mindroom.tool_system.progress",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.background_tasks",
+    "mindroom.tool_system.tool_environment",
 ]
 visibility = [
     "mindroom.agent_cli.response_owner",
@@ -4906,6 +4907,7 @@ depends_on = [
     "mindroom.script_runs.models",
     "mindroom.script_runs.store",
     "mindroom.script_runs.broker",
+    "mindroom.config.worker_backend",
 ]
 
 [[interfaces]]
@@ -10631,7 +10633,6 @@ path = "mindroom.scheduling.scheduled_tool_calls"
 depends_on = [
     "mindroom.approval.manager",
     "mindroom.approval.tool_approval",
-    "mindroom.config.worker_backend",
     "mindroom.delegation.state",
     "mindroom.json_utils",
     "mindroom.scheduling.errors",
@@ -11645,7 +11646,6 @@ depends_on = [
     "mindroom.workers.command_files",
     "mindroom.ai_policy",
     "mindroom.egress_broker.env",
-    "mindroom.requester_identity",
     "mindroom.tool_system.media_transport",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.progress",
@@ -11675,6 +11675,7 @@ depends_on = [
     "mindroom.workers.runtime",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.execution_authority",
+    "mindroom.terminal.session",
 ]
 
 [[modules]]
@@ -17079,6 +17080,7 @@ depends_on = [
     "mindroom.response_turn",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.context_bound_streams",
+    "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_access",
     "mindroom.agent_cli.minimal_agent",
@@ -22855,6 +22857,7 @@ depends_on = [
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.tool_system.worker_routing",
     "mindroom.tool_system.context_scope",
+    "mindroom.config.worker_backend",
 ]
 
 [[modules]]

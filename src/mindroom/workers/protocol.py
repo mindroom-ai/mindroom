@@ -142,10 +142,10 @@ def _file_path(value: str) -> str:
         not value.isprintable()
         or "\\" in value
         or ":" in value
-        or any(not part or part.startswith(".") or len(part.encode()) > 255 for part in parts)
+        or any(part in {"", ".", ".."} or len(part.encode()) > 255 for part in parts)
         or len(value.encode()) > 1024
     ):
-        msg = "Transfer paths must be literal non-hidden workspace-relative file paths."
+        msg = "Transfer paths must be literal workspace-relative file paths."
         raise ValueError(msg)
     return value
 
@@ -166,11 +166,21 @@ def _distinct_files(paths: list[str]) -> list[str]:
 _WorkerFilePaths = Annotated[list[_WorkerFilePath], Field(max_length=MAX_MEDIA_COUNT), AfterValidator(_distinct_files)]
 
 
+def _visible_outputs(paths: list[str]) -> list[str]:
+    if any(part.startswith(".") for path in paths for part in path.split("/")):
+        msg = "Output paths must not be hidden."
+        raise ValueError(msg)
+    return paths
+
+
+_WorkerOutputPaths = Annotated[_WorkerFilePaths, AfterValidator(_visible_outputs)]
+
+
 class WorkerFileSelection(_WireModel):
     """Names in the authorized workspace, with the same names in the worker workspace."""
 
     inputs: _WorkerFilePaths = Field(default_factory=list)
-    outputs: _WorkerFilePaths = Field(default_factory=list)
+    outputs: _WorkerOutputPaths = Field(default_factory=list)
 
 
 class WorkerFile(_WireModel):
@@ -218,7 +228,7 @@ class WorkerFileRequest(_WireModel):
     """Inline inputs and the exact output set to read after successful execution."""
 
     inputs: WorkerFileBatch = Field(repr=False)
-    outputs: _WorkerFilePaths
+    outputs: _WorkerOutputPaths
 
 
 class ExecuteRequest(WorkerRoute):
@@ -231,7 +241,7 @@ class ExecuteRequest(WorkerRoute):
     lease_id: str | None = None
     tool_config_overrides: dict[str, Any] = Field(default_factory=dict)
     tool_init_overrides: dict[str, Any] = Field(default_factory=dict)
-    execution_env: dict[str, str] = Field(default_factory=dict)
+    execution_env: dict[str, str] = Field(default_factory=dict, repr=False)
     environment: CallEnvironment = Field(default_factory=CallEnvironment)
     extra_env_passthrough: str | None = None
     # Lets the primary stop this call through /execute/cancel when it stops waiting for it.

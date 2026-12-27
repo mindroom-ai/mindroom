@@ -28,8 +28,10 @@ __all__ = [
     "current_primary_shell_broker_environment",
     "current_shell_scratch",
     "current_tool_environment",
+    "current_worker_env",
     "git_config_env",
     "shell_scratch_scope",
+    "worker_env_scope",
 ]
 
 
@@ -107,6 +109,23 @@ def git_config_env(env: Mapping[str, str], entries: Iterable[tuple[str, str]]) -
 _PRIMARY_BROKER: ContextVar[ToolEnvironment | None] = ContextVar("primary_shell_broker", default=None)
 _COLLECTED: ContextVar[ToolEnvironment | None] = ContextVar("mindroom_tool_environment", default=None)
 _SHELL_SCRATCH: ContextVar[Path | None] = ContextVar("mindroom_shell_scratch", default=None)
+
+_CLI_WORKER_ENV: ContextVar[Mapping[str, str] | None] = ContextVar("cli_worker_env", default=None)
+
+
+@contextmanager
+def worker_env_scope(values: Mapping[str, str] | None) -> Iterator[None]:
+    """Keep values exported by a calling CLI shell out of tool arguments and hooks."""
+    token = _CLI_WORKER_ENV.set(values)
+    try:
+        yield
+    finally:
+        _CLI_WORKER_ENV.reset(token)
+
+
+def current_worker_env() -> Mapping[str, str] | None:
+    """Return the calling CLI shell's explicit exports, if supplied."""
+    return _CLI_WORKER_ENV.get()
 
 
 @contextmanager

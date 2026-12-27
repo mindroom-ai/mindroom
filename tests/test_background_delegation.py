@@ -16,6 +16,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 from mindroom import ai
@@ -68,10 +69,12 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import collect, spec, toolkit
 from tests.agent_tool_helpers import offered_function
 from tests.approval_card_helpers import wait_for_pending_card
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
 from tests.delegation_helpers import (
     ScriptedAgents,
     _delegate_runtime_context,
@@ -81,8 +84,11 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fakes import ready_runtime
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_sandbox_proxy import _recording_client_class
 from tests.tool_job_helpers import (
     DELEGATING_REQUESTER,
     JOB_TEST_TIMEOUT,
@@ -506,6 +512,105 @@ async def test_a_background_subagent_runs_its_child_once(  # noqa: C901, PLR0915
         finally:
             release.set()
             await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
+async def test_auxiliary_scratch_belongs_to_the_child_run(  # noqa: PLR0915 - one lifecycle from admission to retirement
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """A background child outlives its reply; a nested child uses its own worker and shares its agent's quota."""
+    paths = scratch_runtime_paths(tmp_path)
+    config = delegating_config(child_tools=["shell"])
+    config.defaults.allow_shell_without_worker = True
+    code_agent = config.agents["code"]
+    code_agent.delegate_to = ["code"]
+    code_agent.worker_tools = []
+    code_agent.named_workers = 2
+    with_responder_access(config, "leader", users=[DELEGATING_REQUESTER])
+    owner = _identity()
+    runtime = await tool_job_runtime(tmp_path)
+    coordinator = ready_runtime(config, paths)._tool_job_runtime
+    coordinator.publish_authorizer()
+    register_background_runtime(paths, runtime)
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    posts = []
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+    started, run_nested, nested_ended, finish = (asyncio.Event() for _ in range(4))
+
+    async def await_parent() -> None:
+        started.set()
+        await run_nested.wait()
+
+    async def after_nested() -> None:
+        nested_ended.set()
+        await finish.wait()
+
+    code = ScriptedModel(
+        [
+            calls(tool_call("run_worker_command", "child", worker="build", args="true")),
+            [Await(await_parent), *calls(tool_call("run_subagent", "nested", agent_name="code", task="Build"))],
+            calls(tool_call("run_worker_command", "nested-build", worker="build", args="true")),
+            calls(tool_call("run_worker_command", "over-limit", worker="other", args="true")),
+            answer("Nested done"),
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "narrow",
+                    agent_name="code",
+                    task="No shell",
+                    system_prompt="Answer without tools.",
+                    tools=[],
+                ),
+            ),
+            calls(tool_call("run_worker_command", "forged", worker="never", args="true")),
+            answer("No shell used"),
+            [Await(after_nested), *answer("Child done")],
+        ],
+    )
+    agents = ScriptedAgents({"code": code})
+    agents.install(monkeypatch)
+    leader = DelegatingLeader(config, paths, owner, agents)
+    try:
+        context = replace(
+            _delegate_runtime_context(config, paths, execution_identity=owner),
+            config_provider=lambda: config,
+        )
+        with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(context):
+            async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                response = await leader.reply(
+                    calls(tool_call("run_subagent", "child", task="Build", agent_name="code", background_after=0)),
+                    answer("Parent free"),
+                )
+                assert response.status is RunStatus.completed
+                await started.wait()
+                assert len(posts) == 1, [m.content for m in code.requests[-1].messages if m.role == "tool"]
+                [child_worker] = backend.specs
+                assert not await _retired(backend)
+                run_nested.set()
+                await nested_ended.wait()
+                assert len(posts) == 2, code.requests
+                _, nested_worker = backend.specs
+                assert nested_worker.worker_key != child_worker.worker_key
+                assert nested_worker.state_scope_worker_key == child_worker.state_scope_worker_key
+                assert any("already has 2 of the 2" in str(msg.content) for msg in code.requests[4].messages)
+                assert "run_worker_command" not in {tool.name for tool in code.requests[6].tools}
+                assert await _retired(backend) == [nested_worker.worker_key]
+                job_id = json.loads(str(answer_of(response, "child").content))["job_id"]
+                if cancel:
+                    assert (await cancel_settled(runtime, job_id, owner=owner, depth=0)).status == "cancelled"
+                else:
+                    finish.set()
+                    await wait_for_status(runtime, job_id, "completed")
+                assert await _retired(backend) == sorted([child_worker.worker_key, nested_worker.worker_key])
+    finally:
+        run_nested.set()
+        finish.set()
+        await runtime.shutdown()
+        coordinator.release_instance()
 
 
 @pytest.mark.asyncio

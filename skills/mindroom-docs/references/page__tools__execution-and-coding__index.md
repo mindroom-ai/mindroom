@@ -302,13 +302,13 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same run.
 The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroom_output_path`; capture stdout or request explicit output files instead.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
-Beside Docker, named scratch requires a direct human Matrix message or a batch from the same human account, with any alias still bound to the original requester.
-Routed handoffs and batches from multiple alias accounts may still get ordinary replies, but cannot use the auxiliary scratch lane.
-If an edit regenerates a reply using more than one still-visible message, that reply cannot use auxiliary scratch because the edit establishes authorship for only one message.
+Beside Docker, this opt-in follows the agent's trusted local shell grant, including in job follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
+The worker starts without a copy of the primary workspace, credentials, Agent Keys, or environment.
+Starting empty is a default, not a security boundary: any shell can send text it can read.
 
 On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
@@ -334,8 +334,9 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
-  The first call with a name starts a worker, and later calls of the same reply with that name, including its [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) and its [`mindroom-agent`](https://docs.mindroom.chat/tools/agent-cli/#run-commands-in-named-workers) calls, run in it.
-  Another reply's calls with the same name get a worker of their own.
+  The first call with a name starts a worker, and later calls of the same run with that name, including its [background tool calls](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) and its [`mindroom-agent`](https://docs.mindroom.chat/tools/agent-cli/#run-commands-in-named-workers) calls, reuse it.
+  A separate run, such as a subagent or job follow-up, gets its own worker even with the same name.
+  The `named_workers` limit counts all of one requester's workers for the same agent, and each run's workers retire when that run ends or is cancelled.
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
@@ -343,8 +344,12 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
 - `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
   Use fresh paths for updated inputs and outputs, or use a new worker to stage inputs at the same paths.
   An approved scheduled call can transfer files when the live tool still offers them and can authorize that exact call.
-- Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+- Use literal paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+  Inputs may be hidden (for example, `.env`); outputs may not.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- In off-cluster and auxiliary scratch, `pass_env: ["BUILD_TOKEN"]` sends a named variable from the trusted local shell for this command only.
+  If the shell does not have the variable, the call is refused.
+  Use variable names rather than putting values in a command; approvals bind the names and values are not recorded.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.

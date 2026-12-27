@@ -69,7 +69,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import (
@@ -86,7 +85,6 @@ __all__ = [
     "LockedWorkerSpec",
     "NamedWorkerCall",
     "NamedWorkerError",
-    "auxiliary_scratch_reply",
     "deserialize_sandbox_config",
     "ensure_named_worker",
     "named_shell_refusal",
@@ -461,20 +459,6 @@ def _agent_limit(agent_name: str | None, config: Config | None) -> int:
     return 0 if agent is None else agent.named_workers
 
 
-def auxiliary_scratch_reply(agent_name: str | None) -> ToolRuntimeContext | None:
-    """Find the live reply capability, not merely an identity, turn ID, or workflow fleet owner."""
-    context = get_tool_runtime_context()
-    if (
-        context is not None
-        and context.agent_name == agent_name
-        and context.interactive_reply
-        and context.turn_id is not None
-        and _current_named_worker_owner() is None
-    ):
-        return context
-    return None
-
-
 def _named_workers_refusal(
     agent_name: str | None,
     config: Config | None,
@@ -526,8 +510,8 @@ def named_shell_refusal(
     """Use the same shell placement rules for discovery and live named-worker authorization."""
     auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
     if auxiliary_scratch:
-        if routed or auxiliary_scratch_reply(agent_name) is None:
-            return "Auxiliary scratch requires a local shell in an interactive reply."
+        if routed:
+            return "Auxiliary scratch requires a trusted local shell."
     elif not routed and not scratch_workers_enabled(runtime_paths):
         return "Named workers require a worker-routed shell."
     return _named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
@@ -614,7 +598,12 @@ def resolve_named_worker_scope(
     runtime_paths: RuntimePaths,
 ) -> tuple[str, frozenset[str] | None]:
     """Verify named-worker eligibility and return ``(owner_scope_worker_key, private_agent_names)``."""
-    if (refusal := _named_workers_refusal(agent_name, config, runtime_paths)) is not None:
+    if refusal := _named_workers_refusal(
+        agent_name,
+        config,
+        runtime_paths,
+        auxiliary_scratch=auxiliary_scratch_selected(runtime_paths),
+    ):
         raise NamedWorkerError(refusal)
     assert config is not None
     assert agent_name is not None

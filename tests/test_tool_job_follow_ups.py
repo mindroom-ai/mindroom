@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import nio
 import pytest
 
@@ -84,14 +85,19 @@ from mindroom.turn_restrictions import (
     TurnRestrictions,
 )
 from mindroom.turn_store import TurnClaim
+from mindroom.workers.runtime import idle_worker_cleanup_owner
+from tests.access_schema_support import with_current_room_member_access
+from tests.auxiliary_shell_helpers import route_scratch, scratch_config, scratch_runtime_paths
 from tests.bot_helpers import unique_room_send_responses
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import persist_entity_accounts
 from tests.response_runner_helpers import _bot, _envelope, _noop_typing, _target
-from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.runtime_fixture_helpers import bind_runtime_paths, test_runtime_paths
 from tests.support.turn_deps import unwrap_extracted_collaborator
 from tests.support.turn_inputs import make_pending_event, message_origin
 from tests.support.turn_mocks import install_model_providers, make_turn_context, patch_response_runner_module
+from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_sandbox_proxy import _recording_client_class
 from tests.tool_job_helpers import (
     awaiting_approval,
     completed_delegation_job,
@@ -847,6 +853,59 @@ async def test_a_job_ending_with_no_reply_running_posts_one_follow_up(tmp_path: 
         assert 'job(action="collect")' in request.prompt
         assert request.response_envelope.body == request.prompt
     finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("deny_tools", [False, True])
+async def test_job_follow_up_can_run_and_retire_auxiliary_scratch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deny_tools: bool,
+) -> None:
+    """The follow-up owns its scratch, and restrictions inherited from the job still control access."""
+    paths = scratch_runtime_paths(tmp_path)
+    config = with_current_room_member_access(scratch_config())
+    config.agents["general"] = config.agents.pop("code")
+    config.agents["general"].rooms = ["!room:localhost"]
+    config = bind_runtime_paths(config, paths)
+    config.defaults.allow_shell_without_worker = True
+    bot = _bot(tmp_path, config=config, runtime_paths=paths)
+    await bot._take_over_replies()
+    unique_room_send_responses(bot.client)
+    key = _runner_key(bot)
+    runtime = await _runner_runtime(bot, tmp_path)
+    coordinator = bot.orchestrator._tool_job_runtime
+    coordinator.publish_authorizer()
+    register_background_runtime(paths, runtime)
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    posts = []
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(captured_calls=posts))
+    model = ScriptedModel(
+        [calls(tool_call("run_worker_command", "named", worker="build", args="true")), answer("Done")],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    try:
+        owner = _runner_owner(key)
+        with tool_runtime_context(
+            replace(job_context(tmp_path, owner), turn_restrictions=TurnRestrictions(no_tools=deny_tools)),
+        ):
+            await _ended(runtime, "work", BackgroundOutcome("completed", "done"), owner=owner)
+        event = await _follow_up(bot.journal_principal(), key, "job-follow-up:1")
+        with (
+            idle_worker_cleanup_owner(auxiliary_scratch=True),
+            patch_response_runner_module(
+                should_use_streaming=AsyncMock(return_value=True),
+                typing_indicator=_noop_typing,
+            ),
+        ):
+            await unwrap_extracted_collaborator(bot._response_runner)._run_job_follow_up(event)
+        reply = await bot.journal_principal().replies.for_sources((event.event_id,))
+        assert reply is not None
+        assert len(posts) == (0 if deny_tools else 1), model.requests
+        assert await _retired(backend) == [spec.worker_key for spec in backend.specs]
+    finally:
+        coordinator.release_instance()
         await runtime.shutdown()
 
 

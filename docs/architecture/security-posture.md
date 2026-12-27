@@ -82,11 +82,12 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 
 [Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
 An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
-Docker's auxiliary scratch shell lane binds a top-level interactive reply to one direct human Matrix author and rechecks that the author still resolves to the same requester.
+Docker's opt-in auxiliary scratch lane follows the live grant for an agent's trusted local shell, regardless of how the run started.
 It uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
 Dispatch requires a live tool grant at admission and again after worker startup.
 An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
-Scratch launches have no primary state or credential mirror and never take a workspace mount, shared files, attachments, Agent Keys, CLI grants, or a local output path.
+Scratch launches have no primary state or credential mirror, workspace mount, shared files, attachments, Agent Keys, CLI grants, or local output path by default.
+Starting empty is a default, not a security boundary: an authorized shell can explicitly send files and environment variables it can already read.
 Both scratch modes expose opaque worker identities for resource naming, runner admission, and expiry, while authorization and the true requester, agent, and worker scope stay on the primary.
 Cluster metadata can correlate activity for an opaque worker and named-worker scope without containing the underlying identities.
 Runner diagnostics do not persist command content in Kubernetes annotations or container logs, and scratch files go to memory-backed volumes; see [Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) for operator limits.
@@ -99,8 +100,9 @@ The fleet checks the approved image reference and isolation before admitting eac
 Approval policy and previews see the effective environment alias, including on follow-up calls, not the image reference.
 Exact approvals bind the effective alias and image, so changing to another alias or rotating the configured image for the pending call requires a new approval.
 The optional operator-defined runner image is digest-pinned and runs in empty isolated scratch without workspace mounts, shared files, credentials or CLI grants.
-For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including its private instance, and never follows links.
-The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the live shell route and the direct-human requirement for auxiliary scratch.
+For explicit transfers, the primary reads only named regular files in the requester's authorized agent workspace, including hidden files and files in a private instance, and never follows links.
+Approval binds the names of explicit environment variables; the values travel only in the worker request’s environment, not in the command, approval card, logs, or Kubernetes metadata.
+The primary rechecks live tool authority and named-worker eligibility after provisioning and before publishing output, including the live shell route for auxiliary scratch.
 It validates the entire returned file set before creating each output atomically without replacing an existing entry.
 Transfers carry at most eight files, at most 10 MiB each and 20 MiB total per direction, on the authenticated worker connection, not through tool history or command streams.
 
