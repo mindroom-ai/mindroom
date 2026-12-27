@@ -14,6 +14,7 @@ from mindroom.ai_policy import (
     AIPolicyError,
     check_active_model_allowed,
     current_ai_policy_scope,
+    current_fallback_route_authorizer,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
 )
@@ -51,7 +52,7 @@ from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from mindroom.ai_policy import AIPolicyScope
     from mindroom.config.main import Config
@@ -90,6 +91,7 @@ class SummaryModel:
     keeps_thinking_setting: bool = False
     eligible: Callable[[], bool] | None = None
     loader: Callable[[], ModelProvider] | None = None
+    route_name: str | None = None
 
     def load(self) -> SummaryModel:
         """Load an unbound route before estimating or sending its first chunk."""
@@ -120,17 +122,22 @@ class Summarizer:
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
+    authorize_route: Callable[[str], Awaitable[bool]] | None = None
+    fork_model_name: str | None = None
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
         if self.before_request is not None:
             self.before_request()
 
-    def _begin_attempt(self, model_name: str) -> None:
-        """Check that the caller is still active and record the model dispatching the request."""
+    async def _begin_attempt(self, model_name: str, *, route_name: str | None = None) -> bool:
+        """Check the route and record the model only if it can dispatch the request."""
         self.check_request_allowed()
+        if self.authorize_route is not None and not await self.authorize_route(route_name or model_name):
+            return False
         if self.on_model_attempt is not None:
             self.on_model_attempt(model_name)
+        return True
 
 
 @dataclass
@@ -301,7 +308,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                     policy_scope=current_ai_policy_scope(),
                 )
             )
-            candidate = SummaryModel(bound, name, budget, keeps, eligibility, loader)
+            candidate = SummaryModel(bound, name, budget, keeps, eligibility, loader, route_name=route_name)
             if not models:
                 try:
                     candidate = candidate.load()
@@ -328,6 +335,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
+        authorize_route=current_fallback_route_authorizer(),
+        fork_model_name=plan.active_model_name,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -449,7 +458,8 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     candidate = state.current_model
     if candidate.eligible is not None and not candidate.eligible():
         return None
-    summarizer._begin_attempt(candidate.name)
+    if not await summarizer._begin_attempt(candidate.name, route_name=summarizer.fork_model_name):
+        return None
     committed_work = asyncio.Event()
     try:
         summary = await request_compaction_summary(
@@ -610,7 +620,8 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             }
             if candidate.eligible is not None and not candidate.eligible():
                 break
-            summarizer._begin_attempt(candidate.name)
+            if not await summarizer._begin_attempt(candidate.name, route_name=candidate.route_name):
+                break
             started = asyncio.get_running_loop().time()
             logger.info("Compaction summary chunk request", **fields)
             committed_work = asyncio.Event()

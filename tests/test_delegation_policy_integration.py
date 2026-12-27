@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import contextmanager
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -14,7 +15,8 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.custom_tools.delegate import DelegateTools
-from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models
+from mindroom.delegation.lifecycle import ChildRunObservation
+from mindroom.delegation.policy import recheck_steering_models
 from mindroom.delegation.sessions import _owner
 from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.delegation.steering import (
@@ -22,6 +24,7 @@ from mindroom.delegation.steering import (
     MAX_TOTAL_STEERS_PER_TURN,
     SteeringNote,
     SteeringReceipt,
+    find_steering_channel,
     steering_channel,
 )
 from mindroom.durable_write import write_json_file_durable
@@ -33,7 +36,9 @@ from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import (
     EVENT_DELEGATION_BEFORE_DISPATCH,
 )
+from mindroom.llm.errors import AuthenticationFailed
 from mindroom.providers import registry
+from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import (
     agent_workspace_root_path,
@@ -44,11 +49,15 @@ from tests.delegation_helpers import (
     _runtime_paths,
     default_delegation_executor,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.support.plugins import publish_hook_plugin
+from tests.support.turn_mocks import install_model_providers
+from tests.test_background_subagent_behavior import _IDENTITY as _JOB_IDENTITY
+from tests.test_background_subagent_behavior import _Conversation
 from tests.test_delegate_tools import _make_config
 from tests.test_delegation_direct_audit import _identity
+from tests.tool_job_helpers import JOB_TEST_TIMEOUT, answer_of, delegating_config, wait_for_status
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -57,6 +66,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.registry import HookRegistry
+    from mindroom.llm.provider import ModelProvider
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 # Synthetic PEM marker for the policy tests. Built from fragments so no literal
@@ -412,7 +422,7 @@ async def test_a_steer_approved_for_one_model_is_refused_on_another(tmp_path: Pa
 
     peer = replace(note, seq=2, sender_id="b" * 32, sender_title="Peer", approved_requested_model=None)
     with tool_runtime_context(context):
-        delivered = await _recheck_steering_models(observation, (note, peer))
+        delivered = await recheck_steering_models(observation, (note, peer))
 
     assert delivered == (peer,)
 
@@ -466,7 +476,7 @@ async def test_a_steer_approved_for_the_current_model_is_delivered(tmp_path: Pat
     )
 
     with tool_runtime_context(context):
-        delivered = await _recheck_steering_models(observation, (note,))
+        delivered = await recheck_steering_models(observation, (note,))
 
     assert delivered == (note,)
 
@@ -554,7 +564,7 @@ async def test_a_model_changed_during_steer_policy_wait_is_rechecked_before_deli
         note = channel.drain()[0]
         assert (note.approved_requested_model, note.approved_resolved_model) == ("default", "default")
         child_context = replace(context, agent_name="child")
-        delivered = await _recheck_steering_models(
+        delivered = await recheck_steering_models(
             ChildRunObservation(child, None, tool_context=child_context),
             (note,),
         )
@@ -615,7 +625,7 @@ async def test_stale_steering_without_tool_context_uses_the_job_dispatch_context
     )
 
     with tool_runtime_context(context):
-        delivered = await _recheck_steering_models(
+        delivered = await recheck_steering_models(
             ChildRunObservation(child, None, dispatch_config=config, runtime_paths=paths),
             (note,),
         )
@@ -676,7 +686,7 @@ async def test_steering_recheck_preserves_the_checked_caller_depth(tmp_path: Pat
     )
 
     with tool_runtime_context(context):
-        delivered = await _recheck_steering_models(ChildRunObservation(child, None, tool_context=context), (note,))
+        delivered = await recheck_steering_models(ChildRunObservation(child, None, tool_context=context), (note,))
 
     assert delivered == (note,)
     assert depths == [0]
@@ -749,3 +759,221 @@ async def test_mailbox_refusal_does_not_emit_dispatch_policy(tmp_path: Path, lim
         result = await tools.steer_subagent(subagent_id=subagent_id, message="Cannot fit")
     assert ("pending" if limit == "pending" else "limit") in result
     assert seen == []
+
+
+def _route_config() -> Config:
+    config = delegating_config(child_tools=["thread_model"])
+    config.models["local"] = ModelConfig(provider="ollama", id="delegation-policy-local")
+    config.models["cloud"] = ModelConfig(provider="openai", id="delegation-policy-cloud")
+    config.agents["code"].model = "local"
+    config.agents["code"].allowed_models = ["local", "cloud"]
+    config.agents["leader"].allowed_subagent_models = ["local", "cloud"]
+    return config
+
+
+async def _unavailable() -> None:
+    message = "Local is unavailable"
+    raise AuthenticationFailed(message, provider="local", retry_after_seconds=120)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied", [False, True])
+async def test_provider_failover_checks_dispatch_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    denied: bool,
+) -> None:
+    """Provider fallback cannot receive the brief before approval and does not recheck after approval."""
+    config = _route_config()
+    config.models["local"].fallbacks = ["cloud"]
+    paths = _runtime_paths(tmp_path)
+    owner = replace(_JOB_IDENTITY, thread_id="$thread", resolved_thread_id="$thread")
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        agent_workspace_root_path(paths.storage_root, "leader"),
+        execution_identity=owner,
+        delegation_executor=default_delegation_executor(),
+    )
+    local = ScriptedModel([[Await(_unavailable)]])
+    cloud = ScriptedModel([] if denied else [calls(tool_call("unavailable_tool", "first")), answer("Cloud finished")])
+    providers = {config.models["local"].id: local, config.models["cloud"].id: cloud}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: providers[model.id])
+    seen: list[tuple[str, str | None, str | None, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def inspect_route(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.requested_model, ctx.resolved_model, ctx.task))
+        if denied and ctx.resolved_model == "cloud":
+            ctx.deny("Cloud cannot receive this task.")
+
+    view = publish_hook_plugin(config, paths, "route-policy", [inspect_route])
+    context = _delegate_runtime_context(config, paths, execution_identity=owner, hook_registry=view.hooks)
+    with tool_runtime_context(context):
+        result = await tools.run_subagent(agent_name="code", task="Plan the rollout", model="local")
+
+    assert len(local.requests) == 1
+    assert seen == [("start", "local", "local", "Plan the rollout"), ("start", "local", "cloud", "Plan the rollout")], (
+        result
+    )
+    if denied:
+        assert not cloud.requests
+        assert "Local is unavailable" in str(result)
+    else:
+        assert "Cloud finished" in str(result)
+        assert len(cloud.requests) == 2
+        assert all(any("Plan the rollout" in str(m.content) for m in request.messages) for request in cloud.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_content", ["task", "steer", None])
+async def test_child_model_switch_checks_task_and_delivered_steering(  # noqa: PLR0915 - cover admission, delivery and the switch together.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    denied_content: str | None,
+) -> None:
+    """Only an approved route may receive the task and delivered notes; peers are outside the hook."""
+    config = _route_config()
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    entered, release = asyncio.Event(), asyncio.Event()
+    owner = replace(_JOB_IDENTITY, thread_id="$thread", resolved_thread_id="$thread")
+    task, steer, peer = "Plan the rollout", "Add the release timeline", "Peer note"
+    seen: list[tuple[str, str | None, str | None, str]] = []
+
+    async def wait_for_steering() -> None:
+        entered.set()
+        await release.wait()
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def inspect_route(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.requested_model, ctx.resolved_model, ctx.task))
+        if ctx.resolved_model == "cloud" and ctx.task == {"task": task, "steer": steer}.get(denied_content or ""):
+            ctx.deny("Cloud cannot receive this content.")
+
+    local = ScriptedModel(
+        [
+            [Await(wait_for_steering), *calls(tool_call("missing_tool", "hold"))],
+            calls(tool_call("thread_model", "switch", action="switch", model_name="cloud", when="after-toolcall")),
+            *([answer("Local finished")] if denied_content else []),
+        ],
+    )
+    cloud = ScriptedModel([] if denied_content else [answer("Cloud finished")])
+    await conversation.open()
+    install_model_providers(monkeypatch, {"local": local, "cloud": cloud})
+    publish_hook_plugin(config, conversation.paths, "route-policy", [inspect_route])
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            started = await conversation.reply(
+                calls(tool_call("run_subagent", "start", agent_name="code", task=task, background_after=0)),
+                answer("Parent free"),
+                owner=owner,
+            )
+            handle, _ = json.JSONDecoder().raw_decode(str(answer_of(started, "start").content))
+            await entered.wait()
+            if denied_content != "task":
+                steered = await conversation.reply(
+                    calls(tool_call("steer_subagent", "steer", subagent_id=handle["subagent_id"], message=steer)),
+                    answer("Parent steered"),
+                    owner=owner,
+                )
+                assert json.loads(str(answer_of(steered, "steer").content))["status"] == "queued"
+            channel = find_steering_channel(conversation.paths.storage_root, handle["subagent_id"])
+            assert channel is not None
+            sender = replace(channel, subagent_id="b" * 32, child_agent_name="peer")
+            assert isinstance(channel.enqueue(peer, sender=sender), SteeringReceipt)
+            release.set()
+            await wait_for_status(conversation.runtime, handle["job_id"], "completed")
+    finally:
+        release.set()
+        await conversation.close()
+
+    expected = [("start", "local", "local", task)]
+    if denied_content != "task":
+        expected.append(("steer", "local", "local", steer))
+        assert any(steer in str(m.content) for m in local.requests[1].messages)
+    expected.append(("start", "cloud", "cloud", task))
+    if denied_content != "task":
+        expected.append(("steer", "cloud", "cloud", steer))
+    assert seen == expected
+    assert any(peer in str(m.content) for m in local.requests[1].messages)
+    override = resolve_thread_model_override(conversation.paths, "$thread", config=config).active
+    if denied_content:
+        assert not cloud.requests
+        assert not override
+        result = next(m for m in local.requests[-1].messages if m.tool_call_id == "switch")
+        payload = json.loads(str(result.content))
+        assert (payload["status"], payload["message"]) == ("error", "Cloud cannot receive this content.")
+    else:
+        assert override["code"] == "cloud"
+        [request] = cloud.requests
+        for text in (task, steer, peer):
+            assert any(text in str(m.content) for m in request.messages)
+
+
+@pytest.mark.asyncio
+async def test_approved_failover_rechecks_new_parent_steering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cooldown route approved for the task cannot receive subsequently delivered steering without a check."""
+    config = _route_config()
+    config.models["local"].id = "delegation-steering-local"
+    config.models["local"].fallbacks = ["cloud"]
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    owner = replace(_JOB_IDENTITY, thread_id="$thread", resolved_thread_id="$thread")
+    entered, release = asyncio.Event(), asyncio.Event()
+    task, steer = "Plan the rollout", "Add the release timeline"
+    seen: list[tuple[str, str | None, str]] = []
+
+    async def wait_for_steering() -> None:
+        entered.set()
+        await release.wait()
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def inspect_route(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.resolved_model, ctx.task))
+        if ctx.operation == "steer" and ctx.resolved_model == "cloud":
+            ctx.deny("Keep steering local.")
+
+    local = ScriptedModel([[Await(_unavailable)], answer("Local finished")])
+    cloud = ScriptedModel([[Await(wait_for_steering), *calls(tool_call("missing_tool", "hold"))]])
+    providers = {config.models["local"].id: local, config.models["cloud"].id: cloud}
+    build_model = registry.build_model_provider
+    await conversation.open()
+    scripted_leader = registry.build_model_provider
+
+    def build_for_route(config: Config, paths: RuntimePaths, name: str = "default", **kwargs: Any) -> ModelProvider:  # noqa: ANN401 - Forward provider kwargs.
+        build = build_model if name in ("local", "cloud") else scripted_leader
+        return build(config, paths, name, **kwargs)
+
+    monkeypatch.setattr(registry, "build_model_provider", build_for_route)
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: providers[model.id])
+    publish_hook_plugin(config, conversation.paths, "route-policy", [inspect_route])
+    try:
+        async with asyncio.timeout(JOB_TEST_TIMEOUT):
+            started = await conversation.reply(
+                calls(tool_call("run_subagent", "start", agent_name="code", task=task, background_after=0)),
+                answer("Parent free"),
+                owner=owner,
+            )
+            handle, _ = json.JSONDecoder().raw_decode(str(answer_of(started, "start").content))
+            await entered.wait()
+            steered = await conversation.reply(
+                calls(tool_call("steer_subagent", "steer", subagent_id=handle["subagent_id"], message=steer)),
+                answer("Parent steered"),
+                owner=owner,
+            )
+            assert json.loads(str(answer_of(steered, "steer").content))["status"] == "queued"
+            release.set()
+            await wait_for_status(conversation.runtime, handle["job_id"], "completed")
+    finally:
+        release.set()
+        await conversation.close()
+
+    assert seen == [
+        ("start", "local", task),
+        ("start", "cloud", task),
+        ("steer", "local", steer),
+        ("steer", "cloud", steer),
+    ]
+    assert len(cloud.requests) == 1
+    assert len(local.requests) == 2
+    assert any(steer in str(m.content) for m in local.requests[-1].messages)

@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
-from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope, fallback_route_authorizer
 from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -43,12 +43,18 @@ from mindroom.delegation.audit import (
     record_child_event,
     record_child_response,
     record_child_steering,
-    record_undelivered_child_steering,
     start_child_record,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent_attachment
 from mindroom.delegation.personas import caller_toolkit_names
+from mindroom.delegation.policy import (
+    DelegationGrant,
+    authorize_child_route,
+    delegation_grant,
+    live_delegation_config,
+    recheck_steering_models,
+)
 from mindroom.delegation.records import DelegationRecordLimitError
 from mindroom.delegation.sessions import (
     SUBAGENT_STORAGE_CHANGED,
@@ -75,7 +81,6 @@ from mindroom.delegation.storage import (
 )
 from mindroom.delegation.workers import child_placement
 from mindroom.failure_text import failure_text
-from mindroom.hooks.context import DelegationDispatch
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
@@ -98,7 +103,6 @@ from mindroom.tool_system.progress import append_bounded_text, report_tool_progr
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 from mindroom.tool_system.tool_environment import shell_scratch_scope
-from mindroom.tool_system.tool_hooks import check_delegation_dispatch
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.turn import predecessor_run_ids, project_turn_usage, turn_metrics
@@ -126,6 +130,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.activity import SubagentSink
     from mindroom.delegation.forking import SubagentForkCut
+    from mindroom.delegation.policy import DelegationTurnOperation
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
     from mindroom.event_journal.approval_calls import ApprovalCall
@@ -152,8 +157,6 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
-    "check_child_dispatch_policy",
-    "check_dispatch_policy",
     "child_own_usage",
     "child_run_context",
     "child_steering_before_request_hook",
@@ -163,10 +166,8 @@ __all__ = [
     "child_tool_runtime_context",
     "child_usage_hook",
     "delegation_cost_limit",
-    "delegation_grant",
     "detached_child_run_scope",
     "finish_child_turn",
-    "live_delegation_config",
     "note_child_run_id",
     "observe_child_event",
     "original_prompt",
@@ -193,10 +194,6 @@ __all__ = [
 ]
 
 logger = get_logger(__name__)
-
-type _DelegationGrant = Literal["delegate", "workflow"]
-# What a delegation call asks MindRoom to do with the child: run it, ask it again, or redirect its next step.
-type _DelegationOperation = Literal["start", "continue", "steer"]
 
 
 @dataclass
@@ -257,6 +254,11 @@ class ChildRunObservation:
     dispatch_config: Config | None = None
     runtime_paths: RuntimePaths | None = None
     inflight_steering: tuple[SteeringNote, ...] = ()
+    turn_prompt: str = ""
+    turn_operation: DelegationTurnOperation = "start"
+    delivered_parent_steering: list[SteeringNote] = field(default_factory=list)
+    approved_routes: dict[tuple[str | None, str | None], int] = field(init=False)
+    route_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     response: RunRecord | None = None
     # The live record of the child's own run that last reached a request, in which the loop counts each request that
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
@@ -281,6 +283,7 @@ class ChildRunObservation:
 
     def __post_init__(self) -> None:
         """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
+        self.approved_routes = {(self.child.requested_model_name, self.child.model_name): 0}
         if self.job_control is not None:
             self.work_paused_baseline = self.job_control.total_human_wait_seconds(now=self.started_monotonic)
 
@@ -375,7 +378,7 @@ def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
 @contextmanager
 def detached_child_run_scope() -> Iterator[None]:
     """Begin an independent library invocation without the caller's delegation ancestry."""
-    with bind_child_run(None), shell_scratch_scope(None):
+    with bind_child_run(None), fallback_route_authorizer(None), shell_scratch_scope(None):
         yield
 
 
@@ -385,7 +388,7 @@ def running_child_id() -> str | None:
     return None if observation is None else observation.child.delegation_id
 
 
-def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, str, _DelegationGrant], ...]:
+def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, str, DelegationGrant], ...]:
     """Return the exact active native ancestry for a retained leaf execution owner, with each edge's grant."""
     observation = _CHILD_RUN.get()
     if observation is None or child_execution_identity(observation.child) != owner:
@@ -460,7 +463,7 @@ def _paused_child_tools(observation: ChildRunObservation, caller: ToolRuntimeCon
             and aid not in context.runtime_media_attachments
             and scoped_parent_attachment(context, aid) is not None
         )
-    return PausedChildTools(ids, observation.parent_channel)
+    return PausedChildTools(ids, observation.parent_channel, tuple(observation.delivered_parent_steering))
 
 
 async def reserve_child_turn(
@@ -971,7 +974,7 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
         observation.steering.released.clear()
         if notes := observation.steering.drain():
             observation.inflight_steering = notes
-            notes = await _recheck_steering_models(observation, notes)
+            notes = await recheck_steering_models(observation, notes)
             if notes:
                 state.messages.append(
                     Message(
@@ -980,79 +983,17 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
                         meta=MessageMeta(parent_steering=True),
                     ),
                 )
+                child = observation.child
+                route = child.requested_model_name, child.model_name
+                previous_count = len(observation.delivered_parent_steering)
+                observation.delivered_parent_steering.extend(note for note in notes if not note.sender_id)
+                if observation.approved_routes.get(route) == previous_count:
+                    observation.approved_routes[route] = len(observation.delivered_parent_steering)
                 await record_child_steering(observation.audit, notes)
             observation.inflight_steering = ()
         return SendRequest()
 
     return inject
-
-
-async def _recheck_steering_models(
-    observation: ChildRunObservation,
-    notes: tuple[SteeringNote, ...],
-) -> tuple[SteeringNote, ...]:
-    """Drop queued notes the dispatch policy would refuse on the child's current model.
-
-    A note approved for one model must not reach a different one: when the child's requested or resolved model
-    changed since the note was queued, the policy is asked again with the current pair, and a denial audits the
-    note undelivered instead of appending it to the request.
-    """
-    child = observation.child
-    current_requested, current_resolved = child.requested_model_name, child.model_name
-    stale = [
-        note
-        for note in notes
-        if not note.sender_id
-        and (note.approved_requested_model, note.approved_resolved_model) != (current_requested, current_resolved)
-    ]
-    if not stale:
-        return notes
-    context = observation.tool_context
-    snapshot = context.config if context is not None else observation.dispatch_config
-    runtime_paths = context.runtime_paths if context is not None else observation.runtime_paths
-    if snapshot is None or runtime_paths is None:
-        if observation.audit is not None:
-            await record_child_steering(observation.audit, stale, delivered=False)
-        return tuple(note for note in notes if note not in stale)
-    config = live_delegation_config(snapshot)
-    owner_identity = child_execution_identity(child)
-    delivered: list[SteeringNote] = []
-    dropped: list[SteeringNote] = []
-    for note in notes:
-        if note not in stale:
-            delivered.append(note)
-            continue
-        denial = await check_dispatch_policy(
-            caller_name=note.caller_agent_name,
-            agent_name=child.child_agent_name,
-            task=note.message,
-            config=config,
-            runtime_paths=runtime_paths,
-            execution_identity=replace(owner_identity, agent_name=note.caller_agent_name),
-            depth=note.caller_depth,
-            operation="steer",
-            requested_model=current_requested,
-            resolved_model=current_resolved,
-            subagent_id=child.subagent_id,
-            session_id=child.session_id,
-            grant=delegation_grant(child),
-            has_persona_override=child.persona is not None,
-            has_tool_override=child.persona is not None and child.persona.tools is not None,
-            dedicated_worker=child.dedicated_worker,
-            has_fork=child.forked_from_subagent_id is not None or child.workflow_fork_policy is not None,
-        )
-        if denial is None:
-            delivered.append(note)
-        else:
-            dropped.append(note)
-    if dropped:
-        await record_undelivered_child_steering(
-            child,
-            dropped,
-            config=config,
-            runtime_paths=runtime_paths,
-        )
-    return tuple(delivered)
 
 
 async def remind_lead_about_jobs(state: LoopState) -> TextContinuation:
@@ -1224,6 +1165,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     runtime_paths: RuntimePaths,
     carried_cost: SubagentCost | None = None,
     resume: bool = False,
+    prompt: str | None = None,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
     release_start_slot: Callable[[], None] | None = None,
@@ -1269,9 +1211,28 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         retained_attachment_ids=retained.attachment_ids,
         dispatch_config=config,
         runtime_paths=runtime_paths,
+        turn_prompt=child.task if prompt is None else prompt,
+        turn_operation="continue" if resume or child.previous_delegation_id is not None else "start",
+        delivered_parent_steering=list(retained.delivered_parent_steering),
         started_monotonic=started,
         release_start_slot=release_start_slot,
     )
+    # The paused route has already seen this steering; new routes must still check it after a resume.
+    if observation.delivered_parent_steering:
+        observation.approved_routes[child.requested_model_name, child.model_name] = len(
+            observation.delivered_parent_steering,
+        )
+
+    async def authorize_fallback(candidate: str) -> bool:
+        denial = await authorize_child_route(
+            observation,
+            requested_model=child.requested_model_name,
+            resolved_model=candidate,
+            config=live_delegation_config(config),
+            runtime_paths=runtime_paths,
+        )
+        return denial is None
+
     _open_feed(observation, context)
     budget = _register_child_budget(observation)
     token = _CHILD_RUN.set(observation)
@@ -1286,6 +1247,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         async with shell_background_scope():
             with (
                 run_cost_budget_scope(budget),
+                fallback_route_authorizer(authorize_fallback),
                 agent_ai_policy_scope(live, child.caller_agent_name),
                 agent_ai_policy_scope(live, child.child_agent_name),
                 dedicated_worker_placement(child.session_id, placement),
@@ -1432,11 +1394,6 @@ async def observe_child_event(event: RunEvent) -> None:
     await record_child_event(observation.audit, event)
 
 
-def delegation_grant(child: DelegationChild) -> _DelegationGrant:
-    """Name the caller permission that authorizes this child: its delegate allowlist, or the workflow tool it runs under."""
-    return "workflow" if child.workflow_run_id is not None else "delegate"
-
-
 def reauthorize_child(
     child: DelegationChild,
     task: str,
@@ -1476,7 +1433,7 @@ def reload_stopped_child_result(child: DelegationChild, response: RunRecord) -> 
     return f"{reason} Resume this subagent with {resume}."
 
 
-def caller_grants_child(caller_name: str, agent_name: str, config: Config, grant: _DelegationGrant) -> bool:
+def caller_grants_child(caller_name: str, agent_name: str, config: Config, grant: DelegationGrant) -> bool:
     """Return whether the caller's current config still grants this child, by delegation or its workflow tool."""
     caller = config.agents.get(caller_name)
     if caller is None:
@@ -1534,7 +1491,7 @@ def _run_runs_agent(caller_name: str, agent_name: str, config: Config, context: 
     return runs
 
 
-def _answers_requester(grant: _DelegationGrant, requester_id: str, agent_name: str, *access: Any) -> bool:  # noqa: ANN401
+def _answers_requester(grant: DelegationGrant, requester_id: str, agent_name: str, *access: Any) -> bool:  # noqa: ANN401
     """Return whether the agent may reply to the requester; for a workflow run, raise while that is undecided."""
     try:
         options = {"require_resolved_membership": True} if grant == "workflow" else {}
@@ -1550,7 +1507,7 @@ def _target_refusal(
     task: str,
     *,
     config: Config,
-    grant: _DelegationGrant,
+    grant: DelegationGrant,
 ) -> str | None:
     """Return why this caller cannot start this target at all, before any requester check."""
     if not task.strip():
@@ -1561,16 +1518,6 @@ def _target_refusal(
         # Which agents a workflow may run depends on the requester and the room, which `authorize_delegation` sees.
         return None
     return f"Cannot delegate to '{agent_name}'. Allowed subagents: {', '.join(allowed_targets)}."
-
-
-def live_delegation_config(config: Config) -> Config:
-    """Return the live config that authorization and execution use, not a toolkit's or response's snapshot."""
-    context = get_tool_runtime_context()
-    if context is not None:
-        return context.current_config
-    detached = get_detached_requester_context()
-    live = detached.config_provider() if detached is not None else None
-    return live if live is not None else config
 
 
 def _model_refusal(
@@ -1616,7 +1563,7 @@ def authorize_delegation(  # noqa: PLR0911
     depth: int,
     model: str | None = None,
     saved_model: str | None = None,
-    grant: _DelegationGrant = "delegate",
+    grant: DelegationGrant = "delegate",
 ) -> Config | str:
     """Recheck the caller's current grant and requester authority, returning the live config."""
     refusal = _target_refusal(
@@ -1691,101 +1638,6 @@ def authorize_delegation(  # noqa: PLR0911
         ),
     )
     return refusal if refusal is not None else active_config
-
-
-async def check_child_dispatch_policy(
-    child: DelegationChild,
-    *,
-    task: str,
-    operation: _DelegationOperation,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-) -> str | None:
-    """Ask the live deny-only policy about an authorized child before admitting its work."""
-    return await check_dispatch_policy(
-        caller_name=child.caller_agent_name,
-        agent_name=child.child_agent_name,
-        task=task,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=execution_identity,
-        depth=child.depth - 1,
-        operation=operation,
-        grant=delegation_grant(child),
-        requested_model=child.requested_model_name,
-        resolved_model=child.model_name,
-        subagent_id=child.subagent_id,
-        session_id=child.session_id,
-        has_persona_override=child.persona is not None,
-        has_tool_override=child.persona is not None and child.persona.tools is not None,
-        dedicated_worker=child.dedicated_worker,
-        has_fork=child.forked_from_subagent_id is not None or child.workflow_fork_policy is not None,
-    )
-
-
-async def check_dispatch_policy(
-    *,
-    caller_name: str,
-    agent_name: str,
-    task: str,
-    config: Config,
-    runtime_paths: RuntimePaths,
-    execution_identity: ToolExecutionIdentity | None,
-    depth: int,
-    operation: _DelegationOperation,
-    grant: _DelegationGrant = "delegate",
-    requested_model: str | None = None,
-    resolved_model: str | None = None,
-    subagent_id: str | None = None,
-    session_id: str | None = None,
-    has_persona_override: bool = False,
-    has_tool_override: bool = False,
-    dedicated_worker: bool = False,
-    has_fork: bool = False,
-) -> str | None:
-    """Refuse one delegation the plugins' ``delegation:before_dispatch`` hooks deny, else return None.
-
-    Call this once ``authorize_delegation`` has returned the live config and before any child record, session, or job
-    exists, so a denial creates nothing. The facts come from what MindRoom resolved, not from the call's arguments,
-    and no plugin may change them: it can only refuse.
-    """
-    location = execution_identity if execution_identity is not None else get_tool_runtime_context()
-    denial = await check_delegation_dispatch(
-        execution_identity=execution_identity,
-        config=config,
-        runtime_paths=runtime_paths,
-        delegation=DelegationDispatch(
-            caller_agent_name=caller_name,
-            target_agent_name=agent_name,
-            operation=operation,
-            task=task,
-            requested_model=requested_model,
-            resolved_model=resolved_model,
-            room_id=location.room_id if location is not None else None,
-            thread_id=location.resolved_thread_id if location is not None else None,
-            requester_id=location.requester_id if location is not None else None,
-            session_id=session_id,
-            subagent_id=subagent_id,
-            grant=grant,
-            depth=depth,
-            has_persona_override=has_persona_override,
-            has_tool_override=has_tool_override,
-            dedicated_worker=dedicated_worker,
-            has_fork=has_fork,
-        ),
-    )
-    if denial is None:
-        return None
-    logger.info(
-        "Delegation policy denied a dispatch",
-        caller_agent_name=caller_name,
-        target_agent_name=agent_name,
-        operation=operation,
-        grant=grant,
-        depth=depth,
-    )
-    return denial
 
 
 def prepare_child_turn(

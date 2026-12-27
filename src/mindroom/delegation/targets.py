@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, cast
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.forking import verify_subagent_fork_history
-from mindroom.delegation.lifecycle import live_delegation_config
 from mindroom.delegation.personas import (
     caller_knowledge_names,
     caller_skill_names,
@@ -17,6 +16,7 @@ from mindroom.delegation.personas import (
     resolve_persona_request,
     workflow_participant_refusal,
 )
+from mindroom.delegation.policy import live_delegation_config
 from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,

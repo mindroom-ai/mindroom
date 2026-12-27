@@ -17,7 +17,7 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     from mindroom.config.ai_policy import AIPurpose
@@ -33,7 +33,9 @@ __all__ = [
     "check_tags_allowed",
     "check_tool_allowed",
     "current_ai_policy_scope",
+    "current_fallback_route_authorizer",
     "entity_ai_policy_scope",
+    "fallback_route_authorizer",
     "intersect_allowlists",
     "is_mem0_extraction_allowed",
     "is_model_allowed",
@@ -80,6 +82,26 @@ class AIPolicyScope:
 type _Scope = AbstractContextManager[None]
 
 _POLICY_SCOPE: ContextVar[AIPolicyScope | None] = ContextVar("ai_policy_scope", default=None)
+
+_FALLBACK_ROUTE_AUTHORIZER: ContextVar[Callable[[str], Awaitable[bool]] | None] = ContextVar(
+    "fallback_route_authorizer",
+    default=None,
+)
+
+
+@contextmanager
+def fallback_route_authorizer(authorizer: Callable[[str], Awaitable[bool]] | None) -> Iterator[None]:
+    """Replace the current turn's authorization callback while routing model requests."""
+    token = _FALLBACK_ROUTE_AUTHORIZER.set(authorizer)
+    try:
+        yield
+    finally:
+        _FALLBACK_ROUTE_AUTHORIZER.reset(token)
+
+
+def current_fallback_route_authorizer() -> Callable[[str], Awaitable[bool]] | None:
+    """Return the additional route check bound by the current turn, if any."""
+    return _FALLBACK_ROUTE_AUTHORIZER.get()
 
 
 def intersect_allowlists(*allowlists: Collection[str] | None) -> frozenset[str] | None:

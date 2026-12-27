@@ -20,19 +20,17 @@ from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     ChildJobTurn,
     DelegationPendingError,
-    check_child_dispatch_policy,
     child_run_context,
     child_tool_result,
     child_tool_runtime_context,
-    delegation_grant,
     finish_child_turn,
-    live_delegation_config,
     reauthorize_child,
     reserve_child_turn,
     settle_child_response,
     start_child_turn,
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
+from mindroom.delegation.policy import check_child_dispatch_policy, delegation_grant, live_delegation_config
 from mindroom.delegation.recovery import (
     confirmation_call_ids,
     interrupt_child,
@@ -147,6 +145,7 @@ async def _run_child(
             runtime_paths=runtime_paths,
             carried_cost=carried_cost,
             resume=approval_calls is not None,
+            prompt=prompt,
             steering=steering,
             job_turn=job_turn,
             release_start_slot=release_start_slot,

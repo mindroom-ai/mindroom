@@ -15,8 +15,6 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
-    check_child_dispatch_policy,
-    delegation_grant,
     original_prompt,
     prepare_child_turn,
     retained_child_own_usage,
@@ -26,6 +24,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.parent_updates import PARENT_CHANNEL_KEY
 from mindroom.delegation.personas import follow_up_refusal
+from mindroom.delegation.policy import check_child_dispatch_policy, delegation_grant
 from mindroom.delegation.recovery import (
     confirmation_call_ids,
     interrupt_child,

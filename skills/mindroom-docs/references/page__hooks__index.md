@@ -536,6 +536,7 @@ Custom events default to 1000 ms.
   `ctx.has_persona_override`, `ctx.has_tool_override`, `ctx.dedicated_worker`, and `ctx.has_fork` say whether the resolved dispatch authors or isolates the child beyond its configured target.
   `agents` matches the caller, not the target.
   A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
+  Provider failover and same-turn model switches check the delegated task and any already delivered parent steering before sending them to a new model.
   This hook does not cover `subagent.send_peer_message` or `workflow_peers.send_peer_message`, which exchange messages among peers already admitted to the conversation or workflow.
 
 ## Message enrichment (`message:enrich`)

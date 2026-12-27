@@ -49,6 +49,7 @@ from mindroom.delegation.lifecycle import (
     running_child_job_turn,
     running_child_run,
 )
+from mindroom.delegation.policy import authorize_child_route, live_delegation_config
 from mindroom.delegation.state import DelegationExecutor, child_execution_identity
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
@@ -1602,12 +1603,23 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         nonlocal requested_model_name
         if paused is not None and run_id == paused.record.run_id:
             return
+        requested = requested_model_name or child.requested_model_name
+        if observation is not None:
+            denial = await authorize_child_route(
+                observation,
+                requested_model=requested,
+                resolved_model=model_name,
+                config=live_delegation_config(child_config),
+                runtime_paths=runtime_paths,
+            )
+            if denial is not None:
+                raise RuntimeError(denial)
         await note_child_run_id(
             child,
             run_id,
             runtime_paths,
             model_name=model_name,
-            requested_model_name=requested_model_name,
+            requested_model_name=requested,
         )
         requested_model_name = None
         if paused is not None:

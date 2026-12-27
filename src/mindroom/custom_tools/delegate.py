@@ -22,13 +22,12 @@ from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
-    check_child_dispatch_policy,
-    check_dispatch_policy,
     child_tool_result,
     delegation_cost_limit,
     prepare_child_turn,
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
+from mindroom.delegation.policy import check_child_dispatch_policy, check_dispatch_policy
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
 from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
 from mindroom.delegation.steering import (

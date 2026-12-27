@@ -21,9 +21,9 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     authorize_delegation,
     caller_grants_child,
-    delegation_grant,
     prepare_child_turn,
 )
+from mindroom.delegation.policy import delegation_grant
 from mindroom.delegation.state import DelegationChild
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.tool_jobs.runtime import BackgroundJob

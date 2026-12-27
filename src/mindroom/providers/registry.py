@@ -17,6 +17,7 @@ from mindroom.ai_policy import (
     check_active_model_allowed,
     check_tags_allowed,
     current_ai_policy_scope,
+    current_fallback_route_authorizer,
     model_tags,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
@@ -398,6 +399,7 @@ def _build_model_provider(
         msg = "The configured model stage does not match the publication"
         raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
+    bound_authorizer = current_fallback_route_authorizer()
     provider = _build_single_provider(
         config,
         runtime_paths,
@@ -417,6 +419,20 @@ def _build_model_provider(
         binding=binding,
     )
     if chain:
+        eligible = fallback_eligibility(
+            config,
+            runtime_paths,
+            execution_identity=execution_identity,
+            purpose=purpose,
+            budget_monitor=budget_monitor,
+        )
+        allow_fallback: FallbackEligibility = eligible
+        if bound_authorizer is not None:
+
+            async def authorize_fallback(candidate: str) -> bool:
+                return eligible(candidate) and await bound_authorizer(candidate)
+
+            allow_fallback = authorize_fallback
         stage = partial(
             fallback_stream,
             model_name=model_name,
@@ -428,13 +444,7 @@ def _build_model_provider(
                 execution_identity=execution_identity,
             ),
             connection=config.models[model_name].codex_connection,
-            allow_fallback=fallback_eligibility(
-                config,
-                runtime_paths,
-                execution_identity=execution_identity,
-                purpose=purpose,
-                budget_monitor=budget_monitor,
-            ),
+            allow_fallback=allow_fallback,
         )
         # Cooldown can put a fallback first; require primary authorization before every chain entry.
         policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
@@ -449,7 +459,7 @@ def fallback_eligibility(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
     budget_monitor: BudgetMonitor | None = None,
-) -> FallbackEligibility:
+) -> Callable[[str], bool]:
     """Bind the requester and policy scope, checking current policy and budget spend at each candidate attempt."""
     bound_scope = current_ai_policy_scope()
     requester = execution_identity.requester_id if execution_identity is not None else None

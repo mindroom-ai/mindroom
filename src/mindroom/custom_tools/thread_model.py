@@ -9,6 +9,7 @@ from mindroom.ai_policy import model_selection_refusal, selectable_models
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
+from mindroom.delegation.policy import authorize_child_route
 from mindroom.model_selection_scope import (
     joined_model_picker_entities,
     model_selection_targets,
@@ -238,7 +239,7 @@ class ThreadModelTools(Toolkit):
                 raise ValueError(model_selection_refusal(resolved))
         return resolved
 
-    async def _switch_thread_model(  # noqa: C901, PLR0911 - one answer per refusal or switch outcome
+    async def _switch_thread_model(  # noqa: C901, PLR0911, PLR0912 - one answer per refusal or switch outcome
         self,
         model_name: str,
         *,
@@ -270,6 +271,16 @@ class ThreadModelTools(Toolkit):
             budgeted_model_name = self._resolve_switch(context, model_name, switchable, immediate=immediate)
         except ValueError as error:
             return self._payload("error", action="switch", message=str(error))
+        if immediate and (observation := running_child_run()) is not None:
+            denial = await authorize_child_route(
+                observation,
+                requested_model=model_name,
+                resolved_model=budgeted_model_name,
+                config=current,
+                runtime_paths=context.runtime_paths,
+            )
+            if denial is not None:
+                return self._payload("error", action="switch", message=denial)
         try:
             set_thread_model_override(
                 context.runtime_paths,

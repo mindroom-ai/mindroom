@@ -29,7 +29,6 @@ from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
-    check_child_dispatch_policy,
     child_own_usage,
     child_terminal_answer,
     delegation_cost_limit,
@@ -37,6 +36,7 @@ from mindroom.delegation.lifecycle import (
     reload_stopped_child_result,
     reported_context_peak,
 )
+from mindroom.delegation.policy import check_child_dispatch_policy
 from mindroom.delegation.recovery import read_child_checkpoint, read_child_evidence
 from mindroom.delegation.state import (
     CONTINUE_SUBAGENT,

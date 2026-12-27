@@ -19,6 +19,7 @@ from mindroom.delegation.parent_updates import (
     serialize_parent_channel,
 )
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild
+from mindroom.delegation.steering import SteeringNote
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
@@ -57,10 +58,11 @@ _LOOKUP_PATTERN = re.compile(r"[a-f0-9]{8}[a-f0-9-]{0,28}")
 
 @dataclass(frozen=True)
 class PausedChildTools:
-    """Primary-owned attachment grants and handoffs for one exact paused child turn."""
+    """Primary-owned tool state and delivered parent steering for one exact paused turn."""
 
     attachment_ids: tuple[str, ...] = ()
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
+    delivered_parent_steering: tuple[SteeringNote, ...] = ()
 
 
 class SubagentSessionError(ValueError):
@@ -252,6 +254,7 @@ async def load_paused_child_tools(child: DelegationChild, runtime_paths: Runtime
                 return PausedChildTools(
                     tuple(payload.get("child_attachment_ids", ())),
                     parse_parent_channel(payload.get(PARENT_CHANNEL_KEY)),
+                    tuple(SteeringNote(**note) for note in payload.get("delivered_parent_steering", ())),
                 )
         return PausedChildTools()
 
@@ -374,4 +377,6 @@ def _update_subagent_turn_sync(
                 payload["child_attachment_ids"] = paused_tools.attachment_ids
             if paused_tools.parent_channel.next_seq > 1:
                 payload[PARENT_CHANNEL_KEY] = serialize_parent_channel(paused_tools.parent_channel)
+            if paused_tools.delivered_parent_steering:
+                payload["delivered_parent_steering"] = [asdict(note) for note in paused_tools.delivered_parent_steering]
         write_json_file_durable(path, payload, strict_atomic_replace=True)

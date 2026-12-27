@@ -27,11 +27,11 @@ from mindroom.delegation.lifecycle import (
     active_delegation_edges,
     bot_in_room,
     caller_grants_child,
-    delegation_grant,
     running_child_run,
     workflow_runs_agent,
 )
 from mindroom.delegation.parent_updates import latest_blocker_seq
+from mindroom.delegation.policy import delegation_grant
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.delegation.workers import dedicated_worker_caller_refusal

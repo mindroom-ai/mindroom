@@ -21372,7 +21372,7 @@ The Kubernetes `static_runner` sidecar still mounts `agents/`, `private_instance
 The sidecar can create an unreserved root for a configured private agent under an already recorded requester scope, making the instance discoverable even without session state.
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
-Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
+Paused subagents' attachment grants, pending handoffs, and delivered parent steering are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment or change which steering must be rechecked before switching models.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
@@ -25569,6 +25569,7 @@ Custom events default to 1000 ms.
   `ctx.has_persona_override`, `ctx.has_tool_override`, `ctx.dedicated_worker`, and `ctx.has_fork` say whether the resolved dispatch authors or isolates the child beyond its configured target.
   `agents` matches the caller, not the target.
   A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
+  Provider failover and same-turn model switches check the delegated task and any already delivered parent steering before sending them to a new model.
   This hook does not cover `subagent.send_peer_message` or `workflow_peers.send_peer_message`, which exchange messages among peers already admitted to the conversation or workflow.
 
 ## Message enrichment (`message:enrich`)
