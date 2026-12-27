@@ -38,6 +38,7 @@ Views or focused settings that need a newer Chat client still produce a readable
 `open_ui` replaces `open_settings` and `open_panel`.
 Configs that name either retired function in `include_tools` or `exclude_tools` fail to load.
 Rewrite approval rules that would treat `open_ui` differently from either retired name or still filter on `panel` or `section` for the old tool; match `open_ui` by `destination`, for example `arguments: {destination: room/panel/computer}`.
+A rule matches the ID exactly as the agent wrote it, and some Settings pages also accept their older section ID, so list both, for example `arguments: {destination: [settings/privacy, settings/devices]}`.
 
 ## Panels and canvases
 
