@@ -98,6 +98,6 @@ def audit(tmp_path: Path) -> AuditAPI:
             ),
         ),
     }
-    state.room_members = room_members
+    state.room_members_for_listing = room_members
     state.room_history = room_history
     return api

@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
     type _Callback = Callable[[nio.AuthenticatedToDeviceEvent], Awaitable[None]]
 
-pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
+pytestmark = pytest.mark.usefixtures("enforce_turn_authorization", "fake_plain_member_reads")
 
 
 def _request(

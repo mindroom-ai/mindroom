@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from tests.matrix.http_receiver_support import ReceiverBot
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("fake_plain_member_reads")]
 
 
 def _failure_summary(level: str, *outcomes: tuple[str, str, str, dict[str, int]]) -> dict[str, object]:

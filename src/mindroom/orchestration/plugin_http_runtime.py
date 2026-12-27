@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.room_reads import read_in_room
 from mindroom.matrix.history_visibility import read_room_history
-from mindroom.matrix.joined_members import read_joined_members
+from mindroom.matrix.joined_members import read_joined_members, read_plain_joined_members
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.rooms import is_dm_room
 
@@ -43,13 +43,14 @@ def bind_room_members(app: FastAPI, bots: Mapping[str, AgentBot]) -> None:
     Callers that ask about a room's members while its lookup runs share that lookup, its answer or its failure, so a
     burst of requests makes one Matrix call; no answer is kept once its lookup ends, so a later caller asks again.
     """
-    lookups: dict[str, asyncio.Task[Mapping[str, str | None]]] = {}
+    lookups: dict[tuple[str, bool], asyncio.Task[Mapping[str, str | None]]] = {}
 
-    async def look_up(room_id: str) -> Mapping[str, str | None]:
+    async def look_up(room_id: str, *, plain: bool) -> Mapping[str, str | None]:
+        read = read_plain_joined_members if plain else read_joined_members
         response = await read_in_room(
             app,
             room_id,
-            lambda client: read_joined_members(client, room_id),
+            lambda client: read(client, room_id),
             _LOOKUP_FAILED,
         )
         if not isinstance(response, nio.JoinedMembersResponse):
@@ -57,24 +58,26 @@ def bind_room_members(app: FastAPI, bots: Mapping[str, AgentBot]) -> None:
         # Read-only, since every caller sharing the lookup gets this one mapping.
         return MappingProxyType({member.user_id: member.display_name or None for member in response.members})
 
-    def forget(room_id: str, lookup: asyncio.Task[Mapping[str, str | None]]) -> None:
-        if lookups.get(room_id) is lookup:
-            del lookups[room_id]
+    def forget(key: tuple[str, bool], lookup: asyncio.Task[Mapping[str, str | None]]) -> None:
+        if lookups.get(key) is lookup:
+            del lookups[key]
         if not lookup.cancelled():
             lookup.exception()  # Retrieved, so a lookup that fails after all its callers went away logs no error.
 
-    async def room_members(room_id: str) -> Mapping[str, str | None]:
-        lookup = lookups.get(room_id)
+    async def room_members(room_id: str, *, plain: bool = False) -> Mapping[str, str | None]:
+        key = (room_id, plain)
+        lookup = lookups.get(key)
         # A finished lookup is never joined, even before its callback removes it.
         if lookup is None or lookup.done():
-            lookup = lookups[room_id] = asyncio.create_task(look_up(room_id))
-            lookup.add_done_callback(lambda done: forget(room_id, done))
+            lookup = lookups[key] = asyncio.create_task(look_up(room_id, plain=plain))
+            lookup.add_done_callback(lambda done: forget(key, done))
         # Waiting never cancels the lookup, so a caller that goes away leaves it running for the others.
         await asyncio.wait([lookup])
         return lookup.result()
 
     state = ensure_app_state(app)
     state.room_members = room_members
+    state.room_members_for_listing = partial(room_members, plain=True)
     # Registered sources can inspect arbitrary state; HTTP power checks only need these three types.
     state.room_state = partial(_room_state, app)
     state.room_power_state = partial(
@@ -124,6 +127,7 @@ def unbind_room_members(app: FastAPI) -> None:
     """Withdraw the readers once the API stops serving."""
     state = ensure_app_state(app)
     state.room_members = None
+    state.room_members_for_listing = None
     state.room_state = None
     state.room_power_state = None
     state.room_direct = None

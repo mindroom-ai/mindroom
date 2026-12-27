@@ -204,6 +204,7 @@ class _Receiver:
             room_id=room_id,
             requester_user_id=event.sender,
             thread_id=None,  # The root was already checked.
+            plain=True,
         )
         if isinstance(scope, str):
             raise ToDeviceDroppedError(reason=scope)

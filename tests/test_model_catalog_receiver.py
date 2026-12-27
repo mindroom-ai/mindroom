@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
+pytestmark = pytest.mark.usefixtures("enforce_turn_authorization", "fake_plain_member_reads")
 
 
 def request(**changes: object) -> nio.AuthenticatedToDeviceEvent:
@@ -165,40 +165,31 @@ async def test_catalog_reads_only_the_scope_needed_for_delivery(
 
 
 @pytest.mark.asyncio
-async def test_catalog_acquires_the_shared_crypto_lock_once_for_members_and_once_for_send(
+async def test_catalog_checks_scope_before_waiting_for_the_send_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only the authoritative membership read and the send contend with other encrypted traffic."""
+    """The catalog reaches encrypted delivery while another operation holds the send lock."""
     callback, client, _, sent, _, _ = receiver_setup(tmp_path, monkeypatch)
     lock = asyncio.Lock()
-    membership_waiting = asyncio.Event()
-    acquisitions = []
-
-    async def joined_members(_room_id: str) -> nio.JoinedMembersResponse:
-        membership_waiting.set()
-        async with lock:
-            acquisitions.append("joined_members")
-            return client.joined_members.return_value
+    send_waiting = asyncio.Event()
 
     async def encrypted_to_device(message: nio.ToDeviceMessage, *, recipient_ed25519: str) -> nio.ToDeviceResponse:
         assert recipient_ed25519 == "fingerprint"
+        send_waiting.set()
         async with lock:
-            acquisitions.append("encrypted_to_device")
             return nio.ToDeviceResponse(message)
 
-    client.joined_members.side_effect = joined_members
     client.encrypted_to_device.side_effect = encrypted_to_device
     sent.side_effect = send_encrypted_to_device
 
     async with lock:  # Another operation owns the client's shared lock.
         answer = asyncio.create_task(callback(request()))
         async with asyncio.timeout(5):
-            await membership_waiting.wait()
-        assert acquisitions == []
+            await send_waiting.wait()
+        client.joined_members.assert_awaited_once_with(ROOM)
+        assert not answer.done()
     await answer
-
-    assert acquisitions == ["joined_members", "encrypted_to_device"]
 
 
 @pytest.mark.asyncio
