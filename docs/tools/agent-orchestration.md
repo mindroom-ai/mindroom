@@ -110,11 +110,11 @@ continue_subagent(
 ```
 
 Include the relevant facts, constraints, and expected output in `task`, because the caller's conversation history is not included in the child's request.
-The child keeps its own configured tools, workspace, and tool policy, and in standard mode it recalls its own memory, including memory from teams it belongs to.
-If the child's agent has [`matrix_message`](matrix-message.md), it can read the conversation through the bot running the calling turn, which is the outermost turn's bot for nested children.
+The child keeps its tools, workspace, and tool policy, and in standard mode recalls its own and its teams' memories when recall is enabled.
+When available, [`matrix_message`](matrix-message.md) reads threads visible under Matrix history rules to the calling turn's bot, which is the outermost turn's bot for nested children.
 Inbound attachments are available to tools, not inlined into the child's model request.
 A child of another agent runs under that agent's own [trust zone](../ai-policy.md#agent-trust-zones-allow_ai_tags).
-If the child can use a destination the caller's run cannot under the instance policy, it does not inherit files the caller's turn registered, such as downloads or screenshots.
+The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
 Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](../configuration/models.md#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.

@@ -155,24 +155,17 @@ def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) 
 
 
 def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> bool:
-    """Return whether the subagent's own zone allows a destination its caller's active run may not use."""
-    if agent_name == caller_name or (agent := config.agents.get(agent_name)) is None:
+    """Return whether the child can use a tag for a purpose its caller's live scope does not allow for that purpose."""
+    if agent_name == caller_name or agent_name not in config.agents:
         return False
-    caller = config.agents.get(caller_name)
-    scope = current_ai_policy_scope()
-    caller_allowed = intersect_allowlists(
-        scope.allowed if scope is not None else None,
-        caller.allow_ai_tags if caller is not None else None,
+    with refresh_active_ai_policy_scope(config), agent_ai_policy_scope(config, caller_name):
+        caller_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    with _own_agent_ai_policy_scope(config, agent_name):
+        child_caps = tuple(allowed_tags(config.ai_policy, purpose) for purpose in AI_PURPOSES)
+    return any(
+        caller_cap is not None and (child_cap is None or not child_cap <= caller_cap)
+        for caller_cap, child_cap in zip(caller_caps, child_caps, strict=True)
     )
-    if caller_allowed is None:
-        return False
-    for purpose in AI_PURPOSES:
-        instance_allowed = allowed_tags(config.ai_policy, purpose, include_active_scope=False)
-        caller_cap = intersect_allowlists(instance_allowed, caller_allowed)
-        child_cap = intersect_allowlists(instance_allowed, agent.allow_ai_tags)
-        if caller_cap is not None and (child_cap is None or not child_cap <= caller_cap):
-            return True
-    return False
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:

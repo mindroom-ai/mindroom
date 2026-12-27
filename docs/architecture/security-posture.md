@@ -159,9 +159,9 @@ The static runner shares the pod network, but a native sidecar reserves the API 
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
 Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](../ai-policy.md#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
 Only the instance `ai_policy` caps governed AI calls for every agent.
-When the child can use a destination its caller cannot under the instance policy, it does not inherit files the caller's turn registered, but a shared worker still exposes the caller's workspace files.
+The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
 Inbound attachments are available to the child's tools, not inlined into its model request.
-If the child's agent has `matrix_message`, it can read any thread in the starting room and other authorized rooms through the bot running the calling turn, which is the outermost turn's bot for nested children.
+When available, `matrix_message` reads threads in authorized rooms subject to Matrix history visibility for the calling turn's bot, which is the outermost turn's bot for nested children.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.

@@ -251,11 +251,12 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
 - **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
   The zone governs where the subagent's AI calls go, not what it can read.
-  The child gets the caller's task and messages, not its conversation history, and a standard-mode child also recalls its own memory, including memory from teams it belongs to.
-  If the child's agent has `matrix_message`, it reads through the bot account running the calling turn, which for a nested child is the outermost turn's bot.
-  It can read any thread in the starting room and other rooms that both the bot and the requester are in, if the child's agent admits the requester there, even if that agent's own bot is not in the room.
+  The child gets the caller's task and messages, not its conversation history, and in standard mode recalls its own and its teams' memories when recall is enabled.
+  A memory plugin may read room state through the bot running the calling turn.
+  When available, `matrix_message` reads through the calling turn's bot, which is the outermost turn's bot for nested children.
+  It reads only threads visible to that bot under Matrix history rules, in the starting room or in other rooms the bot and requester share and where the child's agent admits the requester.
   The child can use inbound attachments through tools, but they are not inlined into its model request, and `matrix_user` acts as the requester's own account.
-  The child does not inherit files the caller's turn registered, such as downloads or screenshots, if it can use a destination for a purpose that the caller's run cannot use for that same purpose under the live instance policy.
+  The child does not inherit files the caller's turn registered if, under the live instance policy, the child's zone allows a tag for a purpose that the caller's run does not, even if no configured destination has that tag.
   Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
   `delegate_to` limits direct delegation only; a child can delegate again through its own list.
   The [`workflow` tool](tools/workflows.md) can run an agent outside `delegate_to` if its bot is in the run's room and the agent may answer the requester there.

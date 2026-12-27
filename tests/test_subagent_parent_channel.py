@@ -12,8 +12,9 @@ import pytest
 
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.ai_policy import _narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, team_ai_policy_scope
 from mindroom.attachments.storage import register_local_attachment
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.delegate import DelegateTools
@@ -275,6 +276,35 @@ async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
                 )
     turn_files = (("att_conversation",), ["att_download"], {media.attachment_id: media})
     assert seen == {"code": turn_files if inherits else (("att_conversation",), [], {}), "leader": turn_files}
+
+
+@pytest.mark.asyncio
+async def test_child_withholds_caller_files_after_a_teammates_zone_narrows(tmp_path: Path) -> None:
+    """A child starting under live policy cannot inherit files based on a stale team cap."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    config.agents["teammate"] = AgentConfig(display_name="Teammate")
+    for agent in config.agents.values():
+        agent.allow_ai_tags = ["local", "remote"]
+    live = config
+    parent = replace(
+        turn_tool_context(config, paths, owner),
+        config_provider=lambda: live,
+        runtime_attachment_ids=["att_download"],
+    )
+    with tool_runtime_context(parent), team_ai_policy_scope(config, ("leader", "teammate")):
+        await start_child_turn(
+            child,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=owner,
+        )
+        live = config.model_copy(deep=True)
+        live.agents["teammate"].allow_ai_tags = ["local"]
+        async with child_run_context(child, config=config, runtime_paths=paths):
+            context = child_tool_runtime_context(parent, child, config=live)
+            assert not context.runtime_attachment_ids
 
 
 @pytest.mark.asyncio
