@@ -542,6 +542,40 @@ def test_local_directory_sandbox_options(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mount_dir", ["none", "null", None], ids=["none-string", "null-string", "json-null"])
+async def test_local_directory_mount_names_are_literal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_dir: str | None,
+) -> None:
+    """Only JSON null, not a directory named none or null, selects an ordinary child."""
+    monkeypatch.setattr("mindroom.delegation.workers.sys.platform", "linux")
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/bwrap" if name == "bwrap" else real_which(name))
+    paths = _paths(tmp_path, _DOCKER)
+    config = _local_config(paths)
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    for name in ("none", "null"):
+        (workspace / name).mkdir(parents=True)
+    parent = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate", task="Check status", mount_dir=mount_dir)), answer("Done")],
+    )
+    child = ScriptedModel([answer("Child finished")])
+    identity = _identity()
+    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
+
+    await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity)
+
+    [record] = subagent_sessions_dir(paths).glob("*.json")
+    stored = json.loads(record.read_text())["child"]["worker_sandbox"]
+    if mount_dir is None:
+        assert stored is None
+    else:
+        assert stored == {"mount_dir": str(workspace / mount_dir), "mount_read_only": False, "network": True}
+        assert offered_tools(child) == [["run_shell_command"]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
 async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - one run exercises the stored lifecycle
     tmp_path: Path,

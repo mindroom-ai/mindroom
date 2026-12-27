@@ -856,6 +856,11 @@ async def test_directory_subagent_git(policy: LocalSandboxPolicy, tmp_path: Path
     common = clone / ".git"
     (common / "modules").mkdir()
     (common / "modules/hidden").touch()
+    worktree_git = common / "worktrees" / linked.name
+    (worktree_git / "config.worktree").write_text("[test]\n\thidden = synthetic\n")
+    module = worktree_git / "modules" / "nested"
+    module.mkdir(parents=True)
+    (module / "config").write_text("[test]\n\thidden = synthetic\n")
     for project in (clone, linked):
         (project / "tracked").write_text("after\n")
         child = replace(policy, workspace=project, directory_sandbox=policy.workspace)
@@ -873,6 +878,9 @@ assert git('log', '-1', '--format=%s').strip() == 'baseline'
 common = pathlib.Path(sys.argv[1])
 assert (common / 'config').read_text() == ''
 assert not list((common / 'modules').iterdir())
+worktree_git = common / 'worktrees' / 'linked'
+assert (worktree_git / 'config.worktree').read_text() == ''
+assert not list((worktree_git / 'modules').iterdir())
 for path in (pathlib.Path('.git'), common / 'config'):
     try:
         (path / 'new' if path.is_dir() else path).write_text('no')

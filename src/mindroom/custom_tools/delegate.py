@@ -158,7 +158,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
         if self._local_sandbox:
-            properties["mount_dir"] = {**properties["mount_dir"], "description": "Mount a directory in a self-copy."}
+            properties["mount_dir"] = {**properties["mount_dir"], "description": "Mount in a shell-only self-copy."}
         if self._scratch_workers and "dedicated_worker" in properties:
             properties["dedicated_worker"] = {
                 **properties["dedicated_worker"],
@@ -212,6 +212,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         literal = {"resource_profile", "mount_dir"} if self._scratch_workers else set()
         flags = ("dedicated_worker", "sandbox", "mount_read_only") if self._scratch_workers else ()
         if self._local_sandbox:
+            literal.add("mount_dir")
             flags += ("network",)
         return replace(
             function,

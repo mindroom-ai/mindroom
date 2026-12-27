@@ -168,11 +168,8 @@ class BrokerCA:
             # Not an IP, treat as DNS name
             san = x509.SubjectAlternativeName([x509.DNSName(host)])
 
-        subject = x509.Name(
-            [
-                x509.NameAttribute(NameOID.COMMON_NAME, host),
-            ],
-        )
+        common_name = host if len(host.encode()) <= 64 else "MindRoom Egress Broker"
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
 
         now = datetime.now(UTC)
         not_before = now - _CLOCK_SKEW_ALLOWANCE

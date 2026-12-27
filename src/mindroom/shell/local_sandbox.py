@@ -304,7 +304,7 @@ def _directory_git_binds(policy: LocalSandboxPolicy, stage: Path) -> dict[Path, 
         msg = "Local sandbox refuses a symlink at .git."
         raise LocalSandboxError(msg)
     binds = {git: git} if git.is_file() or git.is_dir() else {}
-    roots = [git] if git.is_dir() else []
+    git_root = git if git.is_dir() else None
     if git.is_file() and (common := _linked_git_common(git)) is not None:
         with suppress(LocalSandboxError):
             _granted_mounts(
@@ -313,11 +313,14 @@ def _directory_git_binds(policy: LocalSandboxPolicy, stage: Path) -> dict[Path, 
                 _sensitive_paths(policy),
             )
             binds[common] = common
-            roots = [common, *((common / "worktrees").iterdir())]
+            git_root = common
+    if git_root is None:
+        return binds
+    worktrees = git_root / "worktrees"
     empty_file, empty_dir = stage / "empty-git-file", stage / "empty-git-dir"
     empty_file.touch()
     empty_dir.mkdir()
-    for root in roots:
+    for root in (git_root, *(worktrees.iterdir() if worktrees.is_dir() else ())):
         for path in (root / name for name in ("config", "config.worktree", "modules")):
             if root.is_symlink() or path.is_symlink():
                 msg = "Local sandbox refuses symlinked Git configuration."
