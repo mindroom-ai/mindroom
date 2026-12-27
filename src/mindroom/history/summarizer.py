@@ -345,7 +345,7 @@ async def _validate_summary(
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
 ) -> None:
-    if COMPACTION_SUMMARY_PROMPT in prompt and not re.search(r"^#+ ", summary, re.MULTILINE):
+    if prompt.startswith(COMPACTION_SUMMARY_PROMPT) and not re.search(r"^#+ ", summary, re.MULTILINE):
         msg = "The compaction response has no Markdown headings."
         raise CompactionSummaryIncompleteError(msg)
     await _check_summary_budget(summary, max_summary_tokens, model)
