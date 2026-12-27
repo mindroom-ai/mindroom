@@ -1736,6 +1736,32 @@ class TestConfigInit:
         assert result.exit_code == 0, result.output
         assert dotenv_values(env_path)["MINDROOM_CREDENTIALS_ENCRYPTION_KEY"] == key
 
+    @pytest.mark.parametrize("mode", ["create", "replace", "keep"])
+    @pytest.mark.parametrize("existing_state", [False, True])
+    def test_init_credential_key_only_for_fresh_storage(self, tmp_path: Path, mode: str, existing_state: bool) -> None:
+        """Even non-credential state can depend on the store remaining unencrypted."""
+        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
+        storage = tmp_path / "storage"
+        storage.mkdir()
+        if existing_state:
+            ca_key = storage / "egress_broker" / "ca.key"
+            ca_key.parent.mkdir()
+            ca_key.write_text("fake-unencrypted-ca-key", encoding="utf-8")
+        target = tmp_path / "config.yaml"
+        env_file = tmp_path / ".env"
+        if mode != "create":
+            env_file.write_text("OPENAI_API_KEY=sk-test\n", encoding="utf-8")
+        args = ["config", "init", "--path", str(target), "--provider", "openai", "--no-input"]
+        if mode == "replace":
+            args.append("--force")
+        result = runner.invoke(app, args, env={"MINDROOM_STORAGE_PATH": str(storage), name: None})
+        assert result.exit_code == 0, result.output
+        assert (name in dotenv_values(env_file)) is not existing_state
+        output = normalize_console_output(result.output)
+        assert ("existing plaintext credentials unreadable" in output) is existing_state
+        if existing_state:
+            assert ca_key.read_text() == "fake-unencrypted-ca-key"
+
     def test_init_force_overwrites_existing_env(self, tmp_path: Path) -> None:
         """Config init --force should overwrite an existing .env file."""
         target = tmp_path / "config.yaml"
@@ -1763,7 +1789,7 @@ class TestConfigInit:
         )
         assert result.exit_code == 0
         assert "Overwrite existing .env file" in normalize_console_output(result.output)
-        assert env_path.read_text() == "ANTHROPIC_API_KEY=sk-existing\nMINDROOM_API_KEY=dashboard-existing\n"
+        assert env_path.read_text().startswith("ANTHROPIC_API_KEY=sk-existing\nMINDROOM_API_KEY=dashboard-existing\n")
 
     def test_init_keeps_existing_env_without_storage_root_and_resolves_to_default_root(
         self,
@@ -1945,7 +1971,7 @@ class TestConfigInit:
         )
 
         assert result.exit_code == 0, result.output
-        assert env_path.read_text(encoding="utf-8") == "OPENAI_API_KEY=sk-existing\nMINDROOM_API_KEY=\n"
+        assert env_path.read_text(encoding="utf-8").startswith("OPENAI_API_KEY=sk-existing\nMINDROOM_API_KEY=\n")
         assert "Generated MINDROOM_API_KEY" not in normalize_console_output(result.output)
 
     @pytest.mark.parametrize(("exported", "generated"), [("exported-key", False), ("", True)], ids=["key", "blank"])
@@ -3192,7 +3218,7 @@ def test_a_utf8_bom_env_file_keeps_its_first_variable(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert env_path.read_bytes() == original
+    assert env_path.read_bytes().startswith(original)
     assert "Generated MINDROOM_API_KEY" not in normalize_console_output(result.output)
     runtime_paths = constants_module.resolve_runtime_paths(
         config_path=target,

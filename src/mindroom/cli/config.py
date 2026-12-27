@@ -256,6 +256,24 @@ def _ensure_mind_workspace(workspace_path: Path, *, config_path: Path, force: bo
             )
 
 
+def _fresh_credentials_key(paths: constants.RuntimePaths, saved_assignment: str) -> str | None:
+    if saved_assignment or paths.env_value(CREDENTIALS_ENCRYPTION_KEY_ENV):
+        return None
+    try:
+        if not any(paths.storage_root.iterdir()):
+            return secrets.token_urlsafe(32)
+    except FileNotFoundError:
+        return secrets.token_urlsafe(32)
+    except OSError:
+        pass  # An unreadable storage root is not known to be fresh.
+    print_literal(
+        "",
+        "Matrix sign-in needs MINDROOM_CREDENTIALS_ENCRYPTION_KEY, but setting it makes existing plaintext "
+        "credentials unreadable; see https://docs.mindroom.chat/connections-portal/#matrix-account.",
+    )
+    return None
+
+
 def _write_env_file(
     runtime_paths: constants.RuntimePaths,
     matrix_selection: StarterMatrixSelection,
@@ -271,12 +289,12 @@ def _write_env_file(
 ) -> bool:
     """Create or update .env and return whether the file changed."""
     env_path = runtime_paths.env_path
+    saved_key = env_assignments(env_path, CREDENTIALS_ENCRYPTION_KEY_ENV)
+    key = _fresh_credentials_key(runtime_paths, saved_key)
+    # A dotenv reference may depend on any earlier assignment; keep that file intact.
+    replace_existing = replace_existing and "${" not in saved_key
     if not env_path.exists() or replace_existing:
         existed = env_path.exists()
-        saved_key = env_assignments(env_path, CREDENTIALS_ENCRYPTION_KEY_ENV)
-        # A reference to another old .env entry may no longer resolve after the rewrite.
-        if "${" in saved_key and (resolved_key := runtime_paths.env_file_values.get(CREDENTIALS_ENCRYPTION_KEY_ENV)):
-            saved_key = format_env_assignment(CREDENTIALS_ENCRYPTION_KEY_ENV, resolved_key)
         content = _env_template(
             matrix_selection,
             selected_preset,
@@ -284,10 +302,7 @@ def _write_env_file(
             provider_api_key,
             generate_dashboard_key=generate_dashboard_key,
             credential_key_assignment=saved_key
-            or format_env_assignment(
-                CREDENTIALS_ENCRYPTION_KEY_ENV,
-                runtime_paths.env_value(CREDENTIALS_ENCRYPTION_KEY_ENV) or secrets.token_urlsafe(32),
-            ),
+            or (format_env_assignment(CREDENTIALS_ENCRYPTION_KEY_ENV, key) if key else ""),
             model_selection=model_selection,
             ollama_host=ollama_host,
         )
@@ -352,6 +367,15 @@ def _write_env_file(
             "; restart MindRoom if it is already running to apply it.",
         )
         changed = True
+    if key is not None:
+        changed = (
+            _append_missing_env_defaults(
+                env_path,
+                ((CREDENTIALS_ENCRYPTION_KEY_ENV, key),),
+                title="Key for stored credentials; back it up and do not change it",
+            )
+            or changed
+        )
     if provider_api_key and (env_key := preset_api_key_env(selected_preset)):
         upsert_env_values(env_path, {env_key: provider_api_key})
         print_literal("[green]Env file updated:[/green] ", f"{env_path} ({env_key})")
