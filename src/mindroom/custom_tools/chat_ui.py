@@ -9,6 +9,7 @@ import json
 import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Literal, get_args
 from urllib.parse import quote
 
@@ -43,7 +44,7 @@ from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection, Mapping
     from pathlib import Path
 
     from mindroom.config.models import FileAccess
@@ -221,13 +222,18 @@ class ChatUITools(Toolkit):
         super().__init__(name="chat_ui", tools=tools)
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Offer the catalog's Settings sections and allow redirecting canvas state reads."""
+        """Offer Settings sections, scheduler rejection checks, and redirected canvas state reads."""
         if function.name == "read_canvas_state":
             return replace(function, offer_output_path=True)
         if function.name == "open_settings":
             properties = function.parameters["properties"]
             properties = {**properties, "section": {**properties["section"], "enum": ui_settings_sections()}}
-            return replace(function, parameters={**function.parameters, "properties": properties})
+            function = replace(function, parameters={**function.parameters, "properties": properties})
+        if function.name in {"open_ui", "open_settings", "open_panel"}:
+            return replace(
+                function,
+                scheduled_call_rejection=partial(self._scheduled_destination_rejection, function.name),
+            )
         return function
 
     @property
@@ -468,11 +474,11 @@ class ChatUITools(Toolkit):
             params: String parameters for this destination.
 
         """
-        return await self._open_destination(destination, params, source="open_ui")
+        return await self._open_destination("open_ui", {"destination": destination, "params": params})
 
     async def open_settings(self, section: str = "general", setting: str | None = None) -> str:
         """Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened."""
-        return await self._open_destination(*settings_destination_call(section, setting), source="open_settings")
+        return await self._open_destination("open_settings", {"section": section, "setting": setting})
 
     async def open_panel(self, panel: _SidePanel = "members") -> str:
         """Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.
@@ -481,19 +487,11 @@ class ChatUITools(Toolkit):
             panel: members or computer.
 
         """
-        return await self._open_destination(f"room/panel/{panel}", None, source="open_panel")
+        return await self._open_destination("open_panel", {"panel": panel})
 
-    async def _open_destination(
-        self,
-        destination: str,
-        params: object,
-        *,
-        source: str,
-    ) -> str:
+    async def _open_destination(self, source: str, arguments: Mapping[str, object]) -> str:
         try:
-            resolved = validate_ui_destination(destination, params)
-            action = resolved.wire.legacy_action if resolved.wire is not None else "open_destination"
-            self._check_destination_offered(resolved, source, action)
+            resolved, action = self._resolve_destination(source, arguments)
         except ValueError as exc:
             return self._payload("error", action=source, message=str(exc))
 
@@ -508,6 +506,34 @@ class ChatUITools(Toolkit):
             return await self._show_computer(context, requester_id)
         body, action_fields = self._destination_notice(resolved, values)
         return await self._send_validated_action(context, requester_id, action, body, action_fields)
+
+    def _resolve_destination(self, source: str, arguments: Mapping[str, object]) -> tuple[ValidatedDestination, str]:
+        destination, params = arguments.get("destination"), arguments.get("params")
+        if source == "open_settings":
+            section = arguments.get("section", "general")
+            if not isinstance(section, str):
+                msg = "Use a Settings section name."
+                raise ValueError(msg)
+            destination, params = settings_destination_call(section, arguments.get("setting"))
+        elif source == "open_panel":
+            destination, params = f"room/panel/{arguments.get('panel', 'members')}", None
+        resolved = validate_ui_destination(destination, params)
+        action = resolved.wire.legacy_action if resolved.wire is not None else "open_destination"
+        self._check_destination_offered(resolved, source, action)
+        return resolved, action
+
+    def _scheduled_destination_rejection(
+        self,
+        source: str,
+        context: ToolRuntimeContext,
+        arguments: Mapping[str, object],
+    ) -> str | None:
+        try:
+            resolved, _ = self._resolve_destination(source, arguments)
+        except ValueError as exc:
+            return str(exc).removesuffix(".")
+        values = self._destination_params_for_context(resolved, context)
+        return values.removesuffix(".") if isinstance(values, str) else None
 
     def _check_destination_offered(self, resolved: ValidatedDestination, source: str, action: str) -> None:
         if source == "open_panel" and action == "open_destination":

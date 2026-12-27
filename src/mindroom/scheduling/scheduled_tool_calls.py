@@ -28,7 +28,6 @@ from mindroom.tool_approval_grants import (
     is_shell_toolkit,
     requires_exact_chat_navigation_approval,
     requires_exact_worker_approval,
-    validate_chat_navigation_approval_target,
 )
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -207,16 +206,16 @@ def prepare_scheduled_call(
     tool_name: str,
     arguments_json: str,
     *,
-    runtime_paths: RuntimePaths,
+    context: ToolRuntimeContext,
 ) -> tuple[LiveFunction, dict[str, object]]:
     """Resolve the function and arguments a new scheduled call stores, or raise why it cannot."""
-    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name, runtime_paths)
+    resolved = _resolve_live_function(_LIVE_TOOLS.get(), tool_name, context.runtime_paths)
     if isinstance(resolved, str):
         _raise_unschedulable(resolved)
     arguments = _parse_arguments(arguments_json)
     if isinstance(arguments, str):
         _raise_unschedulable(arguments)
-    invalid = _invalid_arguments(resolved.function, arguments)
+    invalid = _invalid_arguments(resolved.function, arguments, context)
     if invalid is not None:
         _raise_unschedulable(invalid)
     return resolved, arguments
@@ -333,7 +332,7 @@ def _prepare_run(  # noqa: PLR0911 - one refusal per broken condition
             )
         ):
             return _REFUSALS["arguments"]
-    invalid = _invalid_arguments(resolved.function, arguments)
+    invalid = _invalid_arguments(resolved.function, arguments, context)
     if invalid is not None:
         return invalid
     approver_id = resolve_tool_approval_approver(context.config, context.runtime_paths, call.requester_id)
@@ -368,8 +367,12 @@ def _hidden_entrypoint_arguments_valid(
     return True
 
 
-def _invalid_arguments(function: ToolFunction, arguments: dict[str, object]) -> str | None:
-    """Return why arguments do not fit the function's current schema or catalog, or None."""
+def _invalid_arguments(
+    function: ToolFunction,
+    arguments: dict[str, object],
+    context: ToolRuntimeContext,
+) -> str | None:
+    """Return why the live function cannot accept these scheduled arguments, or None."""
     schema = dict(function.parameters)
     unknown = set(arguments) - set(schema.get("properties", {}))
     try:
@@ -387,12 +390,8 @@ def _invalid_arguments(function: ToolFunction, arguments: dict[str, object]) -> 
         )
     ):
         return "the arguments do not match the tool's current parameters"
-    if function.registered_toolkit == "chat_ui":
-        try:
-            validate_chat_navigation_approval_target(function.name, arguments)
-        except ValueError:
-            return "the arguments do not match the Chat destination catalog"
-    return None
+    rejection = function.scheduled_call_rejection
+    return rejection(context, arguments) if rejection is not None else None
 
 
 def _refused(task_id: str, reason: str, *, advice: str = "") -> ToolOutcome:

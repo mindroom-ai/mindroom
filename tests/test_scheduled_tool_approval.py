@@ -67,8 +67,10 @@ from mindroom.tool_approval_grants import ANY_ARGUMENTS, EXACT_ARGUMENTS, Schedu
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.invocation import CallResult, ToolCall, ToolCallContext, run_tool_call
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     tool_runtime_context,
@@ -3457,45 +3459,98 @@ async def test_misspelled_argument_is_refused_when_scheduling() -> None:
 
 
 _CHAT_NAVIGATION_SCHEDULE_CASES = (
-    pytest.param("open_settings", '{"section": "notifcations"}', "current parameters", id="misspelled-section"),
+    pytest.param("open_settings", '{"section": "notifcations"}', None, "current parameters", id="misspelled-section"),
     pytest.param(
         "open_settings",
         '{"section": "notifications", "setting": "messageSpacing"}',
-        "Chat destination catalog",
+        None,
+        "Invalid destination parameters",
         id="setting-on-wrong-page",
     ),
     pytest.param(
         "open_ui",
         '{"destination": "settings/unknown"}',
-        "Chat destination catalog",
+        None,
+        "Unknown destination",
         id="unknown-destination",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "settings/appearance"}',
+        "open_settings",
+        "open_settings destinations are excluded",
+        id="excluded-settings",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "room/panel/members"}',
+        "open_panel",
+        "open_panel destinations are excluded",
+        id="excluded-panels",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "room/panel/computer", "params": {"room": "!other:test"}}',
+        None,
+        "must use the current room",
+        id="wrong-room",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "room/panel/computer", "params": {"thread": "$other"}}',
+        None,
+        "must use the current thread",
+        id="wrong-thread",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "room/panel/computer", "params": {"agent": "stranger"}}',
+        None,
+        "Only this agent",
+        id="wrong-agent",
     ),
     pytest.param(
         "open_settings",
         '{"section": "general", "setting": "messageSpacing"}',
+        None,
         None,
         id="focused-legacy-alias",
     ),
     pytest.param(
         "open_ui",
         '{"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}',
+        "open_panel",
         None,
         id="focused-destination",
     ),
+    pytest.param("open_panel", "{}", "open_settings", None, id="members-with-unrelated-exclusion"),
 )
 
 
+def _chat_navigation_agent(context: ToolRuntimeContext, excluded: str | None) -> _LiveRun:
+    toolkit = get_tool_by_name(
+        "chat_ui",
+        context.runtime_paths,
+        tool_config_overrides={"exclude_tools": [excluded]} if excluded is not None else {},
+        worker_target=None,
+        tools=builtin_tool_registry(),
+    )
+    assert isinstance(toolkit, ChatUITools)
+    return _live_agent(toolkit=toolkit, toolkit_name="chat_ui")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool_name", "arguments_json", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
-async def test_schedule_chat_navigation_checks_catalog_before_posting_approval(
+@pytest.mark.parametrize(("tool_name", "arguments_json", "excluded", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_schedule_chat_navigation_validates_destination_before_posting_approval(
     tool_name: str,
     arguments_json: str,
+    excluded: str | None,
     error: str | None,
 ) -> None:
     """Only supported Chat navigation arguments reach the approval card."""
     context = _tool_context(_gated_config(tool_name))
     request = AsyncMock(return_value=True)
-    agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+    agent = _chat_navigation_agent(context, excluded)
 
     with (
         scheduled_call_approvals(request_scheduled_call_approval=request),
@@ -3508,25 +3563,26 @@ async def test_schedule_chat_navigation_checks_catalog_before_posting_approval(
             tool_name=tool_name,
             arguments_json=arguments_json,
             execute_at="2030-01-02T09:00:00-05:00",
-            description="Open Chat Settings",
+            description="Open Chat destination",
         )
 
     if error is None:
         request.assert_awaited_once()
         assert request.await_args.args[0].arguments_json == canonical_arguments(json.loads(arguments_json))
-        assert request.await_args.kwargs["any_arguments_offered"] is False
+        assert request.await_args.kwargs["any_arguments_offered"] is (tool_name == "open_panel")
     else:
         request.assert_not_awaited()
         context.client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool_name", "arguments_json", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
-async def test_scheduled_chat_navigation_checks_catalog_before_spending_approval(
+@pytest.mark.parametrize(("tool_name", "arguments_json", "excluded", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_scheduled_chat_navigation_validates_destination_before_spending_approval(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
     tool_name: str,
     arguments_json: str,
+    excluded: str | None,
     error: str | None,
 ) -> None:
     """Valid stored calls send once, and invalid stored arguments leave their approval untouched."""
@@ -3556,7 +3612,7 @@ async def test_scheduled_chat_navigation_checks_catalog_before_spending_approval
         assert (await _decide(manager, "approved", scheduled_scope=EXACT_ARGUMENTS)).consumed
         assert await _arm(manager) == "armed"
 
-        result = await _run(manager, _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui"), context=context)
+        result = await _run(manager, _chat_navigation_agent(context, excluded), context=context)
 
         if error is None:
             assert isinstance(result, str)
@@ -3565,8 +3621,12 @@ async def test_scheduled_chat_navigation_checks_catalog_before_spending_approval
             context.client.room_send.assert_awaited_once()
             action = sent_chat_ui_content(context)["io.mindroom.ui_action"]
             assert isinstance(action, dict)
-            assert action["destination"] == "settings/appearance"
-            assert action["params"] == {"setting": "messageSpacing"}
+            if tool_name == "open_panel":
+                assert action["action"] == "open_panel"
+                assert action["panel"] == "members"
+            else:
+                assert action["destination"] == "settings/appearance"
+                assert action["params"] == {"setting": "messageSpacing"}
         else:
             assert error in _failed_answer(result)
             assert await _binding_column(journal, "consumed_at_ns") is None
@@ -3791,7 +3851,7 @@ def test_both_start_goal_offers_reject_scheduling() -> None:
 def test_outside_an_agent_run_no_call_can_be_stored(tmp_path: Path) -> None:
     """Without an agent run's functions bound, scheduling finds no tool to store."""
     with pytest.raises(SchedulingError) as exc_info:
-        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}', runtime_paths=test_runtime_paths(tmp_path))
+        prepare_scheduled_call("post_slack_message", '{"channel": "U1"}', context=make_chat_ui_context(tmp_path))
 
     assert str(exc_info.value) == "`post_slack_message` is not one of this agent's tools in this conversation."
 
@@ -3823,16 +3883,16 @@ async def test_prepare_scheduled_call_allows_explicit_null_only_for_derived_null
     }
     (binder,) = bind_live_tools(functions, ())
 
-    paths = test_runtime_paths(tmp_path)
+    context = make_chat_ui_context(tmp_path)
 
     async def check(_arguments: dict[str, object]) -> object:
-        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}', runtime_paths=paths)
+        resolved, parsed = prepare_scheduled_call("derived_lookup", '{"query": "hi", "tag": null}', context=context)
         assert resolved.function.parameters["properties"]["tag"] == {"type": "string"}
         assert parsed == {"query": "hi", "tag": None}
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}', runtime_paths=paths)
+            prepare_scheduled_call("derived_lookup", '{"query": "hi", "count": null}', context=context)
         with pytest.raises(SchedulingError, match="do not match the tool's current parameters"):
-            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}', runtime_paths=paths)
+            prepare_scheduled_call("authored_lookup", '{"query": "hi", "tag": null}', context=context)
         return "ok"
 
     call = ToolCall(
@@ -3882,13 +3942,13 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
     }
     (binder,) = bind_live_tools(functions, ())
 
-    paths = test_runtime_paths(tmp_path)
+    context = make_chat_ui_context(tmp_path)
 
     async def verify_prepare(_arguments: dict[str, object]) -> object:
         resolved, parsed = prepare_scheduled_call(
             "post_slack_message",
             canonical_arguments(compat_args),
-            runtime_paths=paths,
+            context=context,
         )
         assert "legacy_tag" not in resolved.function.parameters["properties"]
         assert parsed == compat_args
@@ -3897,7 +3957,7 @@ async def test_compat_parameters_allow_hidden_kwargs_without_reopening_disabled_
             prepare_scheduled_call(
                 "serper",
                 '{"action": "web", "query": "hi", "url": "https://example.org"}',
-                runtime_paths=paths,
+                context=context,
             )
         return "ok"
 

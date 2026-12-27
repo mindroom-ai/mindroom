@@ -23,8 +23,6 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from mindroom.config.main import Config
     from mindroom.config.personal_agents import PersonalAgentTemplateConfig
     from mindroom.constants import RuntimePaths
@@ -49,7 +47,6 @@ __all__ = [
     "requires_exact_chat_navigation_approval",
     "requires_exact_worker_approval",
     "valid_auto_approve_seconds",
-    "validate_chat_navigation_approval_target",
 ]
 
 AUTO_APPROVE_OPTIONS = (300, 600, 1800)
@@ -334,18 +331,6 @@ def _browser_targets_computer(
         or any(_has_non_host_template_browser_default(template) for template in config.personal_agents.values())
         or (runtime_paths is not None and _has_non_host_stored_browser_default(runtime_paths))
     )
-
-
-def validate_chat_navigation_approval_target(tool_name: str, arguments: Mapping[str, object]) -> None:
-    """Reject invalid catalog targets before requesting or claiming scheduled Chat navigation approval."""
-    if tool_name == "open_ui":
-        validate_ui_destination(arguments.get("destination"), arguments.get("params"))
-    elif tool_name == "open_settings":
-        section = arguments.get("section", "general")
-        if not isinstance(section, str):
-            msg = "Use a Settings section name."
-            raise ValueError(msg)
-        validate_ui_destination(*settings_destination_call(section, arguments.get("setting")))
 
 
 def requires_exact_chat_navigation_approval(
