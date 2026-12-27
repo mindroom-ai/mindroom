@@ -13471,7 +13471,8 @@ For scratch, return the results you need as command output before idle cleanup, 
 Stopping the reply or cancelling a job stops its command in the named worker, as in the normal worker.
 A MindRoom restart ends a reply's use of its named workers: the first cleanup pass after the restart removes them, and a later reply's calls start new ones.
 If a named worker crashes, the call that ran in it fails, and the next call with its name starts a new one.
-A reply that pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/) gives up its named workers unless one of its background jobs still runs, and its calls after the approval start new ones, so an agent whose shell commands need approval gets a new worker for each command.
+A top-level reply that pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/) gives up its named workers unless one of its background jobs still runs.
+A subagent or workflow agent keeps its named workers through approval pauses in the same job and releases them when that job ends.
 
 A named worker counts against `named_workers` for its requester, and against `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` for the whole deployment, from the call that starts it until it is removed, so also while it starts, sits idle, or has failed.
 Set `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX=0` to disable named workers for the whole deployment.

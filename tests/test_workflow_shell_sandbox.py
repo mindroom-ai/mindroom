@@ -16,8 +16,9 @@ import pytest_asyncio
 
 from mindroom import workflow as sdk
 from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentPrivateConfig
-from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
@@ -51,6 +52,7 @@ from tests.minimal_agent_fixtures import (  # noqa: F401 - agent_cli_api is a py
     shell_cli_owner,
 )
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.support.approvals import approval_manager_for_test
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
 from tests.test_named_workers import _FakeBackend
 from tests.workflow_helpers import NodeFailed, WorkflowStack, tool_args, workflow_stack
@@ -216,6 +218,46 @@ async def test_minimal_workflow_agent_uses_auxiliary_scratch(tmp_path: Path, mon
             assert request["request"].sandbox
             await _wait_retired(backend, {backend.specs[0].worker_key})
         finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+async def test_standard_workflow_agent_keeps_scratch_across_approval_pauses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow agent's turn uses one worker until its job settles, even if policy rebuilds it."""
+    with (
+        workflow_stack(tmp_path, extra_tools=("workflow",), require_approval=()) as stack,
+        _k8s_shell_harness(stack, monkeypatch, auxiliary=True, backend_kind="docker") as (backend, requests, _),
+    ):
+        stack.context.config.tool_approval.rules = [
+            ApprovalRuleConfig(match="run_shell_command", action="require_approval", arguments={"args": "false"}),
+        ]
+        jobs = await stack.open_jobs()
+        approvals = approval_manager_for_test(
+            stack.context.runtime_paths,
+            cards=jobs.journal.principal("router@shared"),
+        )
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
+        stack.script_agents(monkeypatch)
+        await stack.start()
+        model = stack.child_script(
+            calls(tool_call("run_worker_command", "first", worker="build", args="true")),
+            calls(tool_call("run_worker_command", "second", worker="build", args="true")),
+            answer("Done"),
+        )
+        try:
+            assert await stack.result("@0", "agent", {"prompt": "Build"}) == "Done"
+            assert not stack.resolver.asks
+            assert len(requests) == 2, [
+                message.content for message in model.requests[-1].messages if message.role == "tool"
+            ]
+            first, second = backend.specs
+            assert first.worker_key == second.worker_key
+            await _wait_retired(backend, {first.worker_key})
+        finally:
+            await approvals.shutdown()
             await stack.close()
 
 

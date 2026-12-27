@@ -26,15 +26,18 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.runtime import parent_channel, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import pinned_worker_kind, pinned_worker_state_scope_key, resolve_worker_key
 from mindroom.workers import named
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
 from tests.approval_card_helpers import wait_for_pending_card
+from tests.auxiliary_shell_helpers import route_scratch, scratch_runtime_paths
 from tests.budget_helpers import priced_model
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths, subagent_id_from_result
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
+from tests.runtime_fakes import ready_runtime
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
 from tests.test_delegation_direct_audit import _identity
@@ -254,12 +257,12 @@ async def test_child_job_only_restores_the_exact_approved_call(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scratch", [False, True], ids=["workspace", "scratch"])
-async def test_approved_child_shell_reaches_its_named_worker(
+async def test_approved_child_shell_reaches_its_named_worker(  # noqa: PLR0915 - verify both turns and the exact approved call
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scratch: bool,
 ) -> None:
-    """The child's approved command reaches its own named worker and scope, not its caller's."""
+    """An actual approval wait leaves the first started worker live for the approved command."""
     paths = replace(
         _runtime_paths(tmp_path),
         process_env={
@@ -271,15 +274,29 @@ async def test_approved_child_shell_reaches_its_named_worker(
     )
     config = delegating_config(
         child_tools=["shell"],
-        rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval")],
+        rules=[
+            ApprovalRuleConfig(
+                match="run_shell_command",
+                action="require_approval",
+                arguments={"args": "printf approved"},
+            ),
+        ],
     )
     config.agents["code"].worker_scope = "user_agent"
     config.agents["code"].named_workers = 1
     if scratch:
         config.agents["code"].worker_tools = []
         config.defaults.allow_shell_without_worker = True
-    arguments = {"args": ["printf", "approved"], "worker": "child-build"}
-    child = ScriptedModel([calls(tool_call("run_worker_command", "shell", **arguments)), answer("Child done.")])
+    arguments = {"args": "printf approved", "worker": "child-build"}
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_worker_command", "first", worker="child-build", args="printf first")),
+            calls(tool_call("run_worker_command", "shell", **arguments)),
+            answer("Child done."),
+            calls(tool_call("run_worker_command", "new-turn", worker="child-build", args="printf follow-up")),
+            answer("Follow-up done."),
+        ],
+    )
     agents = ScriptedAgents({"code": child})
     agents.install(monkeypatch)
     backend = _FakeBackend()
@@ -301,22 +318,45 @@ async def test_approved_child_shell_reaches_its_named_worker(
             _, card = await jobs.next_card()
             assert card.invoking_agent == "code"
             assert card.explicit_confirmation
-            assert not posts
+            assert len(posts) == 1
+            assert not await _retired(backend)
             assert await jobs.manager.background_approval_matches(
                 card.call.owner_id,
                 card.call.tool_call_id,
                 scratch_approval_digest("run_worker_command", arguments, paths, toolkit_name="shell"),
             )
             await jobs.decide(card)
-            assert "Child done." in str(answer_of(await asyncio.wait_for(parent, 10), "delegate").content)
+            handoff = answer_of(await asyncio.wait_for(parent, 10), "delegate").get_content_string()
+            assert "Child done." in handoff
+            worker, reused = backend.specs
+            assert worker.worker_key == reused.worker_key
+            assert await _retired(backend) == [worker.worker_key]
+            follow_up = await asyncio.wait_for(
+                leader.reply(
+                    calls(
+                        tool_call(
+                            "continue_subagent",
+                            "continue",
+                            subagent_id=subagent_id_from_result(handoff),
+                            message="Again",
+                        ),
+                    ),
+                    answer("Done again."),
+                    run_id="follow-up-run",
+                ),
+                timeout=10,
+            )
+            assert "Follow-up done." in answer_of(follow_up, "continue").get_content_string()
 
-    assert "[worker: child-build, started]" in child.requests[-1].messages[-1].get_content_string()
-    [worker] = backend.specs
+    assert "[worker: child-build]" in child.requests[2].messages[-1].get_content_string()
+    assert "[worker: child-build, started]" in child.requests[4].messages[-1].get_content_string()
+    _, _, fresh = backend.specs
+    assert fresh.worker_key != worker.worker_key
     assert (worker.sandbox is not None) == scratch
     scope = resolve_worker_key("user_agent", jobs.owner, agent_name="code")
     assert worker.state_scope_worker_key == pinned_worker_state_scope_key(worker.worker_key) == scope
     assert pinned_worker_kind(worker.worker_key) == "named"
-    [(_, request)] = posts
+    _, (_, request), _ = posts
     assert request["function_name"] == "run_shell_command"
     assert request["kwargs"] == {"args": arguments["args"]}
     if scratch:
@@ -327,7 +367,111 @@ async def test_approved_child_shell_reaches_its_named_worker(
         assert request["worker_key"] == worker.worker_key
         assert request["routing_agent_name"] == "code"
         assert request["execution_identity"]["requester_id"] == jobs.owner.requester_id
-    assert await _retired(backend) == [worker.worker_key]
+    assert await _retired(backend) == sorted([worker.worker_key, fresh.worker_key])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auxiliary", [False, True], ids=["workspace", "auxiliary"])
+@pytest.mark.parametrize("second", ["build", "extra"], ids=["reuse", "at-limit"])
+async def test_child_keeps_its_named_workers_across_policy_pauses(  # noqa: PLR0915 - one parent/child worker lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auxiliary: bool,
+    second: str,
+) -> None:
+    """A rule can pause each child's shell call without a card or ending the child's fleet."""
+    paths = (
+        scratch_runtime_paths(tmp_path)
+        if auxiliary
+        else replace(
+            _runtime_paths(tmp_path),
+            process_env={
+                "MINDROOM_WORKER_BACKEND": "kubernetes",
+                "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+                "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token",
+            },
+        )
+    )
+    config = delegating_config(
+        rules=[ApprovalRuleConfig(match="run_shell_command", action="require_approval", arguments={"args": "false"})],
+    )
+    config.defaults.allow_shell_without_worker = auxiliary
+    agent = config.agents["leader"]
+    agent.tools = ["shell"]
+    agent.worker_tools = [] if auxiliary else ["shell"]
+    agent.worker_scope = "user_agent"
+    agent.named_workers = 3
+    agent.delegate_to = ["leader"]
+    agent.allowed_subagent_models = ["child-model"]
+    config.models["child-model"] = ModelConfig(provider="openai", id="child-model")
+    with_responder_access(config, "leader", users=[_identity().requester_id or ""])
+    backend = _FakeBackend()
+    posts = _route_through(monkeypatch, backend)
+    if auxiliary:
+        route_scratch(monkeypatch, backend)
+    else:
+        monkeypatch.setattr(
+            named,
+            "lease_configured_primary_worker_manager",
+            lambda _: _static_worker_manager_lease(backend),
+        )
+    retired_at_next_step: list[str] = []
+
+    async def drain_retirements() -> None:
+        retired_at_next_step.extend(await _retired(backend))
+
+    child = ScriptedModel(
+        [
+            calls(tool_call("run_worker_command", "first", worker="build", args="true")),
+            [Await(drain_retirements), *calls(tool_call("run_worker_command", "second", worker=second, args="true"))],
+            answer("Child done."),
+        ],
+    )
+    agents = ScriptedAgents({"child-model": child})
+    agents.install(monkeypatch)
+    coordinator = ready_runtime(config, paths)._tool_job_runtime
+    coordinator.publish_authorizer()
+    try:
+        with idle_worker_cleanup_owner(auxiliary_scratch=auxiliary):
+            async with _job_stack(config, paths, monkeypatch) as jobs:
+                context = get_tool_runtime_context()
+                assert context is not None
+                with tool_runtime_context(replace(context, config_provider=lambda: config, turn_id="parent-turn")):
+                    result = await asyncio.wait_for(
+                        DelegatingLeader(config, paths, jobs.owner, agents).reply(
+                            calls(tool_call("run_worker_command", "p1", worker="parent-1", args="true")),
+                            calls(tool_call("run_worker_command", "p2", worker="parent-2", args="true")),
+                            calls(
+                                tool_call(
+                                    "run_subagent",
+                                    "child",
+                                    agent_name="leader",
+                                    task="Build",
+                                    model="child-model",
+                                ),
+                            ),
+                            answer("Done."),
+                        ),
+                        timeout=10,
+                    )
+                assert jobs.posted.empty()
+                assert "Child done." in answer_of(result, "child").get_content_string()
+    finally:
+        coordinator.release_instance()
+
+    p1, p2, first, *later = [spec.worker_key for spec in backend.specs]
+    assert len({p1, p2, first}) == 3
+    assert "[worker: build, started]" in child.requests[1].messages[-1].get_content_string()
+    last = child.requests[2].messages[-1].get_content_string()
+    if second == "build":
+        assert later == [first]
+        assert "[worker: build]" in last
+    else:
+        assert "Cannot start worker 'extra': this agent already has 3 of the 3" in last
+        assert not later
+    assert not retired_at_next_step
+    assert len(posts) == (4 if second == "build" else 3)
+    assert await _retired(backend) == sorted([p1, p2, first])
 
 
 @pytest.mark.asyncio

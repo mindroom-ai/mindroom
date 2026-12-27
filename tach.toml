@@ -14957,6 +14957,7 @@ depends_on = [
     "mindroom.delegation.forking",
     "mindroom.logging_config",
     "mindroom.redaction",
+    "mindroom.workers.named",
     "mindroom.workers.placements",
     "mindroom.tool_system.context_scope",
     "mindroom.session_storage.checkpoint",

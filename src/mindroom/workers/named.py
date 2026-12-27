@@ -33,7 +33,7 @@ from mindroom.config.worker_backend import (
     worker_backend_kind,
 )
 from mindroom.logging_config import get_logger
-from mindroom.tool_jobs.resources import current_response_resources
+from mindroom.tool_jobs.resources import current_execution_resources, current_response_resources
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_jobs.resources import ExecutionResources
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.backend import WorkerBackend
     from mindroom.workers.models import (
@@ -117,21 +118,28 @@ _SCOPE_REFUSAL = (
 _lock = threading.Lock()
 # The fleet of each live reply or workflow owner, separated by lane across a placement change.
 _fleets: dict[tuple[str, bool], _NamedWorkerFleet] = {}
-# Explicit fleet owner and optional prelocked named-worker specs bound by a workflow caller.
-_FLEET_OWNER: ContextVar[tuple[str, Mapping[str, LockedWorkerSpec]] | None] = ContextVar(
-    "named_worker_owner",
-    default=None,
-)
+
+
+@dataclass(frozen=True, slots=True)
+class _FleetOwner:
+    """An explicit workflow owner or the job resources for one child response attempt."""
+
+    owner_id: str
+    prelocked: Mapping[str, LockedWorkerSpec]
+    attempt_id: str | None
+    resources: ExecutionResources | None
+
+
+_FLEET_OWNER: ContextVar[_FleetOwner | None] = ContextVar("named_worker_owner", default=None)
 # Named workers being started, which the backend may not list yet, with how many calls start each.
 _starting: Counter[str] = Counter()
 # Serializes counting the workers that exist and admitting one more, across the backend call that takes.
 _admission_lock = threading.Lock()
 
 
-def _current_named_worker_owner() -> str | None:
-    """Return the explicit named-worker fleet owner bound in this context, if any."""
+def _current_named_worker_owner(turn_id: str | None) -> _FleetOwner | None:
     bound = _FLEET_OWNER.get()
-    return None if bound is None else bound[0]
+    return bound if bound is not None and bound.attempt_id in (None, turn_id) else None
 
 
 @contextmanager
@@ -139,9 +147,11 @@ def named_worker_owner(
     owner_id: str,
     *,
     prelocked: Mapping[str, LockedWorkerSpec] | None = None,
+    job_attempt_id: str | None = None,
 ) -> Iterator[None]:
-    """Bind an explicit fleet owner (and optional persisted worker locks) for named worker calls."""
-    token = _FLEET_OWNER.set((owner_id, dict(prelocked) if prelocked else {}))
+    """Bind worker locks or keep one job's fleet across its response attempts, but not for nested turns."""
+    resources = current_execution_resources() if job_attempt_id is not None else None
+    token = _FLEET_OWNER.set(_FleetOwner(owner_id, dict(prelocked or {}), job_attempt_id, resources))
     try:
         yield
     finally:
@@ -346,13 +356,14 @@ class NamedWorkerCall:
         return self._fleet.header(self.name, handle)
 
 
-def _owned_fleet(owner_id: str | None, *, auxiliary_scratch: bool) -> _NamedWorkerFleet | None:
+def _owned_fleet(turn_id: str | None, *, auxiliary_scratch: bool) -> _NamedWorkerFleet | None:
     """Keep each calling owner's fleet until its execution resources and child operations settle."""
-    owner = current_response_resources()
+    bound = _current_named_worker_owner(turn_id)
+    owner_id = bound.owner_id if bound is not None else turn_id
+    owner = (bound.resources if bound is not None else None) or current_response_resources()
     if owner_id is None or owner is None:
         return None
-    bound = _FLEET_OWNER.get()
-    bound_prelocked = bound[1] if bound is not None and bound[0] == owner_id else None
+    bound_prelocked = bound.prelocked if bound is not None else None
     key = (owner_id, auxiliary_scratch)
     with _lock:
         fleet = _fleets.get(key) or _NamedWorkerFleet(owner_id, auxiliary_scratch=auxiliary_scratch)
@@ -383,7 +394,8 @@ def named_worker_approval_lock(
     context = get_tool_runtime_context()
     if context is None or not isinstance(worker, str):
         return None
-    owner = _current_named_worker_owner() or context.turn_id
+    bound = _current_named_worker_owner(context.turn_id)
+    owner = bound.owner_id if bound is not None else context.turn_id
     agent = agent_name or context.agent_name
     if owner is None or agent not in context.config.agents:
         return None
@@ -740,7 +752,7 @@ def named_worker_call(
         named=True,
         auxiliary_scratch=auxiliary_scratch,
     )
-    fleet = _owned_fleet(_current_named_worker_owner() or turn_id, auxiliary_scratch=auxiliary_scratch)
+    fleet = _owned_fleet(turn_id, auxiliary_scratch=auxiliary_scratch)
     if fleet is None:
         msg = (
             "A named worker belongs to a reply in a conversation, and this call runs outside one, "
