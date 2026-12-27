@@ -690,8 +690,7 @@ def test_matrix_http_enforces_nested_plugin_body_and_form_limits(matrix_plugin_a
     assert alice.post(path, data={"text": "x" * 512}).status_code == 413
 
 
-@pytest.mark.asyncio
-async def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:
+def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:
     """An excluded route cannot hide an admitted method or break URL lookup for direct-only companions."""
     alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
     base = "/api/plugins/demo"
@@ -703,26 +702,6 @@ async def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_a
     assert alice.get(f"{base}/stream-link").json() == "ws://testserver/api/plugins/demo/stream"
     assert alice.get(f"{base}/admin-only/", follow_redirects=False).status_code == 404
     assert alice.get(f"{base}/preferences/", follow_redirects=False).status_code == 404
-
-    paths = config_lifecycle.require_api_state(matrix_plugin_app).snapshot.runtime_paths
-    target = MatrixHttpTarget(matrix_plugin_app, EPOCH)
-    bot = make_bot(target, paths, user=ALICE)
-    with capture_logs() as logs:
-        await bot.receive(
-            {
-                **GET_REQUEST,
-                "method": "PATCH",
-                "path": f"{base}/preferences",
-                "epoch": EPOCH,
-                "expires_at_ms": now_ms() + 30_000,
-            },
-        )
-        assert bot.reply()["status"] == 405
-        await target.drain()
-
-    assert len(logs) == 1
-    [outcome] = logs[0]["outcomes"]
-    assert (outcome["stage"], outcome["reason"], outcome["route"]) == ("answered", "4xx", f"PATCH {base}/preferences")
 
 
 @pytest.mark.asyncio
@@ -738,10 +717,22 @@ async def test_matrix_carrier_dispatches_plugin_route(matrix_plugin_app: FastAPI
         assert json.loads(base64.b64decode(reply["body_b64"])) == {"matched": True, "handled": True, "number": 7}
         await bot.receive({**GET_REQUEST, "path": "/api/plugins/unknown/nested/sub/marked/7"})
         assert bot.reply()["status"] == 404
+        await bot.receive(
+            {
+                **GET_REQUEST,
+                "method": "PATCH",
+                "path": "/api/plugins/demo/preferences",
+                "epoch": EPOCH,
+                "expires_at_ms": now_ms() + 30_000,
+            },
+        )
+        assert bot.reply()["status"] == 405
         await target.drain()
-    assert [outcome["route"] for outcome in logs[0]["outcomes"]] == [
-        "GET /api/plugins/demo/nested/sub/marked/{number}",
-        "unmatched",
+    [summary] = logs
+    assert [(outcome["stage"], outcome["reason"], outcome["route"]) for outcome in summary["outcomes"]] == [
+        ("answered", "2xx", "GET /api/plugins/demo/nested/sub/marked/{number}"),
+        ("answered", "4xx", "PATCH /api/plugins/demo/preferences"),
+        ("answered", "4xx", "unmatched"),
     ]
 
 

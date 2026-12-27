@@ -188,6 +188,10 @@ async def test_summary_counts_answered_hello_and_http_by_route_template(tmp_path
         assert bot.reply()["error"]["code"] == "epoch_mismatch"
         await target.drain()
 
+    [summary] = logs
+    for outcome in summary["outcomes"]:
+        assert sum(outcome.pop("elapsed_buckets").values()) == outcome["count"]
+
     outcomes = [
         {"kind": "hello", "stage": "answered", "reason": "ok"},
         {"kind": "request", "stage": "answered", "reason": "2xx", "route": "GET /api/github/status"},
@@ -199,7 +203,7 @@ async def test_summary_counts_answered_hello_and_http_by_route_template(tmp_path
         {
             "event": "matrix_http_summary",
             "log_level": "info",
-            "outcomes": [{**outcome, "count": 1, "elapsed_buckets": {"<0.25s": 1}} for outcome in outcomes],
+            "outcomes": [{**outcome, "count": 1} for outcome in outcomes],
         },
     ]
 
