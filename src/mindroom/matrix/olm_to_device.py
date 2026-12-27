@@ -252,9 +252,9 @@ class ToDeviceAdmission[Request: Hashable]:
         return None
 
     def user_window_wait_seconds(self, user_id: str) -> float:
-        """After a window refusal, return the time until a slot opens for the user."""
-        oldest_live = self.rates[user_id][-self.max_user_requests]
-        return max(0.0, oldest_live - (time.monotonic() - self.window_seconds))
+        """Return the time until a slot opens, immediately after a user-window refusal."""
+        cutoff = time.monotonic() - self.window_seconds
+        return max(0.0, self.rates[user_id][-self.max_user_requests] - cutoff)
 
     def _duplicate_reason(self, key: tuple[str, str, Request], target: PinnedMatrixDevice, now: float) -> str | None:
         if key in self.active:
