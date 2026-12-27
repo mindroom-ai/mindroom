@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any
@@ -17,8 +16,6 @@ from mindroom.origins import is_loopback_host, normalized_origin
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mindroom.constants import RuntimePaths
 
 __all__ = [
@@ -225,31 +222,23 @@ class MatrixGrant(BaseModel):
         _endpoint(self.revocation_endpoint, origin)
 
 
-async def _wait_for_poll(
-    deadline: float,
-    interval: int,
-    cancelled: asyncio.Event,
-    is_current: Callable[[], bool],
-) -> bool:
-    next_poll = min(deadline, time.monotonic() + interval)
-    while is_current() and (remaining := next_poll - time.monotonic()) > 0:
-        with suppress(TimeoutError):
-            async with asyncio.timeout(min(remaining, 0.5)):
-                await cancelled.wait()
-    return is_current() and time.monotonic() < deadline
-
-
 async def poll(
     client: httpx.AsyncClient,
     pending: _PendingDevice,
     cancelled: asyncio.Event,
-    is_current: Callable[[], bool],
     homeserver: str,
     user_id: str,
 ) -> MatrixGrant | None:
     """Poll respecting the server's interval, expiry and RFC 8628 slow_down response."""
     interval = pending.device.interval
-    while await _wait_for_poll(pending.deadline, interval, cancelled, is_current):
+    while (remaining := pending.deadline - time.monotonic()) > 0:
+        try:
+            async with asyncio.timeout(min(remaining, interval)):
+                await cancelled.wait()
+                return None
+        except TimeoutError:
+            if time.monotonic() >= pending.deadline:
+                break
         try:
             response = await client.post(
                 pending.metadata.token_endpoint,
@@ -290,8 +279,6 @@ async def poll(
             case _:
                 msg = "The homeserver did not complete Matrix sign-in."
                 raise MatrixAccountError(msg)
-    if not is_current():
-        return None
     raise MatrixAccountError(_EXPIRED)
 
 

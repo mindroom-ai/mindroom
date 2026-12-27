@@ -6,9 +6,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -26,10 +27,8 @@ from mindroom.api.auth import CONNECTIONS_USER_HEADER
 from mindroom.api.connections_session_cookie import connections_session_cookie, issue_connections_session
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools.matrix_user import MatrixUserTools
-from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix import account_login, account_oauth
-from mindroom.orchestrator import _finish_runtime_shutdown, _MultiAgentOrchestrator
-from mindroom.runtime_shutdown import close_at_process_shutdown
+from mindroom.runtime_shutdown import close_at_process_shutdown, run_process_shutdown_closers
 from tests.api.conftest import api_snapshot, publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
 from tests.identity_helpers import persist_entity_accounts
@@ -69,8 +68,9 @@ class _Homeserver:
     poll_error: str | None = None
     register_status: int = 201
     revoke_status: int = 200
-    reject_access: bool = False
-    reject_send: bool = False
+    sync_error: dict[str, object] | None = None
+    operation_error: dict[str, object] | None = None
+    operation_tokens: list[str] = field(default_factory=list)
     refresh_error: int | str | None = None
     whoami_calls: int = 0
     mismatch_device: bool = False
@@ -180,11 +180,13 @@ class _Homeserver:
                             },
                         ),
                     )
+                if "/download/" in request.path or "/send/" in request.path:
+                    self.operation_tokens.append(request.headers["Authorization"])
+                    if self.operation_error is not None:
+                        return web.json_response(self.operation_error, status=401)
                 if "/download/" in request.path:
-                    return web.json_response({"errcode": "M_UNKNOWN_TOKEN"}, status=401)
+                    return web.Response(body=b"sample", content_type="text/plain")
                 if "/send/" in request.path:
-                    if self.reject_send:
-                        return web.json_response({"errcode": "M_UNKNOWN_TOKEN"}, status=401)
                     self.sends.append(await request.json())
                     return web.json_response({"event_id": "$sent"})
                 if request.path.rstrip("/").endswith("/state/m.room.encryption"):
@@ -196,8 +198,8 @@ class _Homeserver:
                     self.reading.set()
                     if self.release:
                         await self.release.wait()
-                    if self.reject_access:
-                        return web.json_response({"errcode": "M_UNKNOWN_TOKEN"}, status=401)
+                    if self.sync_error is not None:
+                        return web.json_response(self.sync_error, status=401)
                     return web.json_response({"rooms": {}})
                 if request.path.endswith("/state"):
                     return web.json_response([])
@@ -242,7 +244,6 @@ async def portal(
     for module in (
         "matrix.account_login",
         "api.connections_matrix_account",
-        "api.connections_session",
         "custom_tools.matrix_user",
     ):
         monkeypatch.setattr(f"mindroom.{module}.MATRIX_LOGINS", manager)
@@ -259,6 +260,7 @@ def _publish(paths: RuntimePaths, *, toolkit: bool, access: dict | None = None) 
         main.app,
         {
             "models": {"default": {"provider": "openai", "id": "invented"}},
+            "rooms": {"garden": {}},
             "agents": {
                 _AGENT: {
                     "display_name": "Helper",
@@ -289,10 +291,7 @@ async def _login(client: httpx.AsyncClient, *, wait: bool = True) -> dict:
     assert "private-device-code" not in response.text
     if not wait:
         return pending
-    async with asyncio.timeout(5):
-        while (status := await _get(client))["state"] == "pending":  # noqa: ASYNC110 - polling the public endpoint
-            await asyncio.sleep(0.02)
-    return status
+    return await _finish_pending(client)
 
 
 async def _tool(paths: RuntimePaths, user: str = _ALICE, *, send: bool = False, download: bool = False) -> dict:
@@ -417,9 +416,11 @@ async def test_isolation_no_fallback_for_rejected_login_and_failed_revoke(
         while (await _get(client))["state"] == "pending":  # noqa: ASYNC110 - polling the public endpoint
             await asyncio.sleep(0.02)
     assert (await _get(client, _BOB))["state"] == "disconnected"
+    assert (await client.delete(_PATH, headers=_identity(_BOB))).json()["state"] == "disconnected"
+    assert (await _get(client))["state"] == "connected"
     assert (await _tool(paths, _BOB))["status"] == "ok"
     assert homeserver.calls == [(f"Bearer {_APP_TOKEN}", _BOB)]
-    homeserver.reject_access = True
+    homeserver.sync_error = {"errcode": "M_UNKNOWN_TOKEN", "soft_logout": False}
     assert "Reconnect" in (await _tool(paths))["message"]
     assert "Reconnect" in (await _tool(paths))["message"]
     assert homeserver.calls[1:] == [("Bearer new-access", None)]
@@ -445,6 +446,8 @@ async def test_gate_cancel_and_saved_entry(portal: tuple[httpx.AsyncClient, Runt
     _publish(paths, toolkit=False)
     assert (await client.get(_PATH, headers=_identity(_BOB))).status_code == 404
     assert (await _get(client))["state"] == "connected"
+    assert (await client.post(_PATH, headers=_identity(_ALICE), json={})).status_code == 404
+    assert (await client.delete(_PATH, headers=_identity(_ALICE))).json()["state"] == "disconnected"
 
 
 @pytest.mark.asyncio
@@ -491,147 +494,209 @@ async def test_refresh_timeout_can_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("download", [False, True], ids=["delivery", "media"])
-async def test_helpers_cannot_swallow_revocation(
+@pytest.mark.parametrize("kind", ["revoked", "soft-logout", "forbidden"])
+async def test_matrix_401_errors(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
     download: bool,
+    kind: str,
 ) -> None:
     client, paths = portal
     await _login(client)
-    homeserver.reject_send = True
+    homeserver.operation_error = {
+        "revoked": {"errcode": "M_UNKNOWN_TOKEN"},
+        "soft-logout": {"errcode": "M_UNKNOWN_TOKEN", "soft_logout": True},
+        "forbidden": {"errcode": "M_FORBIDDEN", "error": "Not allowed to use this room"},
+    }[kind]
     result = await _tool(paths, send=not download, download=download)
     assert result["status"] == "error"
-    assert "Reconnect your Matrix account in Connections" in result["message"]
-    assert (await _get(client))["state"] == "reconnect"
+    assert homeserver.operation_tokens == ["Bearer new-access"]  # Never replay an operation.
+    assert homeserver.refreshes == ["old-refresh"]
+    assert not homeserver.revocations
+    if kind == "revoked":
+        assert "Reconnect your Matrix account in Connections" in result["message"]
+        assert (await _get(client))["state"] == "reconnect"
+        return
+    if kind == "soft-logout":
+        assert "access token expired; try again" in result["message"]
+    else:
+        assert "Reconnect" not in result["message"]
+        assert "access token expired" not in result["message"]
+    assert (await _get(client))["state"] == "connected"
+    homeserver.operation_error = None
+    assert (await _tool(paths, send=not download, download=download))["status"] == "ok"
+    assert homeserver.refreshes == (["old-refresh", "new-refresh"] if kind == "soft-logout" else ["old-refresh"])
 
 
 @pytest.mark.asyncio
-async def test_saved_login_can_be_managed_without_agent_access(
+async def test_ordinary_401_preserves_the_error_body(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+) -> None:
+    client, paths = portal
+    await _login(client)
+    homeserver.sync_error = {"errcode": "M_FORBIDDEN", "error": "Not allowed to sync"}
+    result = await _tool(paths)
+    assert result["status"] == "error"
+    assert "M_FORBIDDEN: Not allowed to sync" in result["message"]
+    assert (await _get(client))["state"] == "connected"
+
+
+@pytest.mark.asyncio
+async def test_no_agent_owner_keeps_main_connections_policy(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, paths = portal
     await _login(client)
-    _publish(paths, toolkit=True, access={"users": [_BOB]})
     monkeypatch.setattr(
-        "mindroom.api.connections_api_session.verify_bound_matrix_openid",
-        AsyncMock(return_value=_ALICE),
+        "mindroom.api.connections_api_session.verify_bound_matrix_openid", AsyncMock(return_value=_ALICE),
     )
-    exchange = await client.post(
-        "/api/connections/session/token",
-        headers={"Origin": _ORIGIN},
-        json={
-            "openid_token": {
-                "access_token": "invented-openid",
-                "token_type": "Bearer",
-                "matrix_server_name": "example.test",
-                "expires_in": 60,
-            },
-        },
-    )
+    monkeypatch.setattr("mindroom.api.connections_session.verify_matrix_openid", AsyncMock(return_value=_ALICE))
+    openid = {
+        "access_token": "invented-openid",
+        "token_type": "Bearer",
+        "matrix_server_name": "example.test",
+        "expires_in": 60,
+    }
+    origin = {"Origin": _ORIGIN}
+    token_path = "/api/connections/session/token"
+    exchange = await client.post(token_path, headers=origin, json={"openid_token": openid})
     assert exchange.status_code == 200, exchange.text
-    headers = {
+    bearer = {
+        **origin,
         "Authorization": f"MindRoom-Connections {exchange.json()['token']}",
         CONNECTIONS_USER_HEADER: _ALICE,
-        "Origin": _ORIGIN,
     }
-    assert (await client.get("/api/connections/me", headers=headers)).json()["matrix_user_id"] == _ALICE
-    status = await client.get(_PATH, headers=headers)
-    assert status.status_code == 200, status.text
-    assert status.json()["state"] == "connected"
-    assert (await client.post(_PATH, headers=headers, json={})).status_code == 404
-    assert (await client.delete(_PATH, headers={**headers, CONNECTIONS_USER_HEADER: _BOB})).status_code == 401
-    assert (await client.delete(_PATH, headers={**headers, "Origin": "https://elsewhere.test"})).status_code == 403
-    assert (await client.delete(_PATH, headers=headers)).json()["state"] == "disconnected"
+    _publish(paths, toolkit=True, access={"users": [_BOB]})
+    denied = {"detail": "No connections are available for this account"}
+    for method, path, body in (
+        ("GET", "/api/connections/me", None),
+        ("GET", "/api/connections", None),
+        ("GET", f"/api/connections/agents/{_AGENT}/state", None),
+        ("GET", "/api/connections/model-accounts", None),
+        ("POST", "/api/connections/model-accounts/codex/connect", {}),
+        ("GET", _PATH, None),
+        ("POST", _PATH, {}),
+        ("DELETE", _PATH, None),
+    ):
+        response = await client.request(method, path, headers=bearer, json=body)
+        assert response.status_code == 403, (path, response.text)
+        assert response.json() == denied
+    assert (await client.delete(token_path, headers=bearer)).status_code == 204
+
+    session_path = "/api/connections/session"
+    attempts = (
+        await client.post(token_path, headers=origin, json={"openid_token": openid}),
+        await client.post(session_path, headers=origin, json={"openid_token": openid, "client_origin": _ORIGIN}),
+        await client.post(session_path + "/handoff", headers=origin, data={"openid_token": json.dumps(openid)}),
+    )
+    for response in attempts:
+        assert response.status_code == 403, response.text
+        assert response.json() == denied
+
+    client.cookies.set(
+        connections_session_cookie(_ORIGIN), issue_connections_session(_ALICE, now=time.time(), dashboard=False),
+    )
+    for path in (session_path, "/api/connections/me"):
+        response = await client.get(path, headers=origin)
+        assert response.status_code == 200, response.text  # Main still recognizes an already issued cookie.
+        assert response.json()["matrix_user_id"] == _ALICE
+    assert (await client.get("/api/connections", headers=origin)).json() == denied
+    assert (await client.get(_PATH, headers=origin)).json() == denied
+    assert (await client.post(_PATH, headers=origin, json={})).json() == denied
+    assert (await client.delete(_PATH, headers=origin)).json() == denied
+    assert await account_login.MATRIX_LOGINS.has_login(paths, _ALICE)
+
+
+async def _finish_pending(client: httpx.AsyncClient) -> dict:
+    async with asyncio.timeout(5):
+        while (status := await _get(client))["state"] == "pending":  # noqa: ASYNC110 - polling the public endpoint
+            await asyncio.sleep(0.02)
+    return status
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("eligible", [True, False], ids=["finishes", "releases-slot"])
-async def test_reload_revalidates_pending_login(
+async def test_reload_does_not_cancel_pending_login(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
-    eligible: bool,
 ) -> None:
     client, paths = portal
     homeserver.poll_error = "authorization_pending"
     pending = await _login(client, wait=False)
     main.initialize_api_app(main.app, paths)  # Republish with a new snapshot object.
-    _publish(paths, toolkit=True)
+    _publish(paths, toolkit=True, access={"users": [_ALICE]})
     assert (await _get(client))["challenge"] == pending["challenge"]
-    _publish(paths, toolkit=eligible)
-    if eligible:
-        homeserver.poll_error = None
-    async with asyncio.timeout(3):
-        while account_login.MATRIX_LOGINS._active:  # noqa: ASYNC110 - prove release without another API request
-            await asyncio.sleep(0.02)
-    if eligible:
-        assert (await _get(client))["state"] == "connected"
-    else:
-        assert (await client.get(_PATH, headers=_identity(_ALICE))).status_code == 404
+    _publish(paths, toolkit=False)  # Losing the toolkit is not a second admission check.
+    assert (await _get(client))["challenge"] == pending["challenge"]
+    homeserver.poll_error = None
+    assert (await _finish_pending(client))["state"] == "connected"
     assert not homeserver.revocations
 
 
 @pytest.mark.asyncio
-async def test_disconnect_rechecks_homeserver_after_waiting(
+async def test_membership_rebuild_does_not_cancel_pending_login(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+) -> None:
+    client, paths = portal
+    _publish(paths, toolkit=True, access={"members_of_rooms": ["garden"]})
+    config = api_snapshot(main.app).runtime_config
+    assert config is not None
+    index = AgentReplyMembershipIndex()
+    index.invalidate(config, reason="initial policy")
+    ready = _AgentReplyMembershipSnapshot(
+        policy_signature=_agent_reply_membership_policy_signature(config),
+        rooms=(_GrantRoomMembership("garden", _ROOM, True, frozenset({_ALICE})),),
+    )
+    index._publish(ready)
+    bind_test_embedded_runtime(main.app, agent_reply_memberships=index)
+    await _login(client, wait=False)
+    [login] = account_login.MATRIX_LOGINS._active.values()
+    index.invalidate(config, reason="test membership rebuild")
+    assert (await client.get(_PATH, headers=_identity(_ALICE))).status_code == 403
+    async with asyncio.timeout(5):
+        await asyncio.shield(login.task)  # The server approves while the room membership is unavailable.
+    index._publish(ready)
+    assert (await _get(client))["state"] == "connected"
+
+
+@pytest.mark.asyncio
+async def test_waiting_disconnect_deletes_after_reload(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, paths = portal
     await _login(client)
+    manager = account_login.MATRIX_LOGINS
+    disconnect = manager.disconnect
+    started = asyncio.Event()
+
+    async def deleting(runtime_paths: RuntimePaths, user_id: str) -> account_login.MatrixAccountStatus:
+        started.set()
+        return await disconnect(runtime_paths, user_id)
+
+    monkeypatch.setattr(manager, "disconnect", deleting)
     homeserver.release = asyncio.Event()
     use = asyncio.create_task(_tool(paths))
     await homeserver.reading.wait()
     delete = asyncio.create_task(client.delete(_PATH, headers=_identity(_ALICE)))
-    await asyncio.sleep(0.1)  # Let DELETE authenticate and reach the locked slot.
+    await started.wait()
+    assert not delete.done()
     changed = replace(paths, process_env={**paths.process_env, "MATRIX_HOMESERVER": "http://127.0.0.1:1"})
     main.initialize_api_app(main.app, changed)
     _publish(changed, toolkit=True)
     homeserver.release.set()
     assert (await use)["status"] == "ok"
-    assert (await delete).status_code == 409
-    assert not homeserver.revocations
+    response = await delete
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "disconnected"
+    assert not await manager.has_login(paths, _ALICE)
+    assert homeserver.revocations == ["new-refresh", "new-access"]
 
 
 @pytest.mark.asyncio
-async def test_current_room_only_can_connect(portal: tuple[httpx.AsyncClient, RuntimePaths]) -> None:
-    client, paths = portal
-    _publish(paths, toolkit=True, access={"current_room_members": True})
-    config = api_snapshot(main.app).runtime_config
-    assert config is not None
-    agent_id = current_entity_id(_AGENT, paths).full_id
-    index = AgentReplyMembershipIndex()
-    index._publish(
-        _AgentReplyMembershipSnapshot(
-            policy_signature=_agent_reply_membership_policy_signature(config),
-            rooms=(_GrantRoomMembership(None, _ROOM, True, frozenset({_ALICE, agent_id})),),
-        ),
-    )
-    bind_test_embedded_runtime(main.app, agent_reply_memberships=index)
-    assert (await client.get(_PATH, headers=_identity(_BOB))).status_code == 404
-    assert (await _login(client))["state"] == "connected"
-
-
-@pytest.mark.asyncio
-async def test_portal_cookie_expiry_releases_slot(
-    portal: tuple[httpx.AsyncClient, RuntimePaths],
-    homeserver: _Homeserver,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, _ = portal
-    now = 100.0
-    monkeypatch.setattr("mindroom.api.auth.time", MagicMock(time=lambda: now))
-    client.cookies.set(connections_session_cookie(_ORIGIN), issue_connections_session(_ALICE, now=now, dashboard=False))
-    homeserver.poll_error = "authorization_pending"
-    pending = await client.post(_PATH, headers={"Origin": _ORIGIN}, json={})
-    assert pending.json()["state"] == "pending"
-    now += 3600
-    async with asyncio.timeout(3):
-        while account_login.MATRIX_LOGINS._active:  # noqa: ASYNC110 - prove release without another API request
-            await asyncio.sleep(0.02)
-
-
-@pytest.mark.asyncio
-async def test_shutdown_prevents_token_publication(
+async def test_shutdown_revokes_an_issued_unsaved_grant(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
     monkeypatch: pytest.MonkeyPatch,
@@ -642,27 +707,13 @@ async def test_shutdown_prevents_token_publication(
     async with asyncio.timeout(5):
         await homeserver.verifying.wait()
     manager = account_login.MATRIX_LOGINS
-    monkeypatch.setattr("mindroom.runtime_shutdown._FENCED_SHUTDOWN_CLOSERS", [])
+    [login] = manager._active.values()
     monkeypatch.setattr("mindroom.runtime_shutdown._PROCESS_SHUTDOWN_CLOSERS", [])
-    close_at_process_shutdown(manager.close_all, begin=manager.begin_shutdown)
-    runtime = MagicMock(agent_bots={})
-    _MultiAgentOrchestrator.begin_shutdown(runtime)
+    close_at_process_shutdown(manager.close_all)
+    closer = asyncio.create_task(run_process_shutdown_closers())
+    await asyncio.sleep(0)
     homeserver.release_verify.set()
-    status = await client.post(_PATH, json={}, headers=_identity(_ALICE))
-    assert not status.json()["available"]
-
-    async def stop() -> None:
-        assert not manager._active
-        assert not await manager.has_saved(paths, _ALICE)
-        assert homeserver.revocations == ["old-refresh", "old-access"]
-
-    runtime.stop = AsyncMock(side_effect=stop)
-    await _finish_runtime_shutdown(
-        shutdown_wait_task=None,
-        api_task=None,
-        orchestrator_task=None,
-        auxiliary_tasks=[],
-        orchestrator=runtime,
-        stall_detector=None,
-    )
-    runtime.stop.assert_awaited_once()
+    await closer
+    assert login.cancelled.is_set()
+    assert not await manager.has_login(paths, _ALICE)
+    assert homeserver.revocations == ["old-refresh", "old-access"]

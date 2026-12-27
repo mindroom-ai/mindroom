@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -36,7 +37,7 @@ from mindroom.runtime_shutdown import close_at_process_shutdown
 from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     import nio
@@ -68,9 +69,28 @@ class MatrixLoginTemporaryError(MatrixAccountError):
     """The saved login was not refused and can be tried again."""
 
 
+async def _unknown_token(response: ClientResponse) -> Literal["expired", "rejected"] | None:
+    # Peek at a small error body and put the bytes back for nio and streaming readers.
+    limit = 16_384
+    try:
+        body = await response.content.readexactly(limit + 1)
+    except asyncio.IncompleteReadError as exc:
+        body = exc.partial
+    response.content.unread_data(body)
+    if len(body) > limit:
+        return None
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(payload, dict) and payload.get("errcode") == "M_UNKNOWN_TOKEN":
+        return "expired" if payload.get("soft_logout") is True else "rejected"
+    return None
+
+
 class _LoginClient(MarkedMatrixClient):
     reject_redirects = True
-    rejected = False
+    auth_failure: Literal["expired", "rejected"] | None = None
 
     async def send(
         self,
@@ -86,10 +106,10 @@ class _LoginClient(MarkedMatrixClient):
             msg = "A Matrix request must go to the homeserver"
             raise ValueError(msg)
         response = await super().send(method, path, data, headers, trace_context, timeout)
-        if response.status == 401:
-            self.rejected = True
-            response.release()
-            raise MatrixLoginReconnectError
+        if response.status == 401 and self.auth_failure != "rejected":
+            failure = await _unknown_token(response)
+            if failure is not None and self.auth_failure != "rejected":
+                self.auth_failure = failure
         if 300 <= response.status < 400:
             response.release()
             msg = "The Matrix homeserver redirected a personal login request."
@@ -189,12 +209,8 @@ def _save(paths: RuntimePaths, owner: _Owner, grant: MatrixGrant) -> None:
 @dataclass(slots=True)
 class _Login:
     ready: asyncio.Future[MatrixAccountStatus | None]
-    can_publish: Callable[[], bool]
     task: asyncio.Task[None] = field(init=False)
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
-
-    def valid(self) -> bool:
-        return not self.cancelled.is_set() and self.can_publish()
 
 
 class _MatrixLoginManager:
@@ -202,7 +218,6 @@ class _MatrixLoginManager:
 
     def __init__(self) -> None:
         self._active: dict[_Owner, _Login] = {}
-        self._closing = False
         self._actions: WeakValueDictionary[_Owner, asyncio.Lock] = WeakValueDictionary()
         self._uses: WeakValueDictionary[_Owner, asyncio.Lock] = WeakValueDictionary()
         self._recent: dict[_Owner, tuple[str | None, str | None, float]] = {}
@@ -214,11 +229,9 @@ class _MatrixLoginManager:
     async def snapshot(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
         """Read login availability and status without refreshing the saved tokens."""
         owner = _owner(paths, user_id)
-        if (login := self._active.get(owner)) is not None:
-            if not login.valid():
-                await self._cancel(owner)
-            elif login.ready.done() and (pending := login.ready.result()):
-                return pending
+        login = self._active.get(owner)
+        if login is not None and not login.task.done() and login.ready.done() and (pending := login.ready.result()):
+            return pending
         reason = None
         try:
             _key(paths)
@@ -255,36 +268,26 @@ class _MatrixLoginManager:
             error=error,
         )
 
-    async def has_saved(self, paths: RuntimePaths, user_id: str) -> bool:
-        """Check for a saved slot even if its key is missing or the configured homeserver moved."""
-        return await asyncio.to_thread(_owner(paths, user_id).exists)
+    async def has_login(self, paths: RuntimePaths, user_id: str) -> bool:
+        """Check for a pending or saved slot, including an unreadable saved grant."""
+        owner = _owner(paths, user_id)
+        return owner in self._active or await asyncio.to_thread(owner.exists)
 
     def _note(self, owner: _Owner, error: str, reason: str | None = None) -> None:
         now = time.monotonic()
         self._recent = {key: item for key, item in self._recent.items() if item[2] > now}
         self._recent[owner] = (error, reason, now + 300)
 
-    async def start_login(
-        self,
-        paths: RuntimePaths,
-        user_id: str,
-        *,
-        can_publish: Callable[[], bool],
-    ) -> MatrixAccountStatus:
+    async def start_login(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
         """Start or restart a login without replacing the existing grant until verification succeeds."""
         owner = _owner(paths, user_id)
         async with self._actions.setdefault(owner, asyncio.Lock()):
-            if not self._closing and can_publish():
-                await self._cancel(owner)
-            if self._closing:
-                return MatrixAccountStatus(False, "MindRoom is shutting down.", "disconnected")
-            if not can_publish():
-                return MatrixAccountStatus(False, None, "disconnected")
+            await self._cancel(owner)
             self._recent.pop(owner, None)
             if len(self._active) >= 16:
                 self._note(owner, "Too many Matrix sign-ins are in progress. Try again shortly.")
                 return await self.snapshot(paths, user_id)
-            login = _Login(asyncio.get_running_loop().create_future(), can_publish)
+            login = _Login(asyncio.get_running_loop().create_future())
             self._active[owner] = login
             login.task = asyncio.create_task(self._run_login(paths, owner, login))
             # A task cancelled before it first runs still has to settle its waiter and its slot.
@@ -306,17 +309,16 @@ class _MatrixLoginManager:
             _key(paths)
             async with account_oauth.http_client(paths) as client:
                 metadata = await account_oauth.discover(client, homeserver)
-                if not login.valid():
+                if login.cancelled.is_set():
                     return
                 pending = await account_oauth.start_device(client, metadata)
-                if not login.valid():
+                if login.cancelled.is_set():
                     return
                 login.ready.set_result(MatrixAccountStatus(True, None, "pending", challenge=pending.challenge))
                 grant = await account_oauth.poll(
                     client,
                     pending,
                     login.cancelled,
-                    login.valid,
                     homeserver,
                     owner.user_id,
                 )
@@ -337,26 +339,23 @@ class _MatrixLoginManager:
     ) -> None:
         saved = False
         try:
-            if not login.valid():
+            if login.cancelled.is_set():
                 return
             if not await account_oauth.whoami_matches(client, grant):
                 msg = f"Sign in as {owner.user_id}; the homeserver returned a different account or device."
                 raise MatrixAccountError(msg)
             async with self._uses.setdefault(owner, asyncio.Lock()):
-                if login.valid():
-                    previous = None
-                    with suppress(MatrixLoginReconnectError):
-                        previous = await asyncio.to_thread(_load, paths, owner)
-                    if not login.valid():
-                        return
-                    # Commit the small encrypted record without yielding after the final publication fence.
-                    _save(paths, owner, grant)
-                    saved = True
-                    if previous is not None and not await account_oauth.revoke(client, previous):
-                        self._note(
-                            owner,
-                            "The new login is connected, but the previous Matrix login could not be revoked.",
-                        )
+                previous = None
+                if login.cancelled.is_set():
+                    return
+                with suppress(MatrixLoginReconnectError):
+                    previous = await asyncio.to_thread(_load, paths, owner)
+                if login.cancelled.is_set():
+                    return
+                await run_blocking_until_complete(_save, paths, owner, grant)
+                saved = True
+                if previous is not None and not await account_oauth.revoke(client, previous):
+                    self._note(owner, "The new login is connected, but the previous Matrix login could not be revoked.")
         finally:
             if not saved and not await account_oauth.revoke(client, grant):
                 self._note(owner, "The unused Matrix login could not be revoked. Remove it from your Matrix devices.")
@@ -370,50 +369,31 @@ class _MatrixLoginManager:
         await drain_tasks((login.task,))
         return True
 
-    async def disconnect(
-        self,
-        paths: RuntimePaths,
-        user_id: str,
-        *,
-        is_current: Callable[[], bool],
-    ) -> MatrixAccountStatus | None:
+    async def disconnect(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
         """Cancel an attempt or wait for tool calls, delete locally, then revoke remotely."""
         owner = _owner(paths, user_id)
         async with self._actions.setdefault(owner, asyncio.Lock()):
-            if not is_current():
-                return None
             self._recent.pop(owner, None)
-            cancelled = await self._cancel(owner)
-            async with self._uses.setdefault(owner, asyncio.Lock()):
-                if not is_current():
-                    return None
-                if (
-                    not cancelled
-                    and owner.exists()
-                    and not await run_coroutine_until_complete(
-                        self._disconnect(paths, owner, is_current),
-                    )
-                ):
-                    return None
+            if not await self._cancel(owner):
+                async with self._uses.setdefault(owner, asyncio.Lock()):
+                    if owner.exists():
+                        await run_coroutine_until_complete(self._disconnect(paths, owner))
         return await self.snapshot(paths, user_id)
 
-    async def _disconnect(self, paths: RuntimePaths, owner: _Owner, is_current: Callable[[], bool]) -> bool:
+    async def _disconnect(self, paths: RuntimePaths, owner: _Owner) -> None:
         grant = None
         with suppress(MatrixLoginReconnectError):
             grant = await asyncio.to_thread(_load, paths, owner)
         # Deleting an unreadable record must not require its encryption key.
-        if not is_current():
-            return False
-        owner.store().delete_credentials(owner.service)
+        await asyncio.to_thread(lambda: owner.store().delete_credentials(owner.service))
         if grant is not None:
             try:
                 async with account_oauth.http_client(paths) as client:
                     if await account_oauth.revoke(client, grant):
-                        return True
+                        return
             except _FAILURES:
                 pass
         self._note(owner, _REVOKE_FAILED)
-        return True
 
     @asynccontextmanager
     async def client(
@@ -440,9 +420,15 @@ class _MatrixLoginManager:
                     finally:
                         await client.close()
                 finally:
-                    if client.rejected:
+                    if client.auth_failure == "rejected":
                         await self._reject(paths, owner, grant)
                         raise MatrixLoginReconnectError
+                    if client.auth_failure == "expired":
+                        await run_blocking_until_complete(
+                            _save, paths, owner, grant.model_copy(update={"expires_at": 0}),
+                        )
+                        msg = "Your Matrix access token expired; try again."
+                        raise MatrixLoginTemporaryError(msg)
                 return
         yield None
 
@@ -464,18 +450,14 @@ class _MatrixLoginManager:
             raise MatrixLoginTemporaryError(msg) from None
         return renewed
 
-    def begin_shutdown(self) -> None:
-        """Fence publication and new logins before any shutdown drain awaits."""
-        self._closing = True
-        for login in self._active.values():
-            login.cancelled.set()
-
     async def close_all(self) -> None:
-        """Drain device login tasks before primary shutdown."""
-        self.begin_shutdown()
-        await asyncio.gather(*(self._cancel(owner) for owner in tuple(self._active)))
+        """Cancel and drain pending sign-ins, revoking any unsaved grant."""
+        logins = tuple(self._active.values())
+        for login in logins:
+            login.cancelled.set()
+        await drain_tasks(tuple(login.task for login in logins))
         self._recent.clear()
 
 
 MATRIX_LOGINS = _MatrixLoginManager()
-close_at_process_shutdown(MATRIX_LOGINS.close_all, begin=MATRIX_LOGINS.begin_shutdown)
+close_at_process_shutdown(MATRIX_LOGINS.close_all)

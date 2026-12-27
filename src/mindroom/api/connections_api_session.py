@@ -11,12 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
 from mindroom.api.app_state import app_state
-from mindroom.api.auth import (
-    CONNECTIONS_USER_HEADER,
-    connections_session_owner_current,
-    require_connections_user,
-    require_same_origin,
-)
+from mindroom.api.auth import CONNECTIONS_USER_HEADER, require_connections_user, require_same_origin
 from mindroom.api.auth_user import AuthSource, SignedMatrixUser, bind_request_auth_user, request_auth_user
 from mindroom.api.client_sessions import CLIENT_SESSION_TTL_SECONDS, ClientSession, ClientSessionStore
 from mindroom.api.connection_agents import (
@@ -24,12 +19,7 @@ from mindroom.api.connection_agents import (
     require_connections_public_origin,
     require_connections_same_origin,
 )
-from mindroom.api.connections_session import (
-    SIGN_IN_NOT_ALLOWED,
-    SignInRoute,
-    require_connections_portal_user,
-    require_visible_connections_user,
-)
+from mindroom.api.connections_session import SIGN_IN_NOT_ALLOWED, SignInRoute, require_visible_connections_user
 from mindroom.matrix_openid import (
     MatrixOpenIDError,
     MatrixOpenIDToken,
@@ -47,7 +37,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "connections_account_owner_current",
     "connections_account_user",
     "connections_api_cors_origins",
     "exchange",
@@ -130,7 +119,7 @@ def _request_origins(request: Request, paths: RuntimePaths) -> tuple[str, str]:
     return origin, public
 
 
-def _require_bearer(request: Request, paths: RuntimePaths | None = None) -> tuple[ClientSessionStore, ClientSession]:
+def _require_bearer(request: Request) -> tuple[ClientSessionStore, ClientSession]:
     headers = request.headers.getlist("authorization")
     scheme, _, token = headers[0].partition(" ") if len(headers) == 1 else ("", "", "")
     store = app_state(request.app).connections_sessions
@@ -144,7 +133,7 @@ def _require_bearer(request: Request, paths: RuntimePaths | None = None) -> tupl
             "Missing, invalid or expired Connections session",
             headers={**CONNECTIONS_HEADERS, "WWW-Authenticate": _SCHEME},
         )
-    paths = paths or config_lifecycle.bind_current_request_snapshot(request).runtime_paths
+    paths = config_lifecycle.bind_current_request_snapshot(request).runtime_paths
     if _request_origins(request, paths) != session.origins:
         raise HTTPException(403, SIGN_IN_NOT_ALLOWED, headers=CONNECTIONS_HEADERS)
     if request.headers.getlist(CONNECTIONS_USER_HEADER) != [session.user_id] or not is_eligible_local_matrix_user(
@@ -155,7 +144,7 @@ def _require_bearer(request: Request, paths: RuntimePaths | None = None) -> tupl
     return store, session
 
 
-async def require_connections_api_user(request: Request, *, require_visible: bool = True) -> SignedMatrixUser:
+async def require_connections_api_user(request: Request) -> SignedMatrixUser:
     """Dispatch only the dedicated scheme to personal token authentication."""
     # Other schemes may belong to a browser's proxy. A Connections attempt in any field or
     # merged credential must instead authenticate here or fail, never borrow browser identity.
@@ -164,50 +153,24 @@ async def require_connections_api_user(request: Request, *, require_visible: boo
         for value in request.headers.getlist("authorization")
         for credential in parse_http_list(value)
     ):
-        if require_visible:
-            return await require_connections_bearer_user(request)
-        return _bearer_user(request)
+        return await require_connections_bearer_user(request)
     return await require_connections_user(request)
 
 
 async def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
     """Authenticate a bearer-only operation on the event loop that owns the session store."""
-    user = _bearer_user(request)
-    require_visible_connections_user(request, user.matrix_user_id)
-    return user
-
-
-def _bearer_user(request: Request) -> SignedMatrixUser:
     _, session = _require_bearer(request)
+    require_visible_connections_user(request, session.user_id)
     return bind_request_auth_user(
         request,
         SignedMatrixUser(session.user_id, None, AuthSource.CONNECTIONS_BEARER, session.user_id),
     )
 
 
-def connections_account_owner_current(request: Request, user_id: str, paths: RuntimePaths) -> bool:
-    """Revalidate the already authenticated owner against the current Connections session policy."""
-    user = request_auth_user(request)
-    if user is None or user.matrix_user_id != user_id:
-        return False
-    try:
-        if user.source is AuthSource.CONNECTIONS_BEARER:
-            return _require_bearer(request, paths)[1].user_id == user_id
-        if request.method not in {"GET", "HEAD"}:
-            require_connections_same_origin(request, paths)
-    except HTTPException:
-        return False
-    return user.source is not AuthSource.MATRIX_OPENID or connections_session_owner_current(request, user_id, paths)
-
-
-async def connections_account_user(
-    request: Request,
-    *,
-    require_visible: bool = True,
-) -> SignedMatrixUser:
+async def connections_account_user(request: Request) -> SignedMatrixUser:
     """Authenticate an account request without caching or accepting a target override."""
     try:
-        user = await require_connections_api_user(request, require_visible=require_visible)
+        user = await require_connections_api_user(request)
     except HTTPException as error:
         raise HTTPException(
             error.status_code,
@@ -250,7 +213,7 @@ async def exchange(body: _Exchange, request: Request, response: Response) -> _Ex
         )
     except MatrixOpenIDError as exc:
         raise HTTPException(exc.status_code, exc.detail, headers=CONNECTIONS_HEADERS) from None
-    await require_connections_portal_user(request, user)
+    require_visible_connections_user(request, user)
     state = app_state(request.app)
     if state.connections_sessions is None:
         state.connections_sessions = ClientSessionStore()

@@ -14,10 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.api import config_lifecycle, oauth
 from mindroom.api.app_state import app_state
 from mindroom.api.auth import dashboard_link, is_administrator
-from mindroom.api.auth_user import (
-    AuthSource,
-    SignedMatrixUser,
-)
+from mindroom.api.auth_user import SignedMatrixUser  # noqa: TC001 - FastAPI resolves the dependency annotation.
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
@@ -34,11 +31,7 @@ from mindroom.api.connections_api_session import (
     require_connections_api_user,
     require_connections_bearer_user,
 )
-from mindroom.api.connections_session import (
-    SignInRoute,
-    require_connections_portal_user,
-    require_visible_connections_user,
-)
+from mindroom.api.connections_session import SignInRoute, require_visible_connections_user
 from mindroom.api.credentials_oauth_flows import consume_connections_oauth_receipt
 from mindroom.api.egress_credentials import (
     EgressCredentialService,
@@ -444,12 +437,10 @@ async def _matrix_display_name(app: FastAPI, user_id: str, runtime_paths: Runtim
 async def me(request: Request, response: Response) -> ConnectionsIdentity:
     """Return the signed-in identity and available sections for the Connections header.
 
-    Chat bearer sessions need a visible agent or access to the saved Matrix login.
+    Browser users can have no visible agents; Chat bearer sessions require at least one.
     """
     response.headers.update(CONNECTIONS_HEADERS)
-    auth_user = await require_connections_api_user(request, require_visible=False)
-    if auth_user.source is AuthSource.CONNECTIONS_BEARER:
-        await require_connections_portal_user(request, auth_user.matrix_user_id)
+    auth_user = await require_connections_api_user(request)
     if request.query_params:
         raise HTTPException(400, "Query parameters are not accepted", headers=CONNECTIONS_HEADERS)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)

@@ -71,7 +71,6 @@ __all__ = [
     "browser_origin",
     "clear_auth_session",
     "complete_platform_sso",
-    "connections_session_owner_current",
     "create_auth_session",
     "dashboard_cors_origins",
     "dashboard_host_public_origin",
@@ -989,19 +988,11 @@ def _connections_session_path_honored(request: Request) -> bool:
 
 def _read_request_connections_session(request: Request) -> ConnectionsSession | None:
     """Return the valid Connections session this request's cookie carries, on any path; callers decide where it counts."""
-    return _connections_cookie(request, _request_auth_state(request).settings.public_url)
-
-
-def _connections_cookie(request: Request, public_url: str | None) -> ConnectionsSession | None:
-    cookie = connections_session_cookie(deployment_origin(public_url, str(request.base_url)))
-    token = request.cookies.get(cookie)
+    settings = _request_auth_state(request).settings
+    token = request.cookies.get(
+        connections_session_cookie(deployment_origin(settings.public_url, str(request.base_url))),
+    )
     return read_connections_session(token, now=time.time()) if token else None
-
-
-def connections_session_owner_current(request: Request, user_id: str, paths: RuntimePaths) -> bool:
-    """Confirm the cookie used for a long-running Connections operation is still live."""
-    session = _connections_cookie(request, paths.env_value("MINDROOM_PUBLIC_URL"))
-    return session is not None and session.matrix_user_id == user_id
 
 
 def non_administrator_chat_redirect(request: Request) -> RedirectResponse | None:
