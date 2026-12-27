@@ -25,7 +25,7 @@ from mindroom.providers.errors import (
     quota_display_error,
     retry_after_seconds,
 )
-from mindroom.providers.names import is_unpinned_openrouter_route
+from mindroom.providers.names import ROUTE_PROVIDERS, is_unpinned_openrouter_route
 from mindroom.providers.openai.media import file_part_name
 from mindroom.redaction import redact_sensitive_text
 
@@ -70,6 +70,9 @@ _FILE_WORDING = ("you uploaded an invalid file", "the file type you uploaded is 
 # Responses' reported rejection of a file by its extension: "Expected file type to be a supported format: .pdf but got
 # .md."
 _REJECTED_EXTENSION = re.compile(r"but got (\.[a-z0-9]{1,16})(?![a-z0-9])")
+_LLAMA_CPP_VIDEO_UNSUPPORTED = (
+    "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
+)
 # OpenRouter wraps upstream 400s in this generic message and puts the upstream payload in ``metadata.raw``.
 _OPENROUTER_PROVIDER_ERROR = "Provider returned error"
 _MAX_UPSTREAM_DETAIL_CHARS = 500
@@ -177,6 +180,19 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
     openrouter = _is_openrouter(provider, endpoint)
     if isinstance(error, openai.APIStatusError):
         message, code, error_type, _stream_code = _error_fields(error.body, openrouter=openrouter, has_http_status=True)
+        # llama.cpp throws before completion starts, and its exception handler turns this rejection into HTTP 500.
+        if (
+            provider == ROUTE_PROVIDERS["llama_cpp"]
+            and error.status_code == 500
+            and message == _LLAMA_CPP_VIDEO_UNSUPPORTED
+        ):
+            return InvalidRequest(
+                message,
+                provider=provider,
+                status_code=500,
+                provider_code=code,
+                explicit_rejection=True,
+            )
         classify_text = message if message is not None else (error.response.text or str(error))
         retry_after = retry_after_seconds(error.response.headers)
         failure = classify_provider_error(

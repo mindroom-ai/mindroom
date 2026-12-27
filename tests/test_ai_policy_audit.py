@@ -24,6 +24,8 @@ from mindroom.config.calls import RealtimeCallProfile
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.credentials.manager import CredentialsManager
@@ -1661,6 +1663,74 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert "typo" in result.output
 
 
+@pytest.mark.parametrize(
+    ("template_zone", "user_zone"),
+    [(None, ["local"]), (["local"], ["local", "cloud"]), (["local"], "any"), (["local"], None)],
+    ids=["user-only", "wider-list", "any", "null"],
+)
+def test_audits_each_users_zone_without_global_policy_or_agents(
+    tmp_path: Path,
+    template_zone: list[str] | None,
+    user_zone: object,
+) -> None:
+    """One user's override is audited under the narrowed zone before that user has an agent."""
+    source = {
+        "models": {"default": {"provider": "openai", "id": "test", "tags": ["cloud"]}},
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet", "allow_ai_tags": template_zone},
+                "users": {"@alice:example.org": {"allow_ai_tags": user_zone}, "@bob:example.org": {"role": "Help"}},
+            },
+        },
+        "memory": "none",
+    }
+    path = _write_config(tmp_path, source)
+    zoned = ["personal_agents.pet.users[@alice:example.org]"]
+    if template_zone is not None:
+        zoned += ["personal_agents.pet.agent", "personal_agents.pet.users[@bob:example.org]"]
+
+    report = _strict_report(path, exit_code=1, blocked_only=True)
+
+    assert report["active"]
+    assert {row["site"] for row in report["entries"]} == {
+        f"{site}{suffix}" for site in zoned for suffix in ("", ".thread_summary")
+    }
+    config = Config.model_validate(source)
+    with capture_logs() as logs:
+        warn_about_config_risks(config, test_runtime_paths(tmp_path / "runtime"))
+    assert any(f"{zoned[0]}: models.default is blocked" in log["event"] for log in logs)
+
+
+@pytest.mark.parametrize(
+    ("user_tag", "unknown", "exit_code"),
+    [("lcoal", "lcoal", 1), (" lcoal ", "lcoal", 1), (" local ", None, 0), (b"lcoal", "lcoal", 1)],
+    ids=["typo", "padded-typo", "padded", "binary-typo"],
+)
+def test_audit_warns_about_user_tags_that_narrowing_drops(
+    tmp_path: Path,
+    user_tag: str | bytes,
+    unknown: str | None,
+    exit_code: int,
+) -> None:
+    """A misspelled user tag under a template zone denies everything, so it is still reported as unknown."""
+    source = {
+        "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet", "allow_ai_tags": ["local"]},
+                "users": {"@alice:example.org": {"allow_ai_tags": [user_tag]}},
+            },
+        },
+        "memory": "none",
+    }
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=exit_code)
+
+    prefix = "ai_policy tags matching no configured destination: "
+    warnings = [message for _, message in report["findings"] if message.startswith(prefix)]
+    assert warnings == ([f"{prefix}{unknown}"] if unknown else [])
+
+
 @pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
 def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
     """A zoned entity may override a disallowed default summary model with a local model."""
@@ -1790,6 +1860,62 @@ def test_strict_audits_call_responder_model_under_the_assigned_agents_zone(
     site = f"{owner}.calls.profiles.work.{field}"
     assert set(blocked) == {site}
     assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("chat", "models.cloud")
+
+
+@pytest.mark.parametrize(("backend", "field"), [("live", "agent_model"), ("cascaded", "model")])
+def test_audit_projects_template_call_responder_only_for_users_who_inherit_it(
+    tmp_path: Path,
+    backend: str,
+    field: str,
+) -> None:
+    """An explicit call profile replaces the template's for one onboarded user, not the others."""
+    speech = {"model": "speech", "credentials_service": "openai"}
+    transport = {"stt": speech, "tts": speech} if backend == "cascaded" else {**speech, "voice": "cedar"}
+    source = {
+        "models": {
+            "default": {"provider": "ollama", "id": "test", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "test", "tags": ["cloud"]},
+        },
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet"},
+                "users": {"@alice:example.org": {"allow_ai_tags": ["local"]}, "@bob:example.org": {"role": "Help"}},
+            },
+        },
+        "calls": {
+            "enabled": True,
+            "agents": {"pet": "general", "pet_alice": "restricted"},
+            "profiles": {
+                "general": {**transport, "backend": backend, field: "cloud"},
+                "restricted": {**transport, "backend": backend, field: "default"},
+            },
+        },
+        "memory": "none",
+    }
+    roster = PersonalAgentRoster(
+        entries=[
+            PersonalAgentRosterEntry(
+                template="pet",
+                user_id=f"@{user}:example.org",
+                username=user,
+                agent_name=f"pet_{user}",
+                matrix_username=None,
+                user_display_name=user,
+                source_room_id="!lobby:example.org",
+            )
+            for user in ("alice", "bob")
+        ],
+    )
+    config = validate_config_with_runtime(source, test_runtime_paths(tmp_path), roster=roster)
+
+    rows = _primary_by_site(audit_ai_policy(config))
+
+    general = f"calls.profiles.general.{field}"
+    assert f"personal_agents.pet.users[@alice:example.org].{general}" not in rows
+    alice = rows[f"agents.pet_alice.calls.profiles.restricted.{field}"]
+    assert (alice["destination"], alice["verdict"]) == ("models.default", "ALLOW")
+    bob = rows[f"personal_agents.pet.users[@bob:example.org].{general}"]
+    assert (bob["destination"], bob["verdict"]) == ("models.cloud", "ALLOW")
 
 
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])

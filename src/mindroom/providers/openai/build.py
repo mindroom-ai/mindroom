@@ -30,6 +30,7 @@ from mindroom.model_defaults import (
     DEEPSEEK_BASE_URL_DEFAULT,
     GROQ_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
+    OPENAI_GPT_6_3_ASTRA,
     OPENROUTER_BASE_URL_DEFAULT,
     OPENROUTER_SYSTEM_UPDATE_MODELS,
     ZAI_BASE_URL_DEFAULT,
@@ -164,6 +165,7 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "llama_cpp": _ChatRoute(
         api_key_env=None,
         base_url="http://127.0.0.1:8080/v1",
+        omitted_media=frozenset(),
         accepted=CHAT_FIELDS | {"replay_reasoning_content"},
     ),
     "kimi": _ChatRoute(
@@ -522,6 +524,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     capabilities = Capabilities(
         structured_output=structured_output,
         omitted_media=route.omitted_media,
+        media_protocol="chat",
         url_media=frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
         prompt_cache=configured_prompt_cache_policy(model_config),
@@ -745,6 +748,10 @@ def _build_responses(
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
     fixed_model_id = sent_model_id or ""
+    inline_audio = fixed_model_id == OPENAI_GPT_6_3_ASTRA and (
+        (route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT)
+        or (route_key == "codex" and endpoint == CODEX_BASE_URL)
+    )
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
@@ -765,7 +772,9 @@ def _build_responses(
     )
     capabilities = Capabilities(
         structured_output="native",
-        omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
+        # Official hosted video cannot share a request with client-side function tools.
+        omitted_media=frozenset({"audio"} if openrouter else {"video"} if inline_audio else {"audio", "video"}),
+        media_protocol="responses",
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),

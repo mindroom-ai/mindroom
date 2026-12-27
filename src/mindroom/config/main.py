@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictStr,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -466,7 +467,8 @@ class Config(BaseModel):
         json_schema_extra=dashboard_hint(key_placeholder="default"),
     )
     router: RouterConfig = Field(default_factory=RouterConfig, description="Router configuration")
-    personal_agents: dict[str, PersonalAgentTemplateConfig] = Field(
+    # StrictStr: expansion reads keys as written, so a decoded YAML !!binary name would generate no agent.
+    personal_agents: dict[StrictStr, PersonalAgentTemplateConfig] = Field(
         default_factory=dict,
         description=(
             "Templates that give every onboarded user their own agent; "

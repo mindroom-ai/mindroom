@@ -98,6 +98,7 @@ from tests.support.approvals import (
     approval_transport_for_test,
     handle_card_response_for_test,
     initialize_approval_store_for_test,
+    undecryptable_target,
 )
 
 if TYPE_CHECKING:
@@ -621,6 +622,40 @@ async def test_legacy_action_for_unreadable_room_is_ignored(tmp_path: Path, erro
     assert warning.call_args.kwargs["room_id"] == "!room:localhost"
     assert warning.call_args.kwargs["card_event_id"] == "$approval"
     assert error_code in warning.call_args.kwargs["transport_reason"]
+
+
+@pytest.mark.asyncio
+async def test_reply_to_undecryptable_target_is_not_consumed(tmp_path: Path) -> None:
+    """The approval manager leaves the reply available to normal text ingress, without claiming it."""
+    room_id = "!room:localhost"
+    cards = MagicMock()
+    cards.approvals.approval_card = AsyncMock(return_value=None)
+    reader = MagicMock(
+        running=True,
+        client=MagicMock(room_get_event=AsyncMock(return_value=undecryptable_target(room_id, "$old"))),
+        approval_room_ids=frozenset({room_id}),
+    )
+    transport = approval_transport_for_test(lambda name: reader if name == "code" else None, cards=cards)
+    manager = approval_manager_for_test(
+        test_runtime_paths(tmp_path),
+        cards=cards,
+        resolve_approval_action_delivery=transport.resolve_approval_action_delivery,
+    )
+    before_consume = AsyncMock()
+
+    result = await handle_card_response_for_test(
+        manager,
+        room_id=room_id,
+        sender_id="@approver:localhost",
+        card_event_id="$old",
+        status="denied",
+        reason="Ordinary reply",
+        authorize_responder=lambda _entity_name: True,
+        before_consume=before_consume,
+    )
+
+    assert result.consumed is False
+    before_consume.assert_not_awaited()
 
 
 @pytest.mark.asyncio
