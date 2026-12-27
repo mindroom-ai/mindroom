@@ -135,8 +135,6 @@ class ClaudeCodeProvider:
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
                 session = SESSIONS.supersede(self._conversation, held, session)
             thinking = {"type": "adaptive", "display": "summarized"}
-            if request.check_dispatch is not None:
-                request.check_dispatch()
             session = await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
@@ -144,6 +142,7 @@ class ClaudeCodeProvider:
                 system=system,
                 tools=tools,
                 replaces=session,
+                check_dispatch=request.check_dispatch,
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
             )

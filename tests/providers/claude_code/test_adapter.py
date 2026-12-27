@@ -36,6 +36,7 @@ from mindroom.llm.errors import (
     STREAM_DEGENERATE,
     AuthenticationFailed,
     ContextWindowExceeded,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
 )
@@ -98,6 +99,38 @@ _OTHER = ToolSpec(name="other", description="Another tool.", parameters=LOOKUP.p
 
 async def _closed() -> None:
     await wait_for_background_tasks(owner=SESSIONS)
+
+
+async def test_launch_checks_dispatch_after_preparation_before_spawning_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cli = fake_cli(tmp_path, {"turns": [text_turn("Unexpected reply.")]})
+    error = ModelStageError("Selected stage changed")
+    prepare = session_module._prepare
+    changed = False
+
+    def prepare_and_change(
+        root: Path,
+        system: str,
+        provider: str,
+        target: ClaudeCodeTarget,
+    ) -> tuple[Path, Path | None, Path]:
+        nonlocal changed
+        prepared = prepare(root, system, provider, target)
+        changed = True
+        return prepared
+
+    def refuse() -> None:
+        if changed:
+            raise error
+
+    monkeypatch.setattr(session_module, "_prepare", prepare_and_change)
+    request = ModelRequest(messages=[_SYSTEM, user("Hi!")], tools=[LOOKUP], check_dispatch=refuse)
+    with pytest.raises(ModelStageError) as failure:
+        await complete(cli.provider(), request)
+    assert failure.value is error
+    assert not cli.events("spawn")
 
 
 async def _resting_process_breaks() -> None:
