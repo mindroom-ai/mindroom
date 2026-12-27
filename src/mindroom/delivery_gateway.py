@@ -388,14 +388,24 @@ def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
 
 async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
     """Merge journaled executions with the outcomes and extra calls captured in the presentation."""
-    durable = await handle.runtime.reply_tool_calls(handle.reply_id)
-    known = {
-        (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(durable) if entry.tool_call_id is not None
-    }
-    trace = list(durable)
-    # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
     prior = render_body(handle.base)[1]
-    for position, entry in enumerate((*prior, *captured)):
+    presented = (*prior, *captured)
+    # Durable handoffs only reconcile pending cards. Prefer the captured or restored slot when available.
+    presented_handoffs = {
+        (entry.tool_name, entry.tool_call_id, entry.background_job_id)
+        for entry in presented
+        if entry.background_job_id is not None and entry.tool_call_id is not None
+    }
+    trace = [
+        entry
+        for entry in await handle.runtime.reply_tool_calls(handle.reply_id)
+        if (entry.tool_name, entry.tool_call_id, entry.background_job_id) not in presented_handoffs
+    ]
+    known = {
+        (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(trace) if entry.tool_call_id is not None
+    }
+    # A replay's displayed tools no longer spin, but that doesn't mean its interrupted calls completed.
+    for position, entry in enumerate(presented):
         if entry.tool_call_id is not None:
             key = (entry.tool_name, entry.tool_call_id)
             if (index := known.get(key)) is not None:
