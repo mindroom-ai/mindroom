@@ -1729,7 +1729,7 @@ class TestConfigInit:
         result = runner.invoke(app, [*args, "--force"])
         assert result.exit_code == 0, result.output
         assert dotenv_values(env_path, interpolate=False)[name] == before
-        assert "Matrix sign-in needs" not in normalize_console_output(result.output)
+        assert "Matrix account sign-in needs" not in normalize_console_output(result.output)
 
     def test_init_force_switches_homeserver_with_a_referenced_credentials_key(self, tmp_path: Path) -> None:
         """Replacing .env writes the resolved key rather than silently keeping the old homeserver."""
@@ -1846,7 +1846,7 @@ class TestConfigInit:
         if key:
             assert len(decode_credentials_encryption_key(key)) == 32
         output = normalize_console_output(result.output)
-        assert ("Matrix sign-in needs" in output) is existing_state
+        assert ("Matrix account sign-in needs" in output) is existing_state
         assert ("Key for stored credentials" in env_file.read_text(encoding="utf-8")) is not existing_state
         if existing_state:
             assert ca_key.read_text() == "fake-unencrypted-ca-key"
@@ -1883,7 +1883,7 @@ class TestConfigInit:
         assert target.is_file()
         assert env_path.read_text(encoding="utf-8") == original
         assert env_path.is_symlink() is linked
-        assert "Matrix sign-in needs" in normalize_console_output(result.output)
+        assert "Matrix account sign-in needs" in normalize_console_output(result.output)
 
     @pytest.mark.parametrize("replace_env", [False, True], ids=["keep", "replace"])
     def test_init_with_storage_override_leaves_previous_plaintext_storage_readable(
@@ -1894,12 +1894,12 @@ class TestConfigInit:
         """Without the override, only a replacement env should use the fresh storage and generated key."""
         name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
         target = tmp_path / "config.yaml"
-        old_root = tmp_path / "populated"
-        new_root = tmp_path / "fresh"
+        old_root = tmp_path / "storage"
+        new_root = tmp_path / "storage #2"  # Unquoted, dotenv would read this back as `storage`.
         old_paths = resolve_runtime_paths(config_path=target, storage_path=old_root, process_env={})
         get_runtime_shared_credentials_manager(old_paths).save_credentials("example", {"value": "fixture"})
         env_path = tmp_path / ".env"
-        original = "MINDROOM_STORAGE_PATH=populated\nMINDROOM_API_KEY=existing-dashboard-key\n"
+        original = "MINDROOM_STORAGE_PATH=storage\nMINDROOM_API_KEY=existing-dashboard-key\n"
         env_path.write_text(original, encoding="utf-8")
         args = [
             "config",
@@ -1931,7 +1931,7 @@ class TestConfigInit:
             assert env_path.read_text(encoding="utf-8") == original
             manager = get_runtime_shared_credentials_manager(paths)
             assert manager.read_saved_credentials("example") == {"value": "fixture"}
-            assert "Matrix sign-in needs" in normalize_console_output(result.output)
+            assert "Matrix account sign-in needs" in normalize_console_output(result.output)
 
     def test_init_force_detects_existing_encrypted_codex_login(self, tmp_path: Path) -> None:
         """Provider detection retains the credential key that survives replacement."""
@@ -1956,7 +1956,7 @@ class TestConfigInit:
         )
         assert result.exit_code == 0, result.output
         assert "Reconnect or disconnect shared Codex" not in normalize_console_output(result.output)
-        assert "Matrix sign-in needs" not in normalize_console_output(result.output)
+        assert "Matrix account sign-in needs" not in normalize_console_output(result.output)
         assert dotenv_values(target.with_name(".env")).get(name) == key
 
     def test_init_force_overwrites_existing_env(self, tmp_path: Path) -> None:
@@ -3582,7 +3582,7 @@ class TestRunFirstRunSetup:
         assert config_path.is_file()
         assert len(started) == 1
         assert env_path.read_text(encoding="utf-8") == original
-        assert "Matrix sign-in needs" in normalize_console_output(result.output)
+        assert "Matrix account sign-in needs" in normalize_console_output(result.output)
 
     @staticmethod
     def _service_manager(

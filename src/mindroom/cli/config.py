@@ -269,8 +269,8 @@ def _credential_key_assignment(paths: RuntimePaths, saved: str, *, rewrite: bool
             pass  # An unreadable storage root is not known to be fresh.
     print_literal(
         "",
-        "Matrix sign-in needs MINDROOM_CREDENTIALS_ENCRYPTION_KEY. Enabling encryption makes any existing "
-        "plaintext credentials unreadable; see https://docs.mindroom.chat/connections-portal/#matrix-account.",
+        "Personal Matrix account sign-in needs MINDROOM_CREDENTIALS_ENCRYPTION_KEY. Enabling encryption makes any existing "
+        "plaintext credentials unreadable; see https://docs.mindroom.chat/oauth-framework/#credential-storage-encryption.",
     )
     return ""
 
@@ -1697,7 +1697,7 @@ def _env_template(
     )
     storage_root_block = (
         "# Runtime storage root for canonical agent state, sessions, logs, and credentials\n"
-        f"MINDROOM_STORAGE_PATH={storage_root.expanduser().resolve()}\n\n"
+        f"{format_env_assignment('MINDROOM_STORAGE_PATH', str(storage_root.expanduser().resolve()))}\n\n"
     )
 
     key_block = (
