@@ -42,6 +42,7 @@ def server_state_content(
     what an earlier process published.
     An active Olm device provides an independent, untrusted discovery hint even without an origin, but the hint is
     omitted when the API or `MINDROOM_MATRIX_HTTP_ENABLED` is off.
+    The untrusted recall hint is only included with an API origin and does not grant access to the direct recall API.
     The configured role of an agent or team, which Chat shows under its name, is there whenever it is set.
     """
     content: dict[str, object] = {}
@@ -51,6 +52,8 @@ def server_state_content(
             "api_origin": origin,
             "computer": worker_computer_provider(entity_name, config, runtime_paths) is not None,
         }
+        if config.recall.enabled:
+            content["recall"] = {"v": 1}
     if (
         api_enabled
         and matrix_http_device_id

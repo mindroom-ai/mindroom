@@ -189,6 +189,8 @@ All Matrix HTTP-over-Olm traffic uses encrypted Matrix to-device events (`m.room
 | `matrix_http.v` | `integer` | Required in `matrix_http` | Exact integer `1`. |
 | `matrix_http.device_id` | `string` | Optional in `matrix_http` | Non-empty string (`1..255` chars) naming the bot's active Matrix device ID. Untrusted hint used only to probe that device first *after* `deviceSignedByOwner(crypto, userId, deviceId) === true` verification. |
 
+The untrusted `recall: { "v": 1 }` hint is present only when `recall.enabled` is true and `api_origin` is included, and admission remains with the direct `/api/recall/v1/status` and `/api/recall/v1/embed` endpoints.
+
 Backward compatibility:
 - Old `mindroom-chat` builds ignore unknown key `matrix_http`; direct `api_origin` and `role` work identically.
 - New `mindroom-chat` builds accept an `io.mindroom.server` event when either a valid `api_origin` or a valid `matrix_http` (`v === 1`) is present, and still fall back to Olm `hello` probing when room state writes were refused (`StateFailure.REFUSED`).
