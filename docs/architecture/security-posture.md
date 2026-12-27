@@ -112,6 +112,9 @@ Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, c
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
 Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
+At shutdown entry, MindRoom stops accepting device sign-ins and signals pending attempts before draining them.
+Refresh is serialized per requester, and successful refresh tokens are saved before use.
+A temporary homeserver failure leaves the login intact for retry without falling back to the appservice; a definitive refusal requires reconnecting.
 An agent whose shell runs in the MindRoom process can reach stored logins; route its code execution to a sandboxed worker for real isolation.
 Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
 Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
