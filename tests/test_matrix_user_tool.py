@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.matrix_user import MatrixUserTools
 
 STRANGER = "@bob:example.com"
-NOT_SET_UP = "matrix_user is not set up: the runtime has no MATRIX_USER_APPSERVICE_TOKEN."
+NOT_SET_UP = "Connect your Matrix account in Connections to use matrix_user."
 TURN_NEEDED = "download needs a chat turn: the file is handed to the conversation it was asked in."
 WRITE_TURN_NEEDED = (
     "matrix_user_write needs a conversation with the agent, so it does not work through the MCP gateway."
@@ -670,7 +670,7 @@ async def test_the_write_function_takes_no_user_to_act_as(
     ]
     assert json.loads(result) == error_result(
         arguments["action"],
-        "user_id is whom to message or invite, never your owner.",
+        "user_id is whom to message or invite, never the requester.",
     )
     assert homeserver.requests == []
 

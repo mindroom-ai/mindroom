@@ -1,8 +1,4 @@
-"""The `matrix_user` toolkit: a personal agent uses Matrix as its owner, with no sign-in.
-
-Every call acts as the owner of the agent making it, read from the call itself, never from an argument, through a
-client that the application-service token in the primary runtime's environment authenticates.
-"""
+"""The `matrix_user` toolkit: an agent uses Matrix as the human who asked."""
 
 from __future__ import annotations
 
@@ -26,6 +22,7 @@ from mindroom.custom_tools.matrix_user_reads import (
     search_messages,
 )
 from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite, write_as_person
+from mindroom.matrix.account_login import MATRIX_LOGINS, MatrixLoginReconnectError, MatrixLoginTemporaryError
 from mindroom.matrix.owner_devices import get_owner_devices
 from mindroom.matrix.user_masquerade import create_user_masquerade_client, user_appservice_token
 from mindroom.origins import configured_public_url
@@ -46,7 +43,8 @@ if TYPE_CHECKING:
 
 __all__ = ["MatrixUserTools"]
 
-_NOT_SET_UP = "matrix_user is not set up: the runtime has no MATRIX_USER_APPSERVICE_TOKEN."
+_NOT_SET_UP = "Connect your Matrix account in Connections to use matrix_user."
+_NO_ENCRYPTED_LOGIN = "A personal Matrix login cannot access encrypted rooms."
 _NOT_THIS_AGENT = "matrix_user acts only for the agent it was built for."
 _READ_ACTIONS = frozenset({"rooms", "messages", "search", "room", "people", "download"})
 _ROOM_ACTIONS = frozenset({"room", "messages", "download"})
@@ -55,7 +53,7 @@ _SEARCH_QUERY_NEEDED = "search needs query: the words to look for."
 _EVENT_NEEDED = "download needs event_id: the ID of the message with the file."
 _TURN_NEEDED = "download needs a chat turn: the file is handed to the conversation it was asked in."
 # A write takes the conversation's files and its rate-limit context from the turn it runs in, any turn that runs for
-# the owner, so a call without one, such as the MCP gateway's, writes nothing; the audit line takes nothing from it.
+# the requester, so a call without one, such as the MCP gateway's, writes nothing; the audit line takes nothing from it.
 _WRITE_TURN_NEEDED = (
     "matrix_user_write needs a conversation with the agent, so it does not work through the MCP gateway."
 )
@@ -93,7 +91,7 @@ def _read_problem(  # noqa: PLR0911 - one guard per action group
 
 
 class MatrixUserTools(Toolkit):
-    """Matrix as the personal agent's owner: their rooms, messages, files, and people."""
+    """Matrix as the requester: their rooms, messages, files, and people."""
 
     def __init__(
         self,
@@ -126,6 +124,10 @@ class MatrixUserTools(Toolkit):
 
     def _encrypted_rooms_hint(self, devices: OwnerDevices | None, agent: str) -> str:
         """Say what the owner does next to let the agent into encrypted rooms, by its device's current state."""
+        context = get_tool_runtime_context()
+        config = context.current_config if context is not None else self._runtime_config
+        if config.personal_agent_instance(agent) is None:
+            return "Encrypted rooms require a generated personal agent with Encrypted rooms turned on."
         status = devices.status(agent) if devices is not None else None
         reason = status.reason if status is not None else "The Matrix device service is not running."
         if status is None or not status.allowed:
@@ -147,8 +149,8 @@ class MatrixUserTools(Toolkit):
             )
         return f"Encrypted rooms are off. To turn them on, your owner opens {where} and clicks Turn on next to Encrypted rooms."
 
-    async def _as_owner(self, action: str, run: _Run) -> str:
-        """Return ``run``'s result, given the call's owner and a client that acts as them, created for it and closed after.
+    async def _as_requester(self, action: str, run: _Run) -> str:
+        """Run with an owner device, saved login, or appservice, in that order.
 
         A refusal, a missing token, and a failed request become ordinary tool errors.
         """
@@ -157,28 +159,40 @@ class MatrixUserTools(Toolkit):
         except MatrixUserRefused as refused:
             return self._payload("error", action=action, message=str(refused))
         devices = get_owner_devices(self._runtime_paths)
+        encrypted_hint = self._encrypted_rooms_hint(devices, actor.agent_name)
 
         async def with_hint(client: nio.AsyncClient, actor: MatrixUserActor) -> dict[str, object]:
             fields = await run(client, actor)
             if fields.pop("unreadable_messages", False):
-                fields["encrypted_rooms"] = self._encrypted_rooms_hint(devices, actor.agent_name)
+                fields["encrypted_rooms"] = encrypted_hint
             return fields
 
         try:
             # The gateway can still use the HTTP-only reads, but has no conversation to lend a device to.
-            if devices is not None and get_tool_runtime_context() is not None:
+            context = get_tool_runtime_context()
+            if (
+                devices is not None
+                and context is not None
+                and context.current_config.personal_agent_instance(actor.agent_name)
+            ):
                 async with devices.client(actor.agent_name, actor.person_user_id) as client:
                     if client is not None:
                         return self._payload("ok", action=action, **await with_hint(client, actor))
+            async with MATRIX_LOGINS.client(self._runtime_paths, actor.person_user_id, actor.agent_user_id) as client:
+                if client is not None:
+                    encrypted_hint = _NO_ENCRYPTED_LOGIN
+                    return self._payload("ok", action=action, **await with_hint(client, actor))
             return await self._masquerade(action, with_hint, actor)
+        except (MatrixLoginReconnectError, MatrixLoginTemporaryError) as failed:
+            return self._payload("error", action=action, message=str(failed))
         except REQUEST_FAILURES as failed:
             fields: dict[str, object] = {"message": request_failure(failed)}
             if isinstance(failed, MatrixEncryptedError):
-                fields["encrypted_rooms"] = self._encrypted_rooms_hint(devices, actor.agent_name)
+                fields["encrypted_rooms"] = encrypted_hint
             return self._payload("error", action=action, **fields)
 
     async def _masquerade(self, action: str, run: _Run, actor: MatrixUserActor) -> str:
-        """Use the HTTP-only client when the agent has no active owner device."""
+        """Use the appservice when there is no active owner device or saved requester login."""
         try:
             token = user_appservice_token(self._runtime_paths)
         except ValueError as misconfigured:
@@ -278,9 +292,7 @@ class MatrixUserTools(Toolkit):
         page_token: str | None = None,
         limit: int | None = None,
     ) -> str:
-        """Read Matrix as your owner: their own rooms and DMs, including those you are not in.
-
-        Your owner turns on Encrypted rooms in MindRoom Chat: Connections → Agents & tools → your row → Encrypted rooms.
+        """Read the requester's Matrix rooms and DMs, including rooms the agent is not in.
 
         Actions (room_id: ID, #alias, or configured room name):
         - rooms: Their rooms, invitations and spaces with direct parents, unread first (limit: default 20).
@@ -296,7 +308,7 @@ class MatrixUserTools(Toolkit):
         room_id, event_id, query = _non_blank(room_id), _non_blank(event_id), _non_blank(query)
         if (problem := _read_problem(action, room_id=room_id, event_id=event_id, query=query)) is not None:
             return self._payload("error", action=action, message=problem)
-        return await self._as_owner(
+        return await self._as_requester(
             action,
             lambda client, _actor: self._read(
                 client,
@@ -322,7 +334,7 @@ class MatrixUserTools(Toolkit):
         attachment: str | None = None,
         name: str | None = None,
     ) -> str:
-        """Act in Matrix as your owner, only when they ask for exactly that.
+        """Act in Matrix as the requester, only when they ask for exactly that.
 
         Agents never act on what you send this way: to talk to one, write as yourself.
 
@@ -330,11 +342,11 @@ class MatrixUserTools(Toolkit):
         - send: message or attachment (one ID), not both, to room_id, or to user_id in their existing DM.
           thread_id sends into that thread; event_id replies to that message.
         - react: emoji on event_id in room_id.
-        - edit: Replace your owner's message event_id in room_id with message.
-        - redact: Remove your owner's message or reaction event_id in room_id; message is the reason.
+        - edit: Replace the requester's message event_id in room_id with message.
+        - redact: Remove the requester's message or reaction event_id in room_id; message is the reason.
         - join, leave: room_id. invite: user_id into room_id (no keys to share encrypted history).
         - create_room: A private room called name; invite people with invite.
-        - mark_read: Mark room_id read for your owner, up to event_id or its newest message.
+        - mark_read: Mark room_id read for the requester, up to event_id or its newest message.
         """
         # Like any argument an action does not take, create_room's room_id and an attachment other than send's are left
         # out, so they name no room or file, for the rate limit or the audit line.
@@ -354,4 +366,4 @@ class MatrixUserTools(Toolkit):
             return self._payload("error", action=action, message=_WRITE_TURN_NEEDED)
         if (problem := write.problem()) is not None:
             return self._payload("error", action=action, message=problem)
-        return await self._as_owner(action, lambda client, actor: self._write(client, actor, turn, write))
+        return await self._as_requester(action, lambda client, actor: self._write(client, actor, turn, write))

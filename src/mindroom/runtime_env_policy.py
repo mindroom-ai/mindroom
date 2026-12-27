@@ -81,7 +81,7 @@ SHARED_CREDENTIALS_PATH_ENV = "MINDROOM_SHARED_CREDENTIALS_PATH"
 MATRIX_MANAGED_ACCOUNT_AUTH_ENV = "MATRIX_MANAGED_ACCOUNT_AUTH"
 MATRIX_APPSERVICE_TOKEN_ENV = "MATRIX_APPSERVICE_TOKEN"  # noqa: S105 - environment variable name
 MATRIX_APPSERVICE_TOKEN_FILE_ENV = "MATRIX_APPSERVICE_TOKEN_FILE"  # noqa: S105 - environment variable name
-# The application-service token that lets an agent act in Matrix as the person it belongs to; only the primary reads it.
+# The fallback application-service token for acting as a local Matrix requester; only the primary reads it.
 MATRIX_USER_APPSERVICE_TOKEN_ENV = "MATRIX_USER_APPSERVICE_TOKEN"  # noqa: S105 - environment variable name
 MATRIX_USER_APPSERVICE_TOKEN_FILE_ENV = "MATRIX_USER_APPSERVICE_TOKEN_FILE"  # noqa: S105 - environment variable name
 # The env names a sandbox runner reads its CA bundle from; the egress broker points them at its combined bundle.

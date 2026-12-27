@@ -6,6 +6,7 @@ import {
   type ConnectionsView,
 } from "./connectionsHost";
 import { WorkspaceLayout } from "./ConnectionsWorkspace";
+import { MatrixAccount } from "./MatrixAccount";
 import { openConnectionsAddress } from "./navigation";
 import { popupConnections } from "./oauthPopup";
 import { errorText, getSignedInUser, requestConnection } from "./request";
@@ -195,6 +196,7 @@ export function StandaloneConnectionsHost() {
         }}
       >
         <WorkspaceLayout
+          overviewEntry={<MatrixAccount />}
           key={preferenceScope}
           {...readAddress(address)}
           backendOrigin={backendOrigin}

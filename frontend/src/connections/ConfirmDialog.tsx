@@ -20,6 +20,8 @@ export function ConfirmDialog({
   description,
   confirmLabel,
   destructive = true,
+  cancelLabel = "Cancel",
+  closeLabel,
   onCancel,
   onConfirm,
   children,
@@ -28,6 +30,8 @@ export function ConfirmDialog({
   title: ReactNode;
   description: ReactNode;
   confirmLabel: string;
+  cancelLabel?: string;
+  closeLabel?: string;
   destructive?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -37,7 +41,10 @@ export function ConfirmDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
       {/* A long choice scrolls, so the answers stay reachable on a short screen. */}
-      <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] grid-cols-1 overflow-y-auto wrap-anywhere">
+      <DialogContent
+        closeLabel={closeLabel}
+        className="max-h-[90dvh] w-[calc(100%-2rem)] grid-cols-1 overflow-y-auto wrap-anywhere"
+      >
         <DialogHeader className="text-start sm:text-start">
           <DialogTitle className="leading-snug">{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
@@ -45,7 +52,7 @@ export function ConfirmDialog({
         {children}
         <DialogFooter className="gap-2 sm:flex-wrap sm:space-x-0">
           <Button variant="outline" className={action} onClick={onCancel}>
-            Cancel
+            {cancelLabel}
           </Button>
           <Button
             variant={destructive ? "destructive" : "default"}
