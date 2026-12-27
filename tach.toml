@@ -10118,7 +10118,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.cli.env_file"
-depends_on = ["mindroom.constants"]
+depends_on = []
 visibility = [
     "mindroom.cli.config",
     "mindroom.cli.connect",

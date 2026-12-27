@@ -22,7 +22,6 @@ import pytest
 import structlog
 import typer
 import yaml
-from dotenv import dotenv_values
 from google.auth.exceptions import DefaultCredentialsError
 from google.oauth2.credentials import Credentials as GoogleCredentials
 from typer.testing import CliRunner
@@ -31,7 +30,6 @@ import mindroom.cli.connect as cli_connect
 import mindroom.constants as constants_module
 import mindroom.workspaces as workspaces_module
 from mindroom.agents import ensure_default_agent_workspaces
-from mindroom.approval.tool_approval import evaluate_tool_approval
 from mindroom.cli import config as config_cli
 from mindroom.cli import setup_detection
 from mindroom.cli.agent_docs import ensure_config_agent_docs
@@ -46,13 +44,13 @@ from mindroom.cli.main import (
 from mindroom.cli.main import main as cli_main
 from mindroom.cli.service import _shell_service_keys
 from mindroom.cli.setup_detection import detect_single_provider
-from mindroom.cli.setup_wizard import PROVIDER_PRESETS, ProviderPreset, default_model_selection
+from mindroom.cli.setup_wizard import PROVIDER_PRESETS, ProviderPreset
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import OWNER_MATRIX_USER_ID_ENV, OWNER_MATRIX_USER_ID_PLACEHOLDER, resolve_runtime_paths
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.credentials.manager import decode_credentials_encryption_key, get_runtime_shared_credentials_manager
+from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.event_journal.opening import EventJournalBindingError
 from mindroom.logging_config import configure_default_logging, uses_default_logging
@@ -724,7 +722,7 @@ class TestConfigInit:
             {"name": "script", "defer": True},
             {"name": "workflow", "defer": True},
             {"name": "report_publishing", "defer": True},
-            {"name": "matrix_user", "defer": True},
+            {"name": "mcp_matrix_mcp", "defer": True},
         ]
         # Mind's shell runs in MindRoom's process until a worker is set up, so the starter allows it there.
         assert config["defaults"]["worker_tools"] == []
@@ -732,7 +730,7 @@ class TestConfigInit:
         assert mind["delegate_to"] == ["mind"]
         assert mind["skill_learning"] == {"enabled": True}
         assert mind["automations"] == ["prompt_curation", "dreaming"]
-        assert "mcp_servers" not in config
+        assert config["mcp_servers"]["matrix_mcp"]["args"] == ["matrix-mcp", "serve"]
         assert config["tool_approval"]["rules"] == [
             {"match": "thread_resolution", "arguments": {"action": "resolve"}, "action": "require_approval"},
             {"match": "manage_config", "action": "require_approval"},
@@ -1297,11 +1295,7 @@ class TestConfigInit:
             home.mkdir(parents=True)
             (home / "auth.json").write_bytes(b"invalid saved login")
 
-        result = runner.invoke(
-            app,
-            ["config", "init", "--path", str(target), "--provider", "codex", "--no-input"],
-            env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": None},  # The fixture writes a plaintext auth.json.
-        )
+        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "codex", "--no-input"])
         assert result.exit_code == 0, result.output
         output = normalize_console_output(result.output)
         recovery = "Reconnect or disconnect shared Codex in the Admin Dashboard"
@@ -1678,177 +1672,6 @@ class TestConfigInit:
         # VITE_API_KEY should NOT be in the template (the dashboard signs in through its login page)
         assert "VITE_API_KEY" not in content
 
-    @pytest.mark.asyncio
-    async def test_generated_matrix_user_approval(self, tmp_path: Path) -> None:
-        """Validate the emitted config and check the runtime approval policy for every Matrix action."""
-        target = tmp_path / "config.yaml"
-        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openai"])
-        assert result.exit_code == 0, result.output
-        config = load_config_yaml(target)
-        paths = constants_module.resolve_runtime_paths(config_path=target)
-        assert any(tool.name == "matrix_user" and tool.defer for tool in config.agents["mind"].tools)
-        for tool, actions, expected in (
-            ("matrix_user_write", "send react edit redact join leave invite create_room mark_read", True),
-            ("matrix_user_read", "rooms messages search room people download", False),
-        ):
-            for action in actions.split():
-                required, _ = await evaluate_tool_approval(
-                    config,
-                    paths,
-                    tool,
-                    {"action": action},
-                    "mind",
-                    None,
-                    toolkit_name="matrix_user",
-                )
-                assert required is expected, (tool, action)
-
-    @pytest.mark.parametrize("existing", [None, "not-a-valid-key"])
-    def test_init_does_not_rotate_credentials_key(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        existing: str | None,
-    ) -> None:
-        """First init generates a real key, and force keeps existing keys, even invalid literal keys."""
-        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
-        monkeypatch.delenv(name, raising=False)
-        target = tmp_path / "config.yaml"
-        env_path = tmp_path / ".env"
-        args = ["config", "init", "--path", str(target), "--provider", "openai"]
-        if existing is not None:
-            env_path.write_text(f"export {name}={existing}\n", encoding="utf-8")
-        else:
-            generated = runner.invoke(app, args)
-            assert generated.exit_code == 0, generated.output
-            key = dotenv_values(env_path).get(name)
-            assert key is not None
-            assert len(decode_credentials_encryption_key(key)) == 32
-            existing = key
-        before = dotenv_values(env_path, interpolate=False)[name]
-        result = runner.invoke(app, [*args, "--force"])
-        assert result.exit_code == 0, result.output
-        assert dotenv_values(env_path, interpolate=False)[name] == before
-
-    def test_init_force_switches_homeserver_with_a_referenced_credentials_key(self, tmp_path: Path) -> None:
-        """Replacing .env writes the resolved key rather than silently keeping the old homeserver."""
-        target = tmp_path / "config.yaml"
-        env_path = tmp_path / ".env"
-        key = "aW52ZW50ZWQta2V5LWZvci1hLXRlc3QtMzItYnl0ZXM="
-        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
-        env_path.write_text(
-            f"MATRIX_HOMESERVER=https://custom.example.test\nOLD_KEY={key}\n{name}=${{OLD_KEY}}\n",
-            encoding="utf-8",
-        )
-        result = runner.invoke(
-            app,
-            [
-                "config",
-                "init",
-                "--path",
-                str(target),
-                "--provider",
-                "openai",
-                "--force",
-                "--matrix-server",
-                "mindroom.chat",
-                "--no-input",
-            ],
-            env={name: None, "OLD_KEY": "not-the-file-value"},
-        )
-        assert result.exit_code == 0, result.output
-        values = dotenv_values(env_path, interpolate=False)
-        assert values["MATRIX_HOMESERVER"] == "https://mindroom.chat"
-        assert values[name] == key
-        assert "OLD_KEY" not in values
-        assert key not in normalize_console_output(result.output)
-
-    @pytest.mark.parametrize("reference", ["${MISSING_KEY}", "${KEY_ALIAS}"])
-    def test_init_force_refuses_an_unresolved_credentials_key(
-        self,
-        tmp_path: Path,
-        reference: str,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Refuse even a partial expansion before the Codex setup can write credentials."""
-        target = tmp_path / "config.yaml"
-        env_path = tmp_path / ".env"
-        original_config = b"agents: {}\n"
-        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
-        original_env = (
-            "MATRIX_HOMESERVER=https://custom.example.test\n"
-            "KEY_ALIAS=invented-partial-value${MISSING_KEY}\n"
-            f"{name}={reference}\n"
-        )
-        env_path.write_text(original_env, encoding="utf-8")
-        target.write_bytes(original_config)
-
-        def write_credentials(*_args: object, **_kwargs: object) -> tuple[object, None]:
-            (tmp_path / "codex-credentials").write_text("fake login", encoding="utf-8")
-            return default_model_selection("codex"), None
-
-        sign_in = Mock(side_effect=write_credentials)
-        monkeypatch.setattr(config_cli, "resolve_interactive_setup", sign_in)
-        result = runner.invoke(
-            app,
-            [
-                "config",
-                "init",
-                "--path",
-                str(target),
-                "--provider",
-                "codex",
-                "--force",
-                "--matrix-server",
-                "mindroom.chat",
-                "--no-input",
-            ],
-            env={name: None, "MISSING_KEY": None},
-        )
-        assert result.exit_code == 1
-        assert "Could not resolve" in normalize_console_output(result.output)
-        assert "invented-partial-value" not in result.output
-        assert env_path.read_text(encoding="utf-8") == original_env
-        assert target.read_bytes() == original_config
-        sign_in.assert_not_called()
-        assert set(tmp_path.iterdir()) == {target, env_path}
-
-    @pytest.mark.parametrize("mode", ["create", "replace", "keep"])
-    @pytest.mark.parametrize("existing_state", [False, True])
-    @pytest.mark.parametrize("blank", [False, True], ids=["missing", "blank"])
-    def test_init_credential_key_only_for_fresh_storage(
-        self,
-        tmp_path: Path,
-        mode: str,
-        existing_state: bool,
-        blank: bool,
-    ) -> None:
-        """Even non-credential state can depend on the store remaining unencrypted."""
-        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
-        storage = tmp_path / "storage"
-        storage.mkdir()
-        if existing_state:
-            ca_key = storage / "egress_broker" / "ca.key"
-            ca_key.parent.mkdir()
-            ca_key.write_text("fake-unencrypted-ca-key", encoding="utf-8")
-        target = tmp_path / "config.yaml"
-        env_file = tmp_path / ".env"
-        if mode != "create":
-            env_file.write_text("OPENAI_API_KEY=sk-test\n" + (f"{name}=\n" if blank else ""), encoding="utf-8")
-        args = ["config", "init", "--path", str(target), "--provider", "openai", "--no-input"]
-        if mode == "replace":
-            args.append("--force")
-        result = runner.invoke(app, args, env={"MINDROOM_STORAGE_PATH": str(storage), name: None})
-        assert result.exit_code == 0, result.output
-        key = dotenv_values(env_file).get(name)
-        assert bool(key) is not existing_state
-        if key:
-            assert len(decode_credentials_encryption_key(key)) == 32
-        output = normalize_console_output(result.output)
-        assert ("existing plaintext credentials unreadable" in output) is existing_state
-        if existing_state:
-            assert ca_key.read_text() == "fake-unencrypted-ca-key"
-
     def test_init_force_overwrites_existing_env(self, tmp_path: Path) -> None:
         """Config init --force should overwrite an existing .env file."""
         target = tmp_path / "config.yaml"
@@ -1876,7 +1699,7 @@ class TestConfigInit:
         )
         assert result.exit_code == 0
         assert "Overwrite existing .env file" in normalize_console_output(result.output)
-        assert env_path.read_text().startswith("ANTHROPIC_API_KEY=sk-existing\nMINDROOM_API_KEY=dashboard-existing\n")
+        assert env_path.read_text() == "ANTHROPIC_API_KEY=sk-existing\nMINDROOM_API_KEY=dashboard-existing\n"
 
     def test_init_keeps_existing_env_without_storage_root_and_resolves_to_default_root(
         self,
@@ -2058,7 +1881,7 @@ class TestConfigInit:
         )
 
         assert result.exit_code == 0, result.output
-        assert env_path.read_text(encoding="utf-8").startswith("OPENAI_API_KEY=sk-existing\nMINDROOM_API_KEY=\n")
+        assert env_path.read_text(encoding="utf-8") == "OPENAI_API_KEY=sk-existing\nMINDROOM_API_KEY=\n"
         assert "Generated MINDROOM_API_KEY" not in normalize_console_output(result.output)
 
     @pytest.mark.parametrize(("exported", "generated"), [("exported-key", False), ("", True)], ids=["key", "blank"])
@@ -3305,7 +3128,7 @@ def test_a_utf8_bom_env_file_keeps_its_first_variable(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert env_path.read_bytes().startswith(original)
+    assert env_path.read_bytes() == original
     assert "Generated MINDROOM_API_KEY" not in normalize_console_output(result.output)
     runtime_paths = constants_module.resolve_runtime_paths(
         config_path=target,

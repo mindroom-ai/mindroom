@@ -12,7 +12,7 @@ import shlex
 import shutil
 import subprocess
 import textwrap
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
@@ -24,7 +24,7 @@ from rich.syntax import Syntax
 from mindroom import constants
 from mindroom.atomic_file import atomic_write_bytes_at, existing_file_mode
 from mindroom.cli.agent_docs import ensure_config_agent_docs
-from mindroom.cli.env_file import env_assignments, format_env_assignment, upsert_env_values, write_private_env_text
+from mindroom.cli.env_file import upsert_env_values, write_private_env_text
 from mindroom.cli.help_format import PanelOrderedGroup, examples
 from mindroom.cli.interactive import confirm, secret, section, select, terminal_is_interactive, text
 from mindroom.cli.setup_matrix import (
@@ -75,7 +75,6 @@ from mindroom.runtime_env_policy import (
     AWS_ENV_BY_KEY,
     AZURE_OPENAI_ENV_BY_KEY,
     CONTROL_STATE_PATH_ENV,
-    CREDENTIALS_ENCRYPTION_KEY_ENV,
     ENV_TEMPLATE_PLACEHOLDERS,
     VERTEXAI_CLAUDE_ENV_BY_KEY,
     is_unset_env_value,
@@ -180,7 +179,7 @@ class _ConfigInitSelection:
     matrix: StarterMatrixSelection
     models: StarterModelSelection
     provider_api_key: str | None
-    saved_key_assignment: str | None = field(repr=False)
+    replace_env_file: bool
     detection_runtime: RuntimePaths
     interactive_wizard: bool
     interactive_provider_wizard: bool
@@ -256,31 +255,13 @@ def _ensure_mind_workspace(workspace_path: Path, *, config_path: Path, force: bo
             )
 
 
-def _fresh_credentials_key(paths: constants.RuntimePaths, saved_assignment: str) -> str | None:
-    if saved_assignment or paths.env_value(CREDENTIALS_ENCRYPTION_KEY_ENV):
-        return None
-    try:
-        if not any(paths.storage_root.iterdir()):
-            return secrets.token_urlsafe(32)
-    except FileNotFoundError:
-        return secrets.token_urlsafe(32)
-    except OSError:
-        pass  # An unreadable storage root is not known to be fresh.
-    print_literal(
-        "",
-        "Matrix sign-in needs MINDROOM_CREDENTIALS_ENCRYPTION_KEY, but setting it makes existing plaintext "
-        "credentials unreadable; see https://docs.mindroom.chat/connections-portal/#matrix-account.",
-    )
-    return None
-
-
 def _write_env_file(
-    runtime_paths: constants.RuntimePaths,
+    env_path: Path,
     matrix_selection: StarterMatrixSelection,
     selected_preset: _ProviderPreset,
     *,
+    storage_root: Path,
     replace_existing: bool,
-    saved_key_assignment: str,
     generate_dashboard_key: bool = True,
     preserve_matrix_settings: bool = False,
     provider_api_key: str | None = None,
@@ -288,18 +269,14 @@ def _write_env_file(
     ollama_host: str | None = None,
 ) -> bool:
     """Create or update .env and return whether the file changed."""
-    env_path = runtime_paths.env_path
-    key = _fresh_credentials_key(runtime_paths, saved_key_assignment)
     if not env_path.exists() or replace_existing:
         existed = env_path.exists()
         content = _env_template(
             matrix_selection,
             selected_preset,
-            runtime_paths.storage_root,
+            storage_root,
             provider_api_key,
             generate_dashboard_key=generate_dashboard_key,
-            credential_key_assignment=saved_key_assignment
-            or (format_env_assignment(CREDENTIALS_ENCRYPTION_KEY_ENV, key) if key else ""),
             model_selection=model_selection,
             ollama_host=ollama_host,
         )
@@ -364,17 +341,11 @@ def _write_env_file(
             "; restart MindRoom if it is already running to apply it.",
         )
         changed = True
-    if key is not None and not _append_missing_env_defaults(
-        env_path,
-        ((CREDENTIALS_ENCRYPTION_KEY_ENV, key),),
-        title="Key for stored credentials; back it up and do not change it",
-    ):
-        upsert_env_values(env_path, {CREDENTIALS_ENCRYPTION_KEY_ENV: key})
     if provider_api_key and (env_key := preset_api_key_env(selected_preset)):
         upsert_env_values(env_path, {env_key: provider_api_key})
         print_literal("[green]Env file updated:[/green] ", f"{env_path} ({env_key})")
         changed = True
-    return changed or key is not None
+    return changed
 
 
 def _append_missing_env_defaults(
@@ -407,15 +378,15 @@ def _append_missing_env_defaults(
     return True
 
 
-def _replacement_key_assignment(paths: RuntimePaths, *, force: bool, no_input: bool) -> str | None:
-    """Decide whether to replace .env and capture its key before any setup work."""
-    if (
-        paths.env_path.exists()
-        and not force
-        and (no_input or not typer.confirm(f"Overwrite existing .env file ({paths.env_path})?", default=False))
-    ):
-        return None
-    return env_assignments(paths.env_path, CREDENTIALS_ENCRYPTION_KEY_ENV, resolve_from=paths.process_env)
+def _should_replace_env_file(env_path: Path, *, force: bool, no_input: bool) -> bool:
+    """Return whether config init should create or overwrite the full env template."""
+    if not env_path.exists():
+        return True
+    if force:
+        return True
+    if no_input:
+        return False
+    return typer.confirm(f"Overwrite existing .env file ({env_path})?", default=False)
 
 
 def _config_init_env_hint(
@@ -653,7 +624,7 @@ def config_init(
             resolved.matrix,
             resolved.models.primary_preset,
             force=force,
-            saved_key_assignment=resolved.saved_key_assignment,
+            replace_env_file=resolved.replace_env_file,
             keep_existing_config=keep_existing_config,
             preserve_matrix_settings=preserve_existing_matrix_env,
             provider_api_key=resolved.provider_api_key,
@@ -661,7 +632,7 @@ def config_init(
             ollama_host=((resolved.detection_runtime.env_value("OLLAMA_HOST") or "").strip() or None)
             if resolved.interactive_provider_wizard
             else None,
-            owner_runtime=resolved.detection_runtime,
+            owner_runtime=replace(runtime_paths, env_file_values={}) if resolved.replace_env_file else runtime_paths,
         )
     except ValueError as exc:
         print_literal("[red]Error:[/red] ", exc)
@@ -705,13 +676,13 @@ def _resolve_config_init_selections(
         explicit_matrix_server == "self-hosted" or (explicit_matrix_server is None and explicit_preset is None)
     )
     interactive_wizard = interactive_provider_wizard or prompt_matrix_server
-    saved_key_assignment = (
-        _replacement_key_assignment(runtime_paths, force=force, no_input=no_input) if interactive_wizard else None
+    replace_env_file = (
+        _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
+        if interactive_wizard
+        else False
     )
-    # Ignore .env during detection when the file will be replaced.
-    detection_runtime = (
-        replace(runtime_paths, env_file_values={}) if saved_key_assignment is not None else runtime_paths
-    )
+    # When overwriting `.env`, detect/check against process env only so keys about to be wiped do not skip prompts.
+    detection_runtime = replace(runtime_paths, env_file_values={}) if replace_env_file else runtime_paths
 
     if prompt_matrix_server:
         console.print(section("Matrix server"))
@@ -725,15 +696,15 @@ def _resolve_config_init_selections(
     else:
         matrix_selection = hosted_matrix_selection()
 
-    if interactive_wizard and saved_key_assignment is None and matrix_selection.configured:
+    if interactive_wizard and not replace_env_file and matrix_selection.configured:
         ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
     if can_prompt_provider and not interactive_provider_wizard and matrix_selection.preset == "self-hosted":
         explicit_preset = prompt_provider_preset(select_fn=io.select)
 
     if not print_config and not interactive_wizard:
-        saved_key_assignment = _replacement_key_assignment(runtime_paths, force=force, no_input=no_input)
-        if saved_key_assignment is not None:
+        replace_env_file = _should_replace_env_file(runtime_paths.env_path, force=force, no_input=no_input)
+        if replace_env_file:
             detection_runtime = replace(runtime_paths, env_file_values={})
         elif not preserve_existing_matrix_env and matrix_selection.configured:
             ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
@@ -763,7 +734,7 @@ def _resolve_config_init_selections(
         matrix=matrix_selection,
         models=selection,
         provider_api_key=provider_api_key,
-        saved_key_assignment=saved_key_assignment,
+        replace_env_file=replace_env_file,
         detection_runtime=detection_runtime,
         interactive_wizard=interactive_wizard,
         interactive_provider_wizard=interactive_provider_wizard,
@@ -821,6 +792,7 @@ def create_first_run_config(
         matrix_selection,
         selection.primary_preset,
         force=False,
+        replace_env_file=False,
         generate_dashboard_key=False,  # `run` decides from its bind host and auth settings.
         provider_api_key=provider_api_key,
         model_selection=selection,
@@ -866,7 +838,7 @@ def _write_starter_setup(
     selected_preset: _ProviderPreset,
     *,
     force: bool,
-    saved_key_assignment: str | None = None,
+    replace_env_file: bool,
     generate_dashboard_key: bool = True,
     keep_existing_config: bool = False,
     preserve_matrix_settings: bool = False,
@@ -879,9 +851,6 @@ def _write_starter_setup(
 
     `.env` comes first so a failed write leaves no config that would skip first-run setup next time.
     """
-    replace_env_file = saved_key_assignment is not None
-    if saved_key_assignment is None:
-        saved_key_assignment = env_assignments(runtime_paths.env_path, CREDENTIALS_ENCRYPTION_KEY_ENV)
     target = runtime_paths.config_path
     storage_root = runtime_paths.storage_root
     content = _starter_config(
@@ -892,11 +861,11 @@ def _write_starter_setup(
         owner_runtime=owner_runtime,
     )
     env_changed = _write_env_file(
-        runtime_paths,
+        runtime_paths.env_path,
         matrix_selection,
         selected_preset,
+        storage_root=storage_root,
         replace_existing=replace_env_file,
-        saved_key_assignment=saved_key_assignment,
         generate_dashboard_key=generate_dashboard_key,
         preserve_matrix_settings=preserve_matrix_settings,
         provider_api_key=provider_api_key,
@@ -1503,6 +1472,17 @@ def _full_template(
 models:
 {models_block}{commented_model_options_block}
 
+mcp_servers:
+  # Reads and sends Matrix messages as the account you log in with.
+  # Log in once with: uvx matrix-mcp auth sso <homeserver URL>
+  # See https://matrix-mcp.mindroom.chat/
+  matrix_mcp:
+    transport: stdio
+    command: uvx
+    args:
+      - matrix-mcp
+      - serve
+
 agents:
   mind:
     display_name: Mind
@@ -1580,7 +1560,7 @@ agents:
         defer: true
       - name: report_publishing
         defer: true
-      - name: matrix_user
+      - name: mcp_matrix_mcp
         defer: true
     delegate_to:
       - mind
@@ -1656,7 +1636,7 @@ tool_approval:
       action: require_approval
     - match: manage_team
       action: require_approval
-    # Ask before acting as the user on Matrix.
+    # Ask before acting as the user on Matrix when the optional matrix_user toolkit is enabled.
     - match: matrix_user_write
       action: require_approval
     # Ask before publishing a workspace report or static site to a public link.
@@ -1688,7 +1668,6 @@ def _env_template(
     provider_api_key: str | None = None,
     *,
     generate_dashboard_key: bool,
-    credential_key_assignment: str,
     model_selection: StarterModelSelection | None = None,
     ollama_host: str | None = None,
 ) -> str:
@@ -1717,9 +1696,6 @@ def _env_template(
 # Set it empty (MINDROOM_API_KEY=) to allow open access; `mindroom run` listens on
 # every interface by default, so do that only with `--api-host 127.0.0.1`.
 {api_key_line}
-
-# Key for stored credentials; back it up and do not change it.
-{credential_key_assignment}
 
 # OpenAI-compatible API authentication (separate from dashboard auth)
 # OPENAI_COMPAT_API_KEYS=sk-my-secret-key
