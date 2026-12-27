@@ -93,7 +93,7 @@ _OBSERVED_REASONS = (
     }
 )
 type _Key = tuple[str, str, str]
-type _ReadKey = tuple[PinnedMatrixDevice, str, str]  # sender pin, Curve25519 key, request ID
+type _ReadKey = tuple[nio.AuthenticatedDevice, str]
 type _StartTask = Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
 type _Kind = Literal["hello", "request"]
 type _Stage = Literal["reserve", "drop", "dispatch", "delivery", "refusal_delivery", "answered"]
@@ -303,7 +303,7 @@ class MatrixHttpReceiver:
         request_id = request_id_from_content(raw)
         if pin is None or request_id is None or not isinstance(raw, dict):
             return None
-        read_key = (pin, event.authenticated_sender.curve25519, request_id)
+        read_key = (event.authenticated_sender, request_id)
         if event.type == HTTP_CANCEL_TYPE:
             target._cancel_read(read_key, raw)
             return None
@@ -329,10 +329,8 @@ class MatrixHttpReceiver:
 
         slot = admission.active[key]
         received = (slot[0] - admission.window_seconds, now_ms())
-        replying = False
 
         async def respond(pin: PinnedMatrixDevice) -> _Answer | None:
-            nonlocal replying
             if target.closing:
                 return None
             self._check_sender(event, pin)
@@ -340,7 +338,6 @@ class MatrixHttpReceiver:
                 return ("ok", "") if await self._hello(event, pin, target, hello, admission) else None
             response, route = await self._request(event, pin, target, request_id, received)
             # After handoff, the durable Matrix transport owns delivery.
-            replying = True
             target._read_tasks.pop(read_key, None)
             await self._reply(event, pin, response)
             return (f"{response.status // 100}xx", route) if response.status is not None else None
@@ -364,7 +361,7 @@ class MatrixHttpReceiver:
             ),
         )
         target._tasks.add(task)
-        if not replying and event.type == HTTP_REQUEST_TYPE and raw.get("method") in ("GET", "HEAD"):
+        if event.type == HTTP_REQUEST_TYPE and raw.get("method") in ("GET", "HEAD"):
             target._read_tasks[read_key] = task
 
         def finished(done: asyncio.Task[None]) -> None:
@@ -473,7 +470,7 @@ class MatrixHttpReceiver:
         except Exception as exc:
             Context().run(logger.debug, "matrix_http_dispatch_failed", error_type=type(exc).__name__)
             response = _error(target, request_id, "internal_error")
-        # A handler may catch cancellation for cleanup; an abandoned read still gets no reply.
+        # A handler may catch cancellation for cleanup; a cancelled request still gets no reply.
         if (task := asyncio.current_task()) is not None and task.cancelling():
             raise asyncio.CancelledError
         if response.error is not None:

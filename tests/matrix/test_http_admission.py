@@ -13,7 +13,7 @@ import nio
 import pytest
 
 from mindroom.matrix import http_receiver
-from mindroom.matrix.http_protocol import MAX_MXC_BODY_BYTES
+from mindroom.matrix.http_protocol import HTTP_CANCEL_TYPE, MAX_MXC_BODY_BYTES
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.media import decrypt_media_bytes
 from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
@@ -114,16 +114,22 @@ async def test_cancelling_the_drain_joins_handlers_before_propagating(paths: Run
         await asyncio.gather(handler, return_exceptions=True)
 
 
-async def test_cancelling_before_entry_releases_the_slot(paths: RuntimePaths) -> None:
+@pytest.mark.parametrize("via_event", [False, True], ids=["task", "event"])
+async def test_cancelling_before_entry_releases_the_slot(paths: RuntimePaths, via_event: bool) -> None:
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
     bot = make_bot(target, paths)
     pending = bot.schedule(GET_REQUEST)
     assert pending is not None
     assert target.request_admission.active
-    pending.cancel()
+    if via_event:
+        assert bot.schedule({"v": 1, "request_id": GET_REQUEST["request_id"]}, HTTP_CANCEL_TYPE) is None
+    else:
+        pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending
     assert not target.request_admission.active
+    bot.client.encrypted_to_device.assert_not_awaited()
+    assert target._outcomes["request", "drop", "cancelled", ""].total() == 1
 
 
 async def test_shared_budget_covers_real_encrypted_uploads_in_flight(paths: RuntimePaths) -> None:
