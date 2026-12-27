@@ -1729,6 +1729,7 @@ class TestConfigInit:
         result = runner.invoke(app, [*args, "--force"])
         assert result.exit_code == 0, result.output
         assert dotenv_values(env_path, interpolate=False)[name] == before
+        assert "Matrix sign-in needs" not in normalize_console_output(result.output)
 
     def test_init_force_switches_homeserver_with_a_referenced_credentials_key(self, tmp_path: Path) -> None:
         """Replacing .env writes the resolved key rather than silently keeping the old homeserver."""
@@ -1813,7 +1814,7 @@ class TestConfigInit:
         sign_in.assert_not_called()
         assert set(tmp_path.iterdir()) == {target, env_path}
 
-    @pytest.mark.parametrize("mode", ["create", "replace", "keep"])
+    @pytest.mark.parametrize("mode", ["create", "replace"])
     @pytest.mark.parametrize("existing_state", [False, True])
     @pytest.mark.parametrize("blank", [False, True], ids=["missing", "blank"])
     def test_init_credential_key_only_for_fresh_storage(
@@ -1845,9 +1846,118 @@ class TestConfigInit:
         if key:
             assert len(decode_credentials_encryption_key(key)) == 32
         output = normalize_console_output(result.output)
-        assert ("existing plaintext credentials unreadable" in output) is existing_state
+        assert ("Matrix sign-in needs" in output) is existing_state
+        assert ("Key for stored credentials" in env_file.read_text(encoding="utf-8")) is not existing_state
         if existing_state:
             assert ca_key.read_text() == "fake-unencrypted-ca-key"
+
+    @pytest.mark.parametrize("linked", [False, True], ids=["read-only", "symlink"])
+    def test_init_keeps_protected_env_without_an_encryption_key(self, tmp_path: Path, linked: bool) -> None:
+        """Init can write config without updating an operator-managed .env."""
+        target = tmp_path / "config.yaml"
+        env_path = tmp_path / ".env"
+        original = "MINDROOM_API_KEY=existing-dashboard-key\n"
+        if linked:
+            source = tmp_path / "managed.env"
+            source.write_text(original, encoding="utf-8")
+            env_path.symlink_to(source)
+        else:
+            env_path.write_text(original, encoding="utf-8")
+            env_path.chmod(0o444)
+        result = runner.invoke(
+            app,
+            [
+                "config",
+                "init",
+                "--path",
+                str(target),
+                "--matrix-server",
+                "self-hosted",
+                "--provider",
+                "openai",
+                "--no-input",
+            ],
+            env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": None, "MINDROOM_API_KEY": None},
+        )
+        assert result.exit_code == 0, result.output
+        assert target.is_file()
+        assert env_path.read_text(encoding="utf-8") == original
+        assert env_path.is_symlink() is linked
+        assert "Matrix sign-in needs" in normalize_console_output(result.output)
+
+    @pytest.mark.parametrize("replace_env", [False, True], ids=["keep", "replace"])
+    def test_init_with_storage_override_leaves_previous_plaintext_storage_readable(
+        self,
+        tmp_path: Path,
+        replace_env: bool,
+    ) -> None:
+        """Without the override, only a replacement env should use the fresh storage and generated key."""
+        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
+        target = tmp_path / "config.yaml"
+        old_root = tmp_path / "populated"
+        new_root = tmp_path / "fresh"
+        old_paths = resolve_runtime_paths(config_path=target, storage_path=old_root, process_env={})
+        get_runtime_shared_credentials_manager(old_paths).save_credentials("example", {"value": "fixture"})
+        env_path = tmp_path / ".env"
+        original = "MINDROOM_STORAGE_PATH=populated\nMINDROOM_API_KEY=existing-dashboard-key\n"
+        env_path.write_text(original, encoding="utf-8")
+        args = [
+            "config",
+            "init",
+            "--path",
+            str(target),
+            "--matrix-server",
+            "self-hosted",
+            "--provider",
+            "openai",
+            "--no-input",
+        ]
+        result = runner.invoke(
+            app,
+            [*args, "--force"] if replace_env else args,
+            env={
+                "MINDROOM_STORAGE_PATH": str(new_root),
+                name: None,
+                "MINDROOM_API_KEY": None,
+            },
+        )
+        assert result.exit_code == 0, result.output
+        paths = resolve_runtime_paths(config_path=target, process_env={})
+        assert paths.storage_root == (new_root if replace_env else old_root)
+        if replace_env:
+            assert paths.env_value(name) is not None
+        else:
+            assert paths.env_value(name) is None
+            assert env_path.read_text(encoding="utf-8") == original
+            manager = get_runtime_shared_credentials_manager(paths)
+            assert manager.read_saved_credentials("example") == {"value": "fixture"}
+            assert "Matrix sign-in needs" in normalize_console_output(result.output)
+
+    def test_init_force_detects_existing_encrypted_codex_login(self, tmp_path: Path) -> None:
+        """Provider detection retains the credential key that survives replacement."""
+        key = "aW52ZW50ZWQta2V5LWZvci1hLXRlc3QtMzItYnl0ZXM="
+        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
+        target = tmp_path / "config.yaml"
+        target.with_name(".env").write_text(f"OLD_KEY={key}\n{name}=${{OLD_KEY}}\n", encoding="utf-8")
+        paths = resolve_runtime_paths(config_path=target, process_env={})
+        write_codex_auth(
+            shared_codex_home(paths.storage_root),
+            {
+                "auth_mode": "chatgpt",
+                "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})},
+                "mindroom_shared_login": True,
+            },
+            credentials_manager=get_runtime_shared_credentials_manager(paths),
+        )
+        result = runner.invoke(
+            app,
+            ["config", "init", "--path", str(target), "--force", "--provider", "codex", "--no-input"],
+            env={name: None},
+        )
+        assert result.exit_code == 0, result.output
+        assert "Reconnect or disconnect shared Codex" not in normalize_console_output(result.output)
+        assert "Matrix sign-in needs" not in normalize_console_output(result.output)
+        assert dotenv_values(target.with_name(".env")).get(name) == key
 
     def test_init_force_overwrites_existing_env(self, tmp_path: Path) -> None:
         """Config init --force should overwrite an existing .env file."""
@@ -3380,6 +3490,7 @@ class TestRunFirstRunSetup:
             "COPILOT_GITHUB_TOKEN",
             "COPILOT_GITHUB_TOKEN_FILE",
             "MINDROOM_API_KEY",
+            "MINDROOM_CREDENTIALS_ENCRYPTION_KEY",
             "MATRIX_HOMESERVER",
             "MATRIX_REGISTRATION_TOKEN",
             "MATRIX_REGISTRATION_SHARED_SECRET",
@@ -3438,6 +3549,9 @@ class TestRunFirstRunSetup:
         assert f"OPENAI_API_KEY={typed_key}\n" in env_content
         assert "your-openai-key-here" not in env_content
         assert "MINDROOM_PROVISIONING_URL=https://mindroom.chat" in env_content
+        key = dotenv_values(env_path).get("MINDROOM_CREDENTIALS_ENCRYPTION_KEY")
+        assert key is not None
+        assert len(decode_credentials_encryption_key(key)) == 32
         assert env_path.stat().st_mode & 0o777 == 0o600
         assert "Missing environment variables" not in result.output
         # Pairing and startup both see the files written by first-run setup.
@@ -3446,6 +3560,29 @@ class TestRunFirstRunSetup:
         assert paired[0].env_value("MINDROOM_PROVISIONING_URL") == "https://mindroom.chat"
         assert len(started) == 1
         assert started[0].env_value("OPENAI_API_KEY") == typed_key
+
+    def test_first_run_keeps_read_only_env_without_an_encryption_key(self, tmp_path: Path) -> None:
+        """First-run setup can write config without changing an existing read-only .env."""
+        config_path = tmp_path / "config.yaml"
+        env_path = tmp_path / ".env"
+        original = (
+            "MATRIX_HOMESERVER=https://mindroom.chat\nMATRIX_SERVER_NAME=mindroom.chat\n"
+            "MINDROOM_PROVISIONING_URL=https://mindroom.chat\nMINDROOM_NAMESPACE=\nMATRIX_REGISTRATION_TOKEN=\n"
+        )
+        env_path.write_text(original, encoding="utf-8")
+        env_path.chmod(0o444)
+
+        result, _, started = self._invoke_run(
+            config_path,
+            "\n",
+            args=("--no-api", "--provider", "codex"),
+        )
+
+        assert result.exit_code == 0, result.output
+        assert config_path.is_file()
+        assert len(started) == 1
+        assert env_path.read_text(encoding="utf-8") == original
+        assert "Matrix sign-in needs" in normalize_console_output(result.output)
 
     @staticmethod
     def _service_manager(

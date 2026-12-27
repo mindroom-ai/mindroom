@@ -35,7 +35,7 @@ def env_path_for_config(config_path: str | Path) -> Path:
     return resolved_config_path.parent / ".env"
 
 
-def env_assignments(env_path: Path, key: str, *, resolve_from: Mapping[str, str] | None = None) -> str:
+def env_assignments(env_path: Path, key: str, *, resolve_from: Mapping[str, str]) -> str:
     """Keep existing assignments, freezing interpolation when their source file is being replaced."""
     try:
         content = env_path.read_text(encoding="utf-8-sig")
@@ -46,7 +46,7 @@ def env_assignments(env_path: Path, key: str, *, resolve_from: Mapping[str, str]
     if not saved or not (saved[-1].value or "").strip():
         return ""
     assignment = "\n".join(binding.original.string.rstrip("\n") for binding in saved)
-    if resolve_from is None or "${" not in assignment:
+    if "${" not in assignment:
         return assignment
 
     resolved = expand_dotenv_values(
