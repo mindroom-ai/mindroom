@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import yaml
 from pydantic import (
@@ -412,6 +412,7 @@ class Config(BaseModel):
         description="Room-specific model overrides for automatic thread summaries",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
     )
+    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = None
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
     debug: DebugConfig = Field(default_factory=DebugConfig, description="Debug and diagnostic settings")
     prompts: dict[str, str] = Field(

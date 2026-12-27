@@ -24,7 +24,7 @@ from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import InvalidRequest, ProviderError, ToolFreeRequestUnsupported
+from mindroom.llm.errors import InvalidRequest, ModelStageError, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
@@ -259,13 +259,14 @@ class GeminiProvider:
             routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
-            await request.on_send(_sent_body(call))
+            overrides = self.settings.effective_http_extra_body()
+            await request.on_send(_sent_body(call) | ({"extra_body": overrides} if overrides else {}))
             chunks = await client.aio.models.generate_content_stream(**call)
             async with aclosing(cast("AsyncGenerator[GenerateContentResponse]", chunks)) as responses:
                 async for chunk in responses:
                     for event in timer.chunk(read_chunk(reply, chunk)):
                         yield event
-        except ProviderError:
+        except (ModelStageError, ProviderError):
             # Media and chunk failures arrive normalized.
             raise
         except Exception as error:

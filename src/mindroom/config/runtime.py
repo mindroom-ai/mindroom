@@ -136,12 +136,12 @@ def validate_config_with_runtime_tools(
         if runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
         else plugins.candidate_tool_registry
     )
-    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig], dict[str, str]] | None = None
+    base_inputs: tuple[list[PluginEntryConfig], dict[str, MCPServerConfig], dict[str, str], str | None] | None = None
     base_registry: _CandidateRegistry | None = None
 
     def candidate_registry(config: Config) -> _CandidateRegistry:
         nonlocal base_inputs, base_registry
-        inputs = config.plugins, config.mcp_servers, memory_plugin_selectors(config)
+        inputs = config.plugins, config.mcp_servers, memory_plugin_selectors(config), config.model_stage
         if base_registry is None:
             base_inputs, base_registry = inputs, load_candidate(config, runtime_paths)
             return base_registry

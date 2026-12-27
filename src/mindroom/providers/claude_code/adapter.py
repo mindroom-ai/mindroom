@@ -135,6 +135,8 @@ class ClaudeCodeProvider:
                 held = {call["id"] for message in messages for call in message.tool_calls or ()}
                 session = SESSIONS.supersede(self._conversation, held, session)
             thinking = {"type": "adaptive", "display": "summarized"}
+            sent = {"mode": "rebuild", "system": system, "tools": [tool.name for tool in tools], "input": blocks}
+            await request.on_send({"model": self.identity.id, **sent})
             session = await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
@@ -145,8 +147,6 @@ class ClaudeCodeProvider:
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
             )
-            sent = {"mode": "rebuild", "system": system, "tools": [tool.name for tool in tools], "input": blocks}
-            await request.on_send({"model": self.identity.id, **sent})
             await session.send(blocks)
         except BaseException:
             if session is not None:

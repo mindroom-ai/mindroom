@@ -39,7 +39,8 @@ from mindroom.llm.usage import add_usage
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from pathlib import Path
 
     from mindroom.llm.provider import (
         Capabilities,
@@ -52,9 +53,29 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["RequestProjection", "Retry", "WrappedProvider", "attempts", "with_carried_usage"]
+__all__ = [
+    "ModelStage",
+    "ModelStageContext",
+    "RequestProjection",
+    "Retry",
+    "WrappedProvider",
+    "attempts",
+    "with_carried_usage",
+]
 
 type _Stage = Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]
+type ModelStage = tuple[_Stage, RequestProjection]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelStageContext:
+    """Inputs to the selected plugin's factory for one configured model."""
+
+    settings: Mapping[str, Any]
+    state_root: Path
+    model_name: str
+    provider: str
+    identity: ModelIdentity
 
 
 @dataclass(frozen=True, slots=True)

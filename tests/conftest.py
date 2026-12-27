@@ -255,7 +255,7 @@ def _restore_published_plugins() -> Iterator[None]:
         # The modules the test's package plugins loaded under their package names go too.
         test_packages = tuple(set(plugins._ROOT_PACKAGES) - root_packages.keys())
         if test_packages:
-            for name in set(plugins._modules_named(test_packages)) - imported:
+            for name in set(plugins._modules_named(sys.modules, test_packages)) - imported:
                 del sys.modules[name]
         plugins._PUBLISHED = published if published is not None else plugins.PluginGeneration()
         plugins._PROCESS_STATE.clear()

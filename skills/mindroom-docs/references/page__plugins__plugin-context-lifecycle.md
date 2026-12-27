@@ -97,3 +97,19 @@ A start or stop that raises or takes longer than 10 seconds logs `Plugin lifespa
 A lifecycle module that fails to import or defines no `lifespan` logs `Plugin lifecycle module failed to load; running no lifespan` with the reason, and `mindroom plugins check` fails on it.
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
+
+## Model stages
+
+Set top-level `model_stage` to `plugin:<manifest name>` to enable one model stage for configured model calls, including helper calls and fallback models.
+The default is `null` (no stage).
+The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
+A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
+
+The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(context)`.
+The `ModelStageContext` contains plugin settings, the runtime state root, the configured model name, the provider, and the model identity.
+Return `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values.
+The projection must apply the same deterministic request rewrite for sizing and identity, without performing network I/O; use `inputs` when state affects that rewrite.
+The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
+Raise `ModelStageError` to refuse a request without retry or failover.
+Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.

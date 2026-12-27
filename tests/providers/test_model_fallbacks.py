@@ -91,6 +91,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.registry import _fallback_chain, build_model_provider, build_single_model_provider
 from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY
+from mindroom.tool_system.plugins import current_plugin_generation
 from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.request_sizing import PlainRequestSizing
@@ -1244,8 +1245,10 @@ def test_a_fallback_brings_its_own_chain_right_after_it(runtime_paths: RuntimePa
         },
     )
 
-    assert [model.name for model in _fallback_chain(config, runtime_paths, "merlin")] == ["codex", "kimi", "bedrock"]
-    assert _fallback_chain(config, runtime_paths, "kimi") == ()
+    assert [
+        model.name for model in _fallback_chain(config, runtime_paths, "merlin", generation=current_plugin_generation())
+    ] == ["codex", "kimi", "bedrock"]
+    assert _fallback_chain(config, runtime_paths, "kimi", generation=current_plugin_generation()) == ()
 
 
 def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: RuntimePaths) -> None:
@@ -1264,7 +1267,7 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
     assert isinstance(pinned, WrappedProvider)
     assert cast("partial[object]", pinned.stage).func is connectivity_retry_stream
     assert _find_fallback_stage(pinned) is None
-    [codex] = _fallback_chain(config, runtime_paths, "merlin")
+    [codex] = _fallback_chain(config, runtime_paths, "merlin", generation=current_plugin_generation())
     assert codex.build() is codex.build()
 
 
@@ -1285,7 +1288,7 @@ def test_a_fallback_keeps_the_reasoning_level_only_when_it_offers_it(
         },
     )
 
-    for model in _fallback_chain(config, runtime_paths, "merlin@high"):
+    for model in _fallback_chain(config, runtime_paths, "merlin@high", generation=current_plugin_generation()):
         model.build()
 
     assert built == ["codex@high", "bedrock"]
