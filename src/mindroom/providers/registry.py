@@ -570,23 +570,25 @@ def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelSt
 
 
 def _guard_stage(
-    inner: ModelProvider,
-    request: ModelRequest,
-    *,
+    config: Config,
+    paths: RuntimePaths,
     binding: StageBinding | None,
-    publication: Callable[[], StageBinding | None],
-) -> AsyncIterator[StreamEvent]:
+) -> Callable[[ModelProvider, ModelRequest], AsyncIterator[StreamEvent]]:
     def check() -> None:
-        if (current[0] if (current := publication()) else None) != (binding[0] if binding else None):
+        current = model_stage_binding(config, paths)
+        if (current[0] if current else None) != (binding[0] if binding else None):
             msg = "The model stage publication changed; rebuild the model provider"
             raise ModelStageError(msg)
 
-    async def on_send(body: Mapping[str, Any]) -> None:
-        await request.on_send(body)
-        check()
+    def guard(inner: ModelProvider, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+        async def on_send(body: Mapping[str, Any]) -> None:
+            await request.on_send(body)
+            check()
 
-    check()
-    return inner.stream(replace(request, on_send=on_send, check_dispatch=check))
+        check()
+        return inner.stream(replace(request, on_send=on_send, check_dispatch=check))
+
+    return guard
 
 
 def _build_single_provider(
@@ -639,7 +641,7 @@ def _build_single_provider(
     )
 
     model_stage = _stage(binding, model_name, adapter.identity) if binding else None
-    guard = partial(_guard_stage, binding=binding, publication=partial(model_stage_binding, config, runtime_paths))
+    guard = _guard_stage(config, runtime_paths, binding)
     policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
         WrappedProvider(WrappedProvider(adapter, guard), policy_guard),

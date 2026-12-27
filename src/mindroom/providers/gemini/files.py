@@ -40,7 +40,7 @@ def _content_name(path: Path, mime_type: str) -> str:
 type _Guard = Callable[[], None] | None
 
 
-async def uploaded_file_uri(client: Client, path: Path, mime_type: str, *, provider: str, check: _Guard = None) -> str:
+async def uploaded_file_uri(client: Client, path: Path, mime_type: str, *, provider: str, check: _Guard = None) -> str:  # noqa: C901
     """Return the URI of the active upload of ``path``, uploading it unless the same content is already there.
 
     SDK API and transport errors propagate for the adapter to normalize, so a timeout or reset during the upload
@@ -59,7 +59,8 @@ async def uploaded_file_uri(client: Client, path: Path, mime_type: str, *, provi
             raise
         file = None
     if file is None:
-        check and check()
+        if check is not None:
+            check()
         try:
             file = await client.aio.files.upload(file=path, config={"name": name, "mime_type": mime_type})
         except APIError as error:

@@ -377,6 +377,27 @@ def test_doctor_checks_each_accepted_provider_spelling_as_the_route_the_runtime_
     assert vertex_models == ["claude-sonnet-5-6"]
 
 
+def test_doctor_skips_bare_vertex_probe_when_a_model_stage_is_selected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A diagnostic must not call the bare adapter when a model stage was selected."""
+    runtime_paths = resolve_primary_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        process_env={"ANTHROPIC_VERTEX_PROJECT_ID": "project", "CLOUD_ML_REGION": "global"},
+    )
+    config = Config(
+        model_stage="plugin:example-stage",
+        models={
+            "default": ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-6"),
+        },
+    )
+    monkeypatch.setattr("mindroom.cli.doctor._validate_vertexai_claude_connection", lambda *_: (True, ""))
+    assert _check_providers(config, runtime_paths) == (0, 0, 1)
+    assert "model stage" in capsys.readouterr().out
+
+
 def test_doctor_checks_the_env_files_ollama_server_for_a_model_without_a_host(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

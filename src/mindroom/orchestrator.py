@@ -1239,7 +1239,7 @@ class _MultiAgentOrchestrator:
     async def _stage_plugins(self, plan: ConfigUpdatePlan) -> _StagedPlugins | None:
         """Stage code or selection changes before any bot stops."""
         config = plan.new_config
-        if plan.plugin_changes or config.model_stage != self.config.model_stage:
+        if plan.plugin_changes or plan.model_stage_changed:
             watch = self.plugin_watch.capture(config)
             return await self._prepare_serving_plugins(config, watch)
         old = self._plugin_generation

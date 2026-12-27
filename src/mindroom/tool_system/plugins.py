@@ -113,7 +113,7 @@ _EMPTY_HOOKS = HookRegistry.empty()
 type MemoryFactory = Callable[[dict[str, Any], RuntimePaths], Awaitable[MemoryProvider]]
 type _ModelBinder = Callable[[str, str, ModelIdentity], ModelStage | None]
 type _ModelStageFactory = Callable[[dict[str, Any], Path], _ModelBinder]
-type _StageKey = tuple[Path, Path, str, Path, dict[str, Any], tuple[tuple[Path, float], ...]]
+type _StageKey = tuple[Path, Path, str, Path, object, tuple[tuple[Path, float], ...]]
 type StageBinding = tuple[_StageKey, _ModelBinder]
 type _HookKey = tuple[tuple[Path, int, Hashable], ...]
 
@@ -1108,7 +1108,8 @@ def _prepare_model_stage(config: Config, paths: RuntimePaths, generation: Plugin
             try:
                 bind = factory(deepcopy(settings), plugin_state_root(paths.storage_root, loaded.name))
                 if callable(bind) and not inspect.iscoroutinefunction(bind):
-                    key = (paths.config_path, paths.storage_root, selector, loaded.root, settings, loaded.source)
+                    inputs = plugin.entry_config.hook_inputs_key() or settings
+                    key = (paths.config_path, paths.storage_root, selector, loaded.root, inputs, loaded.source)
                     return key, bind
             except (Exception, SystemExit):
                 raise PluginValidationError(msg) from None

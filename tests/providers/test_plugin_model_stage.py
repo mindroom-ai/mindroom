@@ -20,6 +20,7 @@ from mindroom.knowledge.refresh_runner import RefreshChildResult, _serialize_sub
 from mindroom.llm.errors import ModelStageError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
+from mindroom.orchestration.config_updates import build_config_update_plan
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.registry import build_model_provider
 from mindroom.tool_system.plugin_imports import PluginValidationError
@@ -82,6 +83,65 @@ def raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any]
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path / "state", process_env={})
     model = FAMILIES["openai_chat"].config
     return {"plugins": [str(plugin)], "model_stage": "plugin:example-stage", "models": {"default": model}}, paths
+
+
+def test_selector_only_change_drains_responses(raw: tuple[dict[str, Any], RuntimePaths]) -> None:
+    """Wait for in-flight replies on activation and deactivation even without a bot restart."""
+    data, _ = raw
+    enabled = Config.model_validate({**data, "agents": {}, "teams": {}})
+    disabled = enabled.model_copy(update={"model_stage": None})
+    for old, new in ((enabled, disabled), (disabled, enabled)):
+        plan = build_config_update_plan(current_config=old, new_config=new, bots={})
+        unchanged = build_config_update_plan(current_config=old, new_config=old, bots={})
+        assert not unchanged.requires_response_drain
+        assert plan.requires_response_drain
+
+
+def test_provider_repr_omits_stage_settings(raw: tuple[dict[str, Any], RuntimePaths]) -> None:
+    """Do not expose free-form plugin settings in a provider diagnostic."""
+    data, paths = raw
+    settings = {"sample": "sample-setting-not-for-repr"}
+    config = Config.model_validate({**data, "plugins": [{"path": data["plugins"][0], "settings": settings}]})
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    try:
+        assert settings["sample"] not in repr(build_model_provider(config, paths))
+    finally:
+        release_plugins(generation)
+
+
+@pytest.mark.asyncio
+async def test_binding_distinguishes_equal_settings_with_different_types(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The previous binding becomes stale when a setting switches from int to bool."""
+    data, paths = raw
+
+    def no_dispatch(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("An outdated model stage reached the transport")
+
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", Wire(no_dispatch).client.send)
+    generations = []
+    provider = None
+    try:
+        for marker in (1, True):
+            config = Config.model_validate(
+                {
+                    **data,
+                    "plugins": [{"path": data["plugins"][0], "settings": {"marker": marker}}],
+                },
+            )
+            generations.append(prepare_plugins(config, paths))
+            publish_plugins(generations[-1])
+            if type(marker) is int:
+                provider = build_model_provider(config, paths)
+        assert provider is not None
+        with pytest.raises(ModelStageError, match="publication changed"):
+            await complete(provider, ModelRequest(messages=[Message(role="user", content="Hello.")]))
+    finally:
+        for generation in reversed(generations):
+            release_plugins(generation)
 
 
 @pytest.mark.parametrize("failure", ["missing", "missing-file", "broken"])

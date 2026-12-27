@@ -15,7 +15,8 @@ from uuid import uuid4
 from copilot import CopilotClient, JsonRpcError, ModelPolicyState, RuntimeConnection
 from copilot.rpc import ModelsListRequest
 
-from mindroom.llm import errors
+from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
+from mindroom.llm.errors import ModelStageError as StageError
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.github_copilot.options import isolated_options, verify_isolation
@@ -96,7 +97,7 @@ class _Runtime:
             if not self.closing and not reported:
                 reported = True
                 msg = "GitHub Copilot disconnected unexpectedly."
-                self.queue.put_nowait(errors.ProviderUnavailable(msg, provider=self.provider))
+                self.queue.put_nowait(ProviderUnavailable(msg, provider=self.provider))
 
         def on_close() -> None:
             with suppress(RuntimeError):  # The SDK reader can finish after the loop closed.
@@ -189,10 +190,10 @@ async def _authenticate(client: CopilotClient, options: _LaunchOptions) -> None:
         ):
             raise
         msg = f"GitHub Copilot could not obtain an authentication token. {_AUTH_HINT}{_GH_HINT}"
-        raise errors.AuthenticationFailed(msg, provider=options.provider, status_code=401) from None
+        raise AuthenticationFailed(msg, provider=options.provider, status_code=401) from None
     if not auth.is_authenticated:
         msg = f"GitHub Copilot is not signed in. {_AUTH_HINT}"
-        raise errors.AuthenticationFailed(msg, provider=options.provider, status_code=401)
+        raise AuthenticationFailed(msg, provider=options.provider, status_code=401)
     hint = _AUTH_HINT + (_GH_HINT if auth.auth_type == "gh-cli" else "")
     try:
         catalog = await client.rpc.models.list(ModelsListRequest())
@@ -202,30 +203,30 @@ async def _authenticate(client: CopilotClient, options: _LaunchOptions) -> None:
             raise
         status = 403 if error.code == 403 or (match and match[0] == "403") else 401
         msg = f"GitHub Copilot did not authorize model access. {hint}"
-        raise errors.AuthenticationFailed(msg, provider=options.provider, status_code=status) from None
+        raise AuthenticationFailed(msg, provider=options.provider, status_code=status) from None
     _validate_model_access(catalog, options, hint)
 
 
 def _validate_model_access(catalog: ModelList, options: _LaunchOptions, hint: str) -> None:
     if options.model == "auto" and options.reasoning_effort is not None:
         msg = "GitHub Copilot model 'auto' does not support reasoning effort."
-        raise errors.InvalidRequest(msg, provider=options.provider)
+        raise InvalidRequest(msg, provider=options.provider)
     auto = catalog.auto
     auto_enabled = auto is not None and any(tier.status.enabled for tier in auto.tiers)
     if not catalog.models and not auto_enabled:
         msg = f"GitHub Copilot returned no available models. {hint}"
-        raise errors.AuthenticationFailed(msg, provider=options.provider, status_code=401)
+        raise AuthenticationFailed(msg, provider=options.provider, status_code=401)
     if options.model == "auto":
         if auto_enabled:
             return
         msg = "Model 'auto' is not available for this GitHub Copilot account."
-        raise errors.InvalidRequest(msg, provider=options.provider)
+        raise InvalidRequest(msg, provider=options.provider)
     model = next((model for model in catalog.models if model.id == options.model), None)
     if model is None or (model.policy is not None and model.policy.state == ModelPolicyState.DISABLED):
         msg = f"Model {options.model!r} is not available for this GitHub Copilot account."
         if not catalog.models:
             msg += " Try model id 'auto'."
-        raise errors.InvalidRequest(msg, provider=options.provider)
+        raise InvalidRequest(msg, provider=options.provider)
     efforts = model.supported_reasoning_efforts
     supports = model.capabilities.supports
     if options.reasoning_effort is not None and (
@@ -233,7 +234,7 @@ def _validate_model_access(catalog: ModelList, options: _LaunchOptions, hint: st
         or (efforts and options.reasoning_effort not in efforts)
     ):
         msg = f"GitHub Copilot model {options.model!r} does not support reasoning effort {options.reasoning_effort!r}."
-        raise errors.InvalidRequest(msg, provider=options.provider)
+        raise InvalidRequest(msg, provider=options.provider)
 
 
 @dataclass(eq=False, slots=True)
@@ -291,20 +292,20 @@ async def _launch(
             await verify_isolation(session, names, options.provider)
         if not runtime.disconnected:
             live = LiveSession(session, runtime.queue, names, options.provider, runtime)
-    except (errors.ModelStageError, errors.ProviderError):
+    except (StageError, ProviderError):
         raise
     except Exception as error:
         # Raw CLI diagnostics can include credentials, paths, or account details.
         msg = (
             "GitHub Copilot startup timed out." if isinstance(error, TimeoutError) else "GitHub Copilot did not start."
         )
-        raise errors.ProviderUnavailable(msg, provider=options.provider) from None
+        raise ProviderUnavailable(msg, provider=options.provider) from None
     finally:
         if live is None and runtime is not None:
             await runtime.close()
     if live is None:
         msg = "GitHub Copilot stopped before it was ready."
-        raise errors.ProviderUnavailable(msg, provider=options.provider)
+        raise ProviderUnavailable(msg, provider=options.provider)
     return live
 
 
