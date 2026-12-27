@@ -215,9 +215,12 @@ class MatrixHttpTarget:
         start_task: _StartTask,
     ) -> None:
         """Bound refusals deployment-wide while the sending bot owns each task's lifetime."""
-        if self.closing or self._notices >= _NOTICE_CONCURRENCY:
+        if self.closing:
             return
         now = time.monotonic()
+        if self._notices >= _NOTICE_CONCURRENCY:
+            self._record_outcome("request", "refusal_delivery", "refusal_delivery_failed", now)
+            return
         task = start_task(send())
         self._tasks.add(task)
         self._notices += 1

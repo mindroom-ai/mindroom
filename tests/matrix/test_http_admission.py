@@ -233,7 +233,10 @@ async def test_notice_concurrency_is_bounded() -> None:
 
     for index in range(33):
         target.send_notice(partial(send, index), start_task=asyncio.create_task)
+    assert target._outcomes == {("request", "refusal_delivery", "refusal_delivery_failed", ""): {"<0.25s": 1}}
     await asyncio.sleep(0)
     assert seen == list(range(32))
     unblock.set()
     await target.drain()
+    target.send_notice(partial(send, 33), start_task=asyncio.create_task)
+    assert not target._outcomes
