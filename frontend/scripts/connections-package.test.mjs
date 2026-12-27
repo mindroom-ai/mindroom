@@ -125,4 +125,4 @@ test("all declarations reachable from the package entry are shipped", () => {
     }
   }
   visit(normalize(manifest.exports["."].types));
-});
+}, 30_000); // Compiles the whole library, which takes over 5 s on CI.
