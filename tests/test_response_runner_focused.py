@@ -48,11 +48,12 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.cold_cache import ColdCacheConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
-from mindroom.config.models import ModelConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.conversation_resolver import ConversationResolver, MessageContext
 from mindroom.delivery_gateway import (
     DeliveryGateway,
@@ -178,7 +179,7 @@ from mindroom.stop import SpanRegistry
 from mindroom.streaming import StreamCompletion, StreamingDeliveryError
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.resume import continue_paused_team_run
-from mindroom.thread_models import set_thread_model_override
+from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -7708,13 +7709,14 @@ async def _cold_cache_reply_model(
     cold_cache_enabled: bool = True,
     thread_id: str | None = "$event",
     replies: int = 1,
+    bot: AgentBot | None = None,
 ) -> tuple[list[str | None], list[dict[str, object]]]:
     """Run replies for a cold-cache agent and return the models they used and the selector calls."""
-    bot = _bot(tmp_path)
+    bot = bot or _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
     config = coordinator.deps.runtime.config
-    config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
-    config.models["cheap2"] = ModelConfig(provider="openai", id="cheap2-model")
+    config.models.setdefault("cheap", ModelConfig(provider="openai", id="cheap-model"))
+    config.models.setdefault("cheap2", ModelConfig(provider="openai", id="cheap2-model"))
     config.agents["general"] = config.agents["general"].model_copy(
         update={"cheap_model": None if inherit_cheap_model else "cheap"},
     )
@@ -7798,6 +7800,23 @@ async def test_cold_cache_failed_switch_save_keeps_agent_model(tmp_path: Path) -
     with patch("mindroom.response_runner.set_thread_model_override", side_effect=OSError("disk full")):
         active_models, selector_calls = await _cold_cache_reply_model(tmp_path)
     assert len(selector_calls) == 1
+    assert active_models == ["default"]
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_fenced_budget_fallback_does_not_save_switch(tmp_path: Path) -> None:
+    """A capped requester can still use the unpriced default when the cheap model's budget fallback is fenced."""
+    bot = _bot(tmp_path)
+    deps = unwrap_extracted_collaborator(bot._response_runner).deps
+    config = deps.runtime.config
+    config.agents["general"].allowed_models = ["default", "cheap"]
+    config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model", pricing=ModelPricing(input=1, output=1))
+    config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="cheap2")
+
+    active_models, selector_calls = await _cold_cache_reply_model(tmp_path, bot=bot)
+
+    assert len(selector_calls) == 1
+    assert resolve_thread_model_override(deps.runtime_paths, "$event", config=config).active == {}
     assert active_models == ["default"]
 
 
@@ -9703,3 +9722,19 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
     other_payload = json.loads(str(results["other_view"]))
     assert other_payload["status"] == "error"
     assert "not available in this context" in other_payload["message"]
+
+
+@pytest.mark.asyncio
+async def test_disallowed_room_model_answers_once_with_a_terminal_refusal(tmp_path: Path) -> None:
+    """A pre-placeholder model refusal is owned by the reply, rather than surfacing as a coalescer retry."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    config, target = bot.config, _target()
+    config.agents[runner.deps.agent_name].allowed_models = ["default"]
+    config.models["cloud"] = ModelConfig(provider="openai", id="cloud")
+    set_room_model_override(runner.deps.runtime_paths, room_id=target.room_id, model_name="cloud")
+    with _through_the_gateway(runner) as (edits, sends):
+        assert await runner.generate_response(_plain_request(target)) == Owned()
+
+    [refusal] = [call for call in (*sends.await_args_list, *edits.await_args_list) if "model policy" in str(call)]
+    assert "Model `cloud` is not allowed" in str(refusal)

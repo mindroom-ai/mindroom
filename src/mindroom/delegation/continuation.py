@@ -7,14 +7,15 @@ from typing import TYPE_CHECKING
 
 from mindroom.ai import run_delegated_child_response
 from mindroom.budgets.limits import remaining_cost_usd
-from mindroom.delegation.background import carried_job_cost, delegation_child, reconcile_delegation
+from mindroom.config.model_policy import ModelPolicyError
+from mindroom.delegation.background import carried_job_cost, delegation_child, delegation_outcome, reconcile_delegation
 from mindroom.delegation.cost import SubagentCost
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.lifecycle import (
     DelegationPendingError,
     NodeAdmissionRefusal,
     authorize_delegation,
-    check_dispatch_policy,
+    check_child_dispatch_policy,
     delegation_grant,
     original_prompt,
     prepare_child_turn,
@@ -41,7 +42,7 @@ from mindroom.delegation.state import (
     interrupted_by_restart,
 )
 from mindroom.delegation.workers import validate_sandbox_child
-from mindroom.history.interrupted_replay import stopped_attempt_account
+from mindroom.history.interrupted_replay import stopped_attempt_account, stored_turn_input
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.checkpoint import retry_checkpoint_read
@@ -132,27 +133,15 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         depth=job.depth,
     )
     if isinstance(authorized, str):
+        if paused is not None:
+            return await _refuse_paused(
+                job,
+                NodeAdmissionRefusal(authorized, status="failed"),
+                run,
+                config,
+                runtime_paths,
+            )
         return authorized
-    denial = await check_dispatch_policy(
-        caller_name=owner.agent_name,
-        agent_name=child.child_agent_name,
-        task=prompt,
-        config=authorized,
-        runtime_paths=runtime_paths,
-        execution_identity=owner,
-        depth=job.depth,
-        operation="continue",
-        grant=delegation_grant(child),
-        requested_model=child.requested_model_name,
-        resolved_model=child.model_name,
-        subagent_id=child.subagent_id,
-        session_id=child.session_id,
-        persona=child.persona,
-        dedicated_worker=child.dedicated_worker,
-        has_fork=child.forked_from_subagent_id is not None,
-    )
-    if denial is not None:
-        return denial
     carried_cost = await _continued_cost(job, child, run, config, runtime_paths, runtime)
     if paused is not None:
         follow_up = child
@@ -160,26 +149,42 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         cap = _remaining_restart_cap(job, child, carried_cost)
         if cap == 0:
             return "its child already reached max_cost_usd before the restart"
-        follow_up = prepare_child_turn(
-            owner.agent_name,
-            child.child_agent_name,
-            child.task,
-            owner=owner,
-            config=authorized,
-            runtime_paths=runtime_paths,
-            depth=job.depth,
-            budget_monitor=context.budget_monitor,
-            model=None,
-            agent_mode=child.agent_mode,
-            previous=child,
-            persona=child.persona,
-            parent_tool_call_id=child.parent_tool_call_id,
-            max_cost_usd=cap,
-        )
+        try:
+            follow_up = prepare_child_turn(
+                owner.agent_name,
+                child.child_agent_name,
+                child.task,
+                owner=owner,
+                config=authorized,
+                runtime_paths=runtime_paths,
+                depth=job.depth,
+                budget_monitor=context.budget_monitor,
+                model=None,
+                agent_mode=child.agent_mode,
+                previous=child,
+                persona=child.persona,
+                parent_tool_call_id=child.parent_tool_call_id,
+                max_cost_usd=cap,
+            )
+        except ModelPolicyError as error:
+            return delegation_outcome("failed", str(error))
         # The continuation is a turn of the same call of a workflow run, which no other follow-up of its agent is.
         follow_up.workflow_run_id = child.workflow_run_id
         follow_up.workflow_node_key = child.workflow_node_key
         follow_up.workflow_generation = child.workflow_generation
+        denial = await check_child_dispatch_policy(
+            follow_up,
+            task=prompt,
+            config=authorized,
+            runtime_paths=runtime_paths,
+            execution_identity=owner,
+            operation="continue",
+        )
+        if denial is not None:
+            # An interruption would let a workflow replay the same refused call. End the job instead.
+            return delegation_outcome("failed", denial)
+    # A recovered paused child only restores its approval wait here. The real dispatch, including its policy
+    # gate and terminal settlement on denial, happens after approval in _run_job_child.
     if child.workflow_run_id is not None:
         with retry_checkpoint_read(DelegationPendingError):
             follow_up.node_timeout_seconds = await workflow_work_left(child, job.job_id)
@@ -276,17 +281,20 @@ def _authorize_continuation(
     refusal = follow_up_refusal(child.persona, owner.agent_name, config, tools, delegation_depth=depth)
     if refusal is not None:
         return refusal
-    authorized = authorize_delegation(
-        owner.agent_name,
-        child.child_agent_name,
-        prompt,
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=owner,
-        depth=depth,
-        saved_model=child.requested_model_name,
-        grant=delegation_grant(child),
-    )
+    try:
+        authorized = authorize_delegation(
+            owner.agent_name,
+            child.child_agent_name,
+            prompt,
+            config=config,
+            runtime_paths=runtime_paths,
+            execution_identity=owner,
+            depth=depth,
+            saved_model=child.requested_model_name,
+            grant=delegation_grant(child),
+        )
+    except ModelPolicyError as error:
+        return str(error)
     if isinstance(authorized, str):
         return authorized
     sandbox_refusal = validate_sandbox_child(child, authorized, runtime_paths, caller_name=owner.agent_name)
@@ -407,7 +415,9 @@ async def _sent_or_resumed(
     if child.status == "paused":
         owners, run = job.adapter.get(APPROVAL_TOOLKITS_KEY), await paused_for_approval(child, config, runtime_paths)
         return (
-            "its paused turn cannot be resumed" if owners is None or run is None else (child.task, (run, owners), run)
+            "its paused turn cannot be resumed"
+            if owners is None or run is None
+            else (stored_turn_input(run.messages).prompt_text or "", (run, owners), run)
         )
     run = await read_child_run(child, config, runtime_paths)
     if run is not None and run.child_budget_stop is not None:

@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ModelPolicyError",
     "check_model_allowed",
-    "selectable_models",
+    "member_allowed_models",
     "transitive_fallback_refusal",
 ]
 
@@ -27,8 +27,8 @@ class ModelPolicyError(RuntimeError):
         self.model = model
         self.allowed_models = tuple(sorted(allowed))
         self.site = site
-        accepted = ", ".join(self.allowed_models) or "none"
-        super().__init__(f"{entity} is not allowed to run {model} ({site}); allowed models: {accepted}.")
+        # This message can become a tool result or a persisted turn failure.
+        super().__init__(f"Model `{model}` is not allowed.")
 
 
 def _entity_allowed_models(config: Config, entity: str) -> frozenset[str] | None:
@@ -38,13 +38,19 @@ def _entity_allowed_models(config: Config, entity: str) -> frozenset[str] | None
     An agent without ``allowed_models`` is unrestricted, as is the router, which never answers.
     """
     if entity in config.teams:
-        members = [config.agents[name] for name in config.teams[entity].agents if name in config.agents]
-        fences = [agent.allowed_models for agent in members if agent.allowed_models is not None]
-        if not fences:
-            return None
-        return frozenset.intersection(*(frozenset(fence) for fence in fences))
+        return member_allowed_models(config, config.teams[entity].agents)
     agent = config.agents.get(entity)
     return None if agent is None or agent.allowed_models is None else frozenset(agent.allowed_models)
+
+
+def member_allowed_models(config: Config, members: Sequence[str]) -> frozenset[str] | None:
+    """Return the intersection of the participating agents' fences; None imposes no restriction."""
+    fences = [
+        frozenset(agent.allowed_models)
+        for name in members
+        if (agent := config.agents.get(name)) is not None and agent.allowed_models is not None
+    ]
+    return fences[0].intersection(*fences[1:]) if fences else None
 
 
 def check_model_allowed(
@@ -64,25 +70,20 @@ def check_model_allowed(
     return ModelPolicyError(entity=entity, model=reference, allowed=allowed, site=site)
 
 
-def selectable_models(config: Config, entities: Sequence[str]) -> frozenset[str]:
-    """Return the models every entity in ``entities`` may run, so one choice is valid for all of them.
-
-    A surface that changes several entities at once offers only this intersection, never a model one of them refuses.
-    """
-    fences = [_entity_allowed_models(config, entity) for entity in entities]
-    concrete = [fence for fence in fences if fence is not None]
-    if not concrete:
-        return frozenset(config.models)
-    return frozenset.intersection(*concrete) & frozenset(config.models)
-
-
-def transitive_fallback_refusal(config: Config, entity: str, reference: str) -> str | None:
+def transitive_fallback_refusal(
+    config: Config,
+    entity: str,
+    reference: str,
+    *,
+    allowed: Collection[str] | None = None,
+) -> str | None:
     """Return why ``reference``'s configured fallback chain leaves ``entity``'s fence, or None.
 
     ``_fallback_order`` already returns the whole chain, so this reports a route that cannot serve the entity at all
     rather than re-walking it at runtime, where each candidate is checked on its own attempt.
     """
-    allowed = _entity_allowed_models(config, entity)
+    if allowed is None:
+        allowed = _entity_allowed_models(config, entity)
     if allowed is None:
         return None
     name, _ = split_model_reference(reference)

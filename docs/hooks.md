@@ -111,7 +111,8 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   Every agent and team in a room emits `message:received` and `reaction:received` for the same Matrix event, so the hook runs once for each of them.
 - `"room"` runs the hook for one MindRoom account in the room only.
   A `message:received` or `reaction:received` hook runs once per Matrix event, for the first agent or team that receives the event and may answer its sender, so the emitting entity (`ctx.envelope.agent_name` or `ctx.agent_name`, respectively) can be any of them.
-  Any other event is emitted by the one agent or team it concerns, and the hook runs only when that is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
+  A `delegation:before_dispatch` hook runs at each admission in a room, even when the caller is not the room steward.
+  For all other events, the hook runs only when the emitter is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
   In a room MindRoom created, that is MindRoom's own account, so a room-scoped `message:after_response` hook sees only that account's replies.
   Do not use this scope on `agent:started`, `agent:stopped`, or `bot:ready`, which belong to no single room.
   `agents` cannot be set with this scope.
@@ -234,11 +235,13 @@ After resume, the model must request any skipped calls again.
 ### Policy
 
 Used by `contact:before_send` and `delegation:before_dispatch`.
-Hooks run one after another in priority order, and each sees the text the previous hook left in `ctx.text`.
-A hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
+Policy hooks run one after another in priority order.
+Each contact hook sees the text the previous hook left in `ctx.text`.
+A contact hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
 The first `revise` or `deny` stops the chain.
-Unlike a gate, a policy fails closed: a hook that fails or times out denies the message.
-A `delegation:before_dispatch` hook cannot rewrite anything: it sees one resolved delegation and may only `deny()` it, so what a policy allows runs exactly as MindRoom resolved it.
+Unlike a gate, a policy fails closed: a hook that fails or times out denies the operation.
+Unlike contact hooks, `delegation:before_dispatch` is deny-only.
+It sees a resolved delegation and can refuse it with `deny()`, but cannot rewrite the task or change where it goes.
 
 ```python
 from mindroom.plugin_api import hook
@@ -430,7 +433,7 @@ async def stop_when_checked(ctx: AfterAnswerContext) -> None:
 | `tool:after_call` | Observer | `ToolAfterCallContext` | After each tool call returns, raises, or is declined | None | 300 |
 | `judgment:completed` | Observer | `JudgmentCompletedContext` | After a tool-free judgment answers, abstains, fails, or is cancelled; dispatched in the background | None | 500 |
 | `contact:before_send` | Policy | `ContactBeforeSendContext` | Before an agent's message is sent to a contact | `rewrite()`, `revise()`, `deny()` | 10000 |
-| `delegation:before_dispatch` | Policy | `DelegationBeforeDispatchContext` | After a delegation's target, model, and task are resolved, and before any child record, session, or job exists | `deny()` | 10000 |
+| `delegation:before_dispatch` | Policy | `DelegationBeforeDispatchContext` | After the child, model, and task are resolved, before starting or resuming the turn or enqueuing a steer | `deny()` | 10000 |
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
@@ -537,6 +540,7 @@ Custom events default to 1000 ms.
   `ctx.has_persona_override`, `ctx.has_tool_override`, `ctx.dedicated_worker`, and `ctx.has_fork` say whether the resolved dispatch authors or isolates the child beyond its configured target.
   `agents` matches the caller, not the target.
   A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
+  This hook does not cover `subagent.send_peer_message` or `workflow_peers.send_peer_message`, which exchange messages among peers already admitted to the conversation or workflow.
 
 ## Message enrichment (`message:enrich`)
 

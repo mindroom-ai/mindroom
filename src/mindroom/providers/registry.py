@@ -14,6 +14,7 @@ from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast, get_args
 
 from mindroom.ai_policy import (
+    check_active_model_allowed,
     check_tags_allowed,
     current_ai_policy_scope,
     model_tags,
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.ai_policy import AIPurpose
     from mindroom.config.main import Config
+    from mindroom.config.model_policy import ModelPolicyError
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
@@ -220,7 +222,9 @@ def _model_denial(
     site: str,
     consequence: str = "refused",
     live: Config | None = None,
-) -> AIPolicyError | None:
+) -> AIPolicyError | ModelPolicyError | None:
+    if denial := check_active_model_allowed(model_name, site=site):
+        return denial
     tags = model_tags(config.models, model_name)
     if live is not None and live is not config:
         base_name, _ = split_model_reference(model_name)

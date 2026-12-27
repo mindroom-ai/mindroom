@@ -4,24 +4,31 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.authorization import addressable_responder_names
-from mindroom.config.model_policy import check_model_allowed, selectable_models
-from mindroom.config.models import unsupported_level_message
+from mindroom.ai_policy import selectable_models
+from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.model_selection import ModelSelectionRequest, model_selection_result, parse_model_selection
-from mindroom.model_selection_scope import ModelPickerScope, validate_model_picker_scope
+from mindroom.model_selection_scope import (
+    ModelPickerScope,
+    joined_model_picker_entities,
+    model_selection_targets,
+    resolve_selectable_model,
+    validate_model_picker_scope,
+)
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
     clear_thread_model_override,
     resolve_thread_model_override,
     set_thread_model_override,
 )
+from mindroom.turn_model import TurnBudget
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping
 
     import nio
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+    from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
@@ -34,50 +41,49 @@ _THREAD_REQUIRED_MESSAGE = (
 )
 
 
-def _fence_denial(config: Config, model_name: str, entity_names: Sequence[str]) -> str | None:
-    """Return why no addressable entity may run ``model_name``, naming the ones whose fence refuses it."""
-    refused = [
-        entity
-        for entity in entity_names
-        if check_model_allowed(config, entity, model_name, site="thread model override") is not None
-    ]
-    if not refused:
-        return None
-    allowed = ", ".join(sorted(selectable_models(config, entity_names))) or "none"
-    return f"`{model_name}` is not allowed for {', '.join(refused)}; the models you may set here are: {allowed}."
-
-
 def _apply_model_selection(
     request: ModelSelectionRequest,
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    membership_index: AgentReplyMembershipIndex,
-    room_id: str,
     thread_id: str,
-    requester_user_id: str,
+    entity_names: tuple[str, ...],
+    room_id: str,
+    membership_index: AgentReplyMembershipIndex,
+    budget: TurnBudget,
 ) -> tuple[str, str | None, bool]:
-    """Persist one explicit operation synchronously; return text, any error, and whether it wrote or removed an override."""
-    entity_names = addressable_responder_names(requester_user_id, room_id, config, runtime_paths, membership_index)
+    """Persist one operation; return text, any error, and whether it wrote or removed an override."""
+    if not entity_names:
+        error = "This thread is unavailable for model selection."
+        return f"❌ {error}", error, False
+    assert budget.requester_id is not None
+    targets = model_selection_targets(
+        entity_names,
+        requester_id=budget.requester_id,
+        room_id=room_id,
+        config=config,
+        runtime_paths=runtime_paths,
+        membership_index=membership_index,
+    )
     try:
         if request.operation == "reset":
-            text, removed = _clear_thread_model(config, runtime_paths, thread_id, entity_names)
+            text, removed = _clear_thread_model(config, runtime_paths, thread_id, targets)
             return text, None, removed
         if request.model not in config.models:
             reason = unsupported_level_message(config.models, request.model) or f"Unknown model `{request.model}`"
             error = f"{reason}. Refresh the model picker."
             return f"❌ {error}", error, False
         # One override covers every entity the requester may address, so it must suit all of them.
-        if denial := _fence_denial(config, request.model, entity_names):
-            error = f"{denial} Refresh the model picker."
-            return f"❌ {error}", error, False
+        resolve_selectable_model(config, runtime_paths, request.model, selectable_models(config, entity_names), budget)
         text = _set_thread_model(
             request.model,
             config=config,
             runtime_paths=runtime_paths,
-            entity_names=entity_names,
+            entity_names=targets,
             thread_id=thread_id,
         )
+    except ValueError as exc:
+        return f"❌ {exc}", str(exc), False
     except OSError:
         return f"❌ {THREAD_MODEL_STORAGE_ERROR}", THREAD_MODEL_STORAGE_ERROR, False
     return text, None, True
@@ -139,6 +145,7 @@ async def handle_structured_model_command(
     thread_id: str | None,
     requester_user_id: str,
     command_event_id: str,
+    budget_monitor: BudgetMonitor | None = None,
 ) -> tuple[str, dict | None]:
     """Validate the structured command and actual scope before synchronous mutation."""
     try:
@@ -170,10 +177,11 @@ async def handle_structured_model_command(
             request,
             config=config,
             runtime_paths=runtime_paths,
-            membership_index=membership_index,
-            room_id=room_id,
             thread_id=thread_id,
-            requester_user_id=requester_user_id,
+            entity_names=tuple(name for name, _ in scope.entity_user_ids),
+            room_id=room_id,
+            membership_index=membership_index,
+            budget=TurnBudget(budget_monitor, requester_user_id, log_fallback=False),
         )
     return text, model_selection_result(
         request,
@@ -184,13 +192,15 @@ async def handle_structured_model_command(
     )
 
 
-def available_models_text(config: Config, entity_names: Sequence[str] | None = None) -> str:
-    """List configured models every addressed entity may run, or all models when no scope is supplied."""
-    available = config.models.keys() if entity_names is None else selectable_models(config, entity_names)
-    return "\n".join(
-        f"- `{name}` ({model.provider} {model.id}{f'; {model.reasoning.describe()}' if model.reasoning else ''})"
-        for name, model in config.models.items()
-        if name in available
+def available_models_text(config: Config, only: Collection[str] | None = None) -> str:
+    """List the configured models with their provider, ID, and reasoning levels."""
+    return (
+        "\n".join(
+            f"- `{name}` ({model.provider} {model.id}{f'; {model.reasoning.describe()}' if model.reasoning else ''})"
+            for name, model in config.models.items()
+            if only is None or name in only
+        )
+        or "No models are available here."
     )
 
 
@@ -198,23 +208,20 @@ def _show_thread_model(
     config: Config,
     runtime_paths: RuntimePaths,
     thread_id: str | None,
-    entity_names: Sequence[str],
+    names: tuple[str, ...],
+    allowed: Collection[str],
 ) -> str:
     overrides = resolve_thread_model_override(runtime_paths, thread_id, config=config).active
-    entities_by_model: dict[str, list[str]] = {}
-    for entity_name, model_name in sorted(overrides.items()):
-        entities_by_model.setdefault(model_name, []).append(f"`{entity_name}`")
-    if entities_by_model:
-        current = (
-            "This thread overrides the model of these entities; every other entity uses room-level model selection:"
-        )
-        for model_name, override_entities in entities_by_model.items():
-            model = config.models[model_name]
-            current += f"\n- `{model_name}` ({model.provider} {model.id}) for {', '.join(override_entities)}"
+    selected = {overrides.get(entity) for entity in names}
+    shared = selected.pop() if len(selected) == 1 else None
+    if shared is not None and split_model_reference(shared)[0] in allowed:
+        current = f"This thread has a shared override: `{shared}`."
+    elif any(entity in overrides for entity in names):
+        current = "This thread has overrides but no shared selectable override."
     else:
         current = "No thread model override is set; room-level model selection applies."
     return (
-        f"{current}\n\n**Available models:**\n{available_models_text(config, entity_names)}\n\n"
+        f"{current}\n\n**Available models:**\n{available_models_text(config, allowed)}\n\n"
         "Use `/model <name>` or `/model <name>@<level>` inside a thread to switch it, "
         "or `/model reset` to remove the override."
     )
@@ -231,6 +238,7 @@ def handle_model_command(
     thread_id: str | None,
     requester_user_id: str,
     command_event_id: str,
+    budget_monitor: BudgetMonitor | None = None,
 ) -> tuple[str, dict | None]:
     """Show, set, or clear the model override for one Matrix thread.
 
@@ -240,17 +248,32 @@ def handle_model_command(
     are told only to a requester who may address them.
     """
     requested = args_text.strip()
-    entity_names = addressable_responder_names(requester_user_id, room_id, config, runtime_paths, membership_index)
     # Configured model names win over list/reset aliases, so a model named
     # "list", "reset", or "default" stays reachable by its exact name.
     named_model = requested in config.models
+    room = client.rooms.get(room_id)
+    names = (
+        tuple(
+            name
+            for name, _ in joined_model_picker_entities(
+                room,
+                requester_user_id,
+                config,
+                runtime_paths,
+                membership_index,
+            )
+        )
+        if room is not None
+        else ()
+    )
+    allowed = selectable_models(config, names) if names else frozenset()
     if not named_model and (not requested or requested.lower() in _LIST_ARGUMENTS):
-        return _show_thread_model(config, runtime_paths, thread_id, entity_names), None
+        return _show_thread_model(config, runtime_paths, thread_id, names, allowed), None
     if thread_id is None:
         return _THREAD_REQUIRED_MESSAGE, None
     if not named_model and requested.lower() not in _RESET_ARGUMENTS:
         reason = unsupported_level_message(config.models, requested) or f"Unknown model `{requested}`"
-        return f"❌ {reason}. Available models:\n{available_models_text(config, entity_names)}", None
+        return f"❌ {reason}. Use `/model` to list the available models.", None
     request = ModelSelectionRequest(
         client.user_id,
         client.device_id or "",
@@ -261,10 +284,11 @@ def handle_model_command(
         request,
         config=config,
         runtime_paths=runtime_paths,
-        membership_index=membership_index,
-        room_id=room_id,
         thread_id=thread_id,
-        requester_user_id=requester_user_id,
+        entity_names=names,
+        room_id=room_id,
+        membership_index=membership_index,
+        budget=TurnBudget(budget_monitor, requester_user_id, log_fallback=False),
     )
     if not changed or not client.device_id:
         return text, None

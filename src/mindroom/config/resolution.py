@@ -25,6 +25,7 @@ from mindroom.config.models import (
     EffectiveToolConfig,
 )
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.entity_resolution import resolve_authored_room_scoped_value
 from mindroom.history.types import HistoryPolicy, ResolvedHistorySettings
 from mindroom.tool_system.worker_routing import unsupported_shared_only_integration_names
 
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.config.memory import MemorySearchConfig
     from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
+    from mindroom.constants import RuntimePaths
 
 __all__ = [
     "AgentToolFacts",
@@ -51,6 +53,7 @@ __all__ = [
     "cheap_model",
     "configured_entity",
     "edits_knowledge_graph",
+    "effective_compaction_model",
     "entity_model_name",
     "entity_timezone",
     "expand_tool_names",
@@ -59,9 +62,11 @@ __all__ = [
     "memory_backend",
     "memory_plugin_selectors",
     "memory_search",
+    "personal_agent_model_references",
     "resolve_agent",
     "resolve_scope",
     "room_activity",
+    "room_model_references",
     "show_reasoning",
     "show_tool_calls",
     "team_memory_backend",
@@ -324,59 +329,80 @@ def cheap_model(config: Config, agent_name: str) -> str | None:
     return None if default == agent.model else default
 
 
-def agent_model_references(config: Config, agent_name: str) -> tuple[tuple[str, str], ...]:
-    """Return ``(field, model)`` for every model an agent's own turns and internal calls may name.
+def agent_model_references(
+    config: Config,
+    agent_name: str,
+    runtime_paths: RuntimePaths | None,
+) -> tuple[tuple[str, str], ...]:
+    """Return the model references of a configured agent, including inherited helper models."""
+    return _agent_model_references(config, config.agents[agent_name], f"agents.{agent_name}", runtime_paths)
 
-    A cold-cache agent runs its effective cheap model, which may come from ``defaults``.
-    """
-    agent = config.agents[agent_name]
-    references: list[tuple[str, str]] = [(f"agents.{agent_name}.model", agent.model)]
-    cold_cache_enabled = (
-        agent.cold_cache.enabled
-        if agent.cold_cache is not None
-        else config.defaults.cold_cache is not None and config.defaults.cold_cache.enabled
+
+def personal_agent_model_references(
+    config: Config,
+    name: str,
+    runtime_paths: RuntimePaths | None,
+) -> tuple[tuple[str, str], ...]:
+    """Return the effective model references of an unexpanded personal agent template."""
+    return _agent_model_references(
+        config,
+        config.personal_agents[name].agent,
+        f"personal_agents.{name}.agent",
+        runtime_paths,
     )
-    if cold_cache_enabled:
-        references.append((f"agents.{agent_name}.cheap_model", cheap_model(config, agent_name) or agent.model))
-    elif agent.cheap_model is not None:
-        references.append((f"agents.{agent_name}.cheap_model", agent.cheap_model))
-    if agent.default_subagent_model is not None:
-        references.append((f"agents.{agent_name}.default_subagent_model", agent.default_subagent_model))
-    if agent.listen is not None and agent.listen.model is not None:
-        references.append((f"agents.{agent_name}.listen.model", agent.listen.model))
+
+
+def room_model_references(
+    config: Config,
+    rooms: Iterable[str],
+    runtime_paths: RuntimePaths | None,
+) -> tuple[tuple[str, str], ...]:
+    """Find the authored room models these rooms inherit, with the source field for each diagnostic."""
+    if not config.room_models:
+        return ()
+    references = {room: (f"room_models.{room}", model) for room, model in config.room_models.items()}
+    if runtime_paths is None:
+        return tuple(references[room] for room in dict.fromkeys(rooms) if room in references)
+    return tuple(
+        dict.fromkeys(
+            reference
+            for room in rooms
+            if (reference := resolve_authored_room_scoped_value(references, room, runtime_paths)) is not None
+        ),
+    )
+
+
+def effective_compaction_model(config: Config, entity: AgentConfig | TeamConfig) -> str | None:
+    """Return the effective summary model, or None to use the turn's model."""
+    return _compaction_config(config.defaults.compaction, entity.compaction).model
+
+
+def _agent_model_references(
+    config: Config,
+    agent: AgentConfig,
+    field: str,
+    runtime_paths: RuntimePaths | None,
+) -> tuple[tuple[str, str], ...]:
+    cold_cache = agent.cold_cache if agent.cold_cache is not None else config.defaults.cold_cache
     learning = agent.skill_learning
-    for field, review_model in (("model", learning.model), ("triage_model", learning.triage_model)):
-        if review_model is not None:
-            references.append((f"agents.{agent_name}.skill_learning.{field}", review_model))
-    # The effective compaction model is the agent's own when authored, else the one inherited from ``defaults``;
-    # a fence must cover whichever the summarizer will actually load, or an inherited cloud summary model could
-    # carry the agent's history outside its fence.
-    compaction_model = _effective_compaction_model(config, agent_name)
-    if compaction_model is not None:
-        references.append((f"agents.{agent_name}.compaction.model", compaction_model))
-    # The auto-flush extractor reads the agent's conversation lines, so its model must stay inside the fence when
-    # the agent's file memory enables it.
-    if (
-        config.memory.auto_flush.enabled
-        and memory_backend(config, agent_name) == "file"
-        and config.memory.auto_flush.extractor.model is not None
-    ):
-        references.append(("memory.auto_flush.extractor.model", config.memory.auto_flush.extractor.model))
-    return tuple(references)
-
-
-def _effective_compaction_model(config: Config, agent_name: str) -> str | None:
-    """Return the compaction model an agent's summaries will run: its own override, else the inherited default.
-
-    An authored ``compaction.model: null`` clears the inherited default, so the agent summarizes on its own active
-    model and the inherited default never runs for it. Only an omitted override inherits the default.
-    """
-    agent = config.agents[agent_name]
-    override = agent.compaction
-    if override is not None and "model" in override.model_fields_set:
-        return override.model
-    defaults = config.defaults.compaction
-    return None if defaults is None else defaults.model
+    refs = {
+        f"{field}.model": agent.model,
+        f"{field}.cheap_model": agent.cheap_model,
+        f"{field}.default_subagent_model": agent.default_subagent_model,
+        f"{field}.compaction.model": effective_compaction_model(config, agent),
+        f"{field}.listen.model": agent.listen.model if agent.listen is not None else None,
+        f"{field}.skill_learning.model": learning.model,
+        f"{field}.skill_learning.triage_model": learning.triage_model,
+    }
+    if agent.cheap_model is None and cold_cache is not None and cold_cache.enabled:
+        refs["defaults.cheap_model"] = config.defaults.cheap_model
+    flush = config.memory.auto_flush
+    if flush.enabled and (agent.memory_backend or config.memory.backend) == "file":
+        refs["memory.auto_flush.extractor.model"] = flush.extractor.model
+    listen_rooms = agent.listen.rooms if agent.listen is not None and agent.listen.model is None else ()
+    rooms = (*agent.rooms, *listen_rooms)
+    refs.update(room_model_references(config, rooms, runtime_paths))
+    return tuple((label, model) for label, model in refs.items() if model is not None)
 
 
 def agent_policy(config: Config, agent_name: str) -> ResolvedAgentPolicy:

@@ -420,7 +420,7 @@
             }
           ],
           "default": null,
-          "description": "Optional allowlist of configured model aliases (without @<level>) this agent may itself run, covering its replies, compaction, cheap, listen, and skill-review models, and provider fallbacks; judgment models stay under the shared ai_policy instead; null allows all configured models",
+          "description": "Optional allowlist of configured model aliases (without @<level>) this agent may itself run, covering its replies, compaction, cheap, listen, memory extraction, and skill-review models, and provider fallbacks; null allows all configured models",
           "title": "Allowed Models",
           "x-mindroom": {
             "reference": "model"

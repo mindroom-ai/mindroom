@@ -165,8 +165,6 @@ async def lookup_follow_up_target(
             task,
             previous_child=previous_child,
             model=cast("str | None", args.get("model")),
-            # A follow-up keeps the child's persona, so the dispatch policy must see the one it runs under.
-            persona=previous_child.persona,
             dedicated_worker=previous_child.dedicated_worker,
             resource_profile=previous_child.worker_resource_profile,
             sandbox=previous_child.worker_sandbox,

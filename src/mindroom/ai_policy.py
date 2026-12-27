@@ -5,12 +5,14 @@ from __future__ import annotations
 import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.model_policy import ModelPolicyError, member_allowed_models
+from mindroom.config.models import split_model_reference
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
@@ -27,6 +29,7 @@ __all__ = [
     "AIPolicyScope",
     "agent_ai_policy_scope",
     "allowed_tags",
+    "check_active_model_allowed",
     "check_tags_allowed",
     "check_tool_allowed",
     "current_ai_policy_scope",
@@ -34,6 +37,7 @@ __all__ = [
     "intersect_allowlists",
     "is_mem0_extraction_allowed",
     "is_model_allowed",
+    "model_selection_refusal",
     "model_tags",
     "narrowed_ai_policy",
     "rebind_ai_policy_scope",
@@ -44,6 +48,7 @@ __all__ = [
     "require_tool_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
+    "selectable_models",
     "team_ai_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
@@ -55,6 +60,13 @@ _report_lock = Lock()
 
 
 @dataclass(frozen=True, slots=True)
+class _ModelFence:
+    label: str
+    members: tuple[str, ...]
+    allowed: frozenset[str] | None
+
+
+@dataclass(frozen=True, slots=True)
 class AIPolicyScope:
     """An in-process ceiling on AI destinations for the current execution."""
 
@@ -62,6 +74,7 @@ class AIPolicyScope:
     label: str
     # Names are kept only in process, so retained work can check the new config.
     principals: tuple[str, ...] = ()
+    model_fence: _ModelFence | None = field(default=None, repr=False, compare=False)
 
 
 type _Scope = AbstractContextManager[None]
@@ -87,14 +100,19 @@ def restricted_ai_policy_scope() -> AIPolicyScope | None:
 
 @contextmanager
 def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
-    """Apply a captured scope without widening an active restriction."""
+    """Apply captured tag ceilings and restore the captured entity's model fence, if any."""
     if scope is None:
         yield
         return
     if (outer := current_ai_policy_scope()) is not None:
         allowed = intersect_allowlists(outer.allowed, scope.allowed)
         label = " ∩ ".join(dict.fromkeys((outer.label, scope.label))) if allowed != outer.allowed else outer.label
-        scope = AIPolicyScope(allowed, label, tuple(dict.fromkeys((*outer.principals, *scope.principals))))
+        scope = AIPolicyScope(
+            allowed,
+            label,
+            tuple(dict.fromkeys((*outer.principals, *scope.principals))),
+            scope.model_fence or outer.model_fence,
+        )
     token = _POLICY_SCOPE.set(scope)
     try:
         yield
@@ -102,14 +120,9 @@ def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
         _POLICY_SCOPE.reset(token)
 
 
-def _narrow_ai_policy_scope(
-    tags: Collection[str] | None,
-    *,
-    label: str,
-    principals: tuple[str, ...] = (),
-) -> _Scope:
-    """Bind an additional ceiling and remember its owners for live in-process checks."""
-    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label, principals))
+def _narrow_ai_policy_scope(tags: Collection[str] | None, *, label: str) -> _Scope:
+    """Bind an extra tag ceiling without replacing the active entity."""
+    return rebind_ai_policy_scope(AIPolicyScope(intersect_allowlists(tags), label))
 
 
 def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str] | None:
@@ -117,27 +130,48 @@ def _principal_allowlist(config: Config, names: Sequence[str]) -> frozenset[str]
 
 
 def refresh_active_ai_policy_scope(config: Config) -> _Scope:
-    """Narrow the active execution using its principals' live caps without widening the outer scope."""
-    if (scope := current_ai_policy_scope()) is None or not scope.principals:
+    """Refresh the entity's fence and narrow the active tag ceilings using the live config."""
+    if (scope := current_ai_policy_scope()) is None:
         return rebind_ai_policy_scope(None)
-    return _narrow_ai_policy_scope(_principal_allowlist(config, scope.principals), label=scope.label)
+    tags = _principal_allowlist(config, scope.principals)
+    if (fence := scope.model_fence) is None:
+        return _narrow_ai_policy_scope(tags, label=scope.label)
+    return rebind_ai_policy_scope(
+        replace(scope, allowed=tags, model_fence=replace(fence, allowed=member_allowed_models(config, fence.members))),
+    )
+
+
+def check_active_model_allowed(reference: str, *, site: str) -> ModelPolicyError | None:
+    """Check the active entity's model fence, separately from the stacked AI tag ceilings."""
+    scope = current_ai_policy_scope()
+    fence = scope.model_fence if scope is not None else None
+    if fence is None or fence.allowed is None or split_model_reference(reference)[0] in fence.allowed:
+        return None
+    return ModelPolicyError(entity=fence.label, model=reference, allowed=fence.allowed, site=site)
+
+
+def _entity_policy_scope(config: Config, members: tuple[str, ...], label: str) -> _Scope:
+    return rebind_ai_policy_scope(
+        AIPolicyScope(
+            _principal_allowlist(config, members),
+            label,
+            members,
+            _ModelFence(label, members, member_allowed_models(config, members)),
+        ),
+    )
 
 
 def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
-    """Bind the agent's allowlist from the supplied live configuration."""
-    if (agent := config.agents.get(agent_name)) is None:
+    """Bind the agent's tag ceiling and replace any enclosing entity's alias fence."""
+    if agent_name not in config.agents:
         return rebind_ai_policy_scope(None)
-    return _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+    return _entity_policy_scope(config, (agent_name,), f"agents.{agent_name}")
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
     """Bind the intersection of the participating members' live allowlists."""
     label = f"teams.{team_name}" if team_name else ", ".join(member_names)
-    return _narrow_ai_policy_scope(
-        _principal_allowlist(config, member_names),
-        label=label,
-        principals=tuple(member_names),
-    )
+    return _entity_policy_scope(config, tuple(member_names), label)
 
 
 def entity_ai_policy_scope(config: Config, entity: str | Sequence[str], member_names: Sequence[str] = ()) -> _Scope:
@@ -348,6 +382,27 @@ def is_model_allowed(
     """Return whether this model is allowed for the purpose."""
     accepted = allowed_tags(policy, purpose)
     return accepted is None or not accepted.isdisjoint(model_tags(models, model_name))
+
+
+def selectable_models(config: Config, entities: Sequence[str]) -> frozenset[str]:
+    """Return reply models allowed by the alias fence and AI tag policy of every selected entity."""
+    models = frozenset(
+        name for name in config.models if is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+    )
+    for entity in entities:
+        with entity_ai_policy_scope(config, entity):
+            models = frozenset(
+                name
+                for name in models
+                if check_active_model_allowed(name, site="model selection") is None
+                and is_model_allowed(config.ai_policy, config.models, name, purpose="chat")
+            )
+    return models
+
+
+def model_selection_refusal(reference: str) -> str:
+    """Explain a denied selection without exposing responder identities or their private fences."""
+    return f"`{reference}` is not allowed here."
 
 
 def check_tool_allowed(

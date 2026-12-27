@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
@@ -285,7 +286,7 @@ async def compact_recent_oversized_skill(
             await run_coroutine_until_complete(apply())
     except compact.CompactionCancelledError:
         outcome.status = "cancelled"
-    except (AIPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
+    except (AIPolicyError, ModelPolicyError, ProviderError, OSError, ValueError, SQLiteError) as exc:
         # TimeoutError is an OSError; SkillEditError is a ValueError.
         outcome.status = "changed" if isinstance(exc, compact.SkillChangedError) else "error"
         # Publication wraps the original OSError in a message pointing to the recovery backup.

@@ -987,3 +987,32 @@ async def test_catalog_receiver_delivers_through_public_nio_transport(
         assert set(messages[USER]) == {"DESKTOP"}
         assert agent not in str(messages)
         assert messages[USER]["DESKTOP"]["algorithm"] == "m.olm.v1.curve25519-aes-sha2"
+
+
+@pytest.mark.asyncio
+async def test_filtered_override_does_not_hide_the_catalog_or_misreport_inheritance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chat requires a non-null override to be offered, even when the stored model was subsequently blocked."""
+    callback, _, current, sent, _, agent = receiver_setup(tmp_path, monkeypatch)
+    config = current[0]
+    config.models["cloud"] = ModelConfig(provider="openai", id="cloud", tags=["cloud"])
+    config.models["default"].tags = ["local"]
+    config.agents["helper"].allow_ai_tags = ["local"]
+    set_thread_model_override(
+        runtime_paths_for(config),
+        thread_id="$root",
+        model_name="cloud",
+        entity_names=("helper",),
+        config=config,
+    )
+
+    await callback(request())
+
+    content = sent.call_args.kwargs["content"]
+    assert [model["key"] for model in content["models"]] == ["default"]
+    assert content["selection"] == {
+        "override": None,
+        "inherited": [{"entity": "helper", "user_id": agent, "model": "default", "source": "agent"}],
+    }

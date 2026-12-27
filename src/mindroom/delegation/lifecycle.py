@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
-from mindroom.ai_policy import team_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -30,6 +30,7 @@ from mindroom.budgets.run_budget import (
     lookup_workflow_budget_binding,
     run_cost_budget_scope,
 )
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.constants import MAX_DELEGATION_DEPTH, runtime_matrix_homeserver, subagent_sessions_dir
 from mindroom.delegation.activity import ActivityFeed
@@ -151,6 +152,7 @@ __all__ = [
     "bot_in_room",
     "budget_for_child_admission",
     "caller_grants_child",
+    "check_child_dispatch_policy",
     "check_dispatch_policy",
     "child_own_usage",
     "child_run_context",
@@ -1000,7 +1002,8 @@ async def _recheck_steering_models(
     stale = [
         note
         for note in notes
-        if note.approved_requested_model != current_requested or note.approved_resolved_model != current_resolved
+        if not note.sender_id
+        and (note.approved_requested_model, note.approved_resolved_model) != (current_requested, current_resolved)
     ]
     if not stale:
         return notes
@@ -1032,9 +1035,11 @@ async def _recheck_steering_models(
             resolved_model=current_resolved,
             subagent_id=child.subagent_id,
             session_id=child.session_id,
-            persona=child.persona,
+            grant=delegation_grant(child),
+            has_persona_override=child.persona is not None,
+            has_tool_override=child.persona is not None and child.persona.tools is not None,
             dedicated_worker=child.dedicated_worker,
-            has_fork=child.forked_from_subagent_id is not None,
+            has_fork=child.forked_from_subagent_id is not None or child.workflow_fork_policy is not None,
         )
         if denial is None:
             delivered.append(note)
@@ -1281,7 +1286,8 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         async with shell_background_scope():
             with (
                 run_cost_budget_scope(budget),
-                team_ai_policy_scope(live, (child.caller_agent_name, child.child_agent_name)),
+                agent_ai_policy_scope(live, child.caller_agent_name),
+                agent_ai_policy_scope(live, child.child_agent_name),
                 dedicated_worker_placement(child.session_id, placement),
                 shell_scratch_scope(_child_shell_scratch(child, runtime_paths) if placement is None else None),
                 receiving_subagent_cost(observation.subagent_cost),
@@ -1579,16 +1585,18 @@ def _model_refusal(
     if allowed is None:
         if model is not None and (not isinstance(model, str) or model not in config.models):
             reason = unsupported_level_message(config.models, model)
-            available_models = ", ".join(sorted(config.models))
-            detail = reason or f"Unknown model '{model}'. Available models: {available_models}"
+            detail = reason or f"Unknown model '{model}'"
             return f"Cannot delegate: {detail}."
         return None
 
     # A resumed child runs its saved choice, which can differ from the original call's model.
     effective = saved_model if saved_model is not None else model
     if effective is None:
-        effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
-    detail = f"model is not allowed. Allowed models: {', '.join(sorted(allowed))}"
+        try:
+            effective = resolve_turn_model(config, runtime_paths, scope, budget=None).requested_model_name
+        except ModelPolicyError as error:
+            return str(error)
+    detail = "model is not allowed"
     if isinstance(effective, str) and split_model_reference(effective)[0] in allowed:
         if effective in config.models:
             return None
@@ -1685,6 +1693,37 @@ def authorize_delegation(  # noqa: PLR0911
     return refusal if refusal is not None else active_config
 
 
+async def check_child_dispatch_policy(
+    child: DelegationChild,
+    *,
+    task: str,
+    operation: _DelegationOperation,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None,
+) -> str | None:
+    """Ask the live deny-only policy about an authorized child before admitting its work."""
+    return await check_dispatch_policy(
+        caller_name=child.caller_agent_name,
+        agent_name=child.child_agent_name,
+        task=task,
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=execution_identity,
+        depth=child.depth - 1,
+        operation=operation,
+        grant=delegation_grant(child),
+        requested_model=child.requested_model_name,
+        resolved_model=child.model_name,
+        subagent_id=child.subagent_id,
+        session_id=child.session_id,
+        has_persona_override=child.persona is not None,
+        has_tool_override=child.persona is not None and child.persona.tools is not None,
+        dedicated_worker=child.dedicated_worker,
+        has_fork=child.forked_from_subagent_id is not None or child.workflow_fork_policy is not None,
+    )
+
+
 async def check_dispatch_policy(
     *,
     caller_name: str,
@@ -1700,7 +1739,8 @@ async def check_dispatch_policy(
     resolved_model: str | None = None,
     subagent_id: str | None = None,
     session_id: str | None = None,
-    persona: SubagentPersona | None = None,
+    has_persona_override: bool = False,
+    has_tool_override: bool = False,
     dedicated_worker: bool = False,
     has_fork: bool = False,
 ) -> str | None:
@@ -1729,8 +1769,8 @@ async def check_dispatch_policy(
             subagent_id=subagent_id,
             grant=grant,
             depth=depth,
-            has_persona_override=persona is not None,
-            has_tool_override=persona is not None and persona.tools is not None,
+            has_persona_override=has_persona_override,
+            has_tool_override=has_tool_override,
             dedicated_worker=dedicated_worker,
             has_fork=has_fork,
         ),
@@ -1798,7 +1838,8 @@ def prepare_child_turn(
         bindings = previous.storage_bindings
         forked_from_subagent_id, forked_at_turn = previous.forked_from_subagent_id, previous.forked_at_turn
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
-    with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
+    live = live_delegation_config(config)
+    with agent_ai_policy_scope(live, caller_name), agent_ai_policy_scope(live, agent_name):
         turn_model = resolve_turn_model(
             config,
             runtime_paths,

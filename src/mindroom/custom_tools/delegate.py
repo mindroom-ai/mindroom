@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_cli.minimal_mode_preflight import minimal_subagent_candidates
 from mindroom.agent_descriptions import describe_agent
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.config.worker_backend import scratch_workers_enabled
 from mindroom.custom_tools._model_catalog import format_model_catalog
 from mindroom.delegation.cost import receive_subagent_cost
@@ -21,6 +22,7 @@ from mindroom.delegation.forking import seed_fork_child
 from mindroom.delegation.lifecycle import (
     authorize_delegation,
     budget_for_child_admission,
+    check_child_dispatch_policy,
     check_dispatch_policy,
     child_tool_result,
     delegation_cost_limit,
@@ -28,7 +30,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
-from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT, SubagentPersona
+from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
 from mindroom.delegation.steering import (
     MAX_PENDING_STEERS,
     MAX_STEERING_CHARS,
@@ -67,7 +69,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.forking import SubagentForkCut
-    from mindroom.delegation.state import DelegationChild, DelegationExecutor
+    from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
@@ -75,10 +77,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["DelegateTools"]
-
-# The steering channel keeps the child's persona-presence fact, not its persona text, so a steer policy sees the
-# same override flag the child's own dispatches carry. The placeholder only has to be non-None.
-_STEERING_PERSONA = SubagentPersona(source_kind="inline", source_name="", system_prompt="")
 
 
 def _steering_receipt(channel: SteeringChannel, outcome: object) -> str | None:
@@ -449,9 +447,14 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
             saved_model=requested_model,
+            grant=channel.grant,
         )
         if isinstance(auth, str):
             return auth
+        if not delegation_storage_matches(auth, channel.storage_bindings):
+            return "Subagent storage scope changed; cannot steer this subagent."
+        if (rejection := channel.rejection()) is not None:
+            return _steering_receipt(channel, rejection)
         denial = await check_dispatch_policy(
             caller_name=self._agent_name,
             agent_name=channel.child_agent_name,
@@ -464,14 +467,15 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             requested_model=requested_model,
             resolved_model=resolved_model,
             subagent_id=channel.subagent_id,
-            persona=None if not channel.has_persona_override else _STEERING_PERSONA,
+            session_id=channel.session_id,
+            grant=channel.grant,
+            has_persona_override=channel.has_persona_override,
+            has_tool_override=channel.has_tool_override,
             dedicated_worker=channel.dedicated_worker,
             has_fork=channel.has_fork,
         )
         if denial is not None:
             return denial
-        if not delegation_storage_matches(auth, channel.storage_bindings):
-            return "Subagent storage scope changed; cannot steer this subagent."
         return _steering_receipt(
             channel,
             channel.enqueue(
@@ -635,44 +639,37 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return sandbox_refusal
         # The parent's run and tool call are the framework's, never the model's arguments.
         parent = current_tool_call()
-        child = prepare_child_turn(
-            self._agent_name,
-            target.agent_name,
-            target.task,
-            owner=owner,
-            config=config,
-            runtime_paths=self._runtime_paths,
-            depth=self._delegation_depth,
-            budget_monitor=current_budget_monitor(),
-            model=target.model,
-            agent_mode=target.agent_mode,
-            previous=target.previous_child,
-            parent_tool_call_id=(parent.context.call_id or "") if parent is not None else "",
-            title=target.title,
-            persona=target.persona,
-            dedicated_worker=target.dedicated_worker,
-            worker_resource_profile=target.resource_profile,
-            worker_sandbox=target.sandbox,
-            max_cost_usd=max_cost_usd,
-            fork=target.fork,
-        )
-        denial = await check_dispatch_policy(
-            caller_name=self._agent_name,
-            agent_name=target.agent_name,
+        try:
+            child = prepare_child_turn(
+                self._agent_name,
+                target.agent_name,
+                target.task,
+                owner=owner,
+                config=config,
+                runtime_paths=self._runtime_paths,
+                depth=self._delegation_depth,
+                budget_monitor=current_budget_monitor(),
+                model=target.model,
+                agent_mode=target.agent_mode,
+                previous=target.previous_child,
+                parent_tool_call_id=(parent.context.call_id or "") if parent is not None else "",
+                title=target.title,
+                persona=target.persona,
+                dedicated_worker=target.dedicated_worker,
+                worker_resource_profile=target.resource_profile,
+                worker_sandbox=target.sandbox,
+                max_cost_usd=max_cost_usd,
+                fork=target.fork,
+            )
+        except ModelPolicyError as error:
+            return str(error)
+        denial = await check_child_dispatch_policy(
+            child,
             task=target.task,
             config=config,
             runtime_paths=self._runtime_paths,
-            execution_identity=self._execution_identity,
-            depth=self._delegation_depth,
+            execution_identity=owner,
             operation="continue" if target.previous_child is not None else "start",
-            requested_model=child.requested_model_name,
-            resolved_model=child.model_name,
-            subagent_id=target.previous_child.subagent_id if target.previous_child is not None else None,
-            session_id=target.previous_child.session_id if target.previous_child is not None else None,
-            # A follow-up keeps the child's saved persona and worker choice, so the policy sees the child's facts.
-            persona=child.persona,
-            dedicated_worker=child.dedicated_worker,
-            has_fork=child.forked_from_subagent_id is not None,
         )
         if denial is not None:
             return denial

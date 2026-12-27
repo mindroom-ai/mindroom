@@ -700,6 +700,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
                 thread_id=effective_thread_id,
                 requester_user_id=event.sender,
                 command_event_id=event.event_id,
+                budget_monitor=context.budget_monitor,
             )
         else:
             response_text, result_extra_content = handle_model_command(
@@ -712,6 +713,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
                 thread_id=effective_thread_id,
                 requester_user_id=requester_user_id,
                 command_event_id=event.event_id,
+                budget_monitor=context.budget_monitor,
             )
 
     elif command.type == CommandType.ROOM_MODEL:

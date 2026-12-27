@@ -16,6 +16,8 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.state import SPENT_RUNS_KEY, child_execution_identity
 from mindroom.delegation.storage import open_child_storage
 from mindroom.history.storage import update_pruned_tool_outputs
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_DELEGATION_BEFORE_DISPATCH
 from mindroom.llm.runs import RunStatus
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
@@ -30,6 +32,7 @@ from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.minimal_agent_fixtures import agent_cli_api, install_scripted_shell  # noqa: F401 - shared fixture
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import publish_hook_plugin
 from tests.workflow_fork_helpers import ask, assert_tool_history, configure_model_switch, fork
 from tests.workflow_fork_helpers import stack as stack  # noqa: PLC0414 - pytest registers the imported fixture
 from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, completed, sdk_env
@@ -37,6 +40,7 @@ from tests.workflow_helpers import FakeWorkflowGateway, NodeFailed, completed, s
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.hooks.context import DelegationBeforeDispatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.workflow_runs.models import WorkflowNode
     from tests.workflow_helpers import WorkflowStack
@@ -832,3 +836,27 @@ def test_sdk_fork_uses_its_own_registration_and_turn_counter(tmp_path: Path, mon
     ]
     asks = [(node["args"]["session"], node["args"]["turn"]) for node in gateway.nodes if node["kind"] == "turn"]
     assert sorted(asks) == [("@0", 1), ("@0", 2), ("@2", 1), ("@3", 1)]
+
+
+@pytest.mark.asyncio
+async def test_delegation_policy_sees_session_turn_prompt_and_fork_lineage(stack: WorkflowStack) -> None:
+    """Registering a fork runs nothing; both turns of the fork disclose the actual task and their copied lineage."""
+    seen: list[tuple[str, str, bool, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def inspect(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.task, ctx.has_fork, ctx.grant))
+
+    publish_hook_plugin(stack.context.config, stack.context.runtime_paths, "fork-policy", [inspect])
+    stack.child_script(answer("parent"), answer("branch"), answer("follow-up"))
+    await stack.result("@0", "session", {"name": "parent"})
+    await stack.result("@1", "turn", ask("@0", 1, "Original question"))
+    await stack.result("@2", "session", fork("@0", 1, "branch"))
+    assert seen == [("start", "Original question", False, "workflow")]
+    await stack.result("@3", "turn", ask("@2", 1, "Question on the fork"))
+    await stack.result("@4", "turn", ask("@2", 2, "Follow-up question"))
+    assert seen == [
+        ("start", "Original question", False, "workflow"),
+        ("start", "Question on the fork", True, "workflow"),
+        ("continue", "Follow-up question", True, "workflow"),
+    ]

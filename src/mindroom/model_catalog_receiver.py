@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, TypeIs, cast
 
 import nio
 
-from mindroom.config.model_policy import selectable_models
+from mindroom.ai_policy import selectable_models
 from mindroom.config.models import split_model_reference
 from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -166,11 +166,21 @@ class _Receiver:
         reason = self.admission.reserve(key, target)
         return True if reason is None else _drop(event, request, reason)
 
-    def _selection(self, request: _Request, config: Config, scope: ModelPickerScope) -> dict[str, object]:
+    def _selection(
+        self,
+        request: _Request,
+        config: Config,
+        scope: ModelPickerScope,
+        allowed: frozenset[str],
+    ) -> dict[str, object]:
         thread_overrides = resolve_thread_model_override(self.paths, request.thread_id, config=config).active
         # One reported override must govern every entity in the picker, never only some of them.
         shared_overrides = {thread_overrides.get(name) for name, _ in scope.entity_user_ids}
         override = shared_overrides.pop() if len(shared_overrides) == 1 else None
+        # Chat requires a non-null override to be a catalog entry; null means no shared selectable override.
+        # Inherited models can differ per entity and need not be selectable for the whole scope.
+        if override is not None and split_model_reference(override)[0] not in allowed:
+            override = None
         inherited = []
         for name, user_id in scope.entity_user_ids:
             model, source = resolve_inherited_model(config, self.paths, name, request.room_id)
@@ -212,8 +222,9 @@ class _Receiver:
 
         timing.enter("preparation")
         entities = tuple(name for name, _ in scope.entity_user_ids)
-        entries, revision = await self.catalog.snapshot(config, only=selectable_models(config, entities))
-        selection = await asyncio.to_thread(self._selection, request, config, scope)
+        allowed = selectable_models(config, entities)
+        entries, revision = await self.catalog.snapshot(config, only=allowed)
+        selection = await asyncio.to_thread(self._selection, request, config, scope, allowed)
         content: dict[str, object] = {
             "version": 1,
             "request_id": request.request_id,

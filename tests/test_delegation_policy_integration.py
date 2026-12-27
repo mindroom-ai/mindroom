@@ -1,0 +1,751 @@
+"""Tests for the ``delegation:before_dispatch`` delegation admissions that emit the policy hook."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from typing import TYPE_CHECKING
+
+import pytest
+
+from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.config.agent import AgentConfig
+from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models
+from mindroom.delegation.sessions import _owner
+from mindroom.delegation.state import DelegationChild, SubagentPersona
+from mindroom.delegation.steering import (
+    MAX_PENDING_STEERS,
+    MAX_TOTAL_STEERS_PER_TURN,
+    SteeringNote,
+    SteeringReceipt,
+    steering_channel,
+)
+from mindroom.durable_write import write_json_file_durable
+from mindroom.hooks.context import (
+    DelegationBeforeDispatchContext,
+    HookBindings,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
+    EVENT_DELEGATION_BEFORE_DISPATCH,
+)
+from mindroom.providers import registry
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.worker_routing import (
+    agent_workspace_root_path,
+    serialize_tool_execution_identity,
+)
+from tests.delegation_helpers import (
+    _delegate_runtime_context,
+    _runtime_paths,
+    default_delegation_executor,
+)
+from tests.fakes.scripted_model import ScriptedModel, answer
+from tests.identity_helpers import entity_ids
+from tests.support.plugins import publish_hook_plugin
+from tests.test_delegate_tools import _make_config
+from tests.test_delegation_direct_audit import _identity
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.hooks.registry import HookRegistry
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
+
+# Synthetic PEM marker for the policy tests. Built from fragments so no literal
+# PEM private-key header appears in the diff; secret scanners flag those headers
+# even in test fixtures.
+_PRIVATE_KEY_MARKER = "-" * 5 + "BEGIN " + "PRIVATE " + "KEY" + " " + "-" * 5
+
+
+@contextmanager
+def _denying_plugin(config: Config, paths: RuntimePaths, name: str) -> Iterator[None]:
+    """Publish a plugin whose one hook denies any brief carrying a private key, for the duration of the block."""
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def deny_secrets(ctx: DelegationBeforeDispatchContext) -> None:
+        if _PRIVATE_KEY_MARKER in ctx.task:
+            ctx.deny("That brief carries a private key.")
+
+    view = publish_hook_plugin(config, paths, name, [deny_secrets])
+    config.plugins = [entry for entry in config.plugins if entry.path != f"./plugins/{name}"]
+    _PUBLISHED_REGISTRIES.append(view.hooks)
+    try:
+        yield
+    finally:
+        _PUBLISHED_REGISTRIES.clear()
+
+
+_PUBLISHED_REGISTRIES: list[HookRegistry] = []
+
+
+def _stored_child(
+    paths: RuntimePaths,
+    *,
+    status: str = "completed",
+    persona: SubagentPersona | None = None,
+    dedicated_worker: bool = False,
+    forked_from_subagent_id: str | None = None,
+) -> str:
+    """Write one child session for ``leader`` and return its subagent ID."""
+    subagent_id = "a" * 32
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{subagent_id}",
+        run_id="e" * 32,
+        model_name="default",
+        requested_model_name="default",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{subagent_id}"),
+        ),
+        subagent_id=subagent_id,
+        agent_mode="standard",
+        persona=persona,
+        dedicated_worker=dedicated_worker,
+        forked_from_subagent_id=forked_from_subagent_id,
+        status=status,
+        result=None if status == "running" else "Done.",
+    )
+    write_json_file_durable(
+        paths.storage_root / "subagent_sessions" / f"{subagent_id}.json",
+        {"owner": _owner(replace(_identity(), transport_agent_name="leader")), "child": asdict(child)},
+    )
+    return subagent_id
+
+
+def _context_for(config: Config, paths: RuntimePaths) -> ToolRuntimeContext:
+    """Return the leader's tool context, carrying the registries the block published."""
+    registries = tuple(_PUBLISHED_REGISTRIES)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity(), agent_name="leader")
+    return context if not registries else replace(context, hooks=HookBindings(registry=registries[0]))
+
+
+def _tools(tmp_path: Path) -> tuple[DelegateTools, Config, RuntimePaths]:
+    """Return the delegate toolkit of a leader that delegates to ``child``, with no default tools or memory."""
+    config = _make_config(
+        {
+            "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
+            "child": AgentConfig(display_name="Child"),
+        },
+    )
+    paths = _runtime_paths(tmp_path)
+    return (
+        DelegateTools(
+            "leader",
+            paths,
+            config,
+            agent_workspace_root_path(paths.storage_root, "leader"),
+            execution_identity=_identity(),
+            delegation_executor=default_delegation_executor(),
+        ),
+        config,
+        paths,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_denied_start_creates_no_child(tmp_path: Path) -> None:
+    """A denied ``run_subagent`` is refused before MindRoom reserves the child's turn or writes its session."""
+    tools, config, paths = _tools(tmp_path)
+    private_key_brief = f"See {_PRIVATE_KEY_MARKER} below."
+
+    with _denying_plugin(config, paths, "policy-plugin"), tool_runtime_context(_context_for(config, paths)):
+        result = await tools.run_subagent(agent_name="child", task=private_key_brief)
+
+    assert "That brief carries a private key." in str(result)
+    assert not list((paths.storage_root / "subagent_sessions").glob("*.json"))
+    assert not list(tmp_path.glob("agents/child/workspace/.mindroom/delegations/*/*/run.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_start_policy_sees_the_resolved_child_model_before_any_child_exists(tmp_path: Path) -> None:
+    """The policy sees both requested and budget-resolved aliases, while a denial still creates no child."""
+    tools, config, paths = _tools(tmp_path)
+    config.models["cheap"] = ModelConfig(provider="ollama", id="cheap-model")
+    config.models["default"].pricing = ModelPricing(input=1, output=2)
+    config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="cheap")
+    seen: list[tuple[str | None, str | None]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def inspect_and_deny(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.requested_model, ctx.resolved_model))
+        ctx.deny("The deployment policy denied this child.")
+
+    view = publish_hook_plugin(config, paths, "resolved-model-policy", [inspect_and_deny])
+    with tool_runtime_context(replace(_context_for(config, paths), hooks=HookBindings(registry=view.hooks))):
+        result = await tools.run_subagent(agent_name="child", task="Plan the rollout.", model="default")
+
+    assert "The deployment policy denied this child." in str(result)
+    assert seen == [("default", "cheap")]
+    assert not list((paths.storage_root / "subagent_sessions").glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_denied_follow_up_refuses_its_message(tmp_path: Path) -> None:
+    """A denied ``continue_subagent`` refuses the new text before the child's session is reopened."""
+    tools, config, paths = _tools(tmp_path)
+    subagent_id = _stored_child(paths)
+    private_key_brief = f"See {_PRIVATE_KEY_MARKER} below."
+    # Snapshot the session files before the call so we can verify none are touched.
+    before = set((paths.storage_root / "subagent_sessions").glob("*.json"))
+
+    with _denying_plugin(config, paths, "policy-plugin"), tool_runtime_context(_context_for(config, paths)):
+        result = await tools.continue_subagent(subagent_id=subagent_id, message=private_key_brief)
+
+    assert "That brief carries a private key." in str(result)
+    # The denial must happen before the session is reopened, so no new session files appear.
+    after = set((paths.storage_root / "subagent_sessions").glob("*.json"))
+    assert before == after, "A denied follow-up must not create or modify session files."
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_policy_sees_the_childs_saved_authoring_facts(tmp_path: Path) -> None:
+    """A ``continue_subagent`` policy check reports the persona, worker, and fork facts of the child it continues."""
+    tools, config, paths = _tools(tmp_path)
+    persona = SubagentPersona(source_kind="inline", source_name="", system_prompt="Stay abstract.")
+    subagent_id = _stored_child(
+        paths,
+        persona=persona,
+        dedicated_worker=True,
+        forked_from_subagent_id="b" * 32,
+    )
+    seen: list[dict[str, object]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def capture_facts(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(
+            {
+                "has_persona_override": ctx.has_persona_override,
+                "dedicated_worker": ctx.dedicated_worker,
+                "has_fork": ctx.has_fork,
+            },
+        )
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [capture_facts])
+    config.plugins = [entry for entry in config.plugins if entry.path != "./plugins/policy-plugin"]
+    _PUBLISHED_REGISTRIES.append(view.hooks)
+    try:
+        with tool_runtime_context(_context_for(config, paths)):
+            result = await tools.continue_subagent(subagent_id=subagent_id, message="Focus on the rollout plan.")
+    finally:
+        _PUBLISHED_REGISTRIES.clear()
+
+    # The follow-up is refused by the capturing hook only if it denies; here it only records, so the call proceeds
+    # far enough to have passed the policy check with the child's facts. The prepare check and the child runner's
+    # restart-style recheck both see them.
+    assert "private key" not in str(result).lower()
+    assert seen
+    assert all(facts == seen[0] for facts in seen)
+    assert seen[0] == {"has_persona_override": True, "dedicated_worker": True, "has_fork": True}
+
+
+@pytest.mark.asyncio
+async def test_a_denied_steer_queues_nothing(tmp_path: Path) -> None:
+    """A denied ``steer_subagent`` refuses the note and leaves the running child's mailbox empty."""
+    tools, config, paths = _tools(tmp_path)
+    subagent_id = "a" * 32
+    private_key_brief = f"See {_PRIVATE_KEY_MARKER} below."
+
+    seen: list[DelegationBeforeDispatchContext] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def deny_steering(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(ctx)
+        ctx.deny("Do not steer this child.")
+
+    view = publish_hook_plugin(config, paths, "steering-policy", [deny_steering])
+    context = replace(_context_for(config, paths), hooks=HookBindings(registry=view.hooks))
+    with (
+        tool_runtime_context(context),
+        steering_channel(
+            storage_root=paths.storage_root,
+            subagent_id=subagent_id,
+            job_id=subagent_id,
+            child_agent_name="child",
+            caller_agent_name="leader",
+            owner=context.execution_identity,
+            caller_depth=0,
+            storage_bindings={},
+            title="Report",
+            peers=lambda _prefix: (),
+            model_provider=lambda: "default",
+            resolved_model_provider=lambda: "cheap",
+            has_persona_override=True,
+            has_tool_override=True,
+            dedicated_worker=True,
+            has_fork=True,
+            session_id=f"delegate:leader:child:{subagent_id}",
+        ) as channel,
+    ):
+        result = await tools.steer_subagent(subagent_id=subagent_id, message=private_key_brief)
+        queued = channel.drain()
+
+    assert "Do not steer this child." in str(result)
+    assert not queued
+    [dispatch] = seen
+    assert (dispatch.operation, dispatch.task, dispatch.subagent_id) == ("steer", private_key_brief, subagent_id)
+    assert (dispatch.requested_model, dispatch.resolved_model) == ("default", "cheap")
+    assert dispatch.session_id == f"delegate:leader:child:{subagent_id}"
+    assert (dispatch.has_persona_override, dispatch.dedicated_worker, dispatch.has_fork) == (True, True, True)
+    assert dispatch.has_tool_override
+
+
+@pytest.mark.asyncio
+async def test_a_steer_policy_sees_the_childs_authoring_facts(tmp_path: Path) -> None:
+    """A steer dispatch policy sees the persona, worker, and fork facts of the child it steers, not defaults."""
+    tools, config, paths = _tools(tmp_path)
+    persona = SubagentPersona(source_kind="inline", source_name="", system_prompt="Stay abstract.")
+    subagent_id = _stored_child(
+        paths,
+        status="running",
+        persona=persona,
+        dedicated_worker=True,
+        forked_from_subagent_id="b" * 32,
+    )
+    seen: list[dict[str, object]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def capture_facts(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(
+            {
+                "has_persona_override": ctx.has_persona_override,
+                "dedicated_worker": ctx.dedicated_worker,
+                "has_fork": ctx.has_fork,
+            },
+        )
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [capture_facts])
+    config.plugins = [entry for entry in config.plugins if entry.path != "./plugins/policy-plugin"]
+    _PUBLISHED_REGISTRIES.append(view.hooks)
+    try:
+        context = _context_for(config, paths)
+        with (
+            tool_runtime_context(context),
+            steering_channel(
+                storage_root=paths.storage_root,
+                subagent_id=subagent_id,
+                job_id=subagent_id,
+                child_agent_name="child",
+                caller_agent_name="leader",
+                owner=context.execution_identity,
+                caller_depth=0,
+                storage_bindings={},
+                title="Report",
+                peers=lambda _prefix: (),
+                has_persona_override=True,
+                dedicated_worker=True,
+                has_fork=True,
+            ),
+        ):
+            result = await tools.steer_subagent(subagent_id=subagent_id, message="Focus on the rollout plan.")
+    finally:
+        _PUBLISHED_REGISTRIES.clear()
+
+    assert "queued" in str(result)
+    assert seen == [{"has_persona_override": True, "dedicated_worker": True, "has_fork": True}]
+
+
+@pytest.mark.asyncio
+async def test_a_steer_approved_for_one_model_is_refused_on_another(tmp_path: Path) -> None:
+    """A queued note whose approved model differs from the child's current model is asked again before delivery.
+
+    The child switched models after the note was queued, so the policy that approved it for the old model does not
+    carry: the note is refused on the new route instead of reaching it.
+    """
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    _, config, _ = _tools(tmp_path)
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def deny_on_other(ctx: DelegationBeforeDispatchContext) -> None:
+        if ctx.resolved_model == "other":
+            ctx.deny("Steering is only allowed on the default model.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [deny_on_other])
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="other",
+        requested_model_name="other",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="child",
+        hook_registry=view.hooks,
+    )
+    observation = ChildRunObservation(child, None, tool_context=context)
+    note = SteeringNote(
+        seq=1,
+        message="Focus on the rollout plan.",
+        caller_agent_name="leader",
+        created_at="2026-12-27T00:00:00+00:00",
+        approved_requested_model="default",
+        approved_resolved_model="default",
+    )
+
+    peer = replace(note, seq=2, sender_id="b" * 32, sender_title="Peer", approved_requested_model=None)
+    with tool_runtime_context(context):
+        delivered = await _recheck_steering_models(observation, (note, peer))
+
+    assert delivered == (peer,)
+
+
+@pytest.mark.asyncio
+async def test_a_steer_approved_for_the_current_model_is_delivered(tmp_path: Path) -> None:
+    """A queued note whose approved model still matches the child's current model is delivered without a recheck."""
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    _, config, _ = _tools(tmp_path)
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def deny_on_other(ctx: DelegationBeforeDispatchContext) -> None:
+        if ctx.resolved_model == "other":
+            ctx.deny("Steering is only allowed on the default model.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [deny_on_other])
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="default",
+        requested_model_name="default",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="child",
+        hook_registry=view.hooks,
+    )
+    observation = ChildRunObservation(child, None, tool_context=context)
+    note = SteeringNote(
+        seq=1,
+        message="Focus on the rollout plan.",
+        caller_agent_name="leader",
+        created_at="2026-12-27T00:00:00+00:00",
+        approved_requested_model="default",
+        approved_resolved_model="default",
+    )
+
+    with tool_runtime_context(context):
+        delivered = await _recheck_steering_models(observation, (note,))
+
+    assert delivered == (note,)
+
+
+@pytest.mark.asyncio
+async def test_a_model_changed_during_steer_policy_wait_is_rechecked_before_delivery(tmp_path: Path) -> None:
+    """The note keeps the model pair checked before an awaited hook, not a newer pair read at enqueue time."""
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    config = _make_config(
+        {
+            "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
+            "child": AgentConfig(display_name="Child"),
+        },
+    )
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+    entered, release = asyncio.Event(), asyncio.Event()
+    checked_models: list[str | None] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def hold_old_and_deny_new(ctx: DelegationBeforeDispatchContext) -> None:
+        checked_models.append(ctx.resolved_model)
+        if ctx.resolved_model == "default":
+            entered.set()
+            await release.wait()
+        else:
+            ctx.deny("The new model may not receive steering.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [hold_old_and_deny_new])
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="leader",
+        hook_registry=view.hooks,
+    )
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        agent_workspace_root_path(paths.storage_root, "leader"),
+        execution_identity=_identity(),
+        delegation_executor=default_delegation_executor(),
+    )
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="default",
+        requested_model_name="default",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    with (
+        tool_runtime_context(context),
+        steering_channel(
+            storage_root=paths.storage_root,
+            subagent_id=child.subagent_id,
+            job_id="job",
+            child_agent_name="child",
+            caller_agent_name="leader",
+            owner=context.execution_identity,
+            caller_depth=0,
+            storage_bindings={},
+            title="Report",
+            peers=lambda _prefix: (),
+            model_provider=lambda: child.requested_model_name,
+            resolved_model_provider=lambda: child.model_name,
+        ) as channel,
+    ):
+        pending = asyncio.create_task(tools._enqueue_steering(channel, "Focus on rollout."))
+        await entered.wait()
+        child.requested_model_name = child.model_name = "other"
+        release.set()
+        assert "queued" in str(await pending).lower()
+        note = channel.drain()[0]
+        assert (note.approved_requested_model, note.approved_resolved_model) == ("default", "default")
+        child_context = replace(context, agent_name="child")
+        delivered = await _recheck_steering_models(
+            ChildRunObservation(child, None, tool_context=child_context),
+            (note,),
+        )
+
+    assert delivered == ()
+    assert checked_models == ["default", "other"]
+
+
+@pytest.mark.asyncio
+async def test_stale_steering_without_tool_context_uses_the_job_dispatch_context(tmp_path: Path) -> None:
+    """A job-backed child rechecks a stale note from its saved dispatch inputs before any tool context exists."""
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    _, config, _ = _tools(tmp_path)
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+    checked: list[str | None] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def deny_other(ctx: DelegationBeforeDispatchContext) -> None:
+        checked.append(ctx.resolved_model)
+        if ctx.resolved_model == "other":
+            ctx.deny("The new model may not receive steering.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [deny_other])
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="child",
+        hook_registry=view.hooks,
+    )
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="other",
+        requested_model_name="other",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    note = SteeringNote(
+        seq=1,
+        message="Focus on rollout.",
+        caller_agent_name="leader",
+        created_at="2026-12-27T00:00:00+00:00",
+        approved_requested_model="default",
+        approved_resolved_model="default",
+        caller_depth=0,
+    )
+
+    with tool_runtime_context(context):
+        delivered = await _recheck_steering_models(
+            ChildRunObservation(child, None, dispatch_config=config, runtime_paths=paths),
+            (note,),
+        )
+
+    assert delivered == ()
+    assert checked == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_steering_recheck_preserves_the_checked_caller_depth(tmp_path: Path) -> None:
+    """A model change must not turn top-level parent steering into a nested-depth policy dispatch."""
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    _, config, _ = _tools(tmp_path)
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+    depths: list[int] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def capture_depth(ctx: DelegationBeforeDispatchContext) -> None:
+        depths.append(ctx.depth)
+        if ctx.depth > 0:
+            ctx.deny("Nested steering is denied.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [capture_depth])
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="other",
+        requested_model_name="other",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="child",
+        hook_registry=view.hooks,
+    )
+    note = SteeringNote(
+        seq=1,
+        message="Focus on rollout.",
+        caller_agent_name="leader",
+        created_at="2026-12-27T00:00:00+00:00",
+        approved_requested_model="default",
+        approved_resolved_model="default",
+        caller_depth=0,
+    )
+
+    with tool_runtime_context(context):
+        delivered = await _recheck_steering_models(ChildRunObservation(child, None, tool_context=context), (note,))
+
+    assert delivered == (note,)
+    assert depths == [0]
+
+
+@pytest.mark.asyncio
+async def test_allowed_named_child_dispatches_once_with_its_own_model_fence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An allowed start crosses the policy boundary once, even when caller and child fences do not overlap."""
+    tools, config, paths = _tools(tmp_path)
+    config.memory.backend = "none"
+    config.models["cloud"] = ModelConfig(provider="openai", id="cloud")
+    config.agents["leader"].allowed_models = ["default"]
+    config.agents["child"].model = "cloud"
+    config.agents["child"].allowed_models = ["cloud"]
+    entity_ids(config, paths)
+    child = ScriptedModel([answer("Plan complete")])
+    monkeypatch.setattr(registry, "_build_adapter", lambda _model, *_args, **_kwargs: child)
+    seen: list[tuple[str, str | None, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def observe(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.resolved_model, ctx.task))
+
+    view = publish_hook_plugin(config, paths, "observe-delegation", [observe])
+    context = replace(_context_for(config, paths), hooks=HookBindings(registry=view.hooks))
+    with tool_runtime_context(context), agent_ai_policy_scope(config, "leader"):
+        result = await tools.run_subagent(agent_name="child", task="Plan the rollout")
+
+    assert "Plan complete" in str(result)
+    assert len(child.requests) == 1
+    assert seen == [("start", "cloud", "Plan the rollout")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["pending", "turn"])
+async def test_mailbox_refusal_does_not_emit_dispatch_policy(tmp_path: Path, limit: str) -> None:
+    """A deterministic capacity or per-turn refusal does not call the policy hook."""
+    tools, config, paths = _tools(tmp_path)
+    seen: list[str] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def observe(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(ctx.task)
+
+    view = publish_hook_plugin(config, paths, "observe-mailbox", [observe])
+    context = replace(_context_for(config, paths), hooks=HookBindings(registry=view.hooks))
+    subagent_id = "a" * 32
+    with (
+        tool_runtime_context(context),
+        steering_channel(
+            storage_root=paths.storage_root,
+            subagent_id=subagent_id,
+            job_id=subagent_id,
+            child_agent_name="child",
+            caller_agent_name="leader",
+            owner=context.execution_identity,
+            caller_depth=0,
+            storage_bindings={},
+            title="Report",
+            peers=lambda _prefix: (),
+        ) as channel,
+    ):
+        for _ in range(MAX_PENDING_STEERS if limit == "pending" else MAX_TOTAL_STEERS_PER_TURN):
+            assert isinstance(channel.enqueue("Already approved"), SteeringReceipt)
+            if limit == "turn":
+                channel.drain()
+        result = await tools.steer_subagent(subagent_id=subagent_id, message="Cannot fit")
+    assert ("pending" if limit == "pending" else "limit") in result
+    assert seen == []

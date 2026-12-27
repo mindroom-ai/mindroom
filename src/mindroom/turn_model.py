@@ -214,6 +214,7 @@ def resolve_team_turn_models(
     if explicit is None and scope.entity in config.teams:
         explicit = _thread_model(config, runtime_paths, scope)
     if explicit is not None:
+        team_source: ModelSelectionSource = "explicit"
         team_requested = explicit
         member_requested = dict.fromkeys(member_names, explicit)
     else:
@@ -226,23 +227,23 @@ def resolve_team_turn_models(
             )[0]
             for member in member_names
         }
-    # Check every requested model against its owner's fence before budgeting, so a disallowed choice refuses the
-    # turn instead of being silently swapped for an allowed budget fallback.
-    if scope.entity is not None:
-        _require_allowed(config, scope.entity, team_requested, source="explicit" if explicit is not None else team_source)
+    # Coordinators share context with participating members, even without an authored team entity.
+    coordinator_entities = (*member_names, scope.entity) if scope.entity is not None else member_names
+    source = "explicit" if explicit is not None else team_source
+    for entity in coordinator_entities:
+        _require_allowed(config, entity, team_requested, source=source)
     for member, requested in member_requested.items():
         _require_allowed(config, member, requested, source="explicit" if explicit is not None else "member")
     budgeted = {
         name: _budgeted(config, runtime_paths, name, budget) for name in {team_requested, *member_requested.values()}
     }
-    if budget is not None:
-        # A budget swap is a choice this turn runs, so it answers to the same fence as every other source.
-        if scope.entity is not None and budgeted[team_requested] != team_requested:
-            _require_allowed(config, scope.entity, budgeted[team_requested], source="budget")
-        for member, chosen in member_requested.items():
-            if budgeted[chosen] != chosen:
-                _require_allowed(config, member, budgeted[chosen], source="budget")
     team_model_name = budgeted[team_requested]
+    if team_model_name != team_requested:
+        for entity in coordinator_entities:
+            _require_allowed(config, entity, team_model_name, source="budget")
+    for member, chosen in member_requested.items():
+        if budgeted[chosen] != chosen:
+            _require_allowed(config, member, budgeted[chosen], source="budget")
     return TeamTurnModelSelection(
         team_model_name=team_model_name,
         member_model_names={member: budgeted[name] for member, name in member_requested.items()},

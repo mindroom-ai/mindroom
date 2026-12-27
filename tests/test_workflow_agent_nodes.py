@@ -1906,7 +1906,7 @@ async def test_narrowed_copy_is_offered_the_tools_its_call_lists_and_no_other(
 @pytest.mark.parametrize(
     ("options", "refusal"),
     [
-        ({"model": "opus5"}, "Cannot delegate: Unknown model 'opus5'. Available models: default."),
+        ({"model": "opus5"}, "Cannot delegate: Unknown model 'opus5'."),
         ({"agent": "stranger"}, "Cannot delegate to 'stranger': it is no longer an allowed target."),
         ({"agent": "nobody"}, "Cannot delegate to 'nobody': that agent is not allowed to reply to you."),
         ({"tools": ["shell"]}, "tools, skills and knowledge narrow a copy only together with system_prompt=."),

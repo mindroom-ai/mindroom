@@ -1319,7 +1319,7 @@ async def test_child_job_rechecks_its_switched_model_at_approval(
     else:
         assert report.written == []
         assert len(alternate.requests) == 1
-        assert "Cannot delegate: model is not allowed. Allowed models: default." in result
+        assert "Cannot delegate: model is not allowed." in result
         assert "alternate" not in result
 
 

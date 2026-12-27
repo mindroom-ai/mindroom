@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import AIPolicyError
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.llm.errors import (
     PROVIDER_LOGIN_REQUIRED,
     SAFEGUARD_REFUSAL,
@@ -225,7 +226,7 @@ async def _sendable(
         if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
             sent = sent.without_optional_tail()
             fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
-    except ModelStageError:
+    except (ModelPolicyError, ModelStageError):
         raise
     except Exception as error:
         logger.warning(

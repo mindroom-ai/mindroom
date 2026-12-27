@@ -1834,7 +1834,7 @@ agents:
 | `role` | string | `""` | System prompt describing the agent's purpose and expertise |
 | `model` | string | `"default"` | Key of an entry under `models:` |
 | `allow_ai_tags` | list of tags, `"any"`, or `null` | `null` | Restrict AI destinations for this agent; see [Agent Trust Zones](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) |
-| `allowed_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) this agent's own turns and internal calls may run, including its reply, cheap, compaction, listening, and skill-review models and any fallback chain they reach; `null` allows every configured model. A `name@level` variant is allowed when its base alias is. A saved thread or room override, an explicit choice, or a budget switch outside the list refuses the turn instead of running another model. A configured team runs the intersection of its members' lists |
+| `allowed_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) this agent may run; `null` imposes no alias restriction |
 | `cheap_model` | string or null | `null` | Cheaper model key this agent may switch to; used by `cold_cache`. Inherits `defaults.cheap_model`. See [Cold-Cache Model](https://docs.mindroom.chat/configuration/models/#cold-cache-model) |
 | `default_subagent_model` | string or null | `null` | Alias under `models:` (optionally `name@level`) for new self-copies started by `run_subagent` (when the agent lists itself in `delegate_to`) or workflow `agent()` when neither the call nor its profile specifies a model. Delegations to other named agents are unaffected, `continue_subagent` keeps the child's saved model, and changes apply only to new self-copies |
 | `allowed_subagent_models` | list of strings or null | `null` | Nonempty list of distinct aliases under `models:` (without `@<level>`) that this agent may select for subagents and workflow `agent()` calls, including follow-ups; `null` allows all configured models. If this agent can run self-copies, include its own model alias or set `default_subagent_model` to an allowed model. To delegate to a named agent whose own model is outside the list, pass an allowed `model` explicitly |
@@ -1885,6 +1885,12 @@ agents:
 | `named_workers` | int, >= 0 | `0` | Maximum [named shell workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) per requester; `0` disables named workers |
 | `thread_workers` | bool | `false` | Opt in to [per-thread compute](https://docs.mindroom.chat/deployment/sandbox-proxy/#thread-workers) on dedicated backends without changing workspace or credential scope. |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
+
+`allowed_models` applies to replies, cheap-model switches, compaction, listening, memory extraction, skill review, and their provider fallbacks.
+A `name@level` variant is allowed when its base alias is allowed.
+A saved override, explicit choice, or budget swap outside the fence refuses the turn rather than silently choosing another model.
+A configured team uses the intersection of its fenced members' aliases for the coordinator.
+Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags) instead.
 
 Primary Kubernetes requires `worker_scope: user_agent` or `private.per: user_agent` for named shell workers.
 [Auxiliary scratch beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary) keeps the agent's existing worker and Agent Keys scopes and requires an explicitly trusted local shell.
@@ -18486,8 +18492,11 @@ For a personal agent template, see [Personal Agents](https://docs.mindroom.chat/
 Subagents may delegate further through their own `delegate_to`, up to a maximum depth of 3.
 
 `allowed_models` on the calling agent limits the models its own turns and internal calls may run, which is how an agent whose private history must stay local keeps a cloud model away from it; see [Agent Configuration](https://docs.mindroom.chat/configuration/agents/).
+Mem0 `memory.llm` and embedders are not `models:` aliases and are gated by [`allow_ai_tags`](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
 A named child is checked against the child's own `allowed_models`, while the caller's `allowed_subagent_models` separately limits which models it may ask for.
-To keep private content out of what a child reads, add a `delegation:before_dispatch` [policy hook](https://docs.mindroom.chat/hooks/#policy) that denies a brief carrying it; a denial reaches the model as the tool result and creates no child.
+A `delegation:before_dispatch` [policy hook](https://docs.mindroom.chat/hooks/#policy) can inspect and deny the task text before dispatch.
+A denial reaches the model as the tool result and does not start a child turn.
+Forks can also carry copied history, which is not part of the task text; a hook can deny forked dispatches using `ctx.has_fork`.
 
 ```yaml
 agents:
@@ -18635,7 +18644,7 @@ Common errors:
 - `Cannot delegate to '<name>'. Allowed subagents: ...` - the target is not in the caller's `delegate_to`.
 - `Cannot delegate to '<name>': that agent is not allowed to reply to you.` - the requester is not allowed to use the target agent under its [access settings](https://docs.mindroom.chat/authorization/).
 - `at_turn` requires `fork_of` and a positive number no higher than the number of completed turns.
-- `Cannot delegate: Unknown model '<model>'. Available models: ...` - `model` is not an alias in `models:`.
+- `Cannot delegate: Unknown model '<model>'.` means `model` is not an alias in `models:`.
 - `Cannot delegate: the maximum delegation depth was reached.` - the chain of subagents is already 3 deep.
 - `Subagent ID prefix "<prefix>" matches several subagents in this conversation: <id1>, <id2>. Pass the full ID.` - the prefix matched more than one of this caller's subagents in the conversation.
 - `Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up.` - the child's previous turn has not finished.
@@ -25131,7 +25140,8 @@ A hook with `rooms` set never fires for `config:reloaded` or for custom events e
   Every agent and team in a room emits `message:received` and `reaction:received` for the same Matrix event, so the hook runs once for each of them.
 - `"room"` runs the hook for one MindRoom account in the room only.
   A `message:received` or `reaction:received` hook runs once per Matrix event, for the first agent or team that receives the event and may answer its sender, so the emitting entity (`ctx.envelope.agent_name` or `ctx.agent_name`, respectively) can be any of them.
-  Any other event is emitted by the one agent or team it concerns, and the hook runs only when that is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
+  A `delegation:before_dispatch` hook runs at each admission in a room, even when the caller is not the room steward.
+  For all other events, the hook runs only when the emitter is the MindRoom account with the highest power level in the room, the lowest Matrix ID among equals.
   In a room MindRoom created, that is MindRoom's own account, so a room-scoped `message:after_response` hook sees only that account's replies.
   Do not use this scope on `agent:started`, `agent:stopped`, or `bot:ready`, which belong to no single room.
   `agents` cannot be set with this scope.
@@ -25254,11 +25264,13 @@ After resume, the model must request any skipped calls again.
 ### Policy
 
 Used by `contact:before_send` and `delegation:before_dispatch`.
-Hooks run one after another in priority order, and each sees the text the previous hook left in `ctx.text`.
-A hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
+Policy hooks run one after another in priority order.
+Each contact hook sees the text the previous hook left in `ctx.text`.
+A contact hook leaves the message alone, calls `ctx.rewrite(text)` to send different text, calls `ctx.revise(feedback)` to send nothing and give the agent the feedback so it can write a new message, or calls `ctx.deny(reason)` to send nothing and give the agent the reason.
 The first `revise` or `deny` stops the chain.
-Unlike a gate, a policy fails closed: a hook that fails or times out denies the message.
-A `delegation:before_dispatch` hook cannot rewrite anything: it sees one resolved delegation and may only `deny()` it, so what a policy allows runs exactly as MindRoom resolved it.
+Unlike a gate, a policy fails closed: a hook that fails or times out denies the operation.
+Unlike contact hooks, `delegation:before_dispatch` is deny-only.
+It sees a resolved delegation and can refuse it with `deny()`, but cannot rewrite the task or change where it goes.
 
 ```python
 from mindroom.plugin_api import hook
@@ -25450,7 +25462,7 @@ async def stop_when_checked(ctx: AfterAnswerContext) -> None:
 | `tool:after_call` | Observer | `ToolAfterCallContext` | After each tool call returns, raises, or is declined | None | 300 |
 | `judgment:completed` | Observer | `JudgmentCompletedContext` | After a tool-free judgment answers, abstains, fails, or is cancelled; dispatched in the background | None | 500 |
 | `contact:before_send` | Policy | `ContactBeforeSendContext` | Before an agent's message is sent to a contact | `rewrite()`, `revise()`, `deny()` | 10000 |
-| `delegation:before_dispatch` | Policy | `DelegationBeforeDispatchContext` | After a delegation's target, model, and task are resolved, and before any child record, session, or job exists | `deny()` | 10000 |
+| `delegation:before_dispatch` | Policy | `DelegationBeforeDispatchContext` | After the child, model, and task are resolved, before starting or resuming the turn or enqueuing a steer | `deny()` | 10000 |
 | `turn:started` | Observer | `TurnLifecycleContext` | When an agent or team turn starts running, after its enrichment hooks | None | 2000 |
 | `turn:paused` | Observer | `TurnLifecycleContext` | When the turn's reply pauses for a tool approval | None | 3000 |
 | `turn:resumed` | Observer | `TurnLifecycleContext` | When the decided approval resumes the paused turn | None | 2000 |
@@ -25557,6 +25569,7 @@ Custom events default to 1000 ms.
   `ctx.has_persona_override`, `ctx.has_tool_override`, `ctx.dedicated_worker`, and `ctx.has_fork` say whether the resolved dispatch authors or isolates the child beyond its configured target.
   `agents` matches the caller, not the target.
   A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
+  This hook does not cover `subagent.send_peer_message` or `workflow_peers.send_peer_message`, which exchange messages among peers already admitted to the conversation or workflow.
 
 ## Message enrichment (`message:enrich`)
 

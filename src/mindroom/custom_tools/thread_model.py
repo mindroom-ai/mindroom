@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.authorization import addressable_responder_names
-from mindroom.config.model_policy import check_model_allowed, selectable_models
+from mindroom.ai_policy import model_selection_refusal, selectable_models
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
+from mindroom.model_selection_scope import (
+    joined_model_picker_entities,
+    model_selection_targets,
+    resolve_selectable_model,
+)
 from mindroom.thread_models import (
     THREAD_MODEL_STORAGE_ERROR,
     clear_thread_model_override,
@@ -19,13 +23,9 @@ from mindroom.thread_models import (
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tools.native_helpers import validate_action_params
-from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
+from mindroom.turn_model import TurnBudget
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -72,25 +72,31 @@ class ThreadModelTools(Toolkit):
         return context, context.resolved_thread_id
 
     @staticmethod
-    def _addressable_entities(context: ToolRuntimeContext) -> tuple[str, ...]:
-        return addressable_responder_names(
-            context.requester_id,
-            context.room_id,
-            context.config,
-            context.runtime_paths,
-            context.require_agent_reply_memberships(),
+    def _responders(context: ToolRuntimeContext) -> tuple[str, ...]:
+        room = context.room if context.room is not None else context.client.rooms.get(context.room_id)
+        if room is None:
+            return ()
+        return tuple(
+            name
+            for name, _ in joined_model_picker_entities(
+                room,
+                context.requester_id,
+                context.current_config,
+                context.runtime_paths,
+                context.require_agent_reply_memberships(),
+            )
         )
 
-    @classmethod
-    def _available_models(cls, context: ToolRuntimeContext) -> list[str]:
-        """Return live models every addressed entity and any delegated caller grant allow."""
-        available = context.current_config.models.keys() & selectable_models(
-            context.current_config,
-            cls._addressable_entities(context),
+    @staticmethod
+    def _storage_targets(context: ToolRuntimeContext, responders: tuple[str, ...]) -> tuple[str, ...]:
+        return model_selection_targets(
+            responders,
+            requester_id=context.requester_id,
+            room_id=context.room_id,
+            config=context.current_config,
+            runtime_paths=context.runtime_paths,
+            membership_index=context.require_agent_reply_memberships(),
         )
-        if (allowed := cls._child_allowed_models(context)) is not None:
-            available &= allowed
-        return sorted(available)
 
     @staticmethod
     def _child_allowed_models(context: ToolRuntimeContext, *, immediate: bool = False) -> frozenset[str] | None:
@@ -118,8 +124,8 @@ class ThreadModelTools(Toolkit):
     ) -> str | ToolOutcome:
         """List models or inspect, switch, or reset this thread's model override.
 
-        - `list`: list models the addressed entities may run, with providers and reasoning levels (works outside a thread).
-        - `get`: inspect this thread's active/stale model override and the models its addressed entities may run.
+        - `list`: list configured models, providers, and reasoning levels (works outside a thread).
+        - `get`: inspect this thread's active/stale model override.
         - `switch`: set thread model to `model_name` (`name` or `name@level`) until reset; `when` is `next-turn` (default) or `after-toolcall` to continue this reply now.
         - `reset`: clear override, restoring room selection.
         """
@@ -149,32 +155,42 @@ class ThreadModelTools(Toolkit):
             )
         return await self._switch_thread_model(model_name.strip(), when=resolved_when)
 
+    def _offered(self, context: ToolRuntimeContext, responders: tuple[str, ...]) -> frozenset[str]:
+        allowed = selectable_models(context.current_config, responders) if responders else frozenset()
+        child = self._child_allowed_models(context)
+        return allowed if child is None else allowed & child
+
     async def _list_models(self) -> str:
         if isinstance(context := tool_context_or_error(self._payload, "Thread model"), str):
             return context
-        available = self._available_models(context)
-        models = []
-        for name in available:
-            model = context.current_config.models[name]
-            models.append(
+        allowed = self._offered(context, self._responders(context))
+        return self._payload(
+            "ok",
+            action="list",
+            models=[
                 {
                     "name": name,
                     "provider": model.provider,
                     "model_id": model.id,
                     **({"reasoning": model.reasoning.model_dump()} if model.reasoning else {}),
-                },
-            )
-        return self._payload("ok", action="list", models=models)
+                }
+                for name, model in sorted(context.current_config.models.items())
+                if name in allowed
+            ],
+        )
 
     async def _get_thread_model(self) -> str:
         resolved = self._thread_context()
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
-        override = resolve_thread_model_override(context.runtime_paths, thread_id, config=context.config)
+        override = resolve_thread_model_override(context.runtime_paths, thread_id, config=context.current_config)
+        responders = self._responders(context)
+        allowed = self._offered(context, responders)
+        entities = self._storage_targets(context, responders)
         stale_fields: dict[str, object] = {}
-        if override.stale:
-            stale_fields["stale_overrides"] = override.stale
+        if stale := {entity: name for entity, name in override.stale.items() if entity in entities}:
+            stale_fields["stale_overrides"] = stale
             stale_fields["note"] = (
                 "Stale overrides name models that are no longer configured, so room-level model selection applies "
                 "to those entities."
@@ -183,12 +199,46 @@ class ThreadModelTools(Toolkit):
             "ok",
             action="get",
             thread_id=thread_id,
-            overrides=override.active,
-            available_models=self._available_models(context),
+            overrides={
+                entity: name
+                for entity, name in override.active.items()
+                if entity in entities and split_model_reference(name)[0] in allowed
+            },
+            available_models=sorted(allowed),
             **stale_fields,
         )
 
-    async def _switch_thread_model(
+    @staticmethod
+    def _resolve_switch(
+        context: ToolRuntimeContext,
+        model_name: str,
+        switchable: frozenset[str],
+        *,
+        immediate: bool,
+    ) -> str:
+        # A removed model must not be saved, and this turn cannot switch to one added after it started.
+        current = context.current_config
+        config = context.config if immediate else current
+        for catalog in (current.models, config.models):
+            if model_name not in catalog:
+                reason = unsupported_level_message(catalog, model_name) or f"Unknown model '{model_name}'"
+                message = f"{reason}."
+                raise ValueError(message)
+        budget = TurnBudget(context.budget_monitor, context.requester_id, log_fallback=False)
+        resolved = resolve_selectable_model(current, context.runtime_paths, model_name, switchable, budget)
+        if immediate:
+            resolved = resolve_selectable_model(
+                config,
+                context.runtime_paths,
+                model_name,
+                switchable,
+                replace(budget, log_fallback=True),
+            )
+            if resolved not in current.models:
+                raise ValueError(model_selection_refusal(resolved))
+        return resolved
+
+    async def _switch_thread_model(  # noqa: C901, PLR0911 - one answer per refusal or switch outcome
         self,
         model_name: str,
         *,
@@ -201,56 +251,35 @@ class ThreadModelTools(Toolkit):
         fixed_model = when == "after-toolcall" and context._resumed_team_reply and running_child_run() is None
         if fixed_model:
             when = "next-turn"
-        # The turn runs on its own config while live reloads move on: a model removed since must not be saved for
-        # later turns, and this turn cannot continue on one added since.
         current = context.current_config
-        entity_names = self._addressable_entities(context)
-        # One override covers every entity the requester may address, so it must suit all of them. The fence is read
-        # from the live config, so a reload that tightened a fence since the turn started cannot save an override the
-        # new fence would refuse for later turns.
-        switchable = current.models.keys() & selectable_models(current, entity_names)
-        allowed = self._child_allowed_models(context, immediate=when == "after-toolcall")
-        if allowed is not None:
-            switchable &= allowed
-        available = sorted(switchable)
-        refusal = _fence_refusal(current, model_name, entity_names) or _switch_refusal(
-            model_name,
-            current.models,
-            current.models,
-            allowed,
-            available,
-        )
-        if refusal is not None:
-            return self._payload(
-                "error",
-                action="switch",
-                message=refusal,
-                available_models=available,
-            )
+        responders = self._responders(context)
+        if not responders:
+            return self._payload("error", action="switch", message="This thread is unavailable for model selection.")
+        immediate = when == "after-toolcall"
+        # The current turn can belong to an unjoined child; only an immediate switch runs its model.
+        entities = (*responders, context.agent_name) if immediate else responders
+        switchable = selectable_models(current, entities)
+        if immediate:
+            switchable &= selectable_models(context.config, entities)
+        child = self._child_allowed_models(context, immediate=immediate)
+        # The caller's grant controls the alias the child can request, not the requester's budget swap.
+        # Do not distinguish nonexistent aliases from aliases outside that grant.
+        if child is not None and split_model_reference(model_name)[0] not in child:
+            return self._payload("error", action="switch", message="Model is not allowed.")
+        try:
+            budgeted_model_name = self._resolve_switch(context, model_name, switchable, immediate=immediate)
+        except ValueError as error:
+            return self._payload("error", action="switch", message=str(error))
         try:
             set_thread_model_override(
                 context.runtime_paths,
                 thread_id=thread_id,
                 model_name=model_name,
-                entity_names=entity_names,
-                config=context.config,
+                entity_names=self._storage_targets(context, responders),
+                config=current,
             )
         except OSError:
             return self._payload("error", action="switch", message=THREAD_MODEL_STORAGE_ERROR)
-        # A switch reads the config it takes effect in: the turn's own for the current response, the current one for
-        # later turns.
-        config = context.config if when == "after-toolcall" else current
-        budgeted_model_name = resolve_turn_model(
-            config,
-            context.runtime_paths,
-            ModelScope(entity=context.agent_name, explicit=model_name),
-            # Only a switch for the current response chooses a reply model now.
-            TurnBudget(
-                monitor=context.budget_monitor,
-                requester_id=context.requester_id,
-                log_fallback=when == "after-toolcall",
-            ),
-        ).model_name
         if when == "after-toolcall":
             fields: dict[str, object] = {
                 "note": "The current response will continue with the new model after this tool call.",
@@ -287,7 +316,7 @@ class ThreadModelTools(Toolkit):
             note = "The new model applies from the next message in this thread."
         if fixed_model:
             note = f"This reply can't change models now. {note}"
-        model = config.models[model_name]
+        model = current.models[model_name]
         return self._payload(
             "ok",
             action="switch",
@@ -304,13 +333,13 @@ class ThreadModelTools(Toolkit):
         if isinstance(resolved, str):
             return resolved
         context, thread_id = resolved
-        entity_names = self._addressable_entities(context)
+        entity_names = self._storage_targets(context, self._responders(context))
         try:
             cleared = clear_thread_model_override(
                 context.runtime_paths,
                 thread_id,
                 entity_names=entity_names,
-                config=context.config,
+                config=context.current_config,
             )
         except OSError:
             return self._payload("error", action="reset", message=THREAD_MODEL_STORAGE_ERROR)
@@ -320,40 +349,3 @@ class ThreadModelTools(Toolkit):
             thread_id=thread_id,
             cleared=cleared,
         )
-
-
-def _fence_refusal(config: Config, model_name: str, entity_names: tuple[str, ...]) -> str | None:
-    """Return why no addressable entity may run ``model_name``, naming the ones whose fence refuses it."""
-    refused = [
-        entity
-        for entity in entity_names
-        if check_model_allowed(config, entity, model_name, site="thread model switch") is not None
-    ]
-    if not refused:
-        return None
-    allowed = ", ".join(sorted(selectable_models(config, entity_names))) or "none"
-    return f"`{model_name}` is not allowed for {', '.join(refused)}; the models you may set here are: {allowed}."
-
-
-def _switch_refusal(
-    model_name: str,
-    original: Mapping[str, ModelConfig],
-    current: Mapping[str, ModelConfig],
-    allowed: frozenset[str] | None,
-    available: list[str],
-) -> str | None:
-    if allowed is None:
-        message = f"Unknown model '{model_name}'."
-    else:
-        choices = ", ".join(available)
-        message = (
-            f"Model is not allowed. Allowed models: {choices}."
-            if choices
-            else "Model is not allowed. No allowed models are available for this turn."
-        )
-        if split_model_reference(model_name)[0] not in allowed:
-            return message
-    if model_name in original and model_name in current:
-        return None
-    reason = unsupported_level_message(current, model_name)
-    return f"{reason}." if reason else message

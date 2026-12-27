@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, TypedDict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
@@ -14,13 +15,15 @@ from aiohttp import web
 
 from mindroom import model_selection
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.commands.handler import handle_command
 from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
 from mindroom.commands.parsing import command_parser
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig, ReasoningConfig
+from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.message_target import MessageTarget
 from mindroom.model_selection import command_result_content_to_dict
@@ -647,11 +650,20 @@ def resolved_thread_models(config: Config, paths: RuntimePaths) -> dict[str, str
     }
 
 
-def _run_model_command(config: Config, args_text: str, requester_user_id: str) -> str:
+def _run_model_command(
+    config: Config,
+    args_text: str,
+    requester_user_id: str,
+    *,
+    joined_names: tuple[str, ...] | None = None,
+) -> str:
     paths = runtime_paths_for(config)
+    registry = entity_identity_registry(config, paths)
+    names = (*config.agents, *config.teams) if joined_names is None else joined_names
+    client = picker_client(config, paths, requester_user_id, *(registry.current_id(name).full_id for name in names))
     text, _ = handle_model_command(
         args_text,
-        client=picker_client(config, paths),
+        client=client,
         config=config,
         runtime_paths=paths,
         membership_index=AgentReplyMembershipIndex(),
@@ -760,7 +772,7 @@ async def test_structured_picker_keeps_the_selection_of_entities_the_requester_c
         assert resolved_thread_models(config, paths) == expected, (requester_user_id, operation)
 
 
-def test_model_show_names_the_entities_each_thread_override_governs(tmp_path: Path) -> None:
+def test_model_show_does_not_expose_other_responders_overrides(tmp_path: Path) -> None:
     """Showing the thread's overrides must not claim one for an entity it does not apply to."""
     config = restricted_config(tmp_path)
     _run_model_command(config, "expensive", OTHER)
@@ -768,8 +780,8 @@ def test_model_show_names_the_entities_each_thread_override_governs(tmp_path: Pa
 
     shown = _run_model_command(config, "", USER)
 
-    assert "- `cheap` (openai cheap-model) for `helper`\n" in shown
-    assert "- `expensive` (openai expensive-model) for `restricted`\n" in shown
+    assert "This thread has a shared override: `cheap`." in shown
+    assert "restricted" not in shown
 
 
 def test_model_command_sets_a_model_at_a_level_and_lists_the_levels(tmp_path: Path) -> None:
@@ -782,7 +794,7 @@ def test_model_command_sets_a_model_at_a_level_and_lists_the_levels(tmp_path: Pa
     assert resolved_thread_models(config, paths)["helper"] == "cheap@high"
     rejected = _run_model_command(config, "cheap@xhigh", USER)
     assert rejected.startswith("❌ unsupported level 'xhigh' for cheap; supported: low, high.")
-    assert "- `cheap` (openai cheap-model; levels: low, high; default low)\n" in rejected
+    assert "Available models:" not in rejected
     assert resolved_thread_models(config, paths)["helper"] == "cheap@high"
 
 
@@ -791,10 +803,9 @@ async def test_thread_override_leaves_entities_the_requester_cannot_address(tmp_
     """A member excluded by an agent's access cannot switch the model that agent uses in the thread."""
     config = restricted_config(tmp_path)
     paths = runtime_paths_for(config)
-    client = AsyncMock(spec=nio.AsyncClient)
-    client.user_id = entity_identity_registry(config, paths).current_id("router").full_id
-    client.device_id = "DEVICE"
-    room = nio.MatrixRoom(ROOM, client.user_id)
+    registry = entity_identity_registry(config, paths)
+    client = picker_client(config, paths, USER, *(registry.current_id(name).full_id for name in config.agents))
+    room = client.rooms[ROOM]
     event = root_event(event_id="$command", content={"body": "!model expensive", "msgtype": "m.text"})
     context = make_test_command_handler_context(
         client=client,
@@ -924,7 +935,10 @@ async def test_typed_model_command_is_acknowledged_like_the_pickers(
 @pytest.mark.asyncio
 async def test_typed_model_command_that_selects_nothing_carries_no_result(tmp_path: Path, body: str) -> None:
     """A listing or a refusal stays an ordinary reply: nothing marks it as a selection."""
-    assert (await _model_command_reply(tmp_path, body, thread_model="leveled"))[1] is None
+    text, result = await _model_command_reply(tmp_path, body, thread_model="leveled")
+    assert result is None
+    if body not in {"!model", "!model list"}:
+        assert "Available models:" not in text
 
 
 @pytest.mark.parametrize("body", ["!model reset", "/model clear"])
@@ -1106,10 +1120,8 @@ def test_thread_override_outside_every_addressable_fence_is_refused(tmp_path: Pa
     config = fenced_config(tmp_path)
     paths = runtime_paths_for(config)
     text = _run_model_command(config, "cloud", USER)
-    assert text.startswith("❌")
-    assert "`cloud` is not allowed for coder" in text
-    # No model suits both fences, so the command names none rather than offering one that would be refused.
-    assert "the models you may set here are: none" in text
+    assert text == "❌ `cloud` is not allowed here."
+    assert "No models are available here." in _run_model_command(config, "list", USER)
     # Nothing was persisted, so the thread keeps inheriting each entity's own model.
     assert _get_thread_model_override(paths, "$root") is None
 
@@ -1146,3 +1158,119 @@ def test_thread_override_allowed_for_every_addressable_entity_is_applied(tmp_pat
         "coder": "shared",
         "planner": "shared",
     }
+
+
+@pytest.mark.asyncio
+async def test_typed_and_structured_commands_share_the_joined_fence(tmp_path: Path) -> None:
+    """An unjoined agent must not block a pick, and a joined denial reveals only the submitted alias."""
+    config = fenced_config(tmp_path)
+    paths = runtime_paths_for(config)
+    registry = entity_identity_registry(config, paths)
+    coder, planner = (registry.current_id(name).full_id for name in ("coder", "planner"))
+    client = picker_client(config, paths, USER, coder)
+    config.agents["planner"].rooms = []
+    assert _run_model_command(config, "local", USER, joined_names=("coder",)).startswith("✅")
+    assert resolve_thread_model_override(paths, "$root", config=config).active == {"coder": "local"}
+
+    async def select(model: str) -> tuple[str, dict | None]:
+        return await handle_structured_model_command(
+            {
+                "io.mindroom.model_selection": {
+                    "version": 1,
+                    "runtime_user_id": client.user_id,
+                    "runtime_device_id": "DEVICE",
+                    "operation": "set",
+                    "model": model,
+                },
+            },
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            membership_index=AgentReplyMembershipIndex(),
+            room_id=ROOM,
+            thread_id="$root",
+            requester_user_id=USER,
+            command_event_id="$command",
+        )
+
+    accepted, _ = await select("local")
+    assert accepted.startswith("✅")
+    client = picker_client(config, paths, USER, coder, planner)
+    denied, result = await select("local")
+    assert denied == "❌ `local` is not allowed here."
+    assert result is not None
+    assert result["io.mindroom.model_selection_result"]["error"] == "`local` is not allowed here."
+    assert _run_model_command(config, "local", USER) == denied
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [False, True])
+async def test_model_command_checks_live_requester_cap_before_changing_override(
+    tmp_path: Path,
+    structured: bool,
+) -> None:
+    """The priced alias fits the only joined fence but the requester's budget fallback does not."""
+    config = fenced_config(tmp_path)
+    paths = runtime_paths_for(config)
+    config.agents["coder"].allowed_models = ["local", "default"]
+    config.models["default"].pricing = ModelPricing(input=1, output=1)
+    config.budgets = BudgetsConfig(fallback_model="cloud", monthly_limit_usd=100)
+    budget = BudgetMonitor(runtime_paths=paths, config_provider=lambda: config)
+    budget.caps.set(USER, 0, updated_by=USER, now=datetime.now(UTC))
+    coder = entity_identity_registry(config, paths).current_id("coder").full_id
+    client = picker_client(config, paths, USER, coder)
+    set_thread_model_override(paths, thread_id="$root", model_name="local", entity_names=("coder",), config=config)
+
+    class CommandArgs(TypedDict):
+        client: nio.AsyncClient
+        config: Config
+        runtime_paths: RuntimePaths
+        membership_index: AgentReplyMembershipIndex
+        room_id: str
+        thread_id: str
+        requester_user_id: str
+        command_event_id: str
+        budget_monitor: BudgetMonitor
+
+    kwargs: CommandArgs = {
+        "client": client,
+        "config": config,
+        "runtime_paths": paths,
+        "membership_index": AgentReplyMembershipIndex(),
+        "room_id": ROOM,
+        "thread_id": "$root",
+        "requester_user_id": USER,
+        "command_event_id": "$command",
+        "budget_monitor": budget,
+    }
+    if structured:
+        text, _ = await handle_structured_model_command(
+            {
+                "io.mindroom.model_selection": {
+                    "version": 1,
+                    "runtime_user_id": client.user_id,
+                    "runtime_device_id": "DEVICE",
+                    "operation": "set",
+                    "model": "default",
+                },
+            },
+            **kwargs,
+        )
+    else:
+        text, _ = handle_model_command("default", **kwargs)
+    assert text == "❌ `cloud` is not allowed here."
+    assert resolve_thread_model_override(paths, "$root", config=config).active == {"coder": "local"}
+
+
+def test_model_show_does_not_claim_different_overrides_are_shared(tmp_path: Path) -> None:
+    """Separate retained choices do not appear as a shared override even when both entities are addressable."""
+    config = restricted_config(tmp_path)
+    _run_model_command(config, "expensive", OTHER)
+    _run_model_command(config, "cheap", USER)
+    config.agents["restricted"].access = ResponderAccessConfig(users=[USER, OTHER])
+
+    shown = _run_model_command(config, "", USER)
+
+    assert shown.startswith("This thread has overrides but no shared selectable override.")
+    paths = runtime_paths_for(config)
+    assert resolved_thread_models(config, paths) == {"helper": "cheap", "restricted": "expensive"}

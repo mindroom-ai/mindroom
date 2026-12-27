@@ -2491,7 +2491,7 @@ def main(args):
 """
     result = await run_workflow(config, agent="coder", storage=tmp_path, source=source)
     assert result.state == WorkflowRunState.COMPLETED, result.error
-    refusal = "Cannot delegate: model is not allowed. Allowed models: fast."
+    refusal = "Cannot delegate: model is not allowed."
     assert result.result == ["Self", "Named", refusal, refusal, "First", "Follow-up"]
     assert len(model.requests) == 4
 

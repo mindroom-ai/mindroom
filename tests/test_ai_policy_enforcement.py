@@ -24,6 +24,7 @@ from mindroom.cli.doctor import _check_memory_config, _check_providers
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.calls import CascadedCallProfile, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.main import Config
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.credentials import sync as credential_keys
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.embeddings.embedder_health import probe_embedder
@@ -388,9 +389,11 @@ def test_secondary_llm_targets_cannot_bypass_policy(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked", ["primary", "backup"])
+@pytest.mark.parametrize("fence", ["ai_tags", "model_aliases"])
 async def test_load_summarizer_uses_reloaded_principal_caps(
     runtime_paths: RuntimePaths,
     blocked: str,
+    fence: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The shared factory refuses a cloud primary or skips a cloud fallback under the new cap."""
@@ -410,7 +413,10 @@ async def test_load_summarizer_uses_reloaded_principal_caps(
     )
     config.models["primary"].fallbacks = ["backup"]
     live = config.model_copy(deep=True)
-    live.agents["agent"].allow_ai_tags = ["local"]
+    if fence == "ai_tags":
+        live.agents["agent"].allow_ai_tags = ["local"]
+    else:
+        live.agents["agent"].allowed_models = ["backup" if blocked == "primary" else "primary"]
     inputs = resolve_history_preparation_inputs(
         config=live,
         history_settings=live.resolve_scope("agent").history_settings,
@@ -420,9 +426,10 @@ async def test_load_summarizer_uses_reloaded_principal_caps(
     primary = summary_model(refusal, model_id="test-primary", provider="OpenAI")
     build = Mock(return_value=primary)
     monkeypatch.setattr(registry, "_build_adapter", build)
+    error_type = AIPolicyError if fence == "ai_tags" else ModelPolicyError
     with (
         agent_ai_policy_scope(config, "agent"),
-        pytest.raises(AIPolicyError, match="primary") if blocked == "primary" else nullcontext(),
+        pytest.raises(error_type, match="primary") if blocked == "primary" else nullcontext(),
     ):
         summarizer = load_summarizer(
             inputs.execution_plan,
@@ -1427,3 +1434,45 @@ async def test_avatar_and_doctor_skip_blocked_destinations(
     with pytest.raises(AssertionError, match=r"httpx\.Client\.send"):
         _check_providers(config, runtime_paths)
     assert forbid_outbound_network == ["httpx.Client.send"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload_fence", [False, True], ids=["fallback-already-outside-fence", "retained-provider"])
+async def test_fallback_does_not_send_history_outside_entity_fence(
+    runtime_paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    reload_fence: bool,
+) -> None:
+    """An outage must not send any requests to a fallback fenced off before or after provider construction."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Local", "model": "local", "allowed_models": ["local", "cloud"]}},
+            "models": {
+                "local": {"provider": "openai", "id": "local", "fallbacks": ["cloud"]},
+                "cloud": {"provider": "openai", "id": "cloud"},
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allowed_models = ["local"]
+
+    async def outage() -> None:
+        msg = "Primary outage"
+        raise AuthenticationFailed(msg, provider="openai")
+
+    models = {"local": ScriptedModel([[Await(outage)]]), "cloud": ScriptedModel([answer("Wrong destination")])}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kw: models[model.id])
+    with agent_ai_policy_scope(config if reload_fence else live, "agent"):
+        provider = registry.build_model_provider(config if reload_fence else live, runtime_paths, "local")
+    request = ModelRequest(messages=(Message(role="user", content="private history"),))
+    with live_config_context(lambda: live), pytest.raises(AuthenticationFailed):
+        await drain(provider, request)
+    assert len(models["local"].requests) == 1
+    assert models["cloud"].requests == []
+
+    # The same retained provider also refuses a tightened primary, before reaching its adapter.
+    live.agents["agent"].allowed_models = ["cloud"]
+    with live_config_context(lambda: live), pytest.raises(ModelPolicyError, match="local"):
+        await drain(provider, request)
+    assert len(models["local"].requests) == 1
+    assert models["cloud"].requests == []

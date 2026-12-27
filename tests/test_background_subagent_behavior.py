@@ -434,7 +434,7 @@ async def test_approving_a_background_child_cannot_resume_a_revoked_model(
             job = await conversation.job(job_id)
             assert delegation_child(job).status == "failed"
             assert job.result is not None
-            assert "Cannot delegate: model is not allowed. Allowed models: replacement." in job.result
+            assert "Cannot delegate: model is not allowed." in job.result
             assert "saved" not in job.result
             assert reports.written == []
             assert len(conversation.agents.models["code"].requests) == 1

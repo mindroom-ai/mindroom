@@ -81,6 +81,7 @@ from mindroom.tool_system.runtime_context import (
     current_execution_identity,
     current_plugins,
     custom_event_scope,
+    live_plugins,
     live_runtime_config,
 )
 from mindroom.tool_system.sync_entrypoint import (
@@ -1300,20 +1301,29 @@ async def check_delegation_dispatch(
         config,
         runtime_paths,
     )
-    registry = resolved.hooks.registry
+    hooks = replace(resolved.hooks, registry=live_plugins(config, runtime_paths).hooks)
+    registry = hooks.registry
     if not registry.has_hooks(EVENT_DELEGATION_BEFORE_DISPATCH):
         return None
     context = DelegationBeforeDispatchContext(
-        **delegation.context_kwargs(
-            config=resolved.config,
-            runtime_paths=resolved.runtime_paths,
-            correlation_id=resolved.correlation_id,
+        **(
+            delegation.context_kwargs(
+                config=config,
+                runtime_paths=runtime_paths,
+                correlation_id=resolved.correlation_id,
+            )
+            | hooks.context_kwargs(
+                EVENT_DELEGATION_BEFORE_DISPATCH,
+                config=config,
+                runtime_paths=runtime_paths,
+                correlation_id=resolved.correlation_id,
+            )
         ),
         turn_id=resolved.turn_id,
         parent_turn_id=resolved.parent_turn_id,
     )
     await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
-    return None if not context.denied else context.deny_reason
+    return (context.deny_reason or "Delegation denied by policy.") if context.denied else None
 
 
 async def dispatch_external_tool_hooks(

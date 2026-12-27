@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.atomic_file import atomic_write_file_at
-from mindroom.config.model_policy import check_model_allowed
+from mindroom.config.model_policy import ModelPolicyError, check_model_allowed
 from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, REDACTION_LOOKAHEAD_CHARS
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import ProviderError
@@ -765,7 +765,7 @@ async def _compact_library(
                         await rewrite(result, root_fd, skill_fd, directory, markdown)
                     else:
                         result.summary = "Pinned." if markdown.pinned else "Not learner-owned."
-            except (AIPolicyError, ProviderError, OSError, ValueError) as exc:
+            except (AIPolicyError, ModelPolicyError, ProviderError, OSError, ValueError) as exc:
                 if requested and result.name not in requested:
                     continue
                 result.status = "error"

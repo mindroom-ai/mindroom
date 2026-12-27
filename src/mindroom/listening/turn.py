@@ -148,6 +148,8 @@ async def run_silent_turn(
     runtime_paths: RuntimePaths,
 ) -> None:
     """Run one silent turn over ``heard`` in ``room_id``; a turn that fails raises, so its messages are heard again."""
+    scope = ModelScope(entity=agent_name, room_id=room_id, thread_id=None, explicit=listen.model)
+    model = await asyncio.to_thread(resolve_turn_model, config, runtime_paths, scope, None)
     # A session of its own beside the room's conversations; it keeps no run, only the turn's usage.
     session_id = f"{room_id}:listen"
     target = MessageTarget(
@@ -163,7 +165,7 @@ async def run_silent_turn(
         bot.tool_runtime_support.build_turn_context(
             target,
             user_id=None,
-            active_model_name=listen.model,
+            active_model_name=model.model_name,
             turn_id=uuid4().hex,
             turn_restrictions=TurnRestrictions.combine(item.restrictions for item in heard),
         ),
@@ -180,7 +182,7 @@ async def run_silent_turn(
         thread_id=None,
         requester_id=None,
         matrix_run_metadata=None,
-        active_model_name=listen.model,
+        active_model_name=model.model_name,
         # No reply owns a call's outcome afterwards, so every call finishes inside the turn.
         inline_tools=True,
         # Doing nothing is a silent turn's usual answer, so an empty reply ends it without the retry one otherwise gets.

@@ -158,8 +158,9 @@ async def _start(
     stack: WorkflowStack,
     *,
     restrictions: TurnRestrictions | None = None,
+    thread_id: str | None = None,
 ) -> asyncio.Task[SourceFate]:
-    request = _plain_request(_target())
+    request = _plain_request(_target(thread_id=thread_id))
     if restrictions is not None:
         envelope = request.response_envelope
         envelope = replace(envelope, origin=replace(envelope.origin, restrictions=restrictions))

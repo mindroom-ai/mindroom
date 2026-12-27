@@ -77,6 +77,7 @@ from mindroom.budgets.monitor import BudgetMonitor
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.judgment import TypeSafeJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing, RouterConfig, ToolConfigEntry
@@ -3871,6 +3872,51 @@ def test_agent_turn_names_the_mapped_keys_requester(test_config: Config, stream:
 
     assert response.status_code == 200
     assert [ctx.requester_id for ctx in contexts] == ["@alice:localhost"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("model", ["general", "team/super_team"])
+def test_capped_requester_gets_policy_refusal_for_fenced_budget_fallback(
+    team_config: Config,
+    stream: bool,
+    model: str,
+) -> None:
+    """A fenced budget fallback returns structured JSON before agent or team execution, even for an SSE request."""
+    requester = "@alice:localhost"
+    team_config.agents["general"].access = ResponderAccessConfig(users=[requester])
+    team_config.teams["super_team"].access = ResponderAccessConfig(users=[requester])
+    team_config.agents["general"].allowed_models = ["default"]
+    team_config.models["default"].pricing = ModelPricing(input=1, output=1)
+    team_config.models["outside_fence"] = ModelConfig(provider="ollama", id="fallback-model")
+    team_config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="outside_fence")
+    runtime_paths = _runtime_paths_for_config(
+        team_config,
+        {
+            "OPENAI_COMPAT_API_KEYS": "alice-key",
+            "OPENAI_COMPAT_API_KEY_REQUESTERS": json.dumps({"alice-key": requester}),
+        },
+    )
+    completion_lock = asyncio.Lock()
+    with (
+        patch("mindroom.api.openai_compat._openai_completion_lock", return_value=completion_lock),
+        _openai_client(team_config, runtime_paths) as client,
+    ):
+        response = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer alice-key"},
+            json={"model": model, "messages": [{"role": "user", "content": "Hi"}], "stream": stream},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {
+        "error": {
+            "message": "The completion was blocked by model policy.",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "model_policy_blocked",
+        },
+    }
+    assert not completion_lock.locked()
 
 
 @pytest.mark.parametrize("stream", [False, True])

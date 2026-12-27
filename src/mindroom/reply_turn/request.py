@@ -358,7 +358,7 @@ class PreparedResponseRuntime:
 
     media_inputs: MediaInputs
     model_prompt: str
-    active_model_name: str
+    active_model_name: str | None
     show_tool_calls: bool
     tool_context: ToolRuntimeContext
     participation: ParticipationGate | None = None

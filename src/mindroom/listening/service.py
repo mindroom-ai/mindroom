@@ -10,10 +10,11 @@ back, its rooms wait unread and keep their markers, and they take turns at the c
 reads the current config, and a reload while it is read leaves its turn to the next poll, so a turn always starts under
 the config of its start.
 
-No room stalls for good: a turn that keeps failing hears fewer messages until one message alone fails, which is then
-skipped, and turns stay that small until they pass the first batch that failed; a message whose refetch never arrives
-is skipped after a while. Each wait on the server is bounded, so a room it holds up keeps its marker and holds up no
-other. Each skip is logged, and a skipped message is never heard.
+A turn that keeps failing hears fewer messages until one message alone fails, which is then skipped, and turns stay
+that small until they pass the first batch that failed. Provider outages and model policy refusals instead retry later
+without skipping messages. A message whose refetch never arrives is skipped after a while. Each wait on the server is
+bounded, so a room it holds up keeps its marker and holds up no other. Each skip is logged, and a skipped message is
+never heard.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import SupervisedLoop
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_room
 from mindroom.event_journal.models import ConversationCursor
@@ -62,8 +64,8 @@ _HOUR_SECONDS = 3600
 _REFETCH_WAIT_SECONDS = 600
 # Failed turns in a row over the same messages before the next one hears half as many, or, at one message, skips it.
 _FAILURES_PER_BATCH = 3
-# How long an agent's rooms rest after a turn failed on its provider, which the heard messages did not cause.
-_OUTAGE_REST_SECONDS = 60
+# How long to rest after a model failure that the heard messages did not cause.
+_MODEL_REST_SECONDS = 60
 # How long one silent turn may run; one that runs longer is stopped and counts as failed. A poll waits on its turns, so a
 # turn that hangs would otherwise stop listening everywhere.
 _TURN_TIMEOUT_SECONDS = 300
@@ -168,8 +170,8 @@ class ListeningService:
     _capped: set[tuple[str, str]] = field(default_factory=set, init=False)
     # When each room's last silent turn started; under the cap, the least recently run room goes first.
     _last_run: dict[tuple[str, str], float] = field(default_factory=dict, init=False)
-    # When each agent's turns may run again after one failed on its provider; until then its rooms wait unread.
-    _resting: dict[str, float] = field(default_factory=dict, init=False)
+    # Retry deadlines for model policy (one room) and provider outages (None, all of the agent's rooms).
+    _resting: dict[tuple[str, str | None], float] = field(default_factory=dict, init=False)
     # Rooms whose turns failed in a row from their current marker.
     _failures: dict[tuple[str, str], _Failures] = field(default_factory=dict, init=False)
     # Rooms whose reads stop at a message awaiting its refetch.
@@ -267,7 +269,9 @@ class ListeningService:
         if marker is None:
             latest = await bot.conversation_reader.latest_room_cursor(room_id)
             await self._mark(agent_name, room_id, _first_marker(latest, now), first=True)
-        elif now >= self._resting.get(agent_name, 0) and not self._at_cap(agent_name, room_id, listen, now):
+        elif now >= max(self._resting.get((agent_name, None), 0), self._resting.get((agent_name, room_id), 0)) and (
+            not self._at_cap(agent_name, room_id, listen, now)
+        ):
             await self._hear_after(bot, agent_name, room_id, listen, config, marker, clock, now)
 
     async def _hear_after(
@@ -344,10 +348,11 @@ class ListeningService:
         try:
             async with bot.new_work_admission_fence():
                 # Admission may have waited out a replacement, whose config judges this batch again on the next poll.
-                if self.config_provider() is not config or not self._start_run(agent_name, room_id, listen, clock()):
+                started = clock()
+                if self.config_provider() is not config or not self._start_run(agent_name, room_id, listen, started):
                     return
                 turn = bot.create_owned_task(
-                    self._run_turn(bot, agent_name, listen, room_id, config, marker, heard, page_end, clock),
+                    self._run_turn(bot, agent_name, listen, room_id, config, marker, heard, page_end, clock, started),
                     name=f"listening_turn_{agent_name}",
                 )
         except ResponseAdmissionRefusedError:
@@ -372,11 +377,12 @@ class ListeningService:
         heard: Sequence[HeardMessage],
         page_end: ConversationCursor,
         clock: Callable[[], float],
+        started: float,
     ) -> None:
         """Run one silent turn over the oldest of ``heard`` it can take, and move the marker past those.
 
-        A turn that fails or runs out of time raises and keeps the marker, so the same messages are heard again. One
-        that failed on its provider counts toward no skip; the agent's rooms rest a while instead.
+        A turn that fails or runs out of time keeps the marker until repeated failures narrow or skip the batch.
+        Provider outages and model policy refusals do not count toward a skip.
         """
         failures = self._failures.get((agent_name, room_id))
         if failures is None or failures.marker != marker:
@@ -401,13 +407,22 @@ class ListeningService:
                     config=config,
                     runtime_paths=self.runtime_paths,
                 )
+        except ModelPolicyError as error:
+            self._resting[agent_name, room_id] = clock() + _MODEL_REST_SECONDS
+            # Polling may already have aged this start out of the hourly window.
+            runs = self._runs[agent_name]
+            if started in runs:
+                runs.remove(started)
+            logger.warning("Listening blocked by model policy", entity=error.entity, site=error.site, room_id=room_id)
+            return
         except Exception as error:
             if _outage(error):
-                self._resting[agent_name] = clock() + _OUTAGE_REST_SECONDS
+                self._resting[agent_name, None] = clock() + _MODEL_REST_SECONDS
             else:
                 await self._turn_failed(agent_name, room_id, failures, batch)
             raise
         end = page_end if len(batch) == len(heard) else _cursor(batch[-1].message)
+        self._resting.pop((agent_name, room_id), None)
         self._failures.pop((agent_name, room_id), None)
         if failures.batch is not None and failures.until is not None and _position(end) < _position(failures.until):
             # The rest of the batch that failed is heard at the halved size too, so it is not tried whole again.

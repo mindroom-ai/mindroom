@@ -43,6 +43,7 @@ MAX_TOTAL_STEERS_PER_TURN = 20
 STEERING_UNAVAILABLE = "Subagent ID is not available in this conversation."
 _STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
 
+type _DelegationGrant = Literal["delegate", "workflow"]
 type _ChildStatus = Literal["running", "awaiting_approval"]
 
 
@@ -99,6 +100,20 @@ class SteeringMailbox[Note]:
     _closed: bool = field(default=False, init=False)
     _lock: Lock = field(default_factory=Lock, init=False)
 
+    def rejection(self, sender: str = "") -> _Rejection | None:
+        """Check current admission limits without changing the mailbox."""
+        with self._lock:
+            return self._rejection(sender)
+
+    def _rejection(self, sender: str) -> _Rejection | None:
+        if self._closed:
+            return "closed"
+        if sum(key == sender for key, _ in self._pending) >= MAX_PENDING_STEERS:
+            return "full"
+        if self._sent[sender] >= MAX_TOTAL_STEERS_PER_TURN:
+            return "limit"
+        return None
+
     def enqueue_note(
         self,
         message: str,
@@ -107,12 +122,8 @@ class SteeringMailbox[Note]:
     ) -> tuple[int, int] | _Rejection:
         """Queue a redacted note and return its sequence and pending count, or the refusal."""
         with self._lock:
-            if self._closed:
-                return "closed"
-            if sum(key == sender for key, _ in self._pending) >= MAX_PENDING_STEERS:
-                return "full"
-            if self._sent[sender] >= MAX_TOTAL_STEERS_PER_TURN:
-                return "limit"
+            if (rejection := self._rejection(sender)) is not None:
+                return rejection
             seq = self._next_seq
             self._pending.append((sender, make_note(seq, redact_sensitive_text(message.strip()))))
             self._sent[sender] += 1
@@ -185,6 +196,9 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     has_persona_override: bool = False
     dedicated_worker: bool = False
     has_fork: bool = False
+    has_tool_override: bool = False
+    session_id: str | None = None
+    grant: _DelegationGrant = "delegate"
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
     def enqueue(
@@ -200,12 +214,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
         agent, sender_id, title = (
             (sender.child_agent_name, sender.subagent_id, sender.title) if sender else (self.caller_agent_name, "", "")
         )
-        if sender is not None:
-            # Peer messages have not passed the dispatch policy yet, so their missing approved pair forces a check
-            # against the receiving child's current model before delivery.
-            approved_requested_model = approved_resolved_model = None
-            caller_depth = sender.depth + 1
-        elif caller_depth is None:
+        if caller_depth is None:
             caller_depth = self.depth
         admitted = self.enqueue_note(
             message,
@@ -267,6 +276,9 @@ def steering_channel(
     has_persona_override: bool = False,
     dedicated_worker: bool = False,
     has_fork: bool = False,
+    has_tool_override: bool = False,
+    session_id: str | None = None,
+    grant: _DelegationGrant = "delegate",
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
@@ -287,6 +299,9 @@ def steering_channel(
         has_persona_override=has_persona_override,
         dedicated_worker=dedicated_worker,
         has_fork=has_fork,
+        has_tool_override=has_tool_override,
+        session_id=session_id,
+        grant=grant,
     )
     with _registry_lock:
         _channels[key] = channel

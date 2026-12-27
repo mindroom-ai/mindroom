@@ -28,6 +28,9 @@ from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
+from mindroom.history.interrupted_replay import stored_turn_input
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_DELEGATION_BEFORE_DISPATCH
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.tool_jobs.instances import get_background_runtime
@@ -35,6 +38,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState, WorkflowRunState
 from tests.fakes.scripted_model import Await, answer, calls, tool_call, usage
 from tests.support.common import SETTLE_TIMEOUT_SECONDS
+from tests.support.plugins import publish_hook_plugin
 from tests.tool_job_helpers import (
     _JOB_CARD_PRINCIPAL,
     FakeApprovalTransport,
@@ -54,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
     from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+    from mindroom.hooks.context import DelegationBeforeDispatchContext
     from mindroom.workflow_runs.models import WorkflowNode
 
 _PROMPT: dict[str, object] = {"prompt": "Write a, then b and c"}
@@ -750,3 +755,117 @@ async def test_job_first_recovery_waits_for_reply_owner(gated: WorkflowStack) ->
     await gated.until(lambda: gated.node_job("@0").status in TERMINAL_STATUSES)
     assert gated.node_job("@0").status == "cancelled"
     assert await cards.decision("c3") == "denied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_policy_refusal_after_approval_settles_the_paused_child(gated: WorkflowStack, restart: bool) -> None:
+    """Recovery only restores the wait; one gate sees the actual prompt before approved work goes to the child."""
+    seen: list[tuple[str, str, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def refuse_resume(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.task, ctx.grant))
+        if ctx.operation == "continue":
+            ctx.deny("Workflow resume denied by policy.")
+
+    publish_hook_plugin(gated.context.config, gated.context.runtime_paths, "resume-policy", [refuse_resume])
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    model = gated.child_script(calls(tool_call("append", "held", line="must not write")))
+    await gated.submit("@0", "agent", _PROMPT)
+    await gated.until(lambda: cards.asked == ["held"] and _node(gated).waiting_on == "approval")
+    paused = await _paused_run(gated)
+    assert paused is not None
+    prompt = stored_turn_input(paused.messages).prompt_text
+    assert prompt is not None
+    if restart:
+        await gated.kill()
+        publish_hook_plugin(gated.context.config, gated.context.runtime_paths, "resume-policy", [refuse_resume])
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
+    assert seen == [("start", _PROMPT["prompt"], "workflow")]
+    await cards.decide("held")
+    with pytest.raises(NodeFailed, match="Workflow resume denied by policy") as refused:
+        await gated.result("@0", "agent", _PROMPT)
+    assert (refused.value.kind, _node(gated).state) == ("failed", WorkflowNodeState.FAILED)
+
+    assert seen == [("start", _PROMPT["prompt"], "workflow"), ("continue", prompt, "workflow")]
+    record = await _paused_run(gated)
+    assert record is not None
+    assert record.status is RunStatus.error
+    [tool] = record.tools or ()
+    assert tool.never_started
+    assert len(model.requests) == 1
+    assert not gated.counting_tool.lines
+
+
+@pytest.mark.asyncio
+async def test_empty_workflow_policy_denial_does_not_dispatch(gated: WorkflowStack) -> None:
+    """A denial is terminal even when the policy has no custom reason."""
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def policy(ctx: DelegationBeforeDispatchContext) -> None:
+        ctx.deny("")
+
+    publish_hook_plugin(gated.context.config, gated.context.runtime_paths, "empty-denial", [policy])
+    model = gated.child_script(answer("must not run"))
+    with pytest.raises(NodeFailed, match="Delegation denied by policy"):
+        await gated.result("@0", "agent", _PROMPT)
+    assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leg", ["correction", "continuation"])
+async def test_policy_on_approval_resume_sees_the_prompt_of_the_paused_leg(gated: WorkflowStack, leg: str) -> None:
+    """A correction and a restart continuation each resume their own input, not the first prompt of the node."""
+    seen: list[tuple[str, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def policy(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.operation, ctx.task))
+
+    def publish() -> None:
+        publish_hook_plugin(gated.context.config, gated.context.runtime_paths, "prompt-policy", [policy])
+
+    publish()
+    cards: _Cards = gated.cards  # type: ignore[attr-defined]
+    request = _PROMPT | {"schema": {"type": "boolean"}} if leg == "correction" else _PROMPT
+    gated_call = calls(tool_call("append", "held", line="approved"))
+    if leg == "correction":
+        gated.child_script(answer("not a boolean"), gated_call, answer("true"))
+        await gated.submit("@0", "agent", request)
+    else:
+        # A settled tool receipt makes recovery send a continuation note instead of simply resending the task.
+        model = gated.child_script(
+            calls(tool_call("append", "earlier", line="before restart")),
+            [Await(asyncio.Event().wait), *answer("never")],
+        )
+        await gated.submit("@0", "agent", request)
+        await gated.until(lambda: cards.asked == ["earlier"])
+        await cards.decide("earlier")
+        await gated.until(lambda: len(model.requests) == 2)
+        cards.asked.clear()
+        await gated.restart()
+        publish()
+        gated.child_script(gated_call, answer("done"))
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
+        job = gated.node_job("@0")
+        assert job.status not in TERMINAL_STATUSES, (job.status, job.result)
+    await gated.until(lambda: cards.asked == ["held"])
+    initial, latest = seen[0], seen[-1]
+    # The first approval in the continuation case ran before restart on the original prompt.
+    before_resume = seen.copy()
+    assert len(before_resume) == (2 if leg == "correction" else 3)
+    assert initial[0] == "start"
+    assert latest[0] == "continue"
+    assert initial[1] != latest[1]
+    paused = await _paused_run(gated)
+    assert paused is not None
+    prompt = stored_turn_input(paused.messages).prompt_text
+    assert prompt is not None
+    assert latest[1] in prompt
+    await cards.decide("held")
+    assert await gated.result("@0", "agent", request) == (True if leg == "correction" else "done")
+    assert seen == [*before_resume, ("continue", prompt)]
+    assert gated.counting_tool.lines == (["approved"] if leg == "correction" else ["before restart", "approved"])

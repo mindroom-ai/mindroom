@@ -12,9 +12,9 @@ import nio
 import pytest
 from PIL import Image
 
+from mindroom.ai_policy import selectable_models
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.config.model_policy import selectable_models
 from mindroom.model_catalog import ModelCatalog
 from tests.runtime_fixture_helpers import test_runtime_paths
 

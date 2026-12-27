@@ -168,7 +168,7 @@ def _assert_refused(
 def test_unbound_tool_authority_does_not_access_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An ordinary call needs no managed runtime lookup or storage filesystem access."""
     paths = test_runtime_paths(tmp_path)
-    context = _delegate_runtime_context(managed_team_config(tmp_path), paths)
+    context = _delegate_runtime_context(managed_team_config(tmp_path), paths, agent_name="lead")
 
     def unavailable(_path: Path, *_args: object, **_kwargs: object) -> Path:
         msg = "Unbound calls must not resolve job storage"

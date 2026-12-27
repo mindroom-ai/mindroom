@@ -185,6 +185,9 @@ async def _emitter_runs_room_hooks(event_name: str, context: HookContext) -> boo
     if isinstance(context, MessageReceivedContext) and context._routed:
         # The person's message holds the one claim, taken by the first bot it reached; its route takes none.
         return False
+    if isinstance(context, DelegationBeforeDispatchContext):
+        # Only the caller emits this admission, regardless of who stewards the room.
+        return context.room_id is not None
     lifetime = context._hook_registry_state
     if not isinstance(lifetime, HookRegistryLifetime):
         return True

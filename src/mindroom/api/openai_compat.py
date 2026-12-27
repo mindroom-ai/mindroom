@@ -58,6 +58,7 @@ from mindroom.api.openai_streaming_protocol import (
 from mindroom.api.response_activity import track_openai_request
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.access import validate_concrete_matrix_user_ids
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.error_handling import needs_provider_key
 from mindroom.failure_text import failure_text
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
@@ -687,6 +688,9 @@ async def _chat_completions(
             else:
                 with detached_tool_scope(execution_identity):
                     response = await _non_stream_completion(turn, config, runtime_paths, cost)
+    except ModelPolicyError as error:
+        logger.info("OpenAI-compatible completion blocked by model policy", entity=error.entity, site=error.site)
+        response = error_response(403, "The completion was blocked by model policy.", code="model_policy_blocked")
     except BaseException:
         _release_openai_completion_lock(completion_lock)
         raise
@@ -778,6 +782,8 @@ async def _non_stream_completion(
     result = await ai_response(replace(turn, show_tool_calls=False), runtime_paths, config)
     cost.usd = reply_cost_usd(result.run_metadata, completed=result.completed is not None)
     failed = result.failed
+    if failed is not None and isinstance(failed.reply.error, ModelPolicyError):
+        raise failed.reply.error
 
     # A failed turn completes no attempt, also when it failed after part of its answer, which its text then holds. One
     # that failed for want of a provider key answers with its reply, the setup guidance the user has to read.
@@ -846,6 +852,9 @@ async def _stream_completion(  # noqa: C901, PLR0915
     # Peek at first event to detect errors before committing to SSE
     try:
         first_event = await anext(stream, None)
+    except ModelPolicyError:
+        await stream.aclose()
+        raise
     except Exception:
         logger.exception("Agent stream failed before the first event", model=agent_name, session_id=session_id)
         await stream.aclose()
@@ -855,6 +864,9 @@ async def _stream_completion(  # noqa: C901, PLR0915
         return error_response(500, "Agent returned empty response", error_type="server_error")
 
     if (first_failure := _stream_failure(first_event)) is not None:
+        if isinstance(first_failure.error, ModelPolicyError):
+            await stream.aclose()
+            raise first_failure.error
         logger.warning(
             "Stream returned error",
             model=agent_name,
@@ -942,6 +954,8 @@ async def _non_stream_team_completion(
         async with closing_async_stream(events):
             async for event in events:
                 records.collect(event)
+    except ModelPolicyError:
+        raise
     except Exception:
         logger.exception("Team execution failed", team=team_name)
         return error_response(500, "Team execution failed", error_type="server_error")
@@ -972,7 +986,7 @@ async def _non_stream_team_completion(
     return OpenAIJSONResponse(content=result.model_dump())
 
 
-async def _stream_team_completion(  # noqa: C901
+async def _stream_team_completion(  # noqa: C901, PLR0915
     team_name: str,
     model_id: str,
     stream: AsyncGenerator[TeamRunEvent],
@@ -987,6 +1001,9 @@ async def _stream_team_completion(  # noqa: C901
         if isinstance(first_event, RunFinished) and first_event.record.status is RunStatus.error:
             # A run that failed before it streamed anything ends with its record; the next read raises why.
             first_event = await anext(stream, None)
+    except ModelPolicyError:
+        await stream.aclose()
+        raise
     except Exception:
         logger.exception("Team execution failed", team=team_name)
         await stream.aclose()

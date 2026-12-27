@@ -46,6 +46,7 @@ from mindroom.config.models import DefaultsConfig, ModelConfig, ModelPricing
 from mindroom.constants import RuntimePaths
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.workflow import WorkflowTools
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
@@ -595,15 +596,23 @@ def owner_context(
         ),
         runtime_paths,
     )
+    registry = entity_identity_registry(config, runtime_paths)
+    requester, room_id = "@alice:example.test", "!room:example.test"
+    owner = registry.current_id("watcher").full_id
+    room = nio.MatrixRoom(room_id, owner)
+    for member in (requester, *(registry.current_id(name).full_id for name in config.agents)):
+        room.add_member(member, member, None)
+    room.members_synced = True
     return make_test_tool_runtime_context(
         agent_name="watcher",
         target=MessageTarget.resolve(
-            room_id="!room:example.test",
+            room_id=room_id,
             thread_id=thread_id,
             reply_to_event_id=None,
         ),
-        requester_id="@alice:example.test",
-        client=SimpleNamespace(),
+        requester_id=requester,
+        client=SimpleNamespace(rooms={room_id: room}),
+        room=room,
         config=config,
         runtime_paths=runtime_paths_for(config),
         storage_path=runtime_paths.storage_root,

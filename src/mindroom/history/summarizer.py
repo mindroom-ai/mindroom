@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.ai_policy import (
     AIPolicyError,
+    check_active_model_allowed,
     current_ai_policy_scope,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
 )
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.failure_text import failure_text
 from mindroom.history.policy import same_compaction_connection
 from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
@@ -220,6 +222,11 @@ def summary_config_guard(session_id: str, validate: Callable[[Config], None]) ->
         _SUMMARY_CONFIG_GUARD.reset(token)
 
 
+def _require_summary_primary_allowed(error: Exception) -> None:
+    if isinstance(error, (AIPolicyError, ModelPolicyError)):
+        raise error
+
+
 def load_summarizer(  # noqa: C901 - Keep route planning and initial provider promotion together.
     execution_plan: ResolvedHistoryExecutionPlan,
     history_settings: ResolvedHistorySettings,
@@ -250,6 +257,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
+        if denial := check_active_model_allowed(primary, site="history compaction"):
+            raise denial
         for name, window_budget, use_bound_active_route in [
             (primary, plan.summary_input_budget_tokens, False),
             *(
@@ -298,8 +307,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                     candidate = candidate.load()
                 except Exception as exc:
                     if name == primary:
-                        if isinstance(exc, AIPolicyError):
-                            raise
+                        _require_summary_primary_allowed(exc)
                         primary_error = exc
                     _warn_model_load_failure(session_id, scope, primary, name, exc)
                     continue
@@ -485,7 +493,9 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
 
 
 def _terminal_summary_error(error: Exception) -> bool:
-    return isinstance(error, AIPolicyError) or (isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES)
+    return isinstance(error, (AIPolicyError, ModelPolicyError)) or (
+        isinstance(error, ProviderError) and error.code in NOT_REROUTABLE_CODES
+    )
 
 
 type _XmlBudget = Literal["each_chunk", "last_chunk", "none"]
@@ -625,7 +635,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     raise
                 fields["duration_ms"] = _elapsed_ms(started)
                 logger.warning("Compaction summary chunk failed", **fields, error=failure_text(exc))
-                if isinstance(exc, AIPolicyError) and candidate.eligible is not None:
+                if isinstance(exc, (AIPolicyError, ModelPolicyError)) and candidate.eligible is not None:
                     break
                 if _terminal_summary_error(exc):
                     raise

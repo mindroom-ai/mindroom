@@ -10,6 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom.approval.tool_owners import required_approval_tool_names
+from mindroom.config.model_policy import ModelPolicyError, check_model_allowed
 from mindroom.delegation.audit import record_undelivered_child_steering
 from mindroom.delegation.background import child_snapshot, delegation_job, delegation_outcome
 from mindroom.delegation.fork_policy import FORK_POLICY, executed_fork_policy, validate_fork_policy
@@ -19,14 +20,13 @@ from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import (
     ChildJobTurn,
     DelegationPendingError,
-    check_dispatch_policy,
+    check_child_dispatch_policy,
     child_run_context,
     child_tool_result,
     child_tool_runtime_context,
     delegation_grant,
     finish_child_turn,
     live_delegation_config,
-    original_prompt,
     reauthorize_child,
     reserve_child_turn,
     settle_child_response,
@@ -48,6 +48,7 @@ from mindroom.delegation.state import (
 from mindroom.delegation.steering import steering_channel
 from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.failure_text import failure_text
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.summarizer import summary_config_guard
 from mindroom.llm.runs import (
     RunRecord,
@@ -230,6 +231,7 @@ async def _execute_child(
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None
+    assert prompt is not None
     evidence = await _await_checkpoint(
         partial(
             read_child_evidence,
@@ -291,7 +293,7 @@ async def _execute_child(
             run_child,
             config,
             runtime_paths,
-            prompt=await original_prompt(child),
+            prompt=prompt,
             refresh_scheduler=refresh_scheduler,
             paused=PausedRun(
                 record=persisted,
@@ -467,6 +469,7 @@ def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
 
 async def _reauthorize_resumed_child(
     child: DelegationChild,
+    prompt: str,
     live_config: Config,
     runtime_paths: RuntimePaths,
     owner: ToolExecutionIdentity,
@@ -476,32 +479,35 @@ async def _reauthorize_resumed_child(
     Resuming after an approval is new parent content going to the child, so it earns the policy the same say a fresh
     delegation has, even though the child itself was already approved.
     """
-    authorized = reauthorize_child(
-        child,
-        child.task,
-        config=live_config,
-        runtime_paths=runtime_paths,
-        execution_identity=owner,
-    )
+    try:
+        authorized = reauthorize_child(
+            child,
+            prompt,
+            config=live_config,
+            runtime_paths=runtime_paths,
+            execution_identity=owner,
+        )
+    except ModelPolicyError as error:
+        return str(error)
     if isinstance(authorized, str):
         return authorized
-    denial = await check_dispatch_policy(
-        caller_name=child.caller_agent_name,
-        agent_name=child.child_agent_name,
-        task=child.task,
+    for model in (child.requested_model_name, child.model_name):
+        if model is not None and (
+            refusal := check_model_allowed(
+                authorized,
+                child.child_agent_name,
+                model,
+                site="resumed subagent",
+            )
+        ):
+            return str(refusal)
+    denial = await check_child_dispatch_policy(
+        child,
+        task=prompt,
         config=authorized,
         runtime_paths=runtime_paths,
         execution_identity=owner,
-        depth=child.depth - 1,
         operation="continue",
-        grant=delegation_grant(child),
-        requested_model=child.requested_model_name,
-        resolved_model=child.model_name,
-        subagent_id=child.subagent_id,
-        session_id=child.session_id,
-        persona=child.persona,
-        dedicated_worker=child.dedicated_worker,
-        has_fork=child.forked_from_subagent_id is not None,
     )
     return denial if denial is not None else authorized
 
@@ -606,8 +612,11 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         model_provider=lambda: child.requested_model_name,
                         resolved_model_provider=lambda: child.model_name,
                         has_persona_override=child.persona is not None,
+                        has_tool_override=child.persona is not None and child.persona.tools is not None,
                         dedicated_worker=child.dedicated_worker,
-                        has_fork=child.forked_from_subagent_id is not None,
+                        has_fork=child.forked_from_subagent_id is not None or child.workflow_fork_policy is not None,
+                        session_id=child.session_id,
+                        grant=delegation_grant(child),
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"
@@ -636,7 +645,12 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 )
                 # Approval does not override a delegation grant or model policy changed since the child paused.
                 live_config = live_delegation_config(config)
-                authorized = await _reauthorize_resumed_child(child, live_config, runtime_paths, owner)
+                prompt = stored_turn_input(outcome.response.messages).prompt_text
+                authorized = (
+                    "Cannot verify the paused delegation prompt."
+                    if prompt is None
+                    else await _reauthorize_resumed_child(child, prompt, live_config, runtime_paths, owner)
+                )
                 if isinstance(authorized, str):
                     await end_paused_turn()
                     await interrupt_child(
@@ -645,11 +659,13 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         runtime_paths=runtime_paths,
                         reason=authorized,
                         status="failed",
+                        undispatched_call_ids=confirmation_call_ids(outcome.response),
                     )
                     break
                 outcome = await run(
                     config=authorized,
                     approval_calls=calls,
+                    prompt=prompt,
                     steering=steering,
                     job_turn=job_turn,
                 )

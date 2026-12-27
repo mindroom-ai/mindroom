@@ -162,7 +162,7 @@ def test_depth_limit_and_model_check_are_kept(tmp_path: Path) -> None:
     unknown_model = _authorize(tmp_path, "dev", model="opus5")
 
     assert too_deep == "Cannot delegate: the maximum delegation depth was reached."
-    assert unknown_model == "Cannot delegate: Unknown model 'opus5'. Available models: default."
+    assert unknown_model == "Cannot delegate: Unknown model 'opus5'."
 
 
 def test_delegate_grant_is_unchanged(tmp_path: Path) -> None:

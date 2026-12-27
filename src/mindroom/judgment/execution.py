@@ -11,6 +11,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import AIPolicyError
+from mindroom.config.model_policy import ModelPolicyError
 from mindroom.judgment.answers import JudgmentError, JudgmentFailure, JudgmentResponse, JudgmentResult
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentRequest
 
@@ -146,7 +147,7 @@ async def run_judgment[T](
             response, failure, retryable = None, "timeout", True
     except TimeoutError:
         failure, retryable = "timeout", True
-    except AIPolicyError:
+    except (AIPolicyError, ModelPolicyError):
         failure = "policy_blocked"
     except JudgmentError as error:
         failure, retryable = error.failure, error.retryable

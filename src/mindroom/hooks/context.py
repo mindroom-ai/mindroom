@@ -1203,8 +1203,7 @@ class ToolBeforeCallContext(HookContext):
         self.decline_reason = reason
 
 
-@dataclass(slots=True, kw_only=True)
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DelegationDispatch:
     """One resolved delegation, without the hook-context fields only an emission can fill.
 
