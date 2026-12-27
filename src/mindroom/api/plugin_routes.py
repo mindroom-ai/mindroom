@@ -10,9 +10,11 @@ from weakref import WeakKeyDictionary
 
 from fastapi import Request  # noqa: TC002 - FastAPI resolves the list route's parameter annotation at runtime.
 from fastapi.responses import JSONResponse
+from fastapi.routing import RouteContext
 
 from mindroom.api import config_lifecycle
 from mindroom.api.client_sessions import authenticated_client_user_id
+from mindroom.matrix.http_asgi import ROUTE_TEMPLATE_SCOPE_KEY
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, config_plugins
 
@@ -20,7 +22,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fastapi import FastAPI
-    from fastapi.routing import RouteContext
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
     from mindroom.tool_system.plugins import ConfigPlugins, PluginRoutesApp
@@ -69,11 +70,11 @@ class _PluginRoutesApp:
         # Without the outer app's ``router`` the plugin's own takes its place, and ``app_root_path`` is where
         # ``request.url_for`` and ``request.base_url`` start, so URLs a plugin generates reach its own routes.
         sub_scope = {key: value for key, value in scope.items() if key != "router"}
-        await routes_app(
-            {**sub_scope, "root_path": plugin_root, "app_root_path": plugin_root, PLUGIN_NAME_SCOPE_KEY: name},
-            receive,
-            send,
-        )
+        sub_scope.update(root_path=plugin_root, app_root_path=plugin_root, **{PLUGIN_NAME_SCOPE_KEY: name})
+        await routes_app(sub_scope, receive, send)
+        # The plugin used a separate scope; carry back the resolved template, not its path params.
+        if isinstance(route := sub_scope.get("route"), RouteContext) and route.path_format is not None:
+            scope[ROUTE_TEMPLATE_SCOPE_KEY] = f"{plugin_root}{route.path_format}"
 
     def _routes_app(self, name: str) -> ASGIApp | None:
         plugins = published_plugins(self._app)

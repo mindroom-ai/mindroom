@@ -1429,6 +1429,8 @@ class PluginRoutesApp:
                 _apply_router_form_limits(scope, self._form_limits)
                 with _plugin_route_dispatch_context(self._route, scope):
                     await original.handle(scope, receive, send)
+                # Preserve inclusion prefixes for callers inspecting the scope after dispatch.
+                scope["route"] = self._route
 
         class DeniedRoute(ResolvedRoute):
             def matches(self, scope: Scope) -> tuple[Match, Scope]:

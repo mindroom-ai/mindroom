@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
+from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, main
 from mindroom.api.app_state import ensure_app_state
@@ -704,13 +705,22 @@ def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: Fa
 
 @pytest.mark.asyncio
 async def test_matrix_carrier_dispatches_plugin_route(matrix_plugin_app: FastAPI) -> None:
-    """A real receiver passes the authenticated Matrix user to a dynamically published route."""
+    """The receiver calls a client-only plugin route and summarizes its resolved template."""
     paths = config_lifecycle.require_api_state(matrix_plugin_app).snapshot.runtime_paths
-    bot = make_bot(MatrixHttpTarget(matrix_plugin_app, EPOCH), paths, user=ALICE)
-    await bot.receive({**GET_REQUEST, "path": "/api/plugins/demo/wrapped"})
-    reply = bot.reply()
-    assert reply["status"] == 200
-    assert json.loads(base64.b64decode(reply["body_b64"])) == ALICE
+    target = MatrixHttpTarget(matrix_plugin_app, EPOCH)
+    bot = make_bot(target, paths, user=ALICE)
+    with capture_logs() as logs:
+        await bot.receive({**GET_REQUEST, "path": "/api/plugins/demo/nested/sub/marked/7"})
+        reply = bot.reply()
+        assert reply["status"] == 200
+        assert json.loads(base64.b64decode(reply["body_b64"])) == {"matched": True, "handled": True, "number": 7}
+        await bot.receive({**GET_REQUEST, "path": "/api/plugins/unknown/nested/sub/marked/7"})
+        assert bot.reply()["status"] == 404
+        await target.drain()
+    assert [outcome["route"] for outcome in logs[0]["outcomes"]] == [
+        "GET /api/plugins/demo/nested/sub/marked/{number}",
+        "unmatched",
+    ]
 
 
 def test_matrix_http_plugin_routes_follow_reload(matrix_plugin_app: FastAPI, tmp_path: Path) -> None:

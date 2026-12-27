@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from structlog.contextvars import bound_contextvars, merge_contextvars
+from structlog.testing import capture_logs
 
 from mindroom.api.app_state import app_state
 from mindroom.api.client_api import create_client_api_app
@@ -21,6 +23,8 @@ from mindroom.matrix.authenticated_user import (
     MatrixDeviceAddress,
 )
 from mindroom.matrix.http_protocol import (
+    HTTP_HELLO_REQUEST_TYPE,
+    HTTP_HELLO_RESPONSE_TYPE,
     MAX_ENVELOPE_JSON_BYTES,
     MAX_INLINE_BODY_BYTES,
     MAX_MXC_BODY_BYTES,
@@ -33,7 +37,15 @@ from tests.api.test_dictation import ALICE, _base_config, _wav
 from tests.api.test_plugin_room_agents import ROOM as API_ROOM
 from tests.api.test_plugin_room_agents import _paths, _Room
 from tests.matrix.http_receiver_support import BOT_ID, EPOCH, NOW, USER_ID, make_bot, mxc_request
-from tests.matrix.http_wire_fixtures import GET_REQUEST, GET_RESPONSE, MXC_BODY, NO_CONTENT, POST_REQUEST, REDIRECT
+from tests.matrix.http_wire_fixtures import (
+    GET_REQUEST,
+    GET_RESPONSE,
+    HELLO_AGENT,
+    MXC_BODY,
+    NO_CONTENT,
+    POST_REQUEST,
+    REDIRECT,
+)
 from tests.minimal_agent_fixtures import ScriptedProvider
 
 if TYPE_CHECKING:
@@ -154,6 +166,42 @@ async def test_p8_actual_serialized_response_size_selects_inline_or_mxc(
     else:
         assert base64.b64decode(reply["body_b64"]) == payload
         upload.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("paths", "fake_plain_member_reads")
+async def test_summary_counts_answered_hello_and_http_by_route_template(tmp_path: Path) -> None:
+    config = _base_config().model_copy(update={"administrators": [ALICE]})
+    room = _Room(config, _paths(tmp_path), ("assistant",))
+    target = MatrixHttpTarget(create_client_api_app(room.app), EPOCH)
+    bot = make_bot(target, room.paths, user=ALICE)
+
+    with capture_logs(processors=[merge_contextvars]) as logs, bound_contextvars(user_id=ALICE, room_id=API_ROOM):
+        await bot.receive(HELLO_AGENT, HTTP_HELLO_REQUEST_TYPE)
+        assert bot.reply(HTTP_HELLO_RESPONSE_TYPE)["request_id"] == HELLO_AGENT["request_id"]
+        await bot.receive({**GET_REQUEST, "path": f"/api/rooms/{API_ROOM}/triggers"})
+        assert bot.reply()["status"] == 200
+        await bot.receive({**GET_REQUEST, "path": "/api/github/status"})
+        assert bot.reply()["status"] == 200
+        await bot.receive({**GET_REQUEST, "path": f"/api/rooms/{API_ROOM}/missing"})
+        assert bot.reply()["status"] == 404
+        await bot.receive({**POST_REQUEST, "epoch": "stale"})
+        assert bot.reply()["error"]["code"] == "epoch_mismatch"
+        await target.drain()
+
+    outcomes = [
+        {"kind": "hello", "stage": "answered", "reason": "ok"},
+        {"kind": "request", "stage": "answered", "reason": "2xx", "route": "GET /api/github/status"},
+        {"kind": "request", "stage": "answered", "reason": "2xx", "route": "GET /api/rooms/{room_id}/triggers"},
+        {"kind": "request", "stage": "answered", "reason": "4xx", "route": "unmatched"},
+        {"kind": "request", "stage": "dispatch", "reason": "epoch_mismatch"},
+    ]
+    assert logs == [
+        {
+            "event": "matrix_http_summary",
+            "log_level": "info",
+            "outcomes": [{**outcome, "count": 1, "elapsed_buckets": {"<0.25s": 1}} for outcome in outcomes],
+        },
+    ]
 
 
 @pytest.mark.usefixtures("paths")
