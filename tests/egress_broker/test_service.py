@@ -2456,7 +2456,8 @@ async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker life
         workspace=SimpleNamespace(root=workspace),
     )
     sandbox = WorkerSandboxConfig(str(root), network=True)
-    shell = LocalSubagentShell(paths, sandbox, cast("ResolvedAgentRuntime", runtime))
+    agent_runtime = cast("ResolvedAgentRuntime", runtime)
+    shell = LocalSubagentShell(paths, sandbox, agent_runtime, lambda: True)
     public = "93.184.216.34"
     config = Config(
         egress_broker={
@@ -2548,7 +2549,7 @@ except urllib.error.URLError:
             update={"egress_broker": config.egress_broker.model_copy(update={"unmatched_hosts": "deny"})},
         )
         assert "host_not_allowed" in await get("http://1.1.1.1/echo")
-        offline = LocalSubagentShell(paths, replace(sandbox, network=False), cast("ResolvedAgentRuntime", runtime))
+        offline = LocalSubagentShell(paths, replace(sandbox, network=False), agent_runtime, lambda: True)
         assert "unreachable" in await get(f"http://127.0.0.1:{http_upstream.port}/echo", offline)
     unavailable = await shell.run_shell_command(["true"])
     assert isinstance(unavailable, ToolOutcome)

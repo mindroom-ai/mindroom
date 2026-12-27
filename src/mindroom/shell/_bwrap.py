@@ -22,6 +22,18 @@ __all__ = ["broker_relay", "command", "probe"]
 
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/nix/store")
 _SYSTEM_LINKS = ("/run/current-system", "/run/booted-system", "/run/opengl-driver")
+_EXEC_DIRS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32")
+_DIRECTORY_RUNTIME = (
+    *_EXEC_DIRS,
+    *("/usr" + path for path in _EXEC_DIRS),
+    "/nix/store",
+    "/run/current-system",
+    "/etc/ld.so.cache",
+    "/etc/ssl/certs",
+    "/etc/static/ssl/certs",
+    "/etc/pki/tls/certs",
+    "/etc/pki/ca-trust/extracted",
+)
 
 
 # A half-close must not lose the response to a finished request.
@@ -79,9 +91,9 @@ def _bind(path: Path, *, writable: bool = False, target: Path | None = None) -> 
     return ["--bind" if writable else "--ro-bind", str(path), str(target or path)]
 
 
-def _system_mounts() -> list[str]:
+def _system_mounts(roots: Iterable[str]) -> list[str]:
     args: list[str] = []
-    for name in (*_SYSTEM, *_SYSTEM_LINKS):
+    for name in roots:
         path = Path(name)
         if path.is_symlink():
             args.extend(["--symlink", str(path.readlink()), name])
@@ -107,7 +119,6 @@ def _base(executable: str, *, unshare_user: bool, network: bool) -> list[str]:
         "/dev",
         "--tmpfs",
         "/tmp",  # noqa: S108 - private mount, not host scratch.
-        *_system_mounts(),
     ]
 
 
@@ -116,8 +127,9 @@ def _probe(executable: str, mtime_ns: int) -> bool:  # noqa: ARG001 - a replaced
     # Setuid-root builds create the namespaces without an unprivileged user namespace.
     info = Path(executable).stat()
     unshare_user = not (info.st_uid == 0 and info.st_mode & stat.S_ISUID)
+    base = _base(executable, unshare_user=unshare_user, network=False) + _system_mounts((*_SYSTEM, *_SYSTEM_LINKS))
     result = subprocess.run(
-        [*_base(executable, unshare_user=unshare_user, network=False), "--", "/bin/sh", "-c", ":"],
+        [*base, "--", "/bin/sh", "-c", ":"],
         env={},
         cwd="/",
         stdin=subprocess.DEVNULL,
@@ -151,9 +163,14 @@ def _mask_targets(paths: Iterable[Path], visible: Iterable[Path]) -> list[Path]:
     return [path for path in sorted(targets) if path.exists() and not targets.intersection(path.parents)]
 
 
-def _system_masks(masks: tuple[Path, ...], mounts: tuple[tuple[Path, bool], ...], stage: Path) -> list[str]:
+def _system_masks(
+    masks: tuple[Path, ...],
+    mounts: Iterable[tuple[Path, bool]],
+    stage: Path,
+    roots: Iterable[str],
+) -> list[str]:
     args: list[str] = []
-    system_roots = [Path(name).resolve() for name in (*_SYSTEM, *_SYSTEM_LINKS) if Path(name).exists()]
+    system_roots = [Path(name).resolve() for name in roots if Path(name).exists()]
     for index, path in enumerate(_mask_targets(masks, system_roots)):
         mask = Path("/dev/null")
         if path.is_dir():
@@ -185,11 +202,13 @@ def command(
     extra_binds: Mapping[Path, Path] | None = None,
 ) -> list[str]:
     """Mask host trees before mounting only the authorized leaves, then mask nested secrets."""
-    args = _base(launcher[0], unshare_user=launcher[1], network=network == "full")
+    # Only directory children pass extra binds, even when the project has no Git metadata.
+    roots = (*_SYSTEM, *_SYSTEM_LINKS) if extra_binds is None else _DIRECTORY_RUNTIME
+    args = _base(launcher[0], unshare_user=launcher[1], network=network == "full") + _system_mounts(roots)
     args.extend(["--perms", "0700", "--dir", str(temp)])
     mounts = tuple(mounts)
     masks = (*hidden, *deny)
-    args.extend(_system_masks(masks, mounts, stage))
+    args.extend(_system_masks(masks, mounts, stage, roots))
     for path, writable in mounts:
         args.extend(_bind(path, writable=writable))
     if network == "full":

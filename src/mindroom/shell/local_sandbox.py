@@ -348,10 +348,14 @@ def _mounts(
             if saved != workspace and saved.is_relative_to(workspace) and saved.is_dir():
                 mounts[saved] = False
     # Keep the runtime interpreter available for the Linux broker relay.
-    prefixes = (sys.prefix, sys.base_prefix)
+    prefixes = (Path(sys.prefix), Path(sys.base_prefix))
     if policy.directory_sandbox is not None:
-        prefixes += (str(policy.host_home / ".local/share/uv/python"),)
-    for root in map(Path, prefixes):
+        # A system Python's prefix can be /usr or /usr/local, not a dedicated runtime directory.
+        prefixes = (
+            *(root / leaf for root in prefixes for leaf in ("bin", "lib", "lib64")),
+            policy.host_home / ".local/share/uv/python",
+        )
+    for root in prefixes:
         path = root.resolve()
         if (
             root.is_absolute()

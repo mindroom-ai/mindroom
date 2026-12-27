@@ -294,16 +294,12 @@ class _LastGoodConfig:
 
 
 def _public_rules(config: EgressBrokerConfig) -> EgressBrokerConfig:
-    return config.model_copy(
-        update={
-            "private_networks": [],
-            "services": {
-                name: service.model_copy(update={"restrict_only": True})
-                for name, service in config.services.items()
-                if service.restrict_only or service.restrict_to_rules
-            },
-        },
-    )
+    services = {
+        name: service.model_copy(update={"restrict_only": True})
+        for name, service in config.services.items()
+        if service.restrict_only or service.restrict_to_rules
+    }
+    return config.model_copy(update={"private_networks": [], "services": services})
 
 
 def _routed_key(

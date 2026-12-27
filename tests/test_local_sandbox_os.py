@@ -783,6 +783,31 @@ async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSa
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
 @pytest.mark.usefixtures("real_backend")
+async def test_directory_subagent_hides_siblings_under_a_system_mount(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legacy system mount must not expose neighboring projects to a directory child."""
+    system = tmp_path / "opt"
+    project = system / "project"
+    project.mkdir(parents=True)
+    sibling = system / "sibling"
+    sibling.mkdir()
+    (sibling / "other-project.txt").touch()
+    monkeypatch.setattr(_bwrap, "_SYSTEM", (*_bwrap._SYSTEM, str(system)))
+    code = "import pathlib, sys; assert pathlib.Path(sys.argv[1]).is_file() == (sys.argv[2] == 'visible')"
+    sentinel = str(sibling / "other-project.txt")
+    ordinary = await _run(policy, code, sentinel, "visible")
+    assert not ordinary.failed, ordinary.message
+    child = replace(policy, workspace=project, directory_sandbox=policy.workspace)
+    result = await _run(child, code, sentinel, "hidden")
+    assert not result.failed, result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
 @pytest.mark.parametrize("read_only", [False, True])
 async def test_directory_subagent_mount(policy: LocalSandboxPolicy, tmp_path: Path, *, read_only: bool) -> None:
     """Only the requested project is writable, and HOME is private even on a writeable mount."""

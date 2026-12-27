@@ -1565,13 +1565,12 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     # Check reloads against the config the child was authorized under, not the caller's older snapshot.
     child_context = child_tool_runtime_context(context, child, config=child_config) if context is not None else None
     detached = get_detached_requester_context()
-    if local_sandbox:
-        if child_context is not None:
-            child_context = replace(child_context, hooks=HookBindings())
-        elif detached is not None:
-            detached = replace(detached, hooks=HookBindings())
     if child_context is not None:
         correlation_id, tool_function_filter = child_context.correlation_id, child_context.tool_function_filter
+        if local_sandbox:
+            child_context = replace(child_context, hooks=HookBindings())
+    elif local_sandbox and detached is not None:
+        detached = replace(detached, hooks=HookBindings())
     observation = running_child_run()
     turn = ResponseTurnContext(
         agent_mode=child.agent_mode,

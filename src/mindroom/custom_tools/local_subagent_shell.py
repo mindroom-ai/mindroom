@@ -15,6 +15,8 @@ from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_resolution import ResolvedAgentRuntime
     from mindroom.workers.models import WorkerSandboxConfig
@@ -25,7 +27,7 @@ __all__ = ["LocalSubagentShell", "local_child_launch_settings"]
 def local_child_launch_settings(
     paths: RuntimePaths,
     sandbox: WorkerSandboxConfig,
-    workspace: Path,
+    root: Path,
 ) -> tuple[LocalSandboxPolicy, dict[str, str]]:
     """Validate the mount and build only its dedicated shell policy."""
     return local_sandbox_launch_settings(
@@ -33,15 +35,21 @@ def local_child_launch_settings(
         mode="read_only" if sandbox.mount_read_only else "workspace_write",
         network="broker_only" if sandbox.network else "off",
         workspace=Path(sandbox.mount_dir or ""),
-        directory_sandbox=workspace,
+        directory_sandbox=root,
     )
 
 
 class LocalSubagentShell(Toolkit):
     """Run only bounded foreground commands; no inherited tool middleware or environment."""
 
-    def __init__(self, paths: RuntimePaths, sandbox: WorkerSandboxConfig, runtime: ResolvedAgentRuntime) -> None:
-        self._paths, self._sandbox, self._runtime = paths, sandbox, runtime
+    def __init__(
+        self,
+        paths: RuntimePaths,
+        sandbox: WorkerSandboxConfig,
+        runtime: ResolvedAgentRuntime,
+        eligible: Callable[[], bool],
+    ) -> None:
+        self._paths, self._sandbox, self._runtime, self._eligible = paths, sandbox, runtime, eligible
         super().__init__(name="shell", tools=[self.run_shell_command])
 
     allow_output_files = False
@@ -58,13 +66,16 @@ class LocalSubagentShell(Toolkit):
         if not 1 <= kill_after <= 120:
             return ToolOutcome(content="kill_after must be between 1 and 120 seconds.", is_error=True)
         try:
-            workspace = self._runtime.workspace.root.resolve()
-            policy, env = local_child_launch_settings(self._paths, self._sandbox, workspace)
+            if not self._eligible():
+                return ToolOutcome(content="Local directory sandbox shell access was revoked.", is_error=True)
+            root = self._runtime.workspace.root.resolve()
+            policy, env = local_child_launch_settings(self._paths, self._sandbox, root)
             if self._sandbox.network:
                 broker_env, endpoint = execution_env_for_local_child(self._runtime.execution.worker_target)
                 policy = replace(policy, broker_env=broker_env, broker_listener=endpoint)
+            argv = normalize_shell_args(args)
             result = await run_foreground(
-                argv=normalize_shell_args(args),
+                argv=argv,
                 env=env,
                 cwd=None,
                 sandbox=policy,

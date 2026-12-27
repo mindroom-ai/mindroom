@@ -1200,6 +1200,7 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.delegation.workers",
     "mindroom.custom_tools.local_subagent_shell",
     "mindroom.config.worker_backend",
     "mindroom.mcp.registry",

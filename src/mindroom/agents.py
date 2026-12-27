@@ -53,7 +53,7 @@ from mindroom.custom_tools.local_subagent_shell import LocalSubagentShell
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
-from mindroom.delegation.lifecycle import running_child_job_turn, running_child_run
+from mindroom.delegation.lifecycle import live_delegation_config, running_child_job_turn, running_child_run
 from mindroom.delegation.personas import (
     caller_toolkit_names,
     persona_allows,
@@ -61,6 +61,7 @@ from mindroom.delegation.personas import (
     require_built_persona_tools,
 )
 from mindroom.delegation.state import is_delegation_function
+from mindroom.delegation.workers import local_sandbox_eligible
 from mindroom.desktop.credentials import has_ready_self_service_desktop
 from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
@@ -2248,8 +2249,12 @@ def _create_sandbox_agent(
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     persona_prompt = persona.system_prompt if persona is not None else None
     agent = config.resolve_agent(agent_name)
+
+    def eligible() -> bool:
+        return local_sandbox_eligible(agent_name, live_delegation_config(config), runtime_paths, execution_identity)
+
     if worker_sandbox.network is not None:
-        toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, agent_runtime)
+        toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, agent_runtime, eligible)
         internet = "Public HTTP/HTTPS only via the broker." if worker_sandbox.network else "Internet is disabled."
         return AgentBuild(
             spec=AgentSpec(
@@ -2331,35 +2336,14 @@ def _create_sandbox_agent(
             has_persona=persona_prompt is not None,
         ),
         instructions=(subagent_context,) if subagent_context else (),
-        markdown=False,
         tool_instructions=tool_assembly.instructions,
         turn_context=render_session_context(config, agent.timezone),
-        skills_block=None,
-        knowledge_block=None,
     )
     surface = AgentSurface(
         mode=agent_mode,
-        cli_shell=False,
-        deferred=(),
-        context_documents=(),
-        context_files=(),
-        knowledge_sources=(),
         identity=persona_prompt,
         subagent_context=subagent_context,
-        toolkit_names=(),
-        memory_root=None,
-        runtime_context="",
-        minimal_instructions=(),
-        interactive_prompt="",
-        output_file_policy=None,
         worker_sandbox=worker_sandbox,
-    )
-    logger.info(
-        "Created sandboxed agent",
-        agent=agent_name,
-        model_provider=provider.identity.provider,
-        model_id=provider.identity.id,
-        tool_count=sum(entry.toolkit is not None for entry in tool_assembly.entries),
     )
     # Sandboxed children omit JobTools, so their calls stay inline while retaining per-call authorization checks.
     tools = assembled_job_tools(tool_assembly.job_sources(), authority_snapshot(config, agent_name), sandboxed=True)
@@ -2376,7 +2360,6 @@ def _create_sandbox_agent(
         prompt=prompt,
         request_template=ModelRequest(
             messages=(),
-            deferred_tools=DeferredTools(names=frozenset(), portable=False),
             overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
         ),
         history_settings=agent.history_settings,

@@ -1360,15 +1360,12 @@ def reauthorize_child(
         saved_model=child.requested_model_name,
         grant=delegation_grant(child),
     )
-    if not isinstance(authorized, str) and not delegation_storage_matches(authorized, child.storage_bindings):
+    if isinstance(authorized, str):
+        return authorized
+    if not delegation_storage_matches(authorized, child.storage_bindings):
         return SUBAGENT_STORAGE_CHANGED
-    if (
-        not isinstance(authorized, str)
-        and child.worker_sandbox is not None
-        and child.worker_sandbox.network is not None
-        and (refusal := validate_sandbox_child(child, authorized, runtime_paths)) is not None
-    ):
-        return refusal
+    if child.worker_sandbox is not None and child.worker_sandbox.network is not None:
+        return validate_sandbox_child(child, authorized, runtime_paths) or authorized
     return authorized
 
 

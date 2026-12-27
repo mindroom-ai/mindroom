@@ -126,9 +126,8 @@ def local_sandbox_eligible(
             if entry.name == "shell" and entry.defer != "code_mode":
                 target = resolve_agent_execution(caller, config, paths, identity).worker_target
                 functions, _ = tools.functions_for(entry, paths, target)
-                return tools.deferred_shell_uses_private_scratch(entry, paths, target) and SHELL_FUNCTION in (
-                    functions or ()
-                )
+                primary_shell = tools.deferred_shell_uses_private_scratch(entry, paths, target)
+                return primary_shell and SHELL_FUNCTION in (functions or ())
     return False
 
 
@@ -276,8 +275,8 @@ def _validate_sandbox_execution(  # noqa: C901, PLR0911, PLR0912 - shared placem
         if check_mount:
             try:
                 storage = resolve_agent_storage(caller_name, config, runtime_paths, execution_identity)
-                workspace = storage.workspace(config, runtime_paths, create=False)
-                local_child_launch_settings(runtime_paths, sandbox, workspace.root.resolve())
+                root = storage.workspace(config, runtime_paths, create=False).root.resolve()
+                local_child_launch_settings(runtime_paths, sandbox, root)
             except (LocalSandboxError, OSError, ValueError) as exc:
                 return f"Cannot run local directory sandbox: {exc}"
         return sandbox_persona_refusal(persona, "minimal")
@@ -353,11 +352,10 @@ def validate_sandbox_child(
         if child.dedicated_worker and scratch_workers_enabled(runtime_paths):
             return "Cannot resume a non-sandboxed dedicated subagent on off-cluster scratch workers."
         return None
-    if sandbox.network is not None and (
-        child.workflow_run_id is not None or child.dedicated_worker or child.worker_resource_profile is not None
-    ):
+    local = sandbox.network is not None
+    if local and (child.workflow_run_id is not None or child.dedicated_worker or child.worker_resource_profile):
         return "Local directory sandboxes cannot run in workflows or dedicated workers."
-    if sandbox.network is None and not child.dedicated_worker:
+    if not local and not child.dedicated_worker:
         return "Cannot run sandboxed subagent without dedicated_worker placement."
     return _validate_sandbox_execution(
         caller_name=caller_name or child.caller_agent_name,
@@ -428,11 +426,8 @@ def subagent_sandbox_worker_key(
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Return the exact Kubernetes worker key of a sandboxed child, or None if not sandboxed."""
-    if (
-        child.worker_sandbox is None
-        or child.worker_sandbox.network is not None
-        or child.child_agent_name not in config.agents
-    ):
+    sandbox = child.worker_sandbox
+    if sandbox is None or sandbox.network is not None or child.child_agent_name not in config.agents:
         return None
     try:
         execution = resolve_agent_execution(

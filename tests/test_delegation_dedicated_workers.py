@@ -15,6 +15,7 @@ import pytest
 
 from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
@@ -44,7 +45,7 @@ from tests.delegation_helpers import (
     subagent_id_from_result,
     system_prompts,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.scripted_agent_helpers import registered_toolkit
 from tests.test_tool_hooks import _plugin
@@ -573,6 +574,43 @@ async def test_local_directory_mount_names_are_literal(
     else:
         assert stored == {"mount_dir": str(workspace / mount_dir), "mount_read_only": False, "network": True}
         assert offered_tools(child) == [["run_shell_command"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_local_directory_subagent_rechecks_live_policy_before_each_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An already-offered shell must not start after policy changes during the model request."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    paths = _paths(tmp_path / "runtime", _DOCKER)
+    config = _local_config(paths)
+    live = config
+    project = tmp_path / "project"
+    project.mkdir()
+
+    async def require_approval() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.tool_approval.rules.append(ApprovalRuleConfig(match="run_shell_command", action="require_approval"))
+
+    command = [str(Path(sys.executable).resolve()), "-c", "from pathlib import Path; Path('started').touch()"]
+    model = ScriptedModel(
+        [[Await(require_approval), *calls(tool_call("run_shell_command", "write", args=command))], answer("Finished")],
+    )
+    ScriptedAgents({"leader": model, "default": model}).install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    with tool_runtime_context(replace(context, config_provider=lambda: live)):
+        await _tools(config, paths).run_subagent("Write a marker", mount_dir=str(project), network=False)
+    assert not (project / "started").exists()
+    [refusal] = [message for message in model.requests[1].messages if message.tool_call_id == "write"]
+    assert refusal.content == "Local directory sandbox shell access was revoked."
 
 
 @pytest.mark.asyncio
