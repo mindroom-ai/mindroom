@@ -1906,6 +1906,19 @@ class Config(BaseModel):
                 if split_model_reference(reference)[0] not in agent.allowed_models:
                     msg = f"{label} ({reference!r}) is not in agents.{name}.allowed_models ({agent.allowed_models!r})"
                     raise ValueError(msg)
+        # Personal agent templates are validated when they expand to concrete agents, but a template's own authored
+        # model or fallback must also respect its fence before expansion.
+        for name, template in self.personal_agents.items():
+            agent = template.agent
+            if agent.allowed_models is None:
+                continue
+            for alias in agent.allowed_models:
+                if issue := transitive_fallback_refusal(self, f"personal_agents.{name}", alias):
+                    msg = f"personal_agents.{name}.agent.allowed_models: {issue}"
+                    raise ValueError(msg)
+            if agent.model is not None and split_model_reference(agent.model)[0] not in agent.allowed_models:
+                msg = f"personal_agents.{name}.agent.model ({agent.model!r}) is not in allowed_models ({agent.allowed_models!r})"
+                raise ValueError(msg)
 
     @model_validator(mode="after")
     def validate_allowed_models(self) -> Config:

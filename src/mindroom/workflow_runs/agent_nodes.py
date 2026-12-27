@@ -596,6 +596,9 @@ async def _prepare_turn_child(
         worker_sandbox=target.sandbox,
         max_cost_usd=max_cost_usd,
     )
+    # For a follow-up, the policy sees the child's saved persona and worker choice, not the target's defaults.
+    effective_persona = target.persona if previous is None else previous.persona
+    effective_dedicated_worker = target.dedicated_worker if previous is None else previous.dedicated_worker
     denial = await check_dispatch_policy(
         caller_name=caller,
         agent_name=target.agent_name,
@@ -610,8 +613,8 @@ async def _prepare_turn_child(
         resolved_model=child.model_name,
         subagent_id=previous.subagent_id if previous is not None else None,
         session_id=previous.session_id if previous is not None else None,
-        persona=target.persona,
-        dedicated_worker=target.dedicated_worker,
+        persona=effective_persona,
+        dedicated_worker=effective_dedicated_worker,
         has_fork=target.fork is not None,
     )
     if denial is not None:
