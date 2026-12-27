@@ -33,12 +33,13 @@ from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
-from mindroom.llm.events import ToolCompleted, ToolProgress
+from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
 from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
+from mindroom.tool_jobs.control import pending_human_messages_context
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
@@ -535,6 +536,99 @@ async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_r
         assert f"W{REDACTED}" in surface
         assert token not in surface
         assert window not in surface
+
+
+@pytest.mark.asyncio
+async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: PLR0915 - one ordered CLI lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Release the wait with one pending CLI call; later work still executes but cannot change this reply."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    runtime.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
+    provider = ScriptedProvider(steps=[[("run_shell_command", {"args": "outer"})], "done"])
+    provider.install(monkeypatch)
+    steer, release_child, shell_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    failed_id, child_id, late_id = uuid4(), uuid4(), uuid4()
+    receipts = []
+
+    async def run_shell_command(args: str) -> str:
+        if args == "failed":
+            msg = "Controlled failure"
+            raise RuntimeError(msg)
+        if args == "child":
+            await release_child.wait()
+            return "child finished"
+        if args == "late":
+            return "late finished"
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        owner = shell_cli_owner(running_api)
+        for call_id, command in ((failed_id, "failed"), (child_id, "child"), (late_id, "late")):
+            await owner.operation(
+                ToolCallOperation(
+                    operation="tools.call",
+                    call_id=call_id,
+                    toolkit="shell",
+                    function="run_shell_command",
+                    arguments={"args": command},
+                ),
+                window=shell_env.window,
+            )
+            receipts.append(await settled_receipt(owner, str(call_id)))
+        shell_finished.set()
+        return "outer finished"
+
+    install_scripted_shell(monkeypatch, run_shell_command)
+    ctx = replace(
+        _turn_context(),
+        run_id=None,
+        execution_identity=runtime.execution_identity,
+        supports_native_tool_approval=True,
+        show_tool_calls=True,
+    )
+    presentation = CollectedStreamPresentation(show_tool_calls=True)
+    jobs = await tool_job_runtime(tmp_path)
+    try:
+        with (
+            tool_runtime_context(runtime),
+            background_runtime_scope(runtime.runtime_paths, jobs),
+            pending_human_messages_context(steer),
+        ):
+            async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
+                presentation.apply_chunk(event)
+                if isinstance(event, ToolStarted) and event.call.tool_call_id == str(child_id):
+                    steer.set()
+                if isinstance(event, ToolCompleted) and event.call.tool_call_id == "provider-1-0":
+                    job_id = json.loads(str(event.call.result))["job_id"]
+                    child = presentation.tool_trace[2]
+                    assert child.type == "tool_call_completed"
+                    assert child.background_job_id == job_id
+                    release_child.set()
+                    await shell_finished.wait()
+    finally:
+        await jobs.shutdown()
+
+    outer, failed, child = presentation.tool_trace
+    assert (outer.tool_call_id, failed.tool_call_id, child.tool_call_id) == (
+        "provider-1-0",
+        str(failed_id),
+        str(child_id),
+    )
+    assert outer.background_job_id is None
+    assert failed.is_error
+    assert failed.background_job_id is None
+    assert child.result_preview is None
+    assert not child.is_error
+    assert not presentation.tool_tracker.pending_tools
+    assert "⏳" not in presentation.response_text
+    assert [(receipt["status"], receipt["outcome"]) for receipt in receipts] == [
+        ("failed", "Controlled failure"),
+        ("completed", "child finished"),
+        ("completed", "late finished"),
+    ]
 
 
 @pytest.mark.asyncio

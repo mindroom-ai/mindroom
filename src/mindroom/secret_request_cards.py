@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from mindroom.active_runs import pause_current_active_run
+from mindroom.agent_cli.events import cli_call_excluded_from_reply
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
 from mindroom.matrix.authenticated_user import MatrixDeviceAddress
@@ -202,12 +203,6 @@ async def ask_with_card(
     The card, and each edit of it, names the reply whose tool call asks and that call, when the reply shows an event.
     A call made through the CLI from a Bash call has a line of its own in the reply, so the card names that call.
     """
-    call = current_tool_call()
-    card = replace(
-        card,
-        response_event_id=current_reply_event_id(),
-        tool_call_id=None if call is None else call.context.call_id,
-    )
     thread_id = context.resolved_thread_id
     latest_thread_event_id = context.reply_to_event_id
     if thread_id is not None and latest_thread_event_id is None:
@@ -219,6 +214,10 @@ async def ask_with_card(
             return "The thread's latest message could not be found, so no card was posted."
     # A Stop of the reply that started this call's job, before the card is posted, posts none.
     job_checkpoint(approval=True)
+    # Decide at publication, not before the thread lookup. Edits keep the anchor the posted card used.
+    call = current_tool_call()
+    if call is not None and not cli_call_excluded_from_reply():
+        card = replace(card, response_event_id=current_reply_event_id(), tool_call_id=call.context.call_id)
     registry = secret_request_registry()
     request = registry.register(
         room_id=context.room_id,

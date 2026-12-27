@@ -1,0 +1,33 @@
+{
+  "trace": {
+    "version": 2,
+    "events": [
+      {
+        "type": "tool_call_completed",
+        "tool_name": "shell",
+        "tool_call_id": "outer-shell",
+        "args_preview": "command=mindroom-agent demo"
+      },
+      {
+        "type": "tool_call_completed",
+        "tool_name": "demo",
+        "tool_call_id": "inner-call",
+        "args_preview": "message=hello",
+        "background_job_id": "0123456789abcdef"
+      }
+    ]
+  },
+  "running": {
+    "job_id": "0123456789abcdef",
+    "tool": "shell",
+    "status": "running",
+    "truncated": false
+  },
+  "completed": {
+    "job_id": "0123456789abcdef",
+    "tool": "shell",
+    "status": "completed",
+    "truncated": false,
+    "result_preview": "Example output."
+  }
+}

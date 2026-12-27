@@ -302,6 +302,8 @@ depends_on = [
     "mindroom.llm",
 ]
 visibility = [
+    "mindroom.tool_jobs.execution",
+    "mindroom.secret_request_cards",
     "mindroom.agent_cli.turn",
     "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
@@ -311,8 +313,10 @@ visibility = [
 [[interfaces]]
 from = ["mindroom.agent_cli.events"]
 expose = [
+    "cli_call_excluded_from_reply",
     "emit_cli_suspension",
     "emit_cli_tool_event",
+    "managed_shell_events",
     "stream_cli_events",
 ]
 
@@ -576,6 +580,7 @@ expose = [
 path = "mindroom.agent_cli.shell_contract"
 depends_on = []
 visibility = [
+    "mindroom.tool_jobs.execution",
     "mindroom.custom_tools.code_mode",
     "mindroom.config.runtime",
     "mindroom.agent_cli.bash",
@@ -11363,6 +11368,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.secret_request_cards"
 depends_on = [
+    "mindroom.agent_cli.events",
     "mindroom.background_tasks",
     "mindroom.matrix.authenticated_user",
     "mindroom.active_runs",
@@ -16868,6 +16874,8 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.agent_cli.events",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",

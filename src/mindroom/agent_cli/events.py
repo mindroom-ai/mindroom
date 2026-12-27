@@ -2,25 +2,75 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Iterator
 
     from mindroom.tool_system.agent_tool_calls import AgentToolCallStep
 
 __all__ = [
+    "cli_call_excluded_from_reply",
     "emit_cli_suspension",
     "emit_cli_tool_event",
+    "managed_shell_events",
     "stream_cli_events",
 ]
 
 _SINK: ContextVar[Callable[[object], None] | None] = ContextVar("cli_tool_event_sink", default=None)
+
+
+@dataclass
+class _ShellForwarder:
+    """One managed invocation's forwarding into its original reply stream."""
+
+    sink: Callable[[object], None] | None
+    job_id: str
+    pending: dict[str, ToolStarted] = field(default_factory=dict)
+    sealed: bool = False
+
+    def forward(self, event: ToolStarted | ToolCompleted) -> None:
+        if self.sealed or self.sink is None:
+            return
+        call_id = event.call.tool_call_id
+        if isinstance(event, ToolStarted):
+            self.pending[call_id] = event
+        else:
+            self.pending.pop(call_id, None)
+        self.sink(event)
+
+    def seal(self) -> None:
+        self.sealed = True
+        if self.sink is not None:
+            for start in self.pending.values():
+                self.sink(ToolCompleted(replace(start.call, background_job_id=self.job_id), origin=start.origin))
+        self.pending.clear()
+
+
+_SHELL_FORWARDER: ContextVar[_ShellForwarder | None] = ContextVar("cli_shell_forwarder", default=None)
+
+
+@contextmanager
+def managed_shell_events(job_id: str) -> Iterator[Callable[[], None]]:
+    """Give the admitted shell (and its CLI window) a revocable path to this reply's event sink."""
+    forwarder = _ShellForwarder(_SINK.get(), job_id)
+    token = _SHELL_FORWARDER.set(forwarder)
+    try:
+        yield forwarder.seal
+    finally:
+        _SHELL_FORWARDER.reset(token)
+
+
+def cli_call_excluded_from_reply() -> bool:
+    """Whether this shell has already handed off its observation in the inherited reply."""
+    forwarder = _SHELL_FORWARDER.get()
+    return forwarder is not None and forwarder.sealed and forwarder.sink is _SINK.get()
 
 
 @dataclass(frozen=True)
@@ -31,7 +81,7 @@ class _CliSuspension:
 def emit_cli_suspension(error: BaseException) -> None:
     """Leave the run through the response stream even when its tool runner catches errors."""
     sink = _SINK.get()
-    if sink is not None:
+    if sink is not None and not cli_call_excluded_from_reply():
         sink(_CliSuspension(error))
 
 
@@ -41,7 +91,12 @@ def emit_cli_tool_event(event: AgentToolCallStep, parent: str | None) -> None:
         return
     if (sink := _SINK.get()) is not None:
         cls = ToolStarted if event.kind == "started" else ToolCompleted
-        sink(cls(event.call, origin=ToolCallOrigin(parent, event.key.toolkit)))
+        update = cls(event.call, origin=ToolCallOrigin(parent, event.key.toolkit))
+        forwarder = _SHELL_FORWARDER.get()
+        if forwarder is not None and forwarder.sink is sink:
+            forwarder.forward(update)
+        else:
+            sink(update)
 
 
 async def stream_cli_events[EventT](

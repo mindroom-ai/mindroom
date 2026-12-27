@@ -15,6 +15,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import secret_request_cards
+from mindroom.agent_cli.events import managed_shell_events
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
@@ -412,19 +413,19 @@ def _call_context(call_id: str) -> ToolCallContext:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "cli-wrapped"])
+@pytest.mark.parametrize("mode", ["direct", "cli-wrapped", "handed-off"])
 @pytest.mark.parametrize(("in_reply", "reply_event_id"), [(True, "$reply"), (True, None), (False, None)])
 async def test_a_card_names_the_reply_and_the_call_that_asked(
     tmp_path: Path,
     *,
-    wrapped: bool,
+    mode: str,
     in_reply: bool,
     reply_event_id: str | None,
 ) -> None:
     """A call made by a reply that shows an event names that event and its own call on the card and every edit.
 
     A call made through the CLI from a Bash call has its own line in the reply, so the card names the inner call.
-    Without a shown reply the card names neither, and a client shows it as its own row.
+    Without a shown reply, or after handoff, the card names neither and the client shows it as its own row.
     """
     tool, context = _asking(tmp_path)
     (function,) = adapt_toolkit(tool, key="temporary_secrets").functions
@@ -441,11 +442,13 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
     handle.reply = MagicMock(event_id=reply_event_id)
     token = _current_slot.set(SpanSlot(handle=handle) if in_reply else None)
     try:
-        with tool_runtime_context(context):
+        with tool_runtime_context(context), managed_shell_events("0123456789abcdef") as handoff:
+            if mode == "handed-off":
+                handoff()
             run = (
-                execute_tool_call(adapt_callable(bash), {}, _call_context("call-bash"), middleware=())
-                if wrapped
-                else ask()
+                ask()
+                if mode == "direct"
+                else execute_tool_call(adapt_callable(bash), {}, _call_context("call-bash"), middleware=())
             )
             task = asyncio.ensure_future(run)
     finally:
@@ -454,7 +457,14 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
     secret_request_registry().resolve(_request_id(card), "declined")
     await task
 
-    named = {"response_event_id": "$reply", "tool_call_id": "call-ask"} if reply_event_id is not None else {}
+    if mode == "cli-wrapped":
+        # Settled edits must keep an anchor published before the handoff.
+        handoff()
+    named = (
+        {"response_event_id": "$reply", "tool_call_id": "call-ask"}
+        if reply_event_id is not None and mode != "handed-off"
+        else {}
+    )
     _card, edit = _sent(context)
     for content in (card[SECRET_REQUEST_CONTENT_KEY], edit["m.new_content"][SECRET_REQUEST_CONTENT_KEY]):
         assert {key: content[key] for key in ("response_event_id", "tool_call_id") if key in content} == named

@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.active_runs import pause_current_active_run
+from mindroom.agent_cli.events import managed_shell_events
+from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.config.worker_backend import scratch_workers_enabled
@@ -823,30 +825,40 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     job.adapter[PARENT_DELEGATION_ID_KEY] = lead.child.delegation_id
                     if (parent_id := current_job_id()) is not None and (parent := runtime.retained_job(parent_id)):
                         reply_id, stop_order = parent.reply_id, parent.reply_stop_order
+                shell_events = (
+                    managed_shell_events(job_id)
+                    if is_shell_command(function.registered_toolkit, function.name)
+                    else nullcontext()
+                )
                 try:
-                    _, claim = await runtime.start(
-                        job_id,
-                        tool_name=job.tool_name,
-                        depth=depth,
-                        kind=job.kind,
-                        toolkit_name=job.toolkit_name,
-                        source_event_id=source_event_id,
-                        source_kind=source_kind,
-                        silent=silent,
-                        adapter=job.adapter,
-                        owner=owner,
-                        operation=partial(_releasing, reference, job.operation, function.name),
-                        cancel=partial(_release_on_cancel, reference, job.cancel),
-                        reattach=True,
-                        # A Stop of the reply making the call refuses the job every later approval, and a stopped span
-                        # starts none.
-                        reply_id=reply_id,
-                        reply_stop_order=stop_order,
-                        span_stopped=stopped if turn is not None else None if span is None or depth else span.stopped,
-                        # Only the service default has no work allowance in which to evaluate the approval policy.
-                        pre_execution_approval=service and background_after is None and job.pre_execution_approval,
-                        progress_revision=job.progress_revision,
-                    )
+                    with shell_events as seal_shell_events:
+                        _, claim = await runtime.start(
+                            job_id,
+                            tool_name=job.tool_name,
+                            depth=depth,
+                            kind=job.kind,
+                            toolkit_name=job.toolkit_name,
+                            source_event_id=source_event_id,
+                            source_kind=source_kind,
+                            silent=silent,
+                            adapter=job.adapter,
+                            owner=owner,
+                            operation=partial(_releasing, reference, job.operation, function.name),
+                            cancel=partial(_release_on_cancel, reference, job.cancel),
+                            reattach=True,
+                            # A Stop of the reply making the call refuses the job every later approval, and a stopped span
+                            # starts none.
+                            reply_id=reply_id,
+                            reply_stop_order=stop_order,
+                            span_stopped=stopped
+                            if turn is not None
+                            else None
+                            if span is None or depth
+                            else span.stopped,
+                            # Only the service default has no work allowance in which to evaluate the approval policy.
+                            pre_execution_approval=service and background_after is None and job.pre_execution_approval,
+                            progress_revision=job.progress_revision,
+                        )
                 except BaseException:
                     if job.refused is not None:
                         # No job has this ID, so nothing owns what preparing it wrote: a refused or cancelled start
@@ -881,6 +893,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 else None,
                 pause_on_human_wait=pause_current_active_run,
                 release=turn.released if turn is not None else None if steering is None else steering.released,
+                on_release=seal_shell_events,
             )
             if waited.claim is None:
                 if binding is not None and "workflow" not in binding.adapter:

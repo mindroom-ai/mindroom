@@ -277,7 +277,7 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
     )
     known_ids = {entry.tool_call_id for entry in (*completed_trace, *interrupted_trace)}
     for entry in presentation.tool_trace:
-        if entry.tool_call_id not in known_ids:
+        if entry.background_job_id is None and entry.tool_call_id not in known_ids:
             (completed_trace if entry.type == "tool_call_completed" else interrupted_trace).append(entry)
     turn_input = stored_turn_input(persisted.messages)
     wake_folded = continuation.origin.intent is TurnIntent.JOB_FOLLOW_UP and (

@@ -450,8 +450,9 @@ def stopped_attempt_account(recorded: Sequence[ToolTraceEntry], *, partial_text:
     finished: list[ToolTraceEntry] = []
     running: list[ToolTraceEntry] = []
     for call in recorded:
-        (finished if call.type == "tool_call_completed" else running).append(call)
-    guidance = _attempt_tool_calls_instruction(finished, running) if recorded else ""
+        if call.background_job_id is None:
+            (finished if call.type == "tool_call_completed" else running).append(call)
+    guidance = _attempt_tool_calls_instruction(finished, running) if finished or running else ""
     attempt = render_stopped_attempt(partial_text=partial_text, completed_tools=finished, interrupted_tools=running)
     return guidance, attempt
 
@@ -569,7 +570,9 @@ def _unfolded(tools: Sequence[ToolTraceEntry], folded_tool_call_ids: Collection[
     return tuple(
         tool
         for tool in tools
-        if tool.tool_call_id not in folded_tool_call_ids and tool.parent_bash_call_id not in folded_tool_call_ids
+        if tool.background_job_id is None
+        and tool.tool_call_id not in folded_tool_call_ids
+        and tool.parent_bash_call_id not in folded_tool_call_ids
     )
 
 
