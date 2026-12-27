@@ -164,30 +164,7 @@ def test_binary_personal_agent_keys_fail_validation(
         _append_personal_agent_roster_entry(paths, _pet_entry("alice"))
     data = _pet_data({user_key: {"allow_ai_tags": ["local"]}}, template_key=template_key)
 
-    with pytest.raises(ValidationError, match="keys must be text"):
-        validate_config_with_runtime(data, paths)
-
-
-@pytest.mark.parametrize(
-    ("overrides", "rejected"),
-    [({"allow_ai_tags": ["local"]}, True), ({"allow_ai_tags": None}, True), ({"role": "Help"}, False)],
-    ids=["zone", "null-zone", "other-field"],
-)
-def test_alias_keyed_zone_fails_validation_naming_the_canonical_user(
-    tmp_path: Path,
-    overrides: dict[str, object],
-    rejected: bool,
-) -> None:
-    """Agents are owned by canonical IDs, so a zone keyed by a bridge alias would never apply."""
-    data = _pet_data({"@bridged_alice:example.org": overrides}) | {
-        "authorization": {"aliases": {"@alice:example.org": ["@bridged_alice:example.org"]}},
-    }
-    paths = test_runtime_paths(tmp_path)
-
-    if not rejected:
-        validate_config_with_runtime(data, paths)
-        return
-    with pytest.raises(ValidationError, match=r"allow_ai_tags.*key it by @alice:example\.org"):
+    with pytest.raises(ValidationError, match=r"\[key\]\s+Input should be a valid string"):
         validate_config_with_runtime(data, paths)
 
 

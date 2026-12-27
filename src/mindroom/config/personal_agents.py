@@ -7,13 +7,13 @@ import re
 import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from pydantic import (
     BaseModel,
-    BeforeValidator,
     ConfigDict,
     Field,
+    StrictStr,
     TypeAdapter,
     ValidationError,
     ValidationInfo,
@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AI_ZONE",
-    "TEXT_KEYS",
     "CreatedAgentEntry",
     "GeneratedAgentEdits",
     "PersonalAgentInstance",
@@ -64,17 +63,6 @@ _MAX_USERNAME_LENGTH = 40
 _MAX_DISPLAY_NAME_LENGTH = 100
 _PROBE_USER_ID = "@personal_agent_probe:example.invalid"
 AI_ZONE: TypeAdapter[AITagAllowlist | None] = TypeAdapter(AITagAllowlist | None)
-
-
-def _require_text_keys(value: object) -> object:
-    """Refuse keys expansion would miss: it reads them as written, while pydantic decodes a YAML !!binary key."""
-    if isinstance(value, dict) and not all(isinstance(key, str) for key in value):
-        msg = "keys must be text, not YAML !!binary or another type"
-        raise ValueError(msg)
-    return value
-
-
-TEXT_KEYS = BeforeValidator(_require_text_keys)
 
 
 def _name_pattern(name: str | None, key: str) -> str:
@@ -124,7 +112,8 @@ class PersonalAgentTemplateConfig(BaseModel):
             "unless access admits others, and the owner is always added to access.users and credential_managers"
         ),
     )
-    users: Annotated[dict[str, dict[str, Any]], TEXT_KEYS] = Field(
+    # StrictStr: expansion reads keys as written, so a decoded YAML !!binary ID would never apply.
+    users: dict[StrictStr, dict[str, Any]] = Field(
         default_factory=dict,
         description=(
             "Per-user agent field overrides as YAML, such as model: opus, keyed by concrete Matrix user ID; "
