@@ -82,7 +82,7 @@ from mindroom.tool_system.runtime_context import (
     retained_runtime_attachment_ids,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
-from mindroom.tool_system.tool_environment import worker_env_scope
+from mindroom.tool_system.tool_environment import current_worker_env, worker_env_scope
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 from mindroom.workers.named import named_shell_refusal
@@ -955,6 +955,7 @@ class LiveTurnTools(TurnToolBridge):
                         parent_bash_call_id=parent,
                         requirements=(waiting,),
                         delegation_depth=self._delegation_depth,
+                        uses_bash_exports=current_worker_env() is not None,
                     ).to_dict(),
                 ),
             )

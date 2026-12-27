@@ -465,7 +465,7 @@ Set `MINDROOM_SCRATCH_WORKER_BACKEND=kubernetes` (unset by default), `MINDROOM_K
 Use the scratch namespace, private HTTPS route, Kubernetes identity, image, and cluster-side expiry described above.
 Run the API server to clean up auxiliary scratch every 30 seconds, even when `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` is unset, without enabling Docker idle-worker cleanup.
 The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_tools: []` and positive `named_workers`; keep its existing `worker_scope` and Agent Keys settings.
-Any run with the agent's trusted local shell can use this lane, including follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
+This lane follows the agent's trusted local shell grant in replies, follow-ups, subagents, workflows, relays, and scheduled or triggered turns, but not in background scripts.
 Use [`run_worker_command`](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) or a workflow `shell(worker=...)` step to use empty Kubernetes scratch; ordinary `run_shell_command` stays local.
 The live grant and per-requester-and-agent `named_workers` limit still apply across runs; each run owns its workers and retires them at the run's end.
 Nothing is copied by default, but a shell can send selected workspace files, including hidden files, and selected environment variables it can read.

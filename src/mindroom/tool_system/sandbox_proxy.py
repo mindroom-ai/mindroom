@@ -1198,7 +1198,11 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
         if env:
             assert admitted_sandbox == WorkerSandboxConfig()
             request = request.model_copy(
-                update={"execution_env": env, "environment": CallEnvironment(set_names=sorted(env))},
+                update={
+                    "execution_env": env,
+                    "environment": CallEnvironment(set_names=sorted(env)),
+                    "scratch_env": True,
+                },
             )
         if request.sandbox:
             report_tool_metadata(sandbox=True)

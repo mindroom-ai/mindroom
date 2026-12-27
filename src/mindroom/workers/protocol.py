@@ -255,6 +255,8 @@ class ExecuteRequest(WorkerRoute):
     files: WorkerFileRequest | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
     # A sandboxed named-worker call: strips call env, workspace env hook, and shared credentials, with writable HOME.
     sandbox: bool = False
+    # Opt in to explicit exports; older workers must reject rather than ignore them in sandbox mode.
+    scratch_env: bool = Field(default=False, exclude_if=operator.not_)
     # Turn-scoped shell background owner ID for auto-backgrounding non-job shell calls.
     shell_scope_id: str | None = Field(default=None, max_length=64)
     # The caller stores the result itself: no size moves it to a workspace file, and the answer carries `metadata`.

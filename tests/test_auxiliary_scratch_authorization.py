@@ -354,7 +354,7 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api", "enforce_turn_authorization")
-@pytest.mark.parametrize("minimal", [False, True])
+@pytest.mark.parametrize("mode", ["standard", "plain-cli", "export-cli"])
 @pytest.mark.parametrize("author_becomes_bot", [False, True])
 async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # noqa: PLR0915 - native and CLI share the same paused/rebuilt fleet assertions
     paths: RuntimePaths,
@@ -363,14 +363,17 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
-    minimal: bool,
+    mode: str,
     author_becomes_bot: bool,
 ) -> None:
     """Recover the exact approved shell and a second shell call in one fresh scratch fleet."""
+    minimal = mode != "standard"
+    bash_exports = mode == "export-cli"
     author = "@bridge-user:localhost"
     config.authorization.aliases = {reply.requester_id: [author]}
     config.background_tool_jobs.enabled = False
-    value = "invented-approval-export"
+    value = "invented-primary-value"
+    bash_value = "invented-bash-export"
     paths = replace(paths, process_env={**paths.process_env, "SCRATCH_APPROVAL_EXPORT": value})
     reply = replace(reply, runtime_paths=paths)
     config.agents["code"].tools = [
@@ -403,20 +406,19 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         ),
     )
     initial: dict[str, object] = {"args": "printf approved > flag", "worker": "backend", "resource_profile": "large"}
-    if not minimal:
-        initial["pass_env"] = ["SCRATCH_APPROVAL_EXPORT"]
-        assert _approval_tool_digest(
-            "run_worker_command",
-            initial,
-            paths,
-            toolkit_name="shell",
-        ) != _approval_tool_digest(
-            "run_worker_command",
-            initial | {"pass_env": ["OTHER_EXPORT"]},
-            paths,
-            toolkit_name="shell",
-        )
-    followup = {"args": "cat flag", "worker": "backend"}
+    initial["pass_env"] = ["SCRATCH_APPROVAL_EXPORT"]
+    assert _approval_tool_digest(
+        "run_worker_command",
+        initial,
+        paths,
+        toolkit_name="shell",
+    ) != _approval_tool_digest(
+        "run_worker_command",
+        initial | {"pass_env": ["OTHER_EXPORT"]},
+        paths,
+        toolkit_name="shell",
+    )
+    followup = {"args": "printf approved" if bash_exports else "cat flag", "worker": "backend"}
 
     async def suspend(paused: PausedAttempt) -> tuple[RunRequirement, ...]:
         [wait] = paused.requirements
@@ -445,6 +447,10 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                     toolkit="shell",
                     function="run_worker_command",
                     arguments=initial if command == "cli-initial" else followup,
+                    stream=bash_exports and command == "cli-initial",
+                    worker_env={"SCRATCH_APPROVAL_EXPORT": bash_value}
+                    if bash_exports and command == "cli-initial"
+                    else None,
                 ),
             )
             receipt = await settled_receipt(owner, queued["call_id"])
@@ -504,6 +510,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
                 thread_id=reply.resolved_thread_id,
             )
             assert value not in repr((paused, plan))
+            assert bash_value not in repr((paused, plan))
             continuation = approval_continuation(
                 run_id=paused.run_id,
                 session_id=reply.session_id,
@@ -570,6 +577,25 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         len(model.requests),
         len(posts),
     )
+    assert value not in caplog.text
+    assert bash_value not in caplog.text
+    if bash_exports:
+        # The saved call must not substitute the primary's value for the ended Bash export.
+        [(_, body)] = posts
+        assert body["kwargs"]["args"] == "printf approved"
+        assert not body["execution_env"]
+        recovery_notes = [
+            str(message.content)
+            for request in model.requests
+            for message in request.messages
+            if "Exact saved tool" in str(message.content)
+        ]
+        assert any("is not set." in note for note in recovery_notes), recovery_notes
+        assert paused.cli_call is not None
+        assert paused.cli_call["uses_bash_exports"] is True
+        [worker] = backend.specs
+        assert await _retired(backend) == [worker.worker_key]
+        return
     assert len(posts) == 2, result.response_text
     first, second = backend.specs
     assert first == second
@@ -579,9 +605,9 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     assert first.state_scope_worker_key == "v1:default:user_agent:~@alice:example.org:code"
     assert config.resolve_agent("code").policy.effective_execution_scope == "shared"
     assert all(body["sandbox"] and body["base_dir"] is None for _, body in posts)
-    assert posts[0][1]["execution_env"] == ({} if minimal else {"SCRATCH_APPROVAL_EXPORT": value})
+    assert posts[0][1]["execution_env"] == {"SCRATCH_APPROVAL_EXPORT": value}
     assert not posts[1][1]["execution_env"]
-    assert value not in caplog.text
+    assert "uses_bash_exports" not in (paused.cli_call or {})
     assert "/local-only/bin" not in repr(posts)
     assert "approved" in str(model.requests[-1].messages[-1].content)
     if minimal:

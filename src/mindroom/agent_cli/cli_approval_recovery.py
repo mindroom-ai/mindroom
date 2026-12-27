@@ -229,7 +229,8 @@ async def continue_cli_approval(  # noqa: C901, PLR0912, PLR0915 - one claimed r
                     authorize=lambda: authorize(binding),
                 )
             # Never substitute another shell's environment for exports from the ended Bash.
-            resources.enter_context(worker_env_scope({}))
+            if payload.uses_bash_exports:
+                resources.enter_context(worker_env_scope({}))
             stream = stream_cli_events(events)
             async with closing_async_stream(stream):
                 async for event in stream:

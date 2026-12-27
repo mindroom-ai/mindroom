@@ -2,7 +2,7 @@
 
 ## Rule
 
-Beside a Docker primary, any run that can use the agent's trusted local shell can also use `run_worker_command` in auxiliary scratch.
+Beside a Docker primary, any supported run that can use the agent's trusted local shell can also use `run_worker_command` in auxiliary scratch.
 That includes direct replies, job follow-ups, subagents at any depth, workflow agents and workflow shell steps, relays, and scheduled or triggered turns.
 
 ## Why
@@ -34,6 +34,7 @@ Two sibling runs can use the same worker name without sharing a worker.
 
 ## Not included
 
+- Named workers in background scripts; workflow shell steps are supported.
 - Durable spend budgets, extra per-child limits, and per-launch opt-in flags.
 - Moving ordinary `run_shell_command` calls to scratch.
 - Automatic copying of a workspace or credentials.

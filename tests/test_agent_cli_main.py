@@ -970,6 +970,20 @@ def test_workers_run_prints_the_error_when_output_auto_save_fails(capsys, monkey
     assert "exceeds the 1 byte auto-save limit" in output.err
 
 
+def test_a_background_script_cannot_run_commands_in_named_workers(capsys, monkeypatch, tmp_path) -> None:
+    """Background scripts cannot submit a command to a named worker through the CLI."""
+    _in_background_script(monkeypatch, tmp_path)
+    monkeypatch.delenv("WORKER_VAR", raising=False)
+    submitted = _script_gateway(monkeypatch, "completed", result={"output": "unexpected", "exit_code": 0})
+
+    assert main(["workers", "run", "w", "--env", "WORKER_VAR", "--", "true"]) == 125
+    assert not submitted
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "A named worker belongs to a reply in a conversation" in output.err
+    assert "background script" in output.err
+
+
 def test_workers_run_sends_shell_exports_separately_from_tool_arguments(monkeypatch) -> None:
     """A calling shell's value travels only in the execution request, not to logs or approvals."""
     sent = _worker_client(monkeypatch, *command_frames(b"ok\n"))

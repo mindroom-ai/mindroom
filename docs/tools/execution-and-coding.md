@@ -311,6 +311,7 @@ The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroo
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
 Beside Docker, this opt-in follows the agent's trusted local shell grant, including in job follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
+[Background scripts](background-scripts.md) and [OpenAI-compatible API](../openai-api.md) requests cannot name a worker.
 The worker starts without a copy of the primary workspace, credentials, Agent Keys, or environment.
 Starting empty is a default, not a security boundary: any shell can send text it can read.
 
@@ -352,8 +353,9 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   Inputs may be hidden (for example, `.env`); outputs may not.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
 - In off-cluster and auxiliary scratch, `pass_env: ["BUILD_TOKEN"]` sends a named variable from the trusted local shell for this command only.
-  If the shell does not have the variable, the call is refused.
-  Use variable names rather than putting values in a command; approvals bind the names and values are not recorded.
+  If the shell does not have the variable or the runner does not support scratch exports, the call is refused without running the command.
+  Use variable names rather than putting values in a command; approvals bind the names, not the values.
+  If forwarding `PATH`, use `bash -c` rather than `bash -lc` to keep the value out of the remote process arguments.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.
@@ -389,7 +391,6 @@ A reply that pauses for a [tool approval](../tool-approval.md) gives up its name
 A named worker counts against `named_workers` for its requester, and against `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` for the whole deployment, from the call that starts it until it is removed, so also while it starts, sits idle, or has failed.
 Set `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX=0` to disable named workers for the whole deployment.
 A call that would start one more than either limit allows fails instead of waiting. Reusing a worker this reply started does not recheck the limits while the worker is starting or its Kubernetes Deployment exists and is not being removed. If idle cleanup removes it, starting it again is subject to both limits.
-Only calls of a reply in a Matrix conversation can name a worker, so [background scripts](background-scripts.md) and [OpenAI-compatible API](../openai-api.md) requests cannot.
 [Approved egress](../deployment/approved-egress.md#requesting-access) grants do not reach named workers.
 
 Errors:

@@ -15,12 +15,14 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from pydantic import ValidationError, create_model
 
 from mindroom.agent_cli.minimal_agent import minimal_turn
 from mindroom.approval.placement import _approval_tool_digest, approval_arguments
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.worker_backend import WorkerBackendError, scratch_workers_enabled
 from mindroom.llm.messages import system_text
+from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
@@ -32,7 +34,7 @@ from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers import named
 from mindroom.workers import runtime as worker_runtime
 from mindroom.workers.command_files import publish_workspace_files
-from mindroom.workers.protocol import WorkerFileSelection
+from mindroom.workers.protocol import ExecuteRequest, WorkerFileSelection, WorkerRoute
 from mindroom.workers.runtime import idle_worker_cleanup_owner, lease_primary_worker_manager
 from tests.auxiliary_shell_helpers import (  # noqa: F401 - pytest fixtures
     _shell,
@@ -676,7 +678,7 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
         ):
             shell = _shell(paths, config, extra_env_passthrough="SCRATCH_TEST_VALUE")
             actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
-            async with execution_resources(response=True, jobs_enabled=False):
+            async with execution_resources(response=True, jobs_enabled=False), shell_background_scope():
                 empty = await call_job_tool(
                     actor,
                     "run_worker_command",
@@ -705,6 +707,12 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
                     },
                 )
                 assert not good.is_error, good.content
+                exported = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {"worker": "copy", "args": 'test -n "$SCRATCH_TEST_VALUE"', "pass_env": ["SCRATCH_TEST_VALUE"]},
+                )
+                assert not exported.is_error, exported.content
                 again = await call_job_tool(
                     actor,
                     "run_worker_command",
@@ -762,6 +770,61 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
     assert not (workspace / "absent").exists()
     assert not (workspace / "requested").exists()
     assert not (workspace / "unexpected").exists()
+
+
+@pytest.mark.asyncio
+async def test_older_runner_refuses_scratch_exports_but_runs_plain_calls(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A protocol-compatible runner predating scratch exports cannot run a call without its requested variables."""
+    older_request = create_model(
+        "OlderExecuteRequest",
+        __base__=WorkerRoute,
+        **{
+            name: (field.annotation, field)
+            for name, field in ExecuteRequest.model_fields.items()
+            if name not in WorkerRoute.model_fields and name != "scratch_env"
+        },
+    )
+    paths = replace(paths, process_env={**paths.process_env, "SCRATCH_PROBE": "invented-value"})
+    route_scratch(monkeypatch, _FakeBackend())
+    ran = []
+
+    def respond(_url: str, body: dict[str, Any]) -> dict[str, object]:
+        try:
+            request = older_request.model_validate(body)
+        except ValidationError as exc:
+            return {"ok": False, "error": str(exc), "failure_kind": "tool"}
+        ran.append(request.model_dump()["kwargs"]["args"])
+        return {"ok": True, "result": "ran"}
+
+    monkeypatch.setattr(httpx, "Client", _recording_client_class(responder=respond))
+    runtime = await tool_job_runtime(paths.storage_root)
+    try:
+        with (
+            idle_worker_cleanup_owner(auxiliary_scratch=True),
+            tool_runtime_context(replace(reply, runtime_paths=paths)),
+            background_runtime_scope(paths, runtime),
+        ):
+            shell = _shell(paths, config, extra_env_passthrough="SCRATCH_PROBE")
+            actor = job_actor(*toolkit_job_tools(shell, authored_name="shell").values(), name="code")
+            async with execution_resources(response=True, jobs_enabled=False):
+                plain = await call_job_tool(actor, "run_worker_command", {"worker": "copy", "args": "true"})
+                assert not plain.is_error, plain.content
+                export = await call_job_tool(
+                    actor,
+                    "run_worker_command",
+                    {"worker": "copy", "args": 'test -n "$SCRATCH_PROBE"', "pass_env": ["SCRATCH_PROBE"]},
+                )
+                assert export.is_error
+                assert "scratch_env" in export.content
+                assert "extra_forbidden" in export.content
+    finally:
+        await runtime.shutdown()
+    assert ran == ["true"]
 
 
 def test_explicit_inputs_resolve_the_workspace_after_live_authorization(

@@ -82,7 +82,7 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 
 [Off-cluster scratch workers](../deployment/kubernetes.md#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
 An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
-Docker's opt-in auxiliary scratch lane follows the live grant for an agent's trusted local shell, regardless of how the run started.
+Docker's opt-in auxiliary scratch lane follows the live grant for an agent's trusted local shell in [supported runs](../deployment/kubernetes.md#explicit-scratch-shells-beside-a-docker-primary).
 It uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
 Dispatch requires a live tool grant at admission and again after worker startup.
 An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.

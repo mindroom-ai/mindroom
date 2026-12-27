@@ -10851,9 +10851,10 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/) for invocation form
 
 `workers run` runs one command in a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) of the current run, so one shell script can spread work over several workers.
 It calls the agent's `run_worker_command` with the same eligibility and approval rules.
+Background scripts cannot run commands in named workers.
 Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
 Repeat `--input PATH` or `--output PATH` for [explicit workspace files](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers); those files travel separately from stdin, stdout, and stderr.
-For an empty off-cluster or auxiliary scratch worker, repeat `--env NAME` to send selected exported variables from the calling shell for that command only.
+For an empty off-cluster or auxiliary scratch worker, repeat `--env NAME` to [send selected exported variables](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) from the calling shell for that command only.
 Only the names go in tool arguments and approval cards.
 If the calling shell is lost while waiting for approval, the saved call cannot recover its exports; submit a fresh command from a shell that has them.
 
@@ -13395,6 +13396,7 @@ The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroo
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
 Beside Docker, this opt-in follows the agent's trusted local shell grant, including in job follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
+[Background scripts](https://docs.mindroom.chat/tools/background-scripts/) and [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) requests cannot name a worker.
 The worker starts without a copy of the primary workspace, credentials, Agent Keys, or environment.
 Starting empty is a default, not a security boundary: any shell can send text it can read.
 
@@ -13436,8 +13438,9 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   Inputs may be hidden (for example, `.env`); outputs may not.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
 - In off-cluster and auxiliary scratch, `pass_env: ["BUILD_TOKEN"]` sends a named variable from the trusted local shell for this command only.
-  If the shell does not have the variable, the call is refused.
-  Use variable names rather than putting values in a command; approvals bind the names and values are not recorded.
+  If the shell does not have the variable or the runner does not support scratch exports, the call is refused without running the command.
+  Use variable names rather than putting values in a command; approvals bind the names, not the values.
+  If forwarding `PATH`, use `bash -c` rather than `bash -lc` to keep the value out of the remote process arguments.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.
@@ -13473,7 +13476,6 @@ A reply that pauses for a [tool approval](https://docs.mindroom.chat/tool-approv
 A named worker counts against `named_workers` for its requester, and against `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` for the whole deployment, from the call that starts it until it is removed, so also while it starts, sits idle, or has failed.
 Set `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX=0` to disable named workers for the whole deployment.
 A call that would start one more than either limit allows fails instead of waiting. Reusing a worker this reply started does not recheck the limits while the worker is starting or its Kubernetes Deployment exists and is not being removed. If idle cleanup removes it, starting it again is subject to both limits.
-Only calls of a reply in a Matrix conversation can name a worker, so [background scripts](https://docs.mindroom.chat/tools/background-scripts/) and [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) requests cannot.
 [Approved egress](https://docs.mindroom.chat/deployment/approved-egress/#requesting-access) grants do not reach named workers.
 
 Errors:
@@ -21244,7 +21246,7 @@ Examples are symlinks or files planted in shared workspaces that the primary lat
 
 [Off-cluster scratch workers](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) isolate only the explicitly placed calls; a trusted primary's ordinary shell retains its existing local authority.
 An approval for fresh scratch placement cannot start a worker in ordinary mode, and a live child loses tool access if its caller no longer qualifies for scratch placement.
-Docker's opt-in auxiliary scratch lane follows the live grant for an agent's trusted local shell, regardless of how the run started.
+Docker's opt-in auxiliary scratch lane follows the live grant for an agent's trusted local shell in [supported runs](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary).
 It uses a per-requester-and-agent scratch key without changing the agent's normal worker or Agent Keys scope.
 Dispatch requires a live tool grant at admission and again after worker startup.
 An exact approval for that auxiliary lane is distinct from one for exclusive Kubernetes scratch, and auxiliary runner authentication is separate from Docker's.
@@ -28671,7 +28673,7 @@ Set `MINDROOM_SCRATCH_WORKER_BACKEND=kubernetes` (unset by default), `MINDROOM_K
 Use the scratch namespace, private HTTPS route, Kubernetes identity, image, and cluster-side expiry described above.
 Run the API server to clean up auxiliary scratch every 30 seconds, even when `MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS` is unset, without enabling Docker idle-worker cleanup.
 The agent needs `defaults.allow_shell_without_worker: true`, explicit `worker_tools: []` and positive `named_workers`; keep its existing `worker_scope` and Agent Keys settings.
-Any run with the agent's trusted local shell can use this lane, including follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
+This lane follows the agent's trusted local shell grant in replies, follow-ups, subagents, workflows, relays, and scheduled or triggered turns, but not in background scripts.
 Use [`run_worker_command`](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) or a workflow `shell(worker=...)` step to use empty Kubernetes scratch; ordinary `run_shell_command` stays local.
 The live grant and per-requester-and-agent `named_workers` limit still apply across runs; each run owns its workers and retires them at the run's end.
 Nothing is copied by default, but a shell can send selected workspace files, including hidden files, and selected environment variables it can read.

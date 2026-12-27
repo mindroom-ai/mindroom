@@ -37,7 +37,7 @@ _SCHEMA_DIGESTS = {
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {
-    "ExecuteRequest": {"structured_result": 8, "named_shell": None, "files": None},
+    "ExecuteRequest": {"structured_result": 8, "named_shell": None, "files": None, "scratch_env": None},
     "ExecuteResponse": {"metadata": 8, "files": None},
 }
 # What a call that asks for nothing new sends and gets back at protocol 14, as main renders them without any opt-in

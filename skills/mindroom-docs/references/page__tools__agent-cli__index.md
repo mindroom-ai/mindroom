@@ -156,9 +156,10 @@ See [Code Mode](https://docs.mindroom.chat/tools/code-mode/) for invocation form
 
 `workers run` runs one command in a [named worker](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) of the current run, so one shell script can spread work over several workers.
 It calls the agent's `run_worker_command` with the same eligibility and approval rules.
+Background scripts cannot run commands in named workers.
 Use `workers list-environments` to see the available software aliases and `workers run NAME --environment ALIAS -- COMMAND` to choose one.
 Repeat `--input PATH` or `--output PATH` for [explicit workspace files](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers); those files travel separately from stdin, stdout, and stderr.
-For an empty off-cluster or auxiliary scratch worker, repeat `--env NAME` to send selected exported variables from the calling shell for that command only.
+For an empty off-cluster or auxiliary scratch worker, repeat `--env NAME` to [send selected exported variables](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) from the calling shell for that command only.
 Only the names go in tool arguments and approval cards.
 If the calling shell is lost while waiting for approval, the saved call cannot recover its exports; submit a fresh command from a shell that has them.
 

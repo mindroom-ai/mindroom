@@ -1269,7 +1269,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     call_environment: dict[str, str | None] = {name: execution_env[name] for name in kept_set_names}
     call_environment.update(dict.fromkeys(removed_names))
     # Empty named scratch can receive explicit per-command exports, never the primary's ambient execution env.
-    if request.sandbox and request.named_shell == "named" and request.base_dir is None and request.tool_name == "shell":
+    if request.scratch_env:
         call_environment.update(
             {
                 name: request.execution_env[name]
@@ -2265,14 +2265,15 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name != "shell":
         raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell.")
-    if request.files is not None and (
+    if (request.files is not None or request.scratch_env) and (
         (request.tool_name, request.function_name) != ("shell", "run_shell_command")
         or request.named_shell != "named"
         or not request.sandbox
         or request.base_dir is not None
-        or request.shell_scope_id is not None
+        or (request.files is not None and request.shell_scope_id is not None)
     ):
-        raise HTTPException(status_code=400, detail="File transfer requires an isolated named shell without mounts.")
+        detail = "File transfer" if request.files is not None else "Passing scratch exports"
+        raise HTTPException(status_code=400, detail=f"{detail} requires an isolated named shell without mounts.")
     if request.shell_scope_id is not None and (
         not request.shell_scope_id.strip()
         or (request.tool_name, request.function_name) != ("shell", "run_shell_command")

@@ -648,6 +648,12 @@ def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - relay, canc
     under the signal handlers it started with.
     """
     stderr = _WorkerStderr()
+    if os.environ.get(RUN_ID_ENV):
+        stderr.note(
+            "mindroom-agent: A named worker belongs to a reply in a conversation; "
+            "it cannot run from a background script.",
+        )
+        return _EXIT_NOT_RUN
     arguments = _worker_run_arguments(args)
     worker_env = {}
     if args.env:
