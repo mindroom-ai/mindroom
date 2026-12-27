@@ -31,3 +31,18 @@ The initial scope is text and function tools, not file uploads, grounding or a h
 Confirm registration, redirect rules, scope, proof format, refresh lifetime, eligibility, endpoint, event schema, quota errors and data disclosures against the partner guide.
 Verify an authorized local login, a streamed tool round trip, reconnect and logout on a real device, including exhausted allowance and a non-owner request, with no paid usage or credential disclosure.
 Offline fixtures can test internal routing and error handling but cannot establish any of those Google-side guarantees.
+
+## Offline draft boundary
+
+The draft recognizes the selector but cannot sign in or send inference because it contains no partner registration.
+The hidden CLI only manages a local login and does not offer a client registration override.
+The draft requires a loopback Matrix homeserver, one canonical human administrator, personal rooms off, and the primary runtime's existing credential encryption.
+It keeps the device key and grant in the owner's primary-only OAuth store, never in a worker, a shared provider key, or the dashboard.
+A replaced login invalidates retained providers, and later turns replay only portable text from an older login.
+The draft rejects media, cache settings, and endpoint overrides.
+Model fallbacks and budget substitution cannot enter or leave the route.
+Subscription usage has its own identity and cannot inherit the price of a paid Gemini alias.
+
+The offline fixture uses the installed public Interactions step schema and assumes a DPoP-bound token, a code-derived proof identifier on exchange, and a stateless per-user-quota endpoint.
+The fixture's quota reason strings, exact proof and expiry semantics, and applicability of the public step schema to the partner endpoint remain unverified.
+It does not use automatic server-side continuation or infer a Google identity from a token claim.

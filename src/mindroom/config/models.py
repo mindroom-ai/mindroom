@@ -59,6 +59,7 @@ from mindroom.credentials.policy import credential_service_policy
 from mindroom.credentials.service_names import validate_service_name
 from mindroom.matrix_identifiers import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL, uses_official_codex_endpoint
+from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE, ULTRA_MODELS
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
@@ -1354,6 +1355,31 @@ class ModelConfig(BaseModel):
     def requires_included_usage(self) -> bool:
         """Whether this Codex model may send only when its included allowance is verified."""
         return (self.extra_kwargs or {}).get("require_included_usage") is True
+
+    @property
+    def uses_google_ai_ultra(self) -> bool:
+        """Whether the model explicitly selects the isolated Gemini subscription route."""
+        return (
+            provider_route(self.provider) == "google" and (self.extra_kwargs or {}).get("auth_mode") == ULTRA_AUTH_MODE
+        )
+
+    @model_validator(mode="after")
+    def _validate_google_ai_ultra(self) -> Self:
+        extra = self.extra_kwargs or {}
+        if extra.get("auth_mode") != ULTRA_AUTH_MODE:
+            if "auth_mode" in extra and provider_route(self.provider) == "google":
+                msg = "Gemini extra_kwargs.auth_mode only accepts google_ai_ultra"
+                raise ValueError(msg)
+            return self
+        if not self.uses_google_ai_ultra or self.id not in ULTRA_MODELS:
+            msg = "Google AI Ultra requires provider google (or gemini) and an allowlisted model id"
+            raise ValueError(msg)
+        if extra.keys() - {"auth_mode"} or any(
+            value is not None for value in (self.api_key, self.host, self.pricing, self.reasoning)
+        ):
+            msg = "Google AI Ultra accepts no API key, host, pricing, reasoning levels, or other extra_kwargs"
+            raise ValueError(msg)
+        return self
 
     def configured_destination(self) -> tuple[object, ...]:
         """Return the settings that identify this provider destination, excluding metadata and fallbacks."""

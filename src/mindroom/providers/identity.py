@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.llm.provider import ModelIdentity
 from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
+from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
@@ -30,6 +31,8 @@ def model_identity(model_config: ModelConfig, *, endpoint: str | None = None) ->
     Its provider is the route's name (``ROUTE_PROVIDERS``) and its id the one the route sends: Kimi and Codex drop a
     CLI-config prefix, and Codex resolves its aliases. A builder passes the endpoint it resolves; pricing needs none.
     """
+    if model_config.uses_google_ai_ultra:
+        return ModelIdentity(id=model_config.id, provider=ULTRA_AUTH_MODE, endpoint=endpoint)
     route = provider_route(model_config.provider)
     model_id = model_config.id
     if route == "kimi":
@@ -46,7 +49,7 @@ def configured_model_prices(
     """Yield configured prices by upstream identity, in stable alias order, without doing billing work."""
     for alias in sorted(models):
         model = models[alias]
-        if model.pricing is not None:
+        if model.pricing is not None and not model.uses_google_ai_ultra:
             yield model_identity(model), model.provider, model.pricing
 
 

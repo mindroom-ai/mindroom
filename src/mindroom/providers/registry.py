@@ -508,8 +508,12 @@ def _fallback_chain(
     """
     bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
+    if config.models[model_name].uses_google_ai_ultra:
+        return ()
     for reference in fallback_references(config.models, model_name) if references is None else references:
         candidate = config.models[reference]
+        if candidate.uses_google_ai_ultra:
+            continue
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(
@@ -559,13 +563,24 @@ def _build_single_provider(
     codex_owner = (
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
     )
-    adapter = _build_adapter(
-        model_config,
-        config,
-        runtime_paths,
-        execution_identity=execution_identity,
-        codex_requester_id=codex_owner,
-    )
+    if model_config.uses_google_ai_ultra:
+        from mindroom.providers.gemini.ultra import build_provider as build_ultra_provider  # noqa: PLC0415
+
+        adapter: ModelProvider = build_ultra_provider(
+            model_name,
+            model_config,
+            config,
+            runtime_paths,
+            execution_identity=execution_identity,
+        )
+    else:
+        adapter = _build_adapter(
+            model_config,
+            config,
+            runtime_paths,
+            execution_identity=execution_identity,
+            codex_requester_id=codex_owner,
+        )
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -595,6 +610,7 @@ def _build_single_provider(
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
+        prepare_media=not model_config.uses_google_ai_ultra,
     )
     return WrappedProvider(provider, policy_guard)
 

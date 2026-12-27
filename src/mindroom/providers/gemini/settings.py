@@ -13,6 +13,18 @@ from mindroom.providers.wire_options import merge_headers
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+ULTRA_AUTH_MODE = "google_ai_ultra"
+ULTRA_MODELS = frozenset(
+    {
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+    },
+)
+
 # google-genai defaults the Gemini API to v1, which lacks the -latest aliases, preview models, and caches.
 _GEMINI_API_VERSION = "v1beta"
 # These SDK-generated headers are looked up by exact spelling before they reach the HTTP client.
@@ -27,6 +39,7 @@ _SDK_HEADER_CASING = {
 class GeminiSettings:
     """The ``extra_kwargs`` a Gemini model accepts."""
 
+    auth_mode: str | None = None
     api_key: str | None = field(default=None, metadata=SECRET)
     # The model builder records here the route ``gemini_uses_vertexai`` (``providers/credentials.py``) resolved.
     vertexai: bool = False
@@ -60,6 +73,15 @@ class GeminiSettings:
 
     def __post_init__(self) -> None:
         """Validate the generation layers and resolve client options and SDK routing defaults."""
+        if self.auth_mode == ULTRA_AUTH_MODE:
+            # The subscription adapter does not use SDK options or inherit the SDK's environment.
+            object.__setattr__(self, "client_options", {"http_options": {}})
+            object.__setattr__(self, "effective_client_base_url", None)
+            object.__setattr__(self, "effective_client_api_version", _GEMINI_API_VERSION)
+            return
+        if self.auth_mode is not None:
+            msg = "Unsupported Gemini auth_mode"
+            raise ValueError(msg)
         for layer in (self.generation_config, self.generative_model_kwargs):
             if layer is not None and not isinstance(layer, Mapping):
                 msg = "Gemini generation_config and generative_model_kwargs must be mappings"
@@ -131,4 +153,4 @@ def _normalized_http_options(value: Mapping[str, Any] | Iterable[tuple[str, Any]
     return options
 
 
-__all__ = ["GeminiSettings", "merge_gemini_headers"]
+__all__ = ["ULTRA_AUTH_MODE", "ULTRA_MODELS", "GeminiSettings", "merge_gemini_headers"]

@@ -538,6 +538,9 @@ def _vertex_kwargs(authored: dict[str, Any], runtime_paths: RuntimePaths) -> dic
 
 def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> GeminiProvider:
     """Build the adapter for a ``google`` or ``gemini`` model config; its settings record the resolved route."""
+    if model_config.uses_google_ai_ultra:
+        msg = "Google AI Ultra cannot use the Gemini SDK adapter"
+        raise ValueError(msg)
     vertexai = gemini_uses_vertexai(model_config, runtime_paths)
     # Vertex AI authenticates with Google Cloud credentials, so it never takes the shared key.
     extra_kwargs = {

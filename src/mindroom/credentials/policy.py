@@ -175,7 +175,7 @@ def credential_service_policy(
             or egress_service
             or service in _UNSUPPORTED_WORKER_GRANTABLE_CREDENTIALS
         ),
-        leasable=not egress_service,
+        leasable=not egress_service and service != "google_ai_ultra_oauth",
     )
 
 
