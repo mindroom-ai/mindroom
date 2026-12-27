@@ -467,8 +467,7 @@ class MatrixHttpReceiver:
         except TimeoutError:
             response = _error(target, request_id, "timeout")
         except HttpProtocolError as exc:
-            retry_after_ms = _RETRY_AFTER_MS if exc.code == "overloaded" else None
-            response = _error(target, request_id, exc.code, retry_after_ms=retry_after_ms)
+            response = _error(target, request_id, exc.code)
         except ToDeviceDroppedError:
             raise
         except Exception as exc:
@@ -506,7 +505,7 @@ class MatrixHttpReceiver:
 
         # The bounded download assembles ciphertext, then decodes into a separate plaintext buffer.
         if not reserve(2 * request.body_mxc.size if request.body_mxc is not None else len(body)):
-            raise HttpProtocolError("overloaded")
+            return _error(target, request.request_id, "overloaded", retry_after_ms=_RETRY_AFTER_MS), ""
         try:
             when = deadline.when()
             assert when is not None
