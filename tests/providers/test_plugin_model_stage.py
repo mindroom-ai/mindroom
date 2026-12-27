@@ -79,7 +79,7 @@ def raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any]
     return {"plugins": [str(plugin)], "model_stage": "plugin:example-stage", "models": {"default": model}}, paths
 
 
-@pytest.mark.parametrize("failure", ["missing", "broken"])
+@pytest.mark.parametrize("failure", ["missing", "missing-file", "broken"])
 def test_selected_module_required_for_validation_and_startup(
     raw: tuple[dict[str, Any], RuntimePaths],
     tmp_path: Path,
@@ -89,12 +89,56 @@ def test_selected_module_required_for_validation_and_startup(
     data, paths = raw
     if failure == "missing":
         data["plugins"] = []
+    elif failure == "missing-file":
+        manifest = tmp_path / "plugin" / "mindroom.plugin.json"
+        manifest.write_text(manifest.read_text().replace("stage.py", "missing.py"))
     else:
         (tmp_path / "plugin" / "stage.py").write_text("raise RuntimeError('not loadable')\n")
     with pytest.raises(ConfigRuntimeValidationError, match="model_stage"):
         validate_config_with_runtime(data, paths)
     with pytest.raises(PluginValidationError, match="model_stage"):
         prepare_plugins(Config.model_validate(data), paths)
+
+
+@pytest.mark.parametrize("failure", ["missing", "broken"])
+def test_unselected_model_module_does_not_exclude_plugin(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    """An unusable module matters only when its model stage is selected."""
+    data, paths = raw
+    plugin = tmp_path / "plugin"
+    if failure == "missing":
+        manifest = plugin / "mindroom.plugin.json"
+        manifest.write_text(manifest.read_text().replace("stage.py", "missing.py"))
+    else:
+        (plugin / "stage.py").write_text("raise RuntimeError('must not execute')\n")
+    data.pop("model_stage")
+    config = validate_config_with_runtime(data, paths)
+    generation = prepare_plugins(config, paths)
+    try:
+        assert plugin in generation.plugins
+        assert not any(
+            getattr(module, "__file__", "") == str(plugin / "stage.py") for module in generation.modules.values()
+        )
+    finally:
+        release_plugins(generation)
+
+
+def test_headless_module_reuse_follows_selection(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+) -> None:
+    """Selecting later loads the module and deselecting unloads it without touching its file."""
+    data, paths = raw
+    selected = Config.model_validate(data)
+    unselected = Config.model_validate({**data, "model_stage": None})
+    stage_file = str(tmp_path / "plugin" / "stage.py")
+    for config in (unselected, selected, unselected):
+        generation = load_headless_plugins(config, paths).generation
+        imported = any(getattr(module, "__file__", None) == stage_file for module in generation.modules.values())
+        assert imported == (config.model_stage is not None)
 
 
 @pytest.mark.asyncio

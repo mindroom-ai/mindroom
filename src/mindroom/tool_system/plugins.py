@@ -914,11 +914,10 @@ def candidate_tool_registry(
         # These caches assume symlinks are not retargeted during candidate validation.
         resolved_files: dict[str, str] = {}
         dir_cache: dict[str, str] = {}
-        for collected, plugin_entry in plugin_bases:
-            loaded = _PUBLISHED.plugins.get(collected.root)
-            needs_model = config.model_stage == f"plugin:{collected.name}" and not runner_mode
-            if needs_model and loaded is not None and loaded.model_factory is None:
-                loaded = None
+        for plugin, plugin_entry in plugin_bases:
+            loaded = _PUBLISHED.plugins.get(plugin.root)
+            needs_model = not runner_mode and config.model_stage == f"plugin:{plugin.name}"
+            collected = plugin if needs_model else replace(plugin, model_module_path=None)
             if loaded is not None and _loaded_from_current_source(loaded, collected):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
                 commands = loaded.discovered_commands
@@ -933,7 +932,6 @@ def candidate_tool_registry(
                         completed,
                         resolved_files,
                         dir_cache,
-                        needs_model,
                     )
                 except (Exception, SystemExit) as exc:
                     skipped.append(_skipped_plugin(plugin_entry, plugin_base, exc))
@@ -943,7 +941,7 @@ def candidate_tool_registry(
                     unavailable.update(registrations)
                     continue
                 tools = registrations
-            if needs_model and collected.model_module_path is not None:
+            if collected.model_module_path is not None:
                 model_found = True
             _add_plugin_tools(plugin_tools, collected.name, tools)
             plugin_commands.extend(commands)
@@ -973,7 +971,6 @@ def _execute_candidate_plugin(
     completed: list[str],
     resolved_files: dict[str, str],
     dir_cache: dict[str, str],
-    model: bool,
 ) -> tuple[RegisteredPluginCommand, ...]:
     """Execute fresh module instances, registering the plugin's tools and discovering its commands.
 
@@ -992,7 +989,7 @@ def _execute_candidate_plugin(
             ("tools", plugin.tools_module_path),
             ("hooks", plugin.hooks_module_path),
             ("oauth", plugin.oauth_module_path),
-            ("model", plugin.model_module_path if model else None),
+            ("model", plugin.model_module_path),
         ):
             entry = _load_plugin_module(plugin, module_path, kind=kind, prefix=prefix)
             if entry is None:
@@ -1179,7 +1176,9 @@ def _load_each_plugin(
     )
     plugins = {root: retained[root] for root in retained_roots}
     replaced: dict[str, ModuleType] = {}
-    for collected, plugin_entry in plugin_bases:
+    for base, plugin_entry in plugin_bases:
+        needs_model = memory_modules and config.model_stage == f"plugin:{base.name}"
+        collected = base if needs_model else replace(base, model_module_path=None)
         loaded = previous.plugins.get(collected.root) if previous is not None else None
         if (
             loaded is not None
@@ -1262,7 +1261,7 @@ def _materialize_plugin(
     oauth_entry = _load_plugin_module(plugin, plugin.oauth_module_path, kind="oauth")
     memory_entry = _load_plugin_module(plugin, memory_path, kind="memory")
     memory_factory = _memory_factory(memory_entry.module) if memory_entry is not None else None
-    model_entry = _load_plugin_module(plugin, plugin.model_module_path if memory_modules else None, kind="model")
+    model_entry = _load_plugin_module(plugin, plugin.model_module_path, kind="model")
     # A broken routes, origin, or lifecycle module costs only what it serves: a reload must not take the plugin's tools
     # from agents. The lifecycle module loads last, so a helper module it shares with the tools module registers its
     # tools while the tools module loads.

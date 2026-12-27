@@ -23736,6 +23736,7 @@ The selected plugin must be enabled and loadable; configuration validation, star
 A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
 
 The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
+MindRoom only loads a model module for the selected stage; a module used for another plugin capability still loads for that capability.
 The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
 Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
 The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.

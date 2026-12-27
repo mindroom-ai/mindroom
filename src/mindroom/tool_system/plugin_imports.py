@@ -412,7 +412,7 @@ def load_plugin_base(root: Path) -> PluginBase:
         hooks_module_path=hooks_module_path,
         oauth_module_path=oauth_module_path,
         memory_module_path=memory_module_path,
-        model_module_path=_resolve_module_path(root, manifest.model_module, kind="model"),
+        model_module_path=(root / manifest.model_module).resolve() if manifest.model_module else None,
         routes_module_path=routes_module_path,
         lifecycle_module_path=lifecycle_module_path,
         origin_module_path=origin_module_path,
