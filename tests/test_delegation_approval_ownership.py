@@ -304,7 +304,7 @@ async def test_approved_child_shell_reaches_its_named_worker(  # noqa: PLR0915 -
     monkeypatch.setattr(
         named,
         "lease_configured_primary_worker_manager",
-        lambda _paths: _static_worker_manager_lease(backend),
+        lambda _paths, **_kwargs: _static_worker_manager_lease(backend),
     )
     with idle_worker_cleanup_owner():
         async with _job_stack(config, paths, monkeypatch) as jobs, asyncio.TaskGroup() as tasks:
@@ -413,7 +413,7 @@ async def test_child_keeps_its_named_workers_across_policy_pauses(  # noqa: PLR0
         monkeypatch.setattr(
             named,
             "lease_configured_primary_worker_manager",
-            lambda _: _static_worker_manager_lease(backend),
+            lambda _, **_kwargs: _static_worker_manager_lease(backend),
         )
     retired_at_next_step: list[str] = []
 

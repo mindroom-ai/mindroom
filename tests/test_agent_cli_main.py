@@ -656,16 +656,19 @@ def test_workers_run_sends_one_explicit_worker_call(capsys, monkeypatch) -> None
         *command_frames(b"shard 3 ok\n", header="[worker: e2e-3, started]"),
     )
 
+    monkeypatch.setenv("WORKER_VAR", "invented-cli-value")
     argv = ["workers", "run", "e2e-3", "--resource-profile", "large", "--timeout", "900", "--tail", "20"]
-    assert main([*argv, "--", "bash", "e2e/shard.sh", "--timeout", "3"]) == 0
+    assert main([*argv, "--env", "WORKER_VAR", "--", "bash", "e2e/shard.sh", "--timeout", "3"]) == 0
 
     [call] = sent
     assert (call["operation"], call["toolkit"], call["function"]) == ("tools.call", "shell", "run_worker_command")
+    assert call["worker_env"] == {"WORKER_VAR": "invented-cli-value"}
     # `--tail` stays an argument of the call, so approval, hooks and audit see the call they saw before streaming.
     assert call["arguments"] == {
         "args": ["bash", "e2e/shard.sh", "--timeout", "3"],
         "worker": "e2e-3",
         "resource_profile": "large",
+        "pass_env": ["WORKER_VAR"],
         "kill_after": 900,
         "tail": 20,
     }
@@ -982,22 +985,6 @@ def test_a_background_script_cannot_run_commands_in_named_workers(capsys, monkey
     assert output.out == ""
     assert "A named worker needs a live reply or job" in output.err
     assert "background script" in output.err
-
-
-def test_workers_run_sends_shell_exports_separately_from_tool_arguments(monkeypatch) -> None:
-    """A calling shell's value travels only in the execution request, not to logs or approvals."""
-    sent = _worker_client(monkeypatch, *command_frames(b"ok\n"))
-    monkeypatch.setenv("WORKER_VAR", "invented-cli-value")
-    assert main(["workers", "run", "w", "--env", "WORKER_VAR", "--", "true"]) == 0
-    [request] = sent
-    assert request["worker_env"] == {"WORKER_VAR": "invented-cli-value"}
-    assert request["arguments"] == {
-        "worker": "w",
-        "args": ["true"],
-        "pass_env": ["WORKER_VAR"],
-        "kill_after": 3600,
-        "tail": 100,
-    }
 
 
 def test_workers_run_passes_sandbox_flags_and_omits_unset_flags(monkeypatch) -> None:

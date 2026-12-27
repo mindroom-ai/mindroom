@@ -609,7 +609,6 @@ def _run_reply_retirement_probe(tmp_path: Path) -> None:
                         turn_id="reply",
                         auxiliary_scratch=True,
                     )
-                    assert call is not None
                     _run(backend, call)
         retiring = {await asyncio.to_thread(pending.get, timeout=5) for _ in range(2)}
         assert retiring == set(backend.workers)
@@ -711,8 +710,9 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
                 )
                 assert not good.is_error, good.content
                 export_stream = CallOutputStream(asyncio.get_running_loop()) if stream_exports else None
+                exports = {"PYTHONPATH": "/sample/explicit-python", "MINDROOM_KUBERNETES_POD_CPU_LIMIT": "9999"}
                 with (
-                    worker_env_scope({"PYTHONPATH": "/sample/explicit-python"}),
+                    worker_env_scope(exports),
                     call_progress_sink_scope(None, stream=export_stream),
                 ):
                     exported = await call_job_tool(
@@ -720,8 +720,11 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
                         "run_worker_command",
                         {
                             "worker": "copy",
-                            "args": 'test "$PYTHONPATH" = /sample/explicit-python',
-                            "pass_env": ["PYTHONPATH"],
+                            "args": (
+                                'test "$PYTHONPATH" = /sample/explicit-python && '
+                                'test "${MINDROOM_KUBERNETES_POD_CPU_LIMIT-unset}" != 9999'
+                            ),
+                            "pass_env": list(exports),
                         },
                     )
                 assert not exported.is_error, exported.content
@@ -798,7 +801,7 @@ async def test_older_runner_refuses_scratch_exports_but_runs_plain_calls(
         **{
             name: (field.annotation, field)
             for name, field in ExecuteRequest.model_fields.items()
-            if name not in WorkerRoute.model_fields and name != "scratch_env"
+            if name not in WorkerRoute.model_fields and name != "scratch_exports"
         },
     )
     paths = replace(paths, process_env={**paths.process_env, "SCRATCH_PROBE": "invented-value"})
@@ -832,8 +835,9 @@ async def test_older_runner_refuses_scratch_exports_but_runs_plain_calls(
                     {"worker": "copy", "args": 'test -n "$SCRATCH_PROBE"', "pass_env": ["SCRATCH_PROBE"]},
                 )
                 assert export.is_error
-                assert "scratch_env" in export.content
+                assert "scratch_exports" in export.content
                 assert "extra_forbidden" in export.content
+                assert "invented-value" not in export.content
     finally:
         await runtime.shutdown()
     assert ran == ["true"]

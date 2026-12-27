@@ -351,7 +351,7 @@ async def test_a_named_shell_call_gets_a_worker_after_approval_pauses_its_reply(
     monkeypatch.setattr(
         named,
         "lease_configured_primary_worker_manager",
-        lambda _paths: _static_worker_manager_lease(backend),
+        lambda _paths, **_kwargs: _static_worker_manager_lease(backend),
     )
     runner = unwrap_extracted_collaborator(_bot(tmp_path / "runner")._response_runner)
     context = runner.deps.tool_runtime.build_context(

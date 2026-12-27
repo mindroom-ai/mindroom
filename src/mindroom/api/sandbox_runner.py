@@ -675,11 +675,7 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     credential_overrides: dict[str, Any] = Field(default_factory=dict)
     tool_config_overrides: dict[str, Any] = Field(default_factory=dict)
     tool_init_overrides: dict[str, Any] = Field(default_factory=dict)
-    # The call's own values (None for a removal), which its shell applies over the worker's environment, and the
-    # directories it puts first on the command's PATH.
-    call_environment: dict[str, str | None] = Field(default_factory=dict, repr=False)
-    call_path_prepend: list[str] = Field(default_factory=list)
-    scratch_exports: dict[str, str] = Field(default_factory=dict, repr=False)
+    tool_environment: ToolEnvironment = Field(default_factory=ToolEnvironment, repr=False)
     runtime_overrides: dict[str, Any] = Field(default_factory=dict)
     tool_output_workspace_root: str | None = None
     run_as_job: bool = False
@@ -687,14 +683,6 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     track_output_writes: bool = False
     sandbox: bool = False
     shell_scope_id: str | None = None
-
-    def tool_environment(self) -> ToolEnvironment:
-        """Return the shell overlays for either launch path."""
-        return ToolEnvironment(
-            values=self.call_environment,
-            path_prepend=tuple(self.call_path_prepend),
-            scratch_exports=self.scratch_exports,
-        )
 
 
 @dataclass(frozen=True)
@@ -1336,13 +1324,15 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
         credential_overrides={} if request.sandbox else dict(_subprocess_credential_overrides(call)),
         tool_config_overrides=tool_config_overrides,
         tool_init_overrides=tool_init_overrides,
-        call_environment=call_environment,
-        call_path_prepend=call_path_prepend,
-        scratch_exports={
-            name: value for name, value in request.execution_env.items() if name not in KUBERNETES_POD_LIMIT_ENV_NAMES
-        }
-        if request.scratch_env
-        else {},
+        tool_environment=ToolEnvironment(
+            values=call_environment,
+            path_prepend=tuple(call_path_prepend),
+            scratch_exports={
+                name: value
+                for name, value in request.scratch_exports.items()
+                if name not in KUBERNETES_POD_LIMIT_ENV_NAMES
+            },
+        ),
         runtime_overrides=runtime_overrides,
         tool_output_workspace_root=tool_output_workspace_root,
         sandbox=request.sandbox,
@@ -1486,7 +1476,7 @@ async def _invoke_resolved_entrypoint(
         try:
             structured = structured_tool_result() if prepared.structured_result else nullcontext()
             with (
-                collected_tool_environment(prepared.tool_environment()),
+                collected_tool_environment(prepared.tool_environment),
                 structured as metadata,
                 observe_raw_tool_result(observe_native_failure if can_redirect_builtin else None),
                 track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
@@ -1675,7 +1665,7 @@ def _shell_launch[Launch](
         if in_subprocess
         else (strip_authenticated_proxy_env(os.environ) if shell.sandbox else None)
     )
-    with collected_tool_environment(shell.tool_environment()):
+    with collected_tool_environment(shell.tool_environment):
         return launch(toolkit, process_environ)
 
 
@@ -2265,7 +2255,7 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name != "shell":
         raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell.")
-    if (request.files is not None or request.scratch_env) and (
+    if (request.files is not None or request.scratch_exports) and (
         (request.tool_name, request.function_name) != ("shell", "run_shell_command")
         or request.named_shell != "named"
         or not request.sandbox

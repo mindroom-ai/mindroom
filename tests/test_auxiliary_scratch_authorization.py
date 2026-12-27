@@ -659,6 +659,7 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
         [(_, body)] = posts
         assert body["kwargs"]["args"] == "printf approved"
         assert not body["execution_env"]
+        assert "scratch_exports" not in body
         recovery_notes = [
             str(message.content)
             for request in model.requests
@@ -680,8 +681,9 @@ async def test_approved_auxiliary_shell_and_followup_use_the_rebuilt_worker(  # 
     assert first.state_scope_worker_key == "v1:default:user_agent:~@alice:example.org:code"
     assert config.resolve_agent("code").policy.effective_execution_scope == "shared"
     assert all(body["sandbox"] and body["base_dir"] is None for _, body in posts)
-    assert posts[0][1]["execution_env"] == {"SCRATCH_APPROVAL_EXPORT": value}
-    assert not posts[1][1]["execution_env"]
+    assert posts[0][1]["scratch_exports"] == {"SCRATCH_APPROVAL_EXPORT": value}
+    assert "scratch_exports" not in posts[1][1]
+    assert all(not body["execution_env"] for _, body in posts)
     assert "uses_bash_exports" not in (paused.cli_call or {})
     assert "/local-only/bin" not in repr(posts)
     assert "approved" in str(model.requests[-1].messages[-1].content)

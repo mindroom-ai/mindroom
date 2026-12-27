@@ -8,6 +8,7 @@ process environment.
 
 from __future__ import annotations
 
+from collections.abc import Mapping  # noqa: TC003 - Pydantic validates this dataclass in prepared requests
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from mindroom.constants import shell_extra_env_values
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
 __all__ = [

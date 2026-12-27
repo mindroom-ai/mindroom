@@ -347,7 +347,7 @@ async def test_cli_worker_follow_up_uses_its_approved_inherited_environment(tmp_
     monkeypatch.setattr(
         named,
         "lease_configured_primary_worker_manager",
-        lambda _: _static_worker_manager_lease(backend),
+        lambda _, **_kwargs: _static_worker_manager_lease(backend),
     )
     monkeypatch.setattr(response_owner, "authorize_prepared_tool_call", AsyncMock())
     runtime = replace(

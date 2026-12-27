@@ -1196,12 +1196,7 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
             request = request.model_copy(update={"files": transfer})
         if env:
             assert admitted_sandbox == WorkerSandboxConfig()
-            request = request.model_copy(
-                update={
-                    "execution_env": env,
-                    "scratch_env": True,
-                },
-            )
+            request = request.model_copy(update={"scratch_exports": env})
         if request.sandbox:
             report_tool_metadata(sandbox=True)
         # A CLI call that asked for its command's raw output (`workers run`) gets it as frames while it runs.
@@ -1475,12 +1470,12 @@ def _resolve_named_shell_dispatch(
     isolated: bool,
 ) -> tuple[WorkerStandIns, NamedWorkerCall]:
     """Resolve the named worker and its routing from a single live run snapshot before provisioning."""
-    if arguments.get("worker") is None:
+    name = arguments.get("worker")
+    if name is None:
         msg = "run_worker_command requires a worker name."
         raise NamedWorkerError(msg)
     worker_target = stand_ins.worker_target
     runtime_paths = stand_ins.runtime_paths
-    name = arguments.get("worker")
     auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
     context = get_tool_runtime_context()
     if auxiliary_scratch:
@@ -1522,7 +1517,6 @@ def _resolve_named_shell_dispatch(
                 runtime_paths=runtime_paths,
             ),
         )
-    assert named is not None
     if call is not None and (digest := call.context.approved_worker_digest) is not None:
         named = replace(
             named,

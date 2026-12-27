@@ -37,7 +37,7 @@ _SCHEMA_DIGESTS = {
 }
 # The opt-in fields of each wire model, with the worker protocol that was current when each one was added.
 _OPT_IN_FIELDS = {
-    "ExecuteRequest": {"structured_result": 8, "named_shell": None, "files": None, "scratch_env": None},
+    "ExecuteRequest": {"structured_result": 8, "named_shell": None, "files": None, "scratch_exports": None},
     "ExecuteResponse": {"metadata": 8, "files": None},
 }
 # What a call that asks for nothing new sends and gets back at protocol 14, as main renders them without any opt-in
@@ -183,10 +183,15 @@ def test_a_plain_call_is_byte_identical_to_the_wire_before_the_opt_in_fields() -
 
 def test_a_call_that_opts_in_carries_its_field_which_an_older_peer_refuses() -> None:
     """Only the calls that ask for what a field adds fail on a peer that predates it, and they fail loudly."""
-    asking = protocol.ExecuteRequest.model_validate_json(_PLAIN_REQUEST).model_copy(update={"structured_result": True})
+    exports = {"BUILD_TOKEN": "invented-export"}
+    asking = protocol.ExecuteRequest.model_validate_json(_PLAIN_REQUEST).model_copy(
+        update={"structured_result": True, "scratch_exports": exports},
+    )
     answer = protocol.ExecuteResponse(ok=True, result="hi", metadata={"exit_code": 3})
 
     assert asking.model_dump(mode="json")["structured_result"] is True
+    assert asking.model_dump(mode="json")["scratch_exports"] == exports
+    assert "invented-export" not in repr(asking)
     assert answer.model_dump(mode="json")["metadata"] == {"exit_code": 3}
     assert protocol.ExecuteResponse.model_validate_json(answer.model_dump_json()) == answer
     with pytest.raises(ValidationError, match="unknown_field"):

@@ -528,7 +528,6 @@ async def test_fail_closed_sandbox_proxy_dispatch_and_named_worker_refusal(
             runtime_paths=paths,
             turn_id="turn-1",
         )
-        assert named is not None
         with pytest.raises(NamedWorkerError, match="Named workers cannot be used inside a sandboxed subagent"):
             _placed_worker_spec(normal, placement=placement, named=named)
 
@@ -621,7 +620,6 @@ async def test_fail_closed_sandbox_proxy_dispatch_and_named_worker_refusal(
             runtime_paths=paths,
             turn_id="turn-locked",
         )
-        assert call1 is not None
         call1._fleet.admit(call1, call1._fleet.worker_key(_NORMAL_KEY, "box"))
         call2 = named_worker_call(
             "box",
@@ -631,7 +629,6 @@ async def test_fail_closed_sandbox_proxy_dispatch_and_named_worker_refusal(
             runtime_paths=paths,
             turn_id="turn-locked",
         )
-        assert call2 is not None
         with pytest.raises(NamedWorkerError, match="mindroom_output_path is not supported in a sandboxed worker"):
             _build_execute_request(
                 unsandboxed_stand_ins,

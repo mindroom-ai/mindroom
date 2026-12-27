@@ -255,8 +255,8 @@ class ExecuteRequest(WorkerRoute):
     files: WorkerFileRequest | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
     # A sandboxed named-worker call: strips call env, workspace env hook, and shared credentials, with writable HOME.
     sandbox: bool = False
-    # In an empty named sandbox, execution_env holds only explicit exports; older workers must reject this flag.
-    scratch_env: bool = Field(default=False, exclude_if=operator.not_)
+    # Older runners must reject requested exports rather than start a command without them.
+    scratch_exports: dict[str, str] = Field(default_factory=dict, exclude_if=operator.not_, repr=False)
     # Turn-scoped shell background owner ID for auto-backgrounding non-job shell calls.
     shell_scope_id: str | None = Field(default=None, max_length=64)
     # The caller stores the result itself: no size moves it to a workspace file, and the answer carries `metadata`.

@@ -698,8 +698,8 @@ def named_worker_call(
     auxiliary_scratch: bool = False,
     environment: object = None,
     isolated: bool = False,
-) -> NamedWorkerCall | None:
-    """Return the named worker a call's arguments ask for, or None for an ordinary shell call.
+) -> NamedWorkerCall:
+    """Return the named worker a call's arguments ask for.
 
     The arguments are as the model sent them, so their types are checked here. An explicit
     ``named_worker_owner(...)`` binding takes precedence over ``turn_id`` as the owning fleet.
@@ -710,18 +710,6 @@ def named_worker_call(
         mount_read_only,
         error_type=NamedWorkerError,
     )
-    sandbox_requested = sandbox is True or mount_dir is not None or mount_read_only is True
-    if name is None and resource_profile is None and not sandbox_requested and environment is None and not isolated:
-        return None
-    if name is None:
-        msg = (
-            "Worker environments and explicit files require a worker name."
-            if environment is not None or isolated
-            else "resource_profile sizes a named worker; set worker too."
-            if resource_profile is not None and not sandbox_requested
-            else "sandbox, mount_dir, and mount_read_only configure a named worker; set worker too."
-        )
-        raise NamedWorkerError(msg)
     refusal = _named_workers_refusal(agent_name, config, runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if refusal is not None:
         raise NamedWorkerError(refusal)
@@ -864,11 +852,7 @@ async def _retire_fleet_workers(
 
 def _retire_workers(runtime_paths: RuntimePaths, worker_keys: tuple[str, ...], *, auxiliary_scratch: bool) -> None:
     """Remove a fleet's workers together; one that fails is logged and left to the backend's cleanup."""
-    lease = (
-        lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=True)
-        if auxiliary_scratch
-        else lease_configured_primary_worker_manager(runtime_paths)
-    )
+    lease = lease_configured_primary_worker_manager(runtime_paths, auxiliary_scratch=auxiliary_scratch)
     if lease is None:
         return
     with lease as backend:
