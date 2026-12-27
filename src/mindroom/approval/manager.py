@@ -10,6 +10,7 @@ from contextlib import contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from html import escape
 from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import WeakValueDictionary
 
@@ -38,6 +39,7 @@ from mindroom.event_journal.scheduled_approvals import (
     ScheduledCallRefusal,
 )
 from mindroom.logging_config import get_logger
+from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.redaction import nests_beyond_redaction_depth, redact_sensitive_data, truncate_review_text
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -547,11 +549,11 @@ class ApprovalManager:
             approver_user_id=approver_user_id,
             expires_at_ns=binding.execute_at_ns,
             fresh_worker=True,
+            scheduled_for_text=scheduled_for_text,
             target_fields={
                 **_scheduled_call_target(binding.task_id, binding.execute_at_ns),
                 "scheduled_window_seconds": SCHEDULED_APPROVAL_WINDOW_NS // 1_000_000_000,
                 **({"scheduled_scope_options": list(SCHEDULED_SCOPE_OPTIONS)} if any_arguments_offered else {}),
-                "body": f"🔒 Approval required: {binding.tool_name} (scheduled for {scheduled_for_text})",
             },
         )
         if reservation is None or not reservation.approvable:
@@ -652,6 +654,7 @@ class ApprovalManager:
         approver_user_id: str,
         expires_at_ns: int,
         target_fields: dict[str, object],
+        scheduled_for_text: str | None = None,
         grant_operation: ApprovalOperation | None = None,
         fresh_worker: bool = False,
         worker_options: Mapping[str, object] | None = None,
@@ -667,11 +670,19 @@ class ApprovalManager:
             worker_options=worker_options,
         )
         event_arguments = await asyncio.to_thread(_build_event_arguments, arguments)
+        config = self.config_getter() if self.config_getter is not None else None
+        display_name = None
+        if agent_name is not None and config is not None:
+            entity = config.agents.get(agent_name) or config.teams.get(agent_name)
+            if entity is not None:
+                display_name = entity.display_name
         content = self._pending_event_content(
             approval_id=approval_id,
             tool_name=tool_name,
             arguments=event_arguments.preview,
             arguments_truncated=event_arguments.truncated,
+            display_name=display_name,
+            scheduled_for_text=scheduled_for_text,
             full_arguments=event_arguments.full if event_arguments.truncated else None,
             agent_name=agent_name,
             thread_id=thread_id,
@@ -693,9 +704,8 @@ class ApprovalManager:
         content.update(target_fields)
         if grant_operation is None:
             content.pop("approval_scope", None)
-        if (toolkit_name, tool_name) == ("contacts", "contacts_write") and self.config_getter is not None:
-            preview = event_arguments.preview
-            labels = _contact_argument_labels(self.config_getter(), self.runtime_paths, raw_arguments, preview)
+        if (toolkit_name, tool_name) == ("contacts", "contacts_write") and config is not None:
+            labels = _contact_argument_labels(config, self.runtime_paths, raw_arguments, event_arguments.preview)
             if labels is not None:
                 content["argument_labels"] = labels
         prepared = await self.transport.prepare_approval_event(room_id, thread_id, content, sender_entity)
@@ -1357,10 +1367,31 @@ class ApprovalManager:
         requested_at: datetime,
         expires_at: datetime,
         full_arguments: dict[str, Any] | None = None,
+        display_name: str | None = None,
+        scheduled_for_text: str | None = None,
     ) -> dict[str, Any]:
+        agent_label = display_name or agent_name or "An agent"
+        schedule = f" (scheduled for {scheduled_for_text})" if scheduled_for_text else ""
+        # This is the redacted preview, never the complete arguments or sidecar contents.
+        preview = json.dumps(arguments, ensure_ascii=False, indent=2)
+        if len(preview) > 2 * _MAX_ARGUMENTS_PREVIEW_CHARS:
+            # Indenting deeply nested arguments can dwarf the preview itself.
+            preview = json.dumps(arguments, ensure_ascii=False)
+        instructions = (
+            "The full arguments are too long to show here; review them in MindRoom Chat · Reply to this message to deny"
+            if arguments_truncated
+            else "React ✅ to approve · Reply to this message to deny"
+        )
         content: dict[str, Any] = {
-            "msgtype": _EVENT_TYPE,
-            "body": f"🔒 Approval required: {tool_name}",
+            "msgtype": "m.notice",
+            TOOL_APPROVAL_CONTENT_KEY: True,
+            "body": f"🔒 {agent_label} wants to run `{tool_name}`{schedule}\n\n{preview}\n\n{instructions}",
+            "format": "org.matrix.custom.html",
+            "formatted_body": (
+                f"<p><strong>🔒 {escape(agent_label)} wants to run <code>{escape(tool_name)}</code>"
+                f"{escape(schedule)}</strong></p><pre><code>{escape(preview, quote=False)}</code></pre>"
+                f"<p>{instructions}</p>"
+            ),
             "tool_name": tool_name,
             "arguments": arguments,
             "status": "pending",

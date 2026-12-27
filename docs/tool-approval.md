@@ -96,6 +96,9 @@ You can also answer the card where the request was posted:
 - An unanswered card expires after its `timeout_days` and the call is denied.
 - A gated call can also be approved once, ahead of time, when an agent schedules it; see [Pre-Approved Tool Calls](scheduling.md#pre-approved-tool-calls).
 
+In Element and other Matrix clients, react to the card with `✅` to approve or reply to deny.
+If the card says the full arguments are too long to show, use MindRoom Chat to review them before approving.
+
 With background jobs on, the default, most gated calls ask from their job instead; see [Background job approvals](tools/agent-orchestration.md#approvals) for how long the reply waits and what Stop does.
 A call that pauses its reply instead, such as a tool that asks for confirmation itself, a subagent call, or any gated call with background jobs off, works as follows.
 While approval is pending, the agent stops typing and counts as still responding in that conversation: later messages to it there wait until the approval ends and get a ⏳ reaction, while other conversations and agents carry on.

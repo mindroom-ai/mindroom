@@ -75,7 +75,7 @@ from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
-    content_fits_normal_event,
+    calculate_event_size,
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.reply_lifecycle import ApprovalFailureKind
@@ -216,7 +216,7 @@ async def test_long_reply_denial_reason_keeps_the_terminal_card_edit_sendable(
     edit = build_matrix_edit_content("$approval", terminal_content(card, status="denied", reason=reason))
     assert len(reason) >= 100
     assert reply.startswith(reason)
-    assert content_fits_normal_event(edit)
+    assert calculate_event_size(edit) <= _MATRIX_EVENT_HARD_LIMIT
     encrypted_size = _calculate_delivery_event_size(
         edit,
         room_id="!room:localhost",
@@ -1739,6 +1739,9 @@ def test_approval_arguments_preview_marks_sanitizer_truncation() -> None:
     )
 
     assert card["arguments_truncated"] is True
+    assert "React ✅" not in card["body"]
+    assert "review them in MindRoom Chat" in card["formatted_body"]
+    assert "Reply to this message to deny" in card["body"]
 
 
 def test_approval_arguments_preview_marks_nested_sanitizer_truncation() -> None:

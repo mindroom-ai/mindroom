@@ -19,6 +19,7 @@ from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_edit_content, build_poll_start_content
+from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.polls.conftest import wire_event
 from tests.support.delivery import serve_conversation_reader
@@ -147,6 +148,20 @@ def _plaintext() -> dict[str, Any]:
         "origin_server_ts": 1,
         "content": {"msgtype": "m.text", "body": "older plaintext"},
     }
+
+
+@pytest.mark.asyncio
+async def test_owned_room_read_excludes_encrypted_approval_cards(history: _RoomHistory) -> None:
+    """A readable approval notice must not become a conversation message."""
+    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
+    history.wire = [history.encrypted("$card", 2, card), _plaintext()]
+    control = await history.owned.client.room_messages(history.context.room_id, limit=5)
+    assert isinstance(control, nio.RoomMessagesResponse)
+    assert isinstance(control.chunk[0], nio.RoomMessageNotice)
+
+    payload = await history.read()
+
+    assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
 
 
 @pytest.mark.asyncio

@@ -124,7 +124,12 @@ def _approval_reply_event(
             "content": {
                 "msgtype": "m.text",
                 "body": "Deny it.",
-                "m.relates_to": {"m.in_reply_to": {"event_id": "$approval"}},
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": "$thread",
+                    "is_falling_back": False,
+                    "m.in_reply_to": {"event_id": "$approval"},
+                },
             },
         },
     )
@@ -2679,10 +2684,12 @@ class TestAgentBot(AgentBotTestBase):
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["✅", "✅\ufe0f"], ids=["bare", "element"])
     async def test_checkmark_reaction_reaches_approval_manager_with_card_id_and_sender(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """Checkmark reactions should dispatch approval actions to the manager."""
         config = self._config_for_storage(tmp_path)
@@ -2691,7 +2698,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         event = MagicMock(spec=nio.ReactionEvent)
-        event.key = "✅"
+        event.key = key
         event.reacts_to = "$approval"
         event.sender = "@user:localhost"
         event.event_id = "$reaction"

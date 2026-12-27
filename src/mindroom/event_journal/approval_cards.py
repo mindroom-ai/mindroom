@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from html import escape
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY
+from mindroom.matrix_content_keys import DURABLE_DELIVERY_ID_KEY, TOOL_APPROVAL_CONTENT_KEY
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import ApprovalGrantScope
 
@@ -54,6 +55,7 @@ __all__ = [
     "retire_completed_for_departure",
     "retire_receipts",
     "sender_of",
+    "set_card_body",
     "terminal_content",
     "terminal_resolution",
 ]
@@ -175,6 +177,35 @@ def decode_object_payload(value: object, *, description: str) -> dict[str, Any]:
     return decoded
 
 
+def set_card_body(content: dict[str, Any], body: str) -> None:
+    """Replace a card's display text without changing a legacy card's format."""
+    content["body"] = body
+    if content.get(TOOL_APPROVAL_CONTENT_KEY) is True:
+        content["formatted_body"] = escape(body, quote=False)
+
+
+def _terminal_body(
+    content: Mapping[str, Any],
+    status: DecisionStatus,
+    reason: str | None,
+    *,
+    receipt: bool,
+) -> str:
+    tool_name = content.get("tool_name")
+    label = "Auto-approved" if receipt and status == "approved" else status.title()
+    body = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
+    if content.get(TOOL_APPROVAL_CONTENT_KEY) is not True:
+        return body
+    if receipt and content.get("approval_target") == "scheduled_call":
+        body = f"Approved for scheduled run: {tool_name}"
+    icon = {"approved": "✅", "denied": "❌", "expired": "⌛"}[status]
+    detail = " ".join(reason.split()) if reason else ""
+    # The edit repeats both texts; keep the rendered reason short while preserving resolution_reason verbatim.
+    if len(detail) > 200:
+        detail = detail[:199] + "…"
+    return f"{icon} {body} — {detail}" if detail else f"{icon} {body}"
+
+
 def terminal_content(
     content: Mapping[str, Any],
     *,
@@ -209,9 +240,7 @@ def terminal_content(
             resolution["auto_approval"] = dict(metadata.auto_approval)
         if metadata.scheduled_scope is not None:
             resolution["scheduled_scope"] = metadata.scheduled_scope
-    tool_name = resolution.get("tool_name")
-    label = "Auto-approved" if publication == "receipt" and status == "approved" else status.title()
-    resolution["body"] = f"{label}: {tool_name}" if isinstance(tool_name, str) else f"Approval {status}"
+    set_card_body(resolution, _terminal_body(content, status, reason, receipt=publication == "receipt"))
     return resolution
 
 

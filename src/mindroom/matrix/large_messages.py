@@ -75,7 +75,6 @@ __all__ = [
     "MatrixEventTooLargeError",
     "MatrixSidecarUploadError",
     "calculate_event_size",
-    "content_fits_normal_event",
     "fit_reasoning_to_ordinary_event",
     "fit_silent_run_content",
     "fits_one_event",
@@ -759,11 +758,6 @@ def sidecar_upload_is_usable(
         return False
 
     return not room_encrypted or _sidecar_upload_has_encrypted_metadata(mxc_uri, file_info)
-
-
-def content_fits_normal_event(content: dict[str, Any]) -> bool:
-    """Return whether one content payload fits a normal Matrix event send."""
-    return calculate_event_size(content) <= _NORMAL_MESSAGE_LIMIT
 
 
 def fit_reasoning_to_ordinary_event(

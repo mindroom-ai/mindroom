@@ -14,6 +14,7 @@ from mindroom.event_journal.models import SemanticConsumer
 from mindroom.hooks.context import ReactionReceivedContext
 from mindroom.hooks.execution import emit
 from mindroom.hooks.types import EVENT_REACTION_RECEIVED
+from mindroom.interactive_models import reaction_key_appearance
 from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
@@ -136,7 +137,7 @@ class ReactionDispatcher:
     ) -> bool:
         """Route a checkmark only to the approval consumer that claimed it."""
         approval_claimed = consumer is SemanticConsumer.TOOL_APPROVAL_REACTION
-        if event.key != "✅" or (consumer is not None and not approval_claimed):
+        if reaction_key_appearance(event.key) != "✅" or (consumer is not None and not approval_claimed):
             return False
 
         async def claim_approval_reaction() -> None:
