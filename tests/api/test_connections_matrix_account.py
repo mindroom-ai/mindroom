@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
@@ -56,6 +57,7 @@ _BOB = "@bob:example.test"
 _AGENT = "helper"
 _ROOM = "!garden:example.test"
 _APP_TOKEN = "test-appservice"
+_INTERNAL_HOST = "tuwunel.localhost"  # Allowed by the test network guard, not a loopback OAuth origin.
 
 
 def _identity(user_id: str, *, origin: str = _ORIGIN) -> dict[str, str]:
@@ -90,6 +92,7 @@ class _Homeserver:
     revoking: asyncio.Event = field(default_factory=asyncio.Event)
     release_revoke: asyncio.Event | None = None
     calls: list[tuple[str | None, str | None]] = field(default_factory=list)
+    requests: list[tuple[str, str]] = field(default_factory=list)
     sends: list[dict] = field(default_factory=list)
     reading: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event | None = None
@@ -97,6 +100,8 @@ class _Homeserver:
     release_verify: asyncio.Event | None = None
 
     async def handle(self, request: web.Request) -> web.Response:  # noqa: C901, PLR0911, PLR0912, PLR0915
+        if request.path != "/_matrix/client/v1/auth_metadata":
+            self.requests.append((request.path, request.host))
         match request.path:
             case "/_matrix/client/v1/auth_metadata":
                 return web.json_response(
@@ -107,7 +112,7 @@ class _Homeserver:
                         "token_endpoint": (
                             "https://elsewhere.example.test/token"
                             if self.foreign_endpoint == "token"
-                            else f"{self.origin}/token"
+                            else f"{self.origin}/token?server=matrix"
                         ),
                         "revocation_endpoint": f"{self.origin}/revoke",
                         "jwks_uri": "https://elsewhere.example.test/keys"
@@ -145,6 +150,7 @@ class _Homeserver:
                     },
                 )
             case "/token":
+                assert request.query["server"] == "matrix"
                 form = await request.post()
                 assert form["client_id"] == "made-up-client"
                 if form["grant_type"] == "refresh_token":
@@ -238,7 +244,13 @@ class _Homeserver:
 
 
 @pytest_asyncio.fixture
-async def homeserver() -> AsyncIterator[_Homeserver]:
+async def homeserver(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Homeserver]:
+    getaddrinfo = socket.getaddrinfo
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: getaddrinfo("127.0.0.1" if host == _INTERNAL_HOST else host, *args, **kwargs),
+    )
     fake = _Homeserver()
     app = web.Application()
     app.router.add_route("*", "/{path:.*}", fake.handle)
@@ -307,6 +319,13 @@ def _publish(paths: RuntimePaths, *, toolkit: bool, access: dict | None = None) 
     persist_entity_accounts(config, paths)
 
 
+def _matrix_env(paths: RuntimePaths, **settings: str) -> RuntimePaths:
+    changed = replace(paths, process_env={**paths.process_env, **settings})
+    main.initialize_api_app(main.app, changed)
+    _publish(changed, toolkit=True)
+    return changed
+
+
 async def _get(client: httpx.AsyncClient, user: str = _ALICE) -> dict:
     response = await client.get(_PATH, headers=_identity(user))
     assert response.status_code == 200, response.text
@@ -340,14 +359,25 @@ async def _tool(paths: RuntimePaths, user: str = _ALICE, *, send: bool = False, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["direct", "split", "separate-issuer"])
 async def test_connect_refresh_restart_and_disconnect(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
     monkeypatch: pytest.MonkeyPatch,
+    route: str,
 ) -> None:
     client, paths = portal
+    internal = homeserver.origin
+    if route != "direct":
+        internal = internal.replace("127.0.0.1", _INTERNAL_HOST)
+        homeserver.origin = homeserver.origin.replace("127.0.0.1", "localhost")
+        public = homeserver.origin if route == "split" else "https://matrix.example.test"
+        paths = _matrix_env(paths, MATRIX_HOMESERVER=internal, MATRIX_PUBLIC_HOMESERVER=public)
     assert (await _get(client))["state"] == "disconnected"
-    status = await _login(client)
+    challenge = (await _login(client, wait=False))["challenge"]
+    assert challenge["verification_uri"] == f"{homeserver.origin}/verify"
+    assert challenge["verification_uri_complete"] == f"{homeserver.origin}/verify?user_code=BCDFG-HJKLM"
+    status = await _finish_pending(client)
     assert status == {
         "available": True,
         "reason": None,
@@ -386,6 +416,40 @@ async def test_connect_refresh_restart_and_disconnect(
     assert (await delete).json()["state"] == "disconnected"
     assert not file.exists()
     assert homeserver.revocations == ["new-refresh", "new-access"]
+    oauth_origin = homeserver.origin if route == "separate-issuer" else internal
+    for path, host in homeserver.requests:
+        expected = oauth_origin if path in {"/register", "/device", "/token", "/revoke"} else internal
+        assert host == httpx.URL(expected).netloc.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["MATRIX_PUBLIC_HOMESERVER", "MATRIX_HOMESERVER", "public-unset", "direct-home"])
+async def test_changed_matrix_route_never_uses_saved_credentials(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+    change: str,
+) -> None:
+    client, paths = portal
+    local = homeserver.origin.replace("127.0.0.1", "localhost")
+    internal = homeserver.origin.replace("127.0.0.1", _INTERNAL_HOST)
+    if change != "direct-home":
+        homeserver.origin = "https://matrix.example.test"
+        paths = _matrix_env(paths, MATRIX_HOMESERVER=internal, MATRIX_PUBLIC_HOMESERVER=homeserver.origin)
+    await _login(client)
+    homeserver.requests.clear()
+    if change in {"MATRIX_HOMESERVER", "direct-home"}:
+        paths = _matrix_env(paths, MATRIX_HOMESERVER=local)
+    else:
+        paths = _matrix_env(
+            paths,
+            MATRIX_PUBLIC_HOMESERVER="" if change == "public-unset" else "https://new.example.test",
+        )
+    assert (await _get(client))["state"] == "reconnect"
+    assert "Reconnect" in (await _tool(paths))["message"]
+    status = (await client.delete(_PATH, headers=_identity(_ALICE))).json()
+    assert status["state"] == "disconnected"
+    assert "could not be revoked" in status["error"]
+    assert not homeserver.requests
 
 
 @pytest.mark.asyncio
@@ -430,7 +494,11 @@ async def test_registration_refusal_and_unsafe_metadata(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
 ) -> None:
-    client, _ = portal
+    client, paths = portal
+    internal = homeserver.origin.replace("127.0.0.1", _INTERNAL_HOST)
+    paths = _matrix_env(paths, MATRIX_HOMESERVER=internal)
+    assert "unsafe login URL" in (await _get(client))["reason"]
+    _matrix_env(paths, MATRIX_PUBLIC_HOMESERVER=homeserver.origin)
     homeserver.foreign_endpoint = "unused"
     assert (await _get(client))["available"]
     homeserver.register_status = 403
@@ -819,9 +887,7 @@ async def test_waiting_disconnect_deletes_after_reload(
     delete = asyncio.create_task(client.delete(_PATH, headers=_identity(_ALICE)))
     await started.wait()
     assert not delete.done()
-    changed = replace(paths, process_env={**paths.process_env, "MATRIX_HOMESERVER": "http://127.0.0.1:1"})
-    main.initialize_api_app(main.app, changed)
-    _publish(changed, toolkit=True)
+    _matrix_env(paths, MATRIX_HOMESERVER="http://127.0.0.1:1")
     homeserver.release.set()
     assert (await use)["status"] == "ok"
     response = await delete

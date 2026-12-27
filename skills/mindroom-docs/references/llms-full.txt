@@ -1708,6 +1708,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MATRIX_HOMESERVER` | Matrix homeserver URL; use the default URL for hosted pairing or your own URL for self-hosting | `https://mindroom.chat` |
+| `MATRIX_PUBLIC_HOMESERVER` | Browser-facing homeserver URL (HTTPS or loopback HTTP) when the runtime uses an internal address; used for [personal Matrix login](https://docs.mindroom.chat/connections-portal/#matrix-account) and [Desktop pairing](https://docs.mindroom.chat/tools/desktop/) | `MINDROOM_DESKTOP_MATRIX_HOMESERVER` if set, otherwise unset |
 | `MATRIX_SERVER_NAME` | Server name for federation | _(derived from homeserver)_ |
 | `MATRIX_SSL_VERIFY` | Set to `false` for a dev or self-signed homeserver; it covers `MATRIX_HOMESERVER` and its MatrixRTC voice-call requests, never the provisioning service or other homeservers (see [TLS Trust](https://docs.mindroom.chat/matrix/#tls-trust)) | `true` |
 | `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver. MindRoom sends a token loaded from `.env` only to the `MATRIX_HOMESERVER` configured there (or its default); to use a different homeserver, export `MATRIX_REGISTRATION_TOKEN` in the process environment or update `.env`. | _(unset)_ |
@@ -8689,6 +8690,7 @@ MindRoom requests localparts such as `mindroom_assistant`, or an agent's [`matri
   First register an application service with the homeserver whose exclusive user namespace covers every account MindRoom manages, then supply that registration's `as_token`.
   Provide exactly one of `MATRIX_APPSERVICE_TOKEN` or `MATRIX_APPSERVICE_TOKEN_FILE`; setting either one without `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` stops startup.
   The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool uses the owner's active [Encrypted rooms](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) device on a generated personal agent, then the requester’s saved Matrix login, and the token of a separate application service only if no login is saved.
+  MCP gateway calls skip the owner's device and use the saved login or, if none is saved, the separate application service where supported.
   After switching an existing install to `appservice`, stored passwords are removed from `matrix_state.yaml` once each account logs in.
 
 ### Use an Existing Matrix Account
@@ -12579,7 +12581,7 @@ For a session saved without it, `mindroom desktop run --cloudflare-access` enabl
 
 Two environment variables on the MindRoom server change what `!desktop setup` prints:
 
-- `MINDROOM_DESKTOP_MATRIX_HOMESERVER`: the public Matrix URL local Desktop clients should use when the server reaches Matrix through an internal address; server traffic keeps using `MATRIX_HOMESERVER`.
+- [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) sets the homeserver URL for Desktop pairing when the runtime uses an internal address; `MINDROOM_DESKTOP_MATRIX_HOMESERVER` still works when the new setting is unset.
 - `MINDROOM_DESKTOP_CLOUDFLARE_ACCESS=true`: add `--cloudflare-access` to the printed setup command.
 
 For unattended proxies that issue machine credentials instead, put the exact request headers the proxy requires in a JSON object of string keys and values:
@@ -20841,6 +20843,9 @@ If remote revocation fails, remove the device in your Matrix client.
 If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
 Agents you can use only through `access.current_room_members` do not open Connections.
 The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
+If `MATRIX_HOMESERVER` is an internal address, set [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) to the homeserver URL browsers can reach, for example `http://localhost:8008` for a local Compose stack.
+When the OAuth issuer uses that public origin, the browser still opens the public verification link while MindRoom sends credentials to the internal homeserver.
+An issuer on a separate origin still receives its own OAuth requests directly.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
 If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 
@@ -21316,6 +21321,7 @@ Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, c
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
 Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
+With `MATRIX_PUBLIC_HOMESERVER` set, plain HTTP is allowed to the operator-configured internal `MATRIX_HOMESERVER`, so that network must be trusted because it carries people's Matrix tokens unencrypted.
 Agent access is checked when a turn is admitted, so a turn already running when access is revoked can finish using the requester’s own Matrix login.
 A pending sign-in is bound to the authenticated owner and homeserver when it starts, and the homeserver must confirm the exact account and device before MindRoom saves the grant.
 The orderly process shutdown closer cancels pending attempts, drains them, and tries to revoke any grant they received but did not save.
