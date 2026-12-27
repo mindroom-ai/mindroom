@@ -23768,6 +23768,7 @@ A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an asyn
 Pass `inputs` when state affects the rewrite.
 The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
 Raise `ModelStageError` to refuse a request without retry or failover.
+Any other exception raised by the stage while streaming or in `on_send` also stops the reply and is reported like any unexpected error, so its text can appear in the conversation; raise `ModelStageError` with safe text instead.
 Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
 The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.
 

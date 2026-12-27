@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
@@ -588,21 +589,33 @@ def create_model_stage(settings, state_root):
     publish_plugins(generation)
     request = ModelRequest(messages=[Message(role="user", content="Hello")])
     try:
-        if failure == "inputs":
-            provider = build_model_provider(config, paths, "broken")
-            with pytest.raises(ModelStageError, match="could not project") as refused:
-                provider.context_key(request)
-            assert "callback detail" not in str(refused.value)
-            assert not wire.requests
-        else:
-            provider = build_model_provider(config, paths)
-            if failure == "rewrite":
+        with capture_logs() as logs:
+            if failure == "inputs":
+                provider = build_model_provider(config, paths, "broken")
                 with pytest.raises(ModelStageError, match="could not project") as refused:
-                    await complete(provider, request)
+                    provider.context_key(request)
                 assert "callback detail" not in str(refused.value)
+                assert not wire.requests
             else:
-                with pytest.raises(ValueError, match="callback detail"):
-                    await complete(provider, request)
-            assert len(wire.requests) == 1
+                provider = build_model_provider(config, paths)
+                if failure == "rewrite":
+                    with pytest.raises(ModelStageError, match="could not project") as refused:
+                        await complete(provider, request)
+                    assert "callback detail" not in str(refused.value)
+                else:
+                    with pytest.raises(ValueError, match="callback detail"):
+                        await complete(provider, request)
+                assert len(wire.requests) == 1
     finally:
         release_plugins(generation)
+    if failure != "stream":
+        warnings = [entry for entry in logs if entry["event"] == "Stage projection failed"]
+        assert warnings == [
+            {
+                "event": "Stage projection failed",
+                "log_level": "warning",
+                "stage": "plugin:example-stage",
+                "error_type": "ValueError",
+            },
+        ]
+        assert "callback detail" not in str(logs)

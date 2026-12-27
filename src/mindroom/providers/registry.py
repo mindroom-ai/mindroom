@@ -571,7 +571,8 @@ def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelSt
                     return callback(*args, **kwargs)
                 except (ModelStageError, ProviderError):
                     raise
-                except Exception:
+                except Exception as error:
+                    logger.warning("Stage projection failed", stage=binding[0][2], error_type=type(error).__name__)
                     detail = f"Selected model stage {binding[0][2]} could not project the request"
                     raise ModelStageError(detail) from None
 

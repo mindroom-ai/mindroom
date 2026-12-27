@@ -744,6 +744,45 @@ async def test_queued_refresh_rechecks_the_published_model_stage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["matching", "selector", "settings", "unstaged"])
+async def test_refresh_newly_saved_base_checks_model_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A newly saved base can refresh before publication without changing the selected stage."""
+    saved = _config(tmp_path)
+    saved.model_stage = "plugin:example-stage" if change != "unstaged" else None
+    saved.plugins = [
+        PluginEntryConfig(path="example-stage", settings={"marker": "old"}),
+        PluginEntryConfig(path="other-stage"),
+    ]
+    if change == "unstaged":
+        saved.ai_policy = AIPolicyConfig(default=["cloud"])
+    published = saved.model_copy(deep=True)
+    published.knowledge_bases = {}
+    published.agents = {}
+    if change == "selector":
+        published.model_stage = "plugin:other-stage"
+    elif change in {"settings", "unstaged"}:
+        published.plugins[0].settings["marker"] = "new"
+    scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
+    ready = KnowledgeRefreshResult(1, True, KnowledgeAvailability.READY)
+    refresh = AsyncMock(return_value=ready)
+    monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
+    paths = test_runtime_paths(tmp_path)
+
+    if change in {"selector", "settings"}:
+        with pytest.raises(ValueError, match="Knowledge base 'docs' is not configured"):
+            await scheduler.refresh_now("docs", config=saved, runtime_paths=paths)
+        refresh.assert_not_called()
+    else:
+        assert await scheduler.refresh_now("docs", config=saved, runtime_paths=paths) == ready
+        refresh.assert_awaited_once()
+        assert refresh.await_args.kwargs["config"] is saved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["policy", "embedder", "mode", "mode-and-policy", "fallback"])
 async def test_reindex_existing_base_rejects_snapshot_disagreement(
     tmp_path: Path,
