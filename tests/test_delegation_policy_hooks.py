@@ -37,6 +37,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_hooks import check_delegation_dispatch
 from mindroom.tool_system.worker_routing import (
     agent_workspace_root_path,
+    serialize_tool_execution_identity,
 )
 from tests.delegation_helpers import (
     _delegate_runtime_context,
@@ -89,7 +90,9 @@ def _stored_child(paths: RuntimePaths, *, status: str = "completed") -> str:
         model_name="default",
         requested_model_name="default",
         depth=1,
-        execution_identity={},
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{subagent_id}"),
+        ),
         subagent_id=subagent_id,
         agent_mode="standard",
         persona=None,
@@ -421,6 +424,31 @@ async def test_a_denied_start_creates_no_child(tmp_path: Path) -> None:
     assert "That brief carries a private key." in str(result)
     assert not list((paths.storage_root / "subagent_sessions").glob("*.json"))
     assert not list(tmp_path.glob("agents/child/workspace/.mindroom/delegations/*/*/run.json"))
+
+
+@pytest.mark.asyncio
+async def test_a_start_policy_sees_the_resolved_child_model_before_any_child_exists(tmp_path: Path) -> None:
+    """The policy sees both requested and budget-resolved aliases, while a denial still creates no child."""
+    tools, config, paths = _tools(tmp_path)
+    seen: list[tuple[str | None, str | None]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def inspect_and_deny(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append((ctx.requested_model, ctx.resolved_model))
+        ctx.deny("The deployment policy denied this child.")
+
+    view = publish_hook_plugin(config, paths, "resolved-model-policy", [inspect_and_deny])
+    config.plugins = [entry for entry in config.plugins if entry.path != "./plugins/resolved-model-policy"]
+    _PUBLISHED_REGISTRIES.append(view.hooks)
+    try:
+        with tool_runtime_context(_context_for(config, paths)):
+            result = await tools.run_subagent(agent_name="child", task="Plan the rollout.")
+    finally:
+        _PUBLISHED_REGISTRIES.clear()
+
+    assert "The deployment policy denied this child." in str(result)
+    assert seen == [("default", "default")]
+    assert not list((paths.storage_root / "subagent_sessions").glob("*.json"))
 
 
 @pytest.mark.asyncio

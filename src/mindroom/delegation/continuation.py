@@ -143,6 +143,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         depth=job.depth,
         operation="continue",
         requested_model=child.requested_model_name,
+        resolved_model=child.model_name,
         subagent_id=child.subagent_id,
         session_id=child.session_id,
         persona=child.persona,

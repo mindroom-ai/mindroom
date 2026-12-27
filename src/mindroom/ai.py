@@ -1554,6 +1554,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         depth=child.depth - 1,
         operation="continue",
         requested_model=child.requested_model_name,
+        resolved_model=child.model_name,
         subagent_id=child.subagent_id,
         session_id=child.session_id,
         persona=child.persona,

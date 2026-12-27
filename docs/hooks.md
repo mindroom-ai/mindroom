@@ -534,6 +534,7 @@ Custom events default to 1000 ms.
   `agents` matches the sending agent, and `rooms` matches the room the message goes to.
 - **`delegation:before_dispatch`**: `ctx.task` is the text going to the child, `ctx.caller_agent_name` the agent whose content crosses, and `ctx.target_agent_name` the agent that will run it.
   `ctx.operation` is `"start"`, `"continue"`, or `"steer"`, `ctx.resolved_model` the model the child runs, and `ctx.grant` `"delegate"` or `"workflow"`.
+  `ctx.has_persona_override`, `ctx.has_tool_override`, `ctx.dedicated_worker`, and `ctx.has_fork` say whether the resolved dispatch authors or isolates the child beyond its configured target.
   `agents` matches the caller, not the target.
   A denial reaches the model as the tool result, and a follow-up or steering note is refused without being queued.
 

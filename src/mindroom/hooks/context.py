@@ -1229,6 +1229,7 @@ class DelegationDispatch:
     has_persona_override: bool = False
     has_tool_override: bool = False
     dedicated_worker: bool = False
+    has_fork: bool = False
 
     def context_kwargs(
         self,
@@ -1273,6 +1274,7 @@ class DelegationBeforeDispatchContext(HookContext):
     has_persona_override: bool = False
     has_tool_override: bool = False
     dedicated_worker: bool = False
+    has_fork: bool = False
     denied: bool = False
     deny_reason: str = ""
 

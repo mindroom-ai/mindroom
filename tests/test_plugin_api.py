@@ -341,12 +341,12 @@ _SIGNATURES = {
     "DelegationBeforeDispatchContext": (
         f"({_TOOL_HOOK}, caller_agent_name, target_agent_name, operation, task, requested_model, resolved_model, "
         "room_id, thread_id, requester_id, session_id, subagent_id, grant, depth, has_persona_override, "
-        "has_tool_override, dedicated_worker, denied, deny_reason)"
+        "has_tool_override, dedicated_worker, has_fork, denied, deny_reason)"
     ),
     "DelegationDispatch": (
         "(*, caller_agent_name, target_agent_name, operation, task, requested_model, resolved_model, room_id, "
         "thread_id, requester_id, session_id, subagent_id, grant, depth, has_persona_override, has_tool_override, "
-        "dedicated_worker)"
+        "dedicated_worker, has_fork)"
     ),
     "CurrentCall": "(*, call_id, toolkit, session_id, session_state, history_scope, runtime)",
     "CustomEventContext": (

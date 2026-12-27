@@ -496,6 +496,7 @@ async def _reauthorize_resumed_child(
         operation="continue",
         grant=delegation_grant(child),
         requested_model=child.requested_model_name,
+        resolved_model=child.model_name,
         subagent_id=child.subagent_id,
         session_id=child.session_id,
         persona=child.persona,
@@ -602,6 +603,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         title=child.title,
                         peers=lambda prefix: runtime.peer_channels(job_id, runtime_paths.storage_root, prefix),
                         model_provider=lambda: child.requested_model_name,
+                        resolved_model_provider=lambda: child.model_name,
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"

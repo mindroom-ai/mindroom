@@ -457,6 +457,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             depth=self._delegation_depth,
             operation="steer",
             requested_model=channel.requested_model_name,
+            resolved_model=channel.resolved_model_name,
             subagent_id=channel.subagent_id,
         )
         if denial is not None:
@@ -596,23 +597,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         )
         if isinstance(config, str):
             return config
-        denial = await check_dispatch_policy(
-            caller_name=self._agent_name,
-            agent_name=target.agent_name,
-            task=target.task,
-            config=config,
-            runtime_paths=self._runtime_paths,
-            execution_identity=self._execution_identity,
-            depth=self._delegation_depth,
-            operation="continue" if target.previous_child is not None else "start",
-            requested_model=target.model,
-            subagent_id=target.previous_child.subagent_id if target.previous_child is not None else None,
-            session_id=target.previous_child.session_id if target.previous_child is not None else None,
-            persona=target.persona,
-            dedicated_worker=target.dedicated_worker,
-        )
-        if denial is not None:
-            return denial
         owner = self._caller_identity()
         effective_mode = target.previous_child.agent_mode if target.previous_child is not None else target.agent_mode
         minimal_refusal = minimal_mode_refusal(
@@ -656,6 +640,25 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             max_cost_usd=max_cost_usd,
             fork=target.fork,
         )
+        denial = await check_dispatch_policy(
+            caller_name=self._agent_name,
+            agent_name=target.agent_name,
+            task=target.task,
+            config=config,
+            runtime_paths=self._runtime_paths,
+            execution_identity=self._execution_identity,
+            depth=self._delegation_depth,
+            operation="continue" if target.previous_child is not None else "start",
+            requested_model=child.requested_model_name,
+            resolved_model=child.model_name,
+            subagent_id=target.previous_child.subagent_id if target.previous_child is not None else None,
+            session_id=target.previous_child.session_id if target.previous_child is not None else None,
+            persona=target.persona,
+            dedicated_worker=target.dedicated_worker,
+            has_fork=target.fork is not None,
+        )
+        if denial is not None:
+            return denial
         return child, config, parent.context.run_id if parent is not None else None, target.fork
 
     async def _run_direct(

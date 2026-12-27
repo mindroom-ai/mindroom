@@ -1616,6 +1616,7 @@ async def check_dispatch_policy(
     session_id: str | None = None,
     persona: SubagentPersona | None = None,
     dedicated_worker: bool = False,
+    has_fork: bool = False,
 ) -> str | None:
     """Refuse one delegation the plugins' ``delegation:before_dispatch`` hooks deny, else return None.
 
@@ -1645,6 +1646,7 @@ async def check_dispatch_policy(
             has_persona_override=persona is not None,
             has_tool_override=persona is not None and persona.tools is not None,
             dedicated_worker=dedicated_worker,
+            has_fork=has_fork,
         ),
     )
     if denial is None:

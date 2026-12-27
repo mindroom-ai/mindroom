@@ -172,6 +172,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     peers: Callable[[str], Iterable[SteeringChannel]]
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
+    resolved_model_provider: Callable[[], str | None] | None = None
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
     def enqueue(self, message: str, *, sender: SteeringChannel | None = None) -> SteeringReceipt | _Rejection:
@@ -200,6 +201,11 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
         """Read the child's current requested model, which can change between requests."""
         return self.model_provider() if self.model_provider is not None else None
 
+    @property
+    def resolved_model_name(self) -> str | None:
+        """Read the child's current budget-resolved model, which can change between requests."""
+        return self.resolved_model_provider() if self.resolved_model_provider is not None else None
+
 
 _channels: dict[tuple[Path, str], SteeringChannel] = {}
 _registry_lock = Lock()
@@ -220,6 +226,7 @@ def steering_channel(
     peers: Callable[[str], Iterable[SteeringChannel]],
     status_provider: Callable[[], _ChildStatus] | None = None,
     model_provider: Callable[[], str | None] | None = None,
+    resolved_model_provider: Callable[[], str | None] | None = None,
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
@@ -236,6 +243,7 @@ def steering_channel(
         peers,
         status_provider,
         model_provider,
+        resolved_model_provider,
     )
     with _registry_lock:
         _channels[key] = channel

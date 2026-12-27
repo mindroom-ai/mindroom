@@ -566,24 +566,6 @@ async def _prepare_turn_child(
         raise ScriptRuntimeUnavailableError(str(exc)) from exc
     if isinstance(authorized, str):
         raise AgentNodeError(authorized)
-    denial = await check_dispatch_policy(
-        caller_name=caller,
-        agent_name=target.agent_name,
-        task=node.label,
-        config=authorized,
-        runtime_paths=paths,
-        execution_identity=owner,
-        depth=run.depth,
-        operation="continue" if previous is not None else "start",
-        grant="workflow",
-        requested_model=target.model,
-        subagent_id=previous.subagent_id if previous is not None else None,
-        session_id=previous.session_id if previous is not None else None,
-        persona=target.persona,
-        dedicated_worker=target.dedicated_worker,
-    )
-    if denial is not None:
-        raise AgentNodeError(denial)
     _validate_workflow_sandbox_turn(
         caller=caller,
         target=target,
@@ -614,6 +596,26 @@ async def _prepare_turn_child(
         worker_sandbox=target.sandbox,
         max_cost_usd=max_cost_usd,
     )
+    denial = await check_dispatch_policy(
+        caller_name=caller,
+        agent_name=target.agent_name,
+        task=node.label,
+        config=authorized,
+        runtime_paths=paths,
+        execution_identity=owner,
+        depth=run.depth,
+        operation="continue" if previous is not None else "start",
+        grant="workflow",
+        requested_model=child.requested_model_name,
+        resolved_model=child.model_name,
+        subagent_id=previous.subagent_id if previous is not None else None,
+        session_id=previous.session_id if previous is not None else None,
+        persona=target.persona,
+        dedicated_worker=target.dedicated_worker,
+        has_fork=target.fork is not None,
+    )
+    if denial is not None:
+        raise AgentNodeError(denial)
     return child, authorized, tool_name, call_args
 
 
