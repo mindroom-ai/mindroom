@@ -2490,6 +2490,9 @@ async def test_cold_idle_prefers_the_wide_suffix_without_publishing_an_unsafe_ch
         "legacy_zero",
         "legacy_unmeasured",
         "legacy_unmeasured_oversized",
+        "legacy_summary_only",
+        "legacy_summary_only_fits",
+        "legacy_summary_only_routed",
     ],
 )
 async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: C901, PLR0915 - compare real replay across the fold
@@ -2503,8 +2506,16 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     _configure_conversation_database(case, conversation_database)
     store = _seed_cold(case, monkeypatch, older_runs=0)
     legacy = latest_kind.startswith("legacy")
-    small_cap = {"wider_raw_cap": 3, "legacy_zero": 0}.get(latest_kind, 2)
+    summary_only = latest_kind.startswith("legacy_summary_only")
+    wide_tail = "Prior detail. " * 60
+    small_cap = None if summary_only else {"wider_raw_cap": 3, "legacy_zero": 0}.get(latest_kind, 2)
     small_prompt = "Review and report the latest status. " * 12 if legacy else "Scheduled check"
+    session = _stored(store)
+    if summary_only:
+        small_prompt = "x" * 1_080
+        assert (
+            store.save_run(session, _run("wide-previous-tail", wide_tail, at=_T0 + 11), record_usage=False) == "written"
+        )
     if legacy:
         settings = case.compaction
         settings.threshold_tokens = None
@@ -2516,29 +2527,44 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         identity=model_identity(case.config.models["small"]),
         token_counter=TokenCounter(estimate=utf8_byte_bound),
     )
+
+    async def prepare_small_tick(*, first_use: bool = False) -> PreparedExecutionContext:
+        # In these cases the same real fitter must work before and after idle without foreground rescue.
+        case.compaction.enabled = not summary_only
+        try:
+            tick = await _prepare_tick(case, small_model, "small", small_cap, prompt=small_prompt, first_use=first_use)
+        finally:
+            case.compaction.enabled = True
+        if summary_only:
+            history = tick.prepared_history
+            replay, decision = history.replay_plan, history.compaction_decision
+            assert replay is not None
+            assert replay.mode == "disabled"
+            assert replay.add_history_to_context
+            if tick.summary is None:
+                assert replay.estimated_tokens == 0
+            assert decision is not None
+            assert decision.limit_tokens == 1_600
+            assert history.prepared_context_tokens is not None
+            assert 0 < history.prepared_context_tokens < 1_600
+        return tick
+
     small = _run("small-tick", "Small scheduled question", at=_T0 + 11)
     small.model, small.model_provider, small.model_name = (
         small_model.identity.id,
         small_model.identity.provider,
         "small",
     )
-    prepared = await _prepare_tick(
-        case,
-        small_model,
-        "small",
-        small_cap,
-        prompt=small_prompt,
-        first_use=latest_kind.startswith("legacy_unmeasured"),
-    )
+    prepared = await prepare_small_tick(first_use=latest_kind.startswith("legacy_unmeasured"))
+    assert prepared.summary is None
     assert small.metadata is not None
     _stamp_prepared_tick(small, prepared, limit=None if legacy else small_cap)
     # Older direct and relayed schedules had trusted provenance, but no numeric raw cap in the run metadata.
-    if latest_kind == "legacy_after_fold":
+    if latest_kind in {"legacy_after_fold", "legacy_summary_only_routed"}:
         small.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.ROUTER_HANDOFF.value
         small.metadata[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = SILENT_SCHEDULE_SOURCE_KIND
     elif legacy:
         small.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.SCHEDULED_FIRE.value
-    session = _stored(store)
     if latest_kind != "fallback_only":
         assert store.save_run(session, small, record_usage=False) == "written"
     previous_summary = "Earlier work was summarized." if latest_kind.endswith("after_fold") else None
@@ -2557,7 +2583,7 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     if took_fallback:
         # A large earlier backlog, but a recent raw tail that both aliases accept.
         assert store.save_run(session, _run("recent", "Short tick", at=_T0 + 15), record_usage=False) == "written"
-    latest = _run("last-tick", "Latest short question", at=_T0 + 15)
+    latest = _run("last-tick", wide_tail if summary_only else "Latest short question", at=_T0 + 15)
     if latest_kind != "ordinary" and not legacy:
         schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
         latest.model, latest.model_provider, latest.model_name = (
@@ -2570,14 +2596,22 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
             await _answer_capped_tick_on_fallback(larger, latest, schedule_model, small_model)
         _stamp_prepared_tick(latest, larger, limit=2)
     assert store.save_run(session, latest, record_usage=False) == "written"
-    before = await _prepare_tick(case, small_model, "small", small_cap, prompt=small_prompt)
+    before = await prepare_small_tick()
     decision = before.prepared_history.compaction_decision
     assert decision is not None
     assert decision.mode == "none"
-    accepted = latest_kind in {"wider_raw_cap", "legacy_fits", "legacy_zero", "legacy_unmeasured"}
+    accepted = latest_kind in {
+        "wider_raw_cap",
+        "legacy_fits",
+        "legacy_zero",
+        "legacy_unmeasured",
+        "legacy_summary_only_fits",
+    }
     summary = {
         "legacy_fits": "Small recap. " * 50 + "Done.",  # Over the schedule's trigger, within its hard limit.
         "fallback_only": "Old detail. " * 195,  # Fits the prepared route, but exceeds the fallback's window.
+        "legacy_summary_only": "Old detail. " * 50,
+        "legacy_summary_only_routed": "Old detail. " * 50,
     }.get(latest_kind, "Short durable recap." if accepted else "Old detail. " * 130)
     case.xml.turns[:] = [summary_steps(summary)]
     await case.run_after_quiet(60)
@@ -2591,14 +2625,14 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     assert len(case.xml.requests) == (0 if latest_kind == "fallback_only" else 1)
     saved_summary = _stored(store).summary
     assert (saved_summary.text if saved_summary is not None else None) == (summary if accepted else previous_summary)
-    after = await _prepare_tick(case, small_model, "small", small_cap, prompt=small_prompt)
+    after = await prepare_small_tick()
     decision = after.prepared_history.compaction_decision
     assert decision is not None
     assert decision.mode == "none"
     if latest_kind == "legacy_fits":
         assert decision.reason == "trigger_unreachable"
     assert (after.summary.text if after.summary is not None else None) == (
-        (summary if accepted else previous_summary) if small_cap else None
+        (summary if accepted else previous_summary) if small_cap != 0 else None
     )
     assert [message.content for message in after.history] == [message.content for message in before.history]
 
@@ -2711,12 +2745,22 @@ async def test_cold_idle_fits_summary_and_retained_tail_beside_ordinary_static_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fitted", [False, True], ids=["first-use", "fitted"])
+@pytest.mark.parametrize(
+    ("fitted", "intent"),
+    [
+        (False, TurnIntent.USER_MESSAGE),
+        (True, TurnIntent.USER_MESSAGE),
+        (True, TurnIntent.ROUTER_HANDOFF),
+        (True, TurnIntent.TRUSTED_INTERNAL_RELAY),
+    ],
+    ids=["first-use", "fitted", "handoff", "internal-relay"],
+)
 async def test_cold_idle_keeps_ordinary_prompt_headroom_across_folds(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     *,
     fitted: bool,
+    intent: TurnIntent,
 ) -> None:
     """An ordinary measurement still bounds the next fold after capped-only ticks replace its raw run."""
     case = idle_compaction_env
@@ -2735,7 +2779,7 @@ async def test_cold_idle_keeps_ordinary_prompt_headroom_across_folds(
     ordinary = session.runs[0]
     ordinary.model_name = "default"
     assert ordinary.metadata is not None
-    ordinary.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.USER_MESSAGE.value
+    ordinary.metadata[TURN_INTENT_RUN_METADATA_KEY] = intent.value
     _stamp_prepared_tick(ordinary, prepared)
     assert store.save_interrupted_record(session, ordinary) == "written"
 

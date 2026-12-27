@@ -244,15 +244,16 @@ def _observed_replay_budgets(  # noqa: C901 - one pass across ordinary, modern s
             or intent == TurnIntent.SCHEDULED_FIRE
             or metadata.get(AUTOMATION_ORIGIN_RUN_METADATA_KEY) in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
         )
-        ordinary = mode not in ("limited", "disabled") or intent in (
-            TurnIntent.USER_MESSAGE,
-            TurnIntent.MANAGED_MESSAGE,
-        )
-        if not scheduled and alias == plan.active_model_name and ordinary:
+        if (
+            not scheduled
+            and alias == plan.active_model_name
+            and (mode not in ("limited", "disabled") or (isinstance(intent, str) and intent in TurnIntent))
+        ):
             ordinary_budget = max(0, limit - static)
         if not scheduled or mode not in ("configured", "limited", "disabled"):
             continue
         trigger, input_limit = decision.get("trigger_tokens"), decision.get("limit_tokens")
+        fitted_summary_only = mode == "disabled" and isinstance(reason, str) and reason != "missing_session"
         if (
             windows is not None
             and type(trigger) is int
@@ -263,9 +264,14 @@ def _observed_replay_budgets(  # noqa: C901 - one pass across ordinary, modern s
         ):
             windows[trigger, input_limit] = _replay_fit_headroom(trigger, input_limit, static)
         # LEGACY_COMPAT: Scheduled runs through v2026.12.709 did not persist their numeric raw cap.
-        # A measured consumer bounds only the mandatory summary; a missing session measured just the static prompt.
+        # A measured consumer bounds only the mandatory summary, even when no history fit before the first fold.
         # Coverage: tests/test_idle_compaction.py::test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget
-        elif windows is None and history and type(input_limit) is int and input_limit > 0:
+        elif (
+            windows is None
+            and type(input_limit) is int
+            and input_limit > 0
+            and (history or (fitted_summary_only and static <= input_limit))
+        ):
             bound(None, input_limit - static)
         elif (
             windows is None
