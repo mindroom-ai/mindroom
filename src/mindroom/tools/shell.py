@@ -229,6 +229,8 @@ def _launch_env(env: dict[str, str], cwd: str | None, *, launcher_storage_root: 
     # Append after scrubbing so an exhausted PATH gets its system fallback first.
     if launcher_storage_root is not None and (path := env.get("PATH")) is not None:
         env["PATH"] = append_agent_cli_path(launcher_storage_root, path)
+    # Explicit scratch exports belong only to the command, not the runner or its inherited settings.
+    env.update(current_tool_environment().scratch_exports)
     return env
 
 

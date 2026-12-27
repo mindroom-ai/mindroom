@@ -2292,7 +2292,6 @@ async def test_worker_command_discovery_makes_named_shell_schedulable(
         runtime_paths=paths,
         turn_id="turn",
         _matrix_reply_available=True,
-        _interactive_reply_author=(context.requester_id, context.requester_id),
     )
     card = AsyncMock(return_value=True)
     task_runtime = scheduled_task_runtime(paths, scheduling_bot(context.client), config=config)

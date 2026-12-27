@@ -1409,22 +1409,21 @@ def _dispatch_named_shell_sync(
 def _check_live_named_shell(stand_ins: WorkerStandIns, *, auxiliary_scratch: bool, require_grant: bool) -> None:
     """Recheck live routing and grants; transfers and auxiliary scratch cannot proceed without an exact grant."""
     if auxiliary_scratch:
-        identity, config = _live_auxiliary_shell(stand_ins)
-        agent_name = identity.agent_name
+        _live_auxiliary_shell(stand_ins)
     else:
         config = live_runtime_config() or stand_ins.runtime_config
         agent_name = stand_ins.worker_target.routing_agent_name if stand_ins.worker_target is not None else None
-    paths = stand_ins.runtime_paths
-    routed = (
-        config is not None
-        and agent_name in config.agents
-        and tool_placement(paths, stand_ins.tools).runs_in_worker(
-            "shell",
-            config.resolve_agent(agent_name).tools.worker_tools,
+        paths = stand_ins.runtime_paths
+        routed = (
+            config is not None
+            and agent_name in config.agents
+            and tool_placement(paths, stand_ins.tools).runs_in_worker(
+                "shell",
+                config.resolve_agent(agent_name).tools.worker_tools,
+            )
         )
-    )
-    if refusal := named_shell_refusal(agent_name, config, paths, routed=routed):
-        raise NamedWorkerError(refusal)
+        if refusal := named_shell_refusal(agent_name, config, paths, routed=routed):
+            raise NamedWorkerError(refusal)
     _check_named_shell_authority(require_live=auxiliary_scratch or require_grant)
 
 
@@ -1433,6 +1432,16 @@ def _live_auxiliary_shell(stand_ins: WorkerStandIns) -> tuple[ToolExecutionIdent
     identity = current_execution_identity()
     config = live_runtime_config()
     primary = stand_ins.primary_placement() if stand_ins.primary_placement is not None else None
+    if identity is not None and (
+        refusal := named_shell_refusal(
+            identity.agent_name,
+            config,
+            stand_ins.runtime_paths,
+            routed=False,
+            identity=identity,
+        )
+    ):
+        raise NamedWorkerError(refusal)
     if (
         runtime is None
         or runtime.runtime_paths != stand_ins.runtime_paths

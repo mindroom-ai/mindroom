@@ -12,7 +12,6 @@ _._require_restrictions  # Pydantic model validator (src/mindroom/config/ai_poli
 _.validate_personal_rooms  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_personal_agent_templates  # Pydantic model validator (src/mindroom/config/main.py)
 _.children_exhausted  # Public RunCostBudget property used by headless callers (src/mindroom/budgets/run_budget.py)
-_.interactive_reply  # Retained reply-context API (src/mindroom/tool_system/runtime_context.py)
 _.validate_budgets  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_codex_allowance_guards  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_model_fallbacks  # Pydantic model validator (src/mindroom/config/main.py)

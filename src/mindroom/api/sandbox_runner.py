@@ -679,6 +679,7 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     # directories it puts first on the command's PATH.
     call_environment: dict[str, str | None] = Field(default_factory=dict, repr=False)
     call_path_prepend: list[str] = Field(default_factory=list)
+    scratch_exports: dict[str, str] = Field(default_factory=dict, repr=False)
     runtime_overrides: dict[str, Any] = Field(default_factory=dict)
     tool_output_workspace_root: str | None = None
     run_as_job: bool = False
@@ -686,6 +687,14 @@ class PreparedSandboxRunnerExecuteRequest(BaseModel):
     track_output_writes: bool = False
     sandbox: bool = False
     shell_scope_id: str | None = None
+
+    def tool_environment(self) -> ToolEnvironment:
+        """Return the shell overlays for either launch path."""
+        return ToolEnvironment(
+            values=self.call_environment,
+            path_prepend=tuple(self.call_path_prepend),
+            scratch_exports=self.scratch_exports,
+        )
 
 
 @dataclass(frozen=True)
@@ -1268,15 +1277,6 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     # A kept name takes its value as the worker composed it, so its own PATH entries stay around a hook's PATH.
     call_environment: dict[str, str | None] = {name: execution_env[name] for name in kept_set_names}
     call_environment.update(dict.fromkeys(removed_names))
-    # Empty named scratch can receive explicit per-command exports, never the primary's ambient execution env.
-    if request.scratch_env:
-        call_environment.update(
-            {
-                name: request.execution_env[name]
-                for name in request.environment.set_names
-                if name in request.execution_env
-            },
-        )
     try:
         trusted_overlay = sandbox_env_assembly.build_request_execution_env(
             request_workspace=route.workspace if request.tool_name in EXECUTION_ENV_TOOL_NAMES else None,
@@ -1338,6 +1338,11 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
         tool_init_overrides=tool_init_overrides,
         call_environment=call_environment,
         call_path_prepend=call_path_prepend,
+        scratch_exports={
+            name: request.execution_env[name]
+            for name in request.environment.set_names
+            if request.scratch_env and name in request.execution_env and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
+        },
         runtime_overrides=runtime_overrides,
         tool_output_workspace_root=tool_output_workspace_root,
         sandbox=request.sandbox,
@@ -1479,13 +1484,9 @@ async def _invoke_resolved_entrypoint(
     )
     with bind_detached_execution_identity(execution_identity):
         try:
-            call_environment = ToolEnvironment(
-                values=prepared.call_environment,
-                path_prepend=tuple(prepared.call_path_prepend),
-            )
             structured = structured_tool_result() if prepared.structured_result else nullcontext()
             with (
-                collected_tool_environment(call_environment),
+                collected_tool_environment(prepared.tool_environment()),
                 structured as metadata,
                 observe_raw_tool_result(observe_native_failure if can_redirect_builtin else None),
                 track_tool_output_writes(enabled=prepared.track_output_writes) as output_writes,
@@ -1674,8 +1675,7 @@ def _shell_launch[Launch](
         if in_subprocess
         else (strip_authenticated_proxy_env(os.environ) if shell.sandbox else None)
     )
-    call_environment = ToolEnvironment(values=shell.call_environment, path_prepend=tuple(shell.call_path_prepend))
-    with collected_tool_environment(call_environment):
+    with collected_tool_environment(shell.tool_environment()):
         return launch(toolkit, process_environ)
 
 

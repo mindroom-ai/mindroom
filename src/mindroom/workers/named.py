@@ -506,10 +506,13 @@ def named_shell_refusal(
     runtime_paths: RuntimePaths,
     *,
     routed: bool,
+    identity: ToolExecutionIdentity | None = None,
 ) -> str | None:
     """Use the same shell placement rules for discovery and live named-worker authorization."""
     auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
     if auxiliary_scratch:
+        if identity is not None and identity.channel == "openai_compat" and identity.requester_id is None:
+            return "Auxiliary scratch requires a requester-mapped API key."
         if routed:
             return "Auxiliary scratch requires a trusted local shell."
     elif not routed and not scratch_workers_enabled(runtime_paths):

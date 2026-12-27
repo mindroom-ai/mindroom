@@ -307,7 +307,8 @@ The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroo
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
 Beside Docker, this opt-in follows the agent's trusted local shell grant, including in job follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
-[Background scripts](https://docs.mindroom.chat/tools/background-scripts/) and [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) requests cannot name a worker.
+[Background scripts](https://docs.mindroom.chat/tools/background-scripts/) cannot name a worker.
+An [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) request can use auxiliary scratch only with a key mapped to a requester.
 The worker starts without a copy of the primary workspace, credentials, Agent Keys, or environment.
 Starting empty is a default, not a security boundary: any shell can send text it can read.
 
@@ -351,7 +352,6 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
 - In off-cluster and auxiliary scratch, `pass_env: ["BUILD_TOKEN"]` sends a named variable from the trusted local shell for this command only.
   If the shell does not have the variable or the runner does not support scratch exports, the call is refused without running the command.
   Use variable names rather than putting values in a command; approvals bind the names, not the values.
-  If forwarding `PATH`, use `bash -c` rather than `bash -lc` to keep the value out of the remote process arguments.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.

@@ -50,6 +50,8 @@ class ToolEnvironment:
     pass_through: tuple[str, ...] = ()
     path_prepend: tuple[str, ...] = ()
     git_config: tuple[tuple[str, str], ...] = ()
+    # Apply explicit scratch exports only at command launch, after scrubbing the runner environment.
+    scratch_exports: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def then(self, later: ToolEnvironment) -> ToolEnvironment:
         """Return this environment with ``later``'s changes applied over it."""
@@ -58,6 +60,7 @@ class ToolEnvironment:
             pass_through=(*self.pass_through, *later.pass_through),
             path_prepend=(*later.path_prepend, *self.path_prepend),
             git_config=(*self.git_config, *later.git_config),
+            scratch_exports={**self.scratch_exports, **later.scratch_exports},
         )
 
     @property

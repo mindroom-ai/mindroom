@@ -283,7 +283,17 @@ class AgentTools:
             return False
         routed = self.ordinary_tool_route(entry.name, tool_placement(paths, self.tools))
         agent_name = target.routing_agent_name if target is not None else self.facts.agent_name
-        if routed is None or named_shell_refusal(agent_name, self.config, paths, routed=routed) is not None:
+        if (
+            routed is None
+            or named_shell_refusal(
+                agent_name,
+                self.config,
+                paths,
+                routed=routed,
+                identity=target.execution_identity if target else None,
+            )
+            is not None
+        ):
             return False
         try:
             functions, _ = self.functions_for(entry, paths, target)

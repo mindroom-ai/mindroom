@@ -1150,6 +1150,7 @@ async def test_login_bash_preserves_runtime_path_after_profile_reset(tmp_path: P
         "#!/bin/sh\n"
         'if [ "$1" = "-lc" ]; then\n'
         "  export PATH=/profile/default\n"
+        '  case "$2" in *worker-env*) exit 53 ;; esac\n'
         '  exec /bin/sh -c "$2"\n'
         "fi\n"
         'exec /bin/sh "$@"\n',

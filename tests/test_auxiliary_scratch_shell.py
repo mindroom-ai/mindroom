@@ -29,6 +29,7 @@ from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope, tool_runtime_context
+from mindroom.tool_system.tool_environment import worker_env_scope
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import toolkit_function
 from mindroom.workers import named
@@ -643,6 +644,7 @@ def test_stalled_auxiliary_reply_retirement_does_not_hold_process_shutdown(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream_exports", [False, True], ids=["collected", "streamed"])
 async def test_explicit_files_use_the_authorized_workspace_and_require_success(  # noqa: PLR0915 - transfers share one live runner
     paths: RuntimePaths,
     config: Config,
@@ -650,6 +652,7 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    stream_exports: bool,
 ) -> None:
     """The authenticated shell exchange stages bytes and collects exactly what was requested on success."""
     from tests.terminal.conftest import RUNNER_TOKEN, serve_runner  # noqa: PLC0415
@@ -707,16 +710,25 @@ async def test_explicit_files_use_the_authorized_workspace_and_require_success( 
                     },
                 )
                 assert not good.is_error, good.content
-                exported = await call_job_tool(
-                    actor,
-                    "run_worker_command",
-                    {"worker": "copy", "args": 'test -n "$SCRATCH_TEST_VALUE"', "pass_env": ["SCRATCH_TEST_VALUE"]},
-                )
+                export_stream = CallOutputStream(asyncio.get_running_loop()) if stream_exports else None
+                with (
+                    worker_env_scope({"PYTHONPATH": "/sample/explicit-python"}),
+                    call_progress_sink_scope(None, stream=export_stream),
+                ):
+                    exported = await call_job_tool(
+                        actor,
+                        "run_worker_command",
+                        {
+                            "worker": "copy",
+                            "args": 'test "$PYTHONPATH" = /sample/explicit-python',
+                            "pass_env": ["PYTHONPATH"],
+                        },
+                    )
                 assert not exported.is_error, exported.content
                 again = await call_job_tool(
                     actor,
                     "run_worker_command",
-                    {"worker": "copy", "args": 'test -z "${SCRATCH_TEST_VALUE+x}"'},
+                    {"worker": "copy", "args": 'test -z "${SCRATCH_TEST_VALUE+x}${PYTHONPATH+x}"'},
                 )
                 assert not again.is_error, again.content
                 failed = await call_job_tool(
