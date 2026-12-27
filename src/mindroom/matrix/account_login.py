@@ -51,6 +51,7 @@ __all__ = ["MATRIX_LOGINS", "MatrixAccountStatus", "MatrixLoginReconnectError", 
 _KEY_REASON = f"Matrix login requires a valid {CREDENTIALS_ENCRYPTION_KEY_ENV}."
 _START_ERROR = "Could not start Matrix sign-in. Try again."
 _LOGIN_ERROR = "Could not complete Matrix sign-in. Try again."
+_BAD_401 = "The homeserver sent an unreadable Matrix response; try again."
 _RECONNECT = "Your saved Matrix login cannot be used. Reconnect your Matrix account in Connections."
 _REVOKE_FAILED = (
     "Disconnected locally, but the homeserver login could not be revoked. Remove it from your Matrix devices."
@@ -73,24 +74,26 @@ async def _unknown_token(response: ClientResponse) -> Literal["expired", "reject
     # Peek at a small error body and put the bytes back for nio and streaming readers.
     limit = 16_384
     try:
-        body = await response.content.readexactly(limit + 1)
-    except asyncio.IncompleteReadError as exc:
-        body = exc.partial
-    response.content.unread_data(body)
-    if len(body) > limit:
-        return None
-    try:
-        payload = json.loads(body)
-    except (ValueError, RecursionError):
-        return None
-    if isinstance(payload, dict) and payload.get("errcode") == "M_UNKNOWN_TOKEN":
-        return "expired" if payload.get("soft_logout") is True else "rejected"
-    return None
+        async with asyncio.timeout(1):
+            try:
+                body = await response.content.readexactly(limit + 1)
+            except asyncio.IncompleteReadError as exc:
+                body = exc.partial
+        if len(body) <= limit:
+            payload = json.loads(body.decode(response.charset or "utf-8"))
+            response.content.unread_data(body)
+            if isinstance(payload, dict) and payload.get("errcode") == "M_UNKNOWN_TOKEN":
+                return "expired" if payload.get("soft_logout") is True else "rejected"
+            return None
+    except (ClientError, LookupError, RecursionError, TimeoutError, ValueError):
+        pass
+    response.close()
+    raise MatrixLoginTemporaryError(_BAD_401)
 
 
 class _LoginClient(MarkedMatrixClient):
     reject_redirects = True
-    auth_failure: Literal["expired", "rejected"] | None = None
+    auth_failure: Literal["expired", "rejected", "invalid"] | None = None
 
     async def send(
         self,
@@ -106,8 +109,12 @@ class _LoginClient(MarkedMatrixClient):
             msg = "A Matrix request must go to the homeserver"
             raise ValueError(msg)
         response = await super().send(method, path, data, headers, trace_context, timeout)
-        if response.status == 401 and self.auth_failure != "rejected":
-            failure = await _unknown_token(response)
+        if response.status == 401:
+            try:
+                failure = await _unknown_token(response)
+            except MatrixLoginTemporaryError:
+                self.auth_failure = self.auth_failure or "invalid"
+                raise
             if failure is not None and self.auth_failure != "rejected":
                 self.auth_failure = failure
         if 300 <= response.status < 400:
@@ -211,6 +218,7 @@ class _Login:
     ready: asyncio.Future[MatrixAccountStatus | None]
     task: asyncio.Task[None] = field(init=False)
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+    saved: bool = False
 
 
 class _MatrixLoginManager:
@@ -230,7 +238,13 @@ class _MatrixLoginManager:
         """Read login availability and status without refreshing the saved tokens."""
         owner = _owner(paths, user_id)
         login = self._active.get(owner)
-        if login is not None and not login.task.done() and login.ready.done() and (pending := login.ready.result()):
+        if (
+            login is not None
+            and not login.saved
+            and not login.task.done()
+            and login.ready.done()
+            and (pending := login.ready.result())
+        ):
             return pending
         reason = None
         try:
@@ -337,7 +351,6 @@ class _MatrixLoginManager:
         client: httpx.AsyncClient,
         grant: MatrixGrant,
     ) -> None:
-        saved = False
         try:
             if login.cancelled.is_set():
                 return
@@ -353,11 +366,11 @@ class _MatrixLoginManager:
                 if login.cancelled.is_set():
                     return
                 await run_blocking_until_complete(_save, paths, owner, grant)
-                saved = True
+                login.saved = True
                 if previous is not None and not await account_oauth.revoke(client, previous):
                     self._note(owner, "The new login is connected, but the previous Matrix login could not be revoked.")
         finally:
-            if not saved and not await account_oauth.revoke(client, grant):
+            if not login.saved and not await account_oauth.revoke(client, grant):
                 self._note(owner, "The unused Matrix login could not be revoked. Remove it from your Matrix devices.")
 
     async def _cancel(self, owner: _Owner) -> bool:
@@ -367,7 +380,7 @@ class _MatrixLoginManager:
         # Wake the poller or drain an accepted token response; do not abandon a grant it may need to revoke.
         login.cancelled.set()
         await drain_tasks((login.task,))
-        return True
+        return not login.saved
 
     async def disconnect(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
         """Cancel an attempt or wait for tool calls, delete locally, then revoke remotely."""
@@ -429,6 +442,8 @@ class _MatrixLoginManager:
                         )
                         msg = "Your Matrix access token expired; try again."
                         raise MatrixLoginTemporaryError(msg)
+                    if client.auth_failure == "invalid":
+                        raise MatrixLoginTemporaryError(_BAD_401)
                 return
         yield None
 

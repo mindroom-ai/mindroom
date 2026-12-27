@@ -69,7 +69,8 @@ class _Homeserver:
     register_status: int = 201
     revoke_status: int = 200
     sync_error: dict[str, object] | None = None
-    operation_error: dict[str, object] | None = None
+    operation_error: dict[str, object] | bytes | None = None
+    release_operation_body: asyncio.Event | None = None
     operation_tokens: list[str] = field(default_factory=list)
     refresh_error: int | str | None = None
     whoami_calls: int = 0
@@ -78,6 +79,9 @@ class _Homeserver:
     redirect_calls: int = 0
     refreshes: list[str] = field(default_factory=list)
     revocations: list[str] = field(default_factory=list)
+    login_tokens: tuple[str, str] = ("old-access", "old-refresh")
+    revoking: asyncio.Event = field(default_factory=asyncio.Event)
+    release_revoke: asyncio.Event | None = None
     calls: list[tuple[str | None, str | None]] = field(default_factory=list)
     sends: list[dict] = field(default_factory=list)
     reading: asyncio.Event = field(default_factory=asyncio.Event)
@@ -145,15 +149,14 @@ class _Homeserver:
                 assert form["device_code"] == "private-device-code"
                 if self.poll_error:
                     return web.json_response({"error": self.poll_error}, status=400)
-                return web.json_response(
-                    {"access_token": "old-access", "refresh_token": "old-refresh", "expires_in": 1},
-                )
+                access, refresh = self.login_tokens
+                return web.json_response({"access_token": access, "refresh_token": refresh, "expires_in": 1})
             case "/_matrix/client/v3/account/whoami":
                 self.whoami_calls += 1
                 self.verifying.set()
                 if self.release_verify is not None:
                     await self.release_verify.wait()
-                assert request.headers["Authorization"] in {"Bearer old-access", "Bearer new-access"}
+                assert request.headers["Authorization"] == f"Bearer {self.login_tokens[0]}"
                 return web.json_response(
                     {
                         "user_id": self.account,
@@ -163,6 +166,9 @@ class _Homeserver:
             case "/revoke":
                 form = await request.post()
                 self.revocations.append(str(form["token"]))
+                self.revoking.set()
+                if self.release_revoke is not None:
+                    await self.release_revoke.wait()
                 return web.Response(status=self.revoke_status)
             case "/redirected":
                 self.redirect_calls += 1
@@ -182,6 +188,14 @@ class _Homeserver:
                     )
                 if "/download/" in request.path or "/send/" in request.path:
                     self.operation_tokens.append(request.headers["Authorization"])
+                    if self.release_operation_body is not None:
+                        response = web.StreamResponse(status=401, headers={"Content-Type": "application/json"})
+                        await response.prepare(request)
+                        await response.write(b"{")
+                        await self.release_operation_body.wait()
+                        return response
+                    if isinstance(self.operation_error, bytes):
+                        return web.Response(status=401, body=self.operation_error, content_type="application/json")
                     if self.operation_error is not None:
                         return web.json_response(self.operation_error, status=401)
                 if "/download/" in request.path:
@@ -529,6 +543,39 @@ async def test_matrix_401_errors(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["trickling", "oversized", "invalid-encoding", "invalid-json"])
+async def test_bad_401_does_not_retry_or_change_the_slot(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+    mode: str,
+) -> None:
+    client, paths = portal
+    await _login(client)
+    assert (await _tool(paths))["status"] == "ok"  # Save the refreshed pair before comparing the slot.
+    [slot] = (paths.storage_root / "matrix_account_logins").glob("*.json")
+    saved = slot.read_bytes()
+    download = mode == "trickling"
+    if download:
+        homeserver.release_operation_body = asyncio.Event()
+    else:
+        homeserver.operation_error = {
+            "oversized": json.dumps({"errcode": "M_UNKNOWN_TOKEN", "error": "x" * 20_000}).encode(),
+            "invalid-encoding": b"\xff",
+            "invalid-json": b"not-json",
+        }[mode]
+    try:
+        async with asyncio.timeout(3):
+            result = await _tool(paths, send=not download, download=download)
+    finally:
+        if homeserver.release_operation_body is not None:
+            homeserver.release_operation_body.set()
+    assert result["status"] == "error"
+    assert "try again" in result["message"]
+    assert homeserver.operation_tokens == ["Bearer new-access"]
+    assert slot.read_bytes() == saved
+
+
+@pytest.mark.asyncio
 async def test_ordinary_401_preserves_the_error_body(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
@@ -693,6 +740,41 @@ async def test_waiting_disconnect_deletes_after_reload(
     assert response.json()["state"] == "disconnected"
     assert not await manager.has_login(paths, _ALICE)
     assert homeserver.revocations == ["new-refresh", "new-access"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [True, False], ids=["after-commit", "before-commit"])
+async def test_delete_during_reconnect(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+    committed: bool,
+) -> None:
+    client, paths = portal
+    await _login(client)
+    homeserver.login_tokens = ("replacement-access", "replacement-refresh")
+    homeserver.release_revoke = asyncio.Event()
+    if not committed:
+        homeserver.poll_error = "authorization_pending"
+    await _login(client, wait=False)
+    [login] = account_login.MATRIX_LOGINS._active.values()
+    try:
+        async with asyncio.timeout(5):
+            if committed:
+                await homeserver.revoking.wait()
+            status = await _get(client)
+            assert status["state"] == ("connected" if committed else "pending")
+            assert (status["challenge"] is None) is committed
+            delete = asyncio.create_task(client.delete(_PATH, headers=_identity(_ALICE)))
+            await login.cancelled.wait()
+    finally:
+        homeserver.release_revoke.set()
+    response = await delete
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == ("disconnected" if committed else "connected")
+    assert await account_login.MATRIX_LOGINS.has_login(paths, _ALICE) is not committed
+    assert homeserver.revocations == (
+        ["old-refresh", "old-access", "replacement-refresh", "replacement-access"] if committed else []
+    )
 
 
 @pytest.mark.asyncio
