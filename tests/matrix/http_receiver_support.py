@@ -46,6 +46,7 @@ class ReceiverBot:
         kind: str = HTTP_REQUEST_TYPE,
         *,
         sender: str | None = None,
+        device_id: str = "DEVICE",
     ) -> asyncio.Task[None] | None:
         """Offer an Olm-authenticated event before running any scheduled handlers."""
         sender = sender or self.sender
@@ -53,7 +54,7 @@ class ReceiverBot:
             source={"content": raw},
             sender=sender,
             type=kind,
-            authenticated_sender=nio.AuthenticatedDevice(sender, "DEVICE", "DEVICE", "DEVICE"),
+            authenticated_sender=nio.AuthenticatedDevice(sender, device_id, device_id, device_id),
         )
         return self.callback(event)
 

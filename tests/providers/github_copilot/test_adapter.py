@@ -23,6 +23,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -106,6 +107,24 @@ async def test_closing_a_partial_stream_releases_its_slot(tmp_path: Path, monkey
     assert isinstance(event, TextDelta)
     assert SESSIONS._slots == 0
     assert (await complete(provider, request)).content == "Hello again."
+
+
+async def test_create_session_checks_dispatch_after_startup_and_before_transferring_content(tmp_path: Path) -> None:
+    """A binding that went stale during startup must not supply a system prompt or tools to the CLI."""
+    cli = fake_cli(tmp_path, {"text": ["Unexpected reply."]})
+    error = ModelStageError("Selected stage changed")
+
+    def refuse() -> None:
+        assert cli.rpc("models.list")
+        assert not cli.rpc("session.create")
+        raise error
+
+    request = ModelRequest(messages=[_SYSTEM, _user("Hi!")], tools=[_LOOKUP], check_dispatch=refuse)
+    with pytest.raises(ModelStageError) as failure:
+        await complete(cli.provider(), request)
+    assert failure.value is error
+    assert not cli.rpc("session.create")
+    assert not cli.rpc("session.send")
 
 
 async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(

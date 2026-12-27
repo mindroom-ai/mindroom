@@ -30,7 +30,6 @@ from mindroom.constants import ATTACHMENT_IDS_KEY
 from mindroom.llm.media import canonical_mime_type, is_text_mime_type, named_mime_type, rendered_label
 from mindroom.logging_config import get_logger
 from mindroom.matrix.media import (
-    AudioMessageEvent,
     FileOrVideoMessageEvent,
     ImageMessageEvent,
     download_media_bytes,
@@ -41,6 +40,7 @@ from mindroom.matrix.media import (
     is_matrix_media_dispatch_event,
     is_matrix_media_msgtype,
     is_video_message_event,
+    media_filename,
     media_mime_type,
     media_payload_exceeds_limit,
     media_size_exceeds_limit,
@@ -997,15 +997,6 @@ def register_bytes_attachment(
     return record
 
 
-def _filename_for_media_event(event: FileOrVideoMessageEvent | ImageMessageEvent | AudioMessageEvent) -> str | None:
-    """Extract best-effort filename from Matrix media event content."""
-    content = event.source.get("content", {})
-    filename = content.get("filename")
-    if isinstance(filename, str) and filename:
-        return filename
-    return event.body if isinstance(event.body, str) and event.body else None
-
-
 async def _register_media_attachment(
     *,
     storage_path: Path,
@@ -1099,7 +1090,7 @@ async def _register_file_or_video_attachment(
 ) -> AttachmentRecord | None:
     """Persist a file/video event and register it as an attachment record; a video event holding text is a file."""
     media_bytes = await download_media_bytes(client, event)
-    filename = _filename_for_media_event(event)
+    filename = media_filename(event)
     mime_type = _received_file_type(media_mime_type(event), filename, media_bytes)
     video = is_video_message_event(event) and not is_text_mime_type(mime_type)
     kind: _AttachmentKind = "video" if video else "file"
@@ -1145,7 +1136,7 @@ async def _register_image_attachment(
         thread_id=thread_id,
         sender=event.sender,
         event_timestamp=event.server_timestamp,
-        filename=_filename_for_media_event(event),
+        filename=media_filename(event),
         kind="image",
     )
 

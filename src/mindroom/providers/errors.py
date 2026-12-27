@@ -30,6 +30,7 @@ from mindroom.llm.errors import (
     ContextWindowExceeded,
     InvalidRequest,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -469,6 +470,8 @@ def provider_failure(error: BaseException, *, provider: str) -> ProviderError | 
     token endpoint rejected, such as a deleted service-account key, are an authentication failure; credentials that
     cannot be found or loaded stay a configuration error, and any other CLI login failure is the adapter's to map.
     """
+    if isinstance(error, ModelStageError):
+        raise error
     import aiohttp  # noqa: PLC0415 - google-genai's transport, loaded only once a request fails
     import httpx2  # noqa: PLC0415 - the OpenAI and Claude SDKs' transport, loaded only once a request fails
     from google.auth import exceptions as google_auth  # noqa: PLC0415 - loaded only once a request fails

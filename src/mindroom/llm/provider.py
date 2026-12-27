@@ -54,7 +54,8 @@ class Capabilities:
     """What a provider route supports, so policy code stops probing adapter classes.
 
     ``url_media`` holds the media kinds whose URLs the route sends for the provider to fetch; the pipeline downloads
-    the URLs of every other kind (``providers/pipeline/remote_media.py``). ``system_updates`` is set on a route that
+    the URLs of every other kind (``providers/pipeline/remote_media.py``). ``media_protocol`` separates learned media
+    restrictions for providers that offer multiple wires at the same endpoint. ``system_updates`` is set on a route that
     sends a system prompt update (``providers/pipeline/prompt_hold.py``) as a system message where it stands in the
     conversation, which its model follows over the earlier system prompt; it tells whether a request caches its system
     prompt, without which an update keeps no prefix. ``sticky_replay_recovery`` returns a copy of a failed request
@@ -70,6 +71,7 @@ class Capabilities:
     structured_output: StructuredOutput = "json_mode"
     omitted_media: frozenset[MediaKind] = frozenset()
     url_media: frozenset[MediaKind] = frozenset()
+    media_protocol: str | None = None
     live_screen: bool = False
     native_tool_search: bool = False
     native_compaction: bool = False
@@ -268,6 +270,7 @@ class ModelRequest:
     # The retry stage's internal budget, typed ``object`` to keep ``providers.pipeline`` out of this module.
     retry_budget: object | None = None
     live_vision: LiveVision | None = field(default=None, compare=False, repr=False)
+    check_dispatch: Callable[[], None] | None = field(default=None, compare=False, repr=False)
     on_send: Callable[[Mapping[str, Any]], Awaitable[None]] = field(default=_unobserved, compare=False, repr=False)
     provider_call_sink: ProviderCallSink | None = field(default=None, compare=False, repr=False)
     deadline_error: AttemptDeadlineError | None = field(default=None, compare=False, repr=False)

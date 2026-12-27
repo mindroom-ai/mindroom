@@ -46,6 +46,7 @@ __all__ = (
     "OPENAI_DECISIONS_MODEL",
     "OPENAI_EMBEDDING_DIMENSIONS",
     "OPENAI_EMBEDDING_SMALL",
+    "OPENAI_GPT_6_3_ASTRA",
     "OPENAI_IMAGE",
     "OPENAI_LIVE_NATIVE_VIDEO",
     "OPENAI_TRANSCRIPTION",
@@ -111,7 +112,8 @@ CODEX_GPT_ENDPOINT = "gpt-5.6-sol"
 # Just under the Codex catalog's 95% effective budget (258,400) of its 272k context window.
 _CODEX_CONTEXT_WINDOW = 258_000
 _KIMI = "k3.1-pro"
-_OPENAI_GPT = "gpt-6.3-astra"
+OPENAI_GPT_6_3_ASTRA = "gpt-6.3-astra"
+_OPENAI_GPT = OPENAI_GPT_6_3_ASTRA
 _OPENAI_GPT_SOL = "gpt-6.2-sol"
 _OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.

@@ -631,7 +631,7 @@ def _print_validation(
     return 0, 0, 1
 
 
-def _check_single_provider(
+def _check_single_provider(  # noqa: PLR0911 - one result per provider route
     provider: str,
     config: Config,
     runtime_paths: RuntimePaths,
@@ -640,6 +640,9 @@ def _check_single_provider(
 ) -> tuple[int, int, int]:
     """Validate permitted models on one canonical route. Returns (passed, failed, warnings)."""
     if provider == "vertexai_claude":
+        if config.model_stage is not None:
+            print_literal("[yellow]![/yellow] ", "vertexai_claude: skipping bare connection probe with a model stage")
+            return 0, 0, 1
         passed = failed = warnings = 0
         for model_config in models.values():
             valid, detail = _validate_vertexai_claude_connection(model_config, runtime_paths)

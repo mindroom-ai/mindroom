@@ -1270,11 +1270,7 @@ class TestAgentBot(AgentBotTestBase):
                 assert target is not None
                 assert address is not None
                 async with _idle_http_connection(address.host, address.port) as (reader, writer):
-                    target.send_notice(
-                        ("@alice:example.org", "DEVICE", "pending"),
-                        stuck_matrix_work,
-                        start_task=asyncio.create_task,
-                    )
+                    target.send_notice(stuck_matrix_work, start_task=asyncio.create_task)
                     shutdown.set()
                     await _await_until(lambda: runtime.matrix_http_target is None)
                     with pytest.raises(ConnectionRefusedError):
@@ -1326,11 +1322,7 @@ class TestAgentBot(AgentBotTestBase):
                 await _await_until(lambda: runtime.matrix_http_target is not None)
                 target = runtime.matrix_http_target
                 assert target is not None
-                target.send_notice(
-                    ("@alice:example.org", "DEVICE", "pending"),
-                    stuck_matrix_work,
-                    start_task=asyncio.create_task,
-                )
+                target.send_notice(stuck_matrix_work, start_task=asyncio.create_task)
                 await asyncio.wait_for(started.wait(), timeout=2)
                 server = servers[0]
                 server.handle_exit(signal.SIGINT, None)

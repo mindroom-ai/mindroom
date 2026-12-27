@@ -302,16 +302,19 @@ Minimal systemd setup for a MindRoom system service running as `<user>` (uid `<u
 
 ### Named workers
 
-In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same reply.
+In [off-cluster scratch mode](https://docs.mindroom.chat/deployment/kubernetes/#off-cluster-scratch-workers) or with [scratch shells beside Docker](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary), an already trusted local shell keeps `run_shell_command(args="pwd")` on the primary, while `run_worker_command(worker="build", resource_profile="large", args="echo abc > mark")` starts an empty remote workspace that `run_worker_command(worker="build", args="cat mark")` can reuse in the same run.
 The remote call cannot mount a workspace, opt out of sandboxing, or use `mindroom_output_path`; capture stdout or request explicit output files instead.
 A remote failure does not run the command locally.
 In this mode, use `service=True` only for local commands; a named scratch call can still use `background_after` to run as a work job.
-Beside Docker, named scratch requires a direct human Matrix message or a batch from the same human account, with any alias still bound to the original requester.
-Routed handoffs and batches from multiple alias accounts may still get ordinary replies, but cannot use the auxiliary scratch lane.
-If an edit regenerates a reply using more than one still-visible message, that reply cannot use auxiliary scratch because the edit establishes authorship for only one message.
+Beside Docker, this opt-in follows the agent's trusted local shell grant, including in job follow-ups, subagents, workflows, relays, and scheduled or triggered turns.
+[Background scripts](https://docs.mindroom.chat/tools/background-scripts/) cannot name a worker, and the MCP gateway does not offer auxiliary scratch.
+An [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) request can use auxiliary scratch only with a key mapped to a requester.
+The worker starts without a copy of the primary workspace, credentials, Agent Keys, or environment.
+Starting empty is a default, not a security boundary: any shell can send text it can read.
 
-On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
+On the Kubernetes worker backend, an agent's shell commands can run in extra workers that the agent names, so one reply or job runs several isolated environments side by side, such as end-to-end test stacks that listen on the same ports, or the shards of a test suite or a build.
 Set [`named_workers`](https://docs.mindroom.chat/configuration/agents/#configuration-options) on the agent to the most named workers it may have at once for one requester; use `run_worker_command` with a name and optionally a `resource_profile` to select one.
+Realtime voice calls do not offer `run_worker_command`.
 Workspace-backed primary Kubernetes also offers `sandbox`, `mount_dir`, and `mount_read_only` to control isolation and mounting; scratch calls are always sandboxed and do not accept mount options.
 When Kubernetes is the primary backend, the agent's workers must be per requester and agent: set `worker_scope: user_agent`, or make it a [private agent](https://docs.mindroom.chat/configuration/agents/#private-instances) with `private.per: user_agent`.
 When Kubernetes is the primary backend, the runtime must also enable idle-worker cleanup, as for [dedicated subagent workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers).
@@ -334,17 +337,26 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
 ```
 
 - `worker` is a name of 1 to 32 lowercase letters, digits, or hyphens that starts with a letter or digit.
-  The first call with a name starts a worker, and later calls of the same reply with that name, including its [background jobs](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) and its [`mindroom-agent`](https://docs.mindroom.chat/tools/agent-cli/#run-commands-in-named-workers) calls, run in it.
-  Another reply's calls with the same name get a worker of their own.
+  The first call with a name starts a worker, and later calls of the same run with that name, including its [background tool calls](https://docs.mindroom.chat/tools/agent-orchestration/#background-jobs) and its [`mindroom-agent`](https://docs.mindroom.chat/tools/agent-cli/#run-commands-in-named-workers) calls, reuse it.
+  A separate run, such as a subagent or job follow-up, gets its own worker even with the same name.
+  A standard-mode shell can use the CLI for this tool only if no approval rule can gate it, even if the rule matches only certain worker names.
+  The `named_workers` limit counts all of one requester's workers for the same agent, and each run's workers retire when that run ends or is cancelled.
 - `resource_profile` is `small`, `standard`, or `large`, the [background script profiles](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings), and sizes the worker when its name is first used; omitting it gives the worker the normal worker resources.
   A later call that asks for another size fails.
   Commands in Kubernetes workers (not Docker workers) get the `sandbox-runner` container's CPU limit in `MINDROOM_WORKER_CPUS` and derived `OMP_NUM_THREADS`, `PYTHON_CPU_COUNT`, and `PYTEST_XDIST_AUTO_NUM_WORKERS` so GNU `nproc` (BusyBox `nproc` ignores `OMP_NUM_THREADS`) and parallel tools match the worker container; `free` still reports the host node, so read `MINDROOM_WORKER_MEMORY_BYTES` or cgroup v2 `/sys/fs/cgroup/memory.max` for the container memory limit.
 - Select an operator-provided software `environment` on the first use of a name, or omit it to inherit the worker's choice (the normal image for a new worker).
 - `inputs` stages files before execution without overwriting worker files, and `outputs` brings them back on success without overwriting agent workspace files.
+  Transfers require an authorized Matrix workspace.
   Use fresh paths for updated inputs and outputs, or use a new worker to stage inputs at the same paths.
   An approved scheduled call can transfer files when the live tool still offers them and can authorize that exact call.
-- Use literal non-hidden paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+- Use literal paths relative to the workspace, not `workdir`, without symlinks in the path or linked files.
+  Inputs may be hidden (for example, `.env`); outputs may not.
   Each direction allows up to eight files, 10 MiB per file and 20 MiB total.
+- In off-cluster and auxiliary scratch, `pass_env: ["BUILD_TOKEN"]` sends a named variable from the trusted local shell for this command only.
+  `pass_env` is unavailable while the local OS sandbox is active.
+  The worker keeps its own `MINDROOM_KUBERNETES_POD_CPU_LIMIT` and `MINDROOM_KUBERNETES_POD_MEMORY_LIMIT_BYTES` values rather than importing them from the local shell.
+  If the shell does not have the variable or the runner does not support scratch exports, the call is refused without running the command.
+  Use variable names rather than putting values in a command; approvals bind the names, not the values.
 - Selecting an environment or transferring explicit files requires an isolated scratch worker without mounts; use a new name if an existing worker shares the workspace.
 - If the configured image changes the worker placement while approval is pending, retry the call for a new approval.
 - If output transfer fails or the call is cancelled, check the reported files and the command's effects before trying again.
@@ -367,20 +379,22 @@ run_worker_command("e2e-1", "bash e2e/shard.sh 1 2", resource_profile="large", b
   Explicit `mindroom_output_path` is not supported in sandboxed named workers; auto-saved output on a writable `mount_dir` returns an agent-workspace-relative path (`<mount_dir>/...`).
   Sandbox settings lock on the first admitted call alongside `resource_profile`; follow-up calls omitting them reuse the locked sandbox and still strip all credentials, secrets, and CLI grants, while conflicting sandbox options fail.
 
-Named workers are removed, with their processes and package caches, when the reply and its background jobs end.
+Named workers are removed, with their processes and package caches, when their owning job ends or when their owning reply and its background jobs end.
 A named worker in which no command has run for 10 minutes is removed sooner, and every named worker is removed 4 hours after it started, whatever runs in it; [worker settings](https://docs.mindroom.chat/deployment/kubernetes/#worker-settings) lists both limits.
 Run long work as the call's own command rather than detached with `nohup`.
 If the worker has a writable workspace or mount, keep files you need there rather than in the worker's temporary directory.
-For scratch, return the results you need as command output before idle cleanup, maximum age, a pod restart, or the end of the reply and its background jobs.
+For scratch, return the results you need as command output before idle cleanup, maximum age, a pod restart, or the end of the owning run.
 Stopping the reply or cancelling a job stops its command in the named worker, as in the normal worker.
-A MindRoom restart ends a reply's use of its named workers: the first cleanup pass after the restart removes them, and a later reply's calls start new ones.
+A MindRoom restart ends a reply or job's use of its named workers: the first cleanup pass after the restart removes them, and a later run starts new ones.
 If a named worker crashes, the call that ran in it fails, and the next call with its name starts a new one.
-A reply that pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/) gives up its named workers unless one of its background jobs still runs, and its calls after the approval start new ones, so an agent whose shell commands need approval gets a new worker for each command.
+A top-level reply that pauses for a [tool approval](https://docs.mindroom.chat/tool-approval/) gives up its named workers unless one of its background jobs still runs.
+A subagent or workflow agent keeps its named workers through approval pauses in the same job and releases them when that job ends.
 
 A named worker counts against `named_workers` for its requester, and against `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX` for the whole deployment, from the call that starts it until it is removed, so also while it starts, sits idle, or has failed.
 Set `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX=0` to disable named workers for the whole deployment.
-A call that would start one more than either limit allows fails instead of waiting. Reusing a worker this reply started does not recheck the limits while the worker is starting or its Kubernetes Deployment exists and is not being removed. If idle cleanup removes it, starting it again is subject to both limits.
-Only calls of a reply in a Matrix conversation can name a worker, so [background scripts](https://docs.mindroom.chat/tools/background-scripts/) and [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/) requests cannot.
+A call that would start one more than either limit allows fails instead of waiting.
+Reusing a worker this run started does not recheck the limits while the worker is starting or its Kubernetes Deployment exists and is not being removed.
+If idle cleanup removes it, starting it again is subject to both limits.
 [Approved egress](https://docs.mindroom.chat/deployment/approved-egress/#requesting-access) grants do not reach named workers.
 
 Errors:
@@ -389,10 +403,10 @@ Errors:
 - `Named workers need an agent whose workers are per requester and agent: worker_scope: user_agent, or private.per: user_agent.` - set one of the two on the agent.
 - `Named workers need the kubernetes worker backend and idle-worker cleanup, which the API server runs when MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS is above 0.` - use the Kubernetes worker backend, run the API server, and set the cleanup interval.
 - `Auxiliary scratch named shells require idle-worker cleanup to be running in the API server.` - run the Docker primary with the API server enabled and [auxiliary scratch selected](https://docs.mindroom.chat/deployment/kubernetes/#explicit-scratch-shells-beside-a-docker-primary).
-- `Cannot start worker '<name>': this agent already has <n> of the <n> named workers it may have for you.` - run the command in a worker this reply started, wait until an idle one is removed, or raise `named_workers`.
+- `Cannot start worker '<name>': this agent already has <n> of the <n> named workers it may have for you.` - run the command in a worker this run started, wait until an idle one is removed, or raise `named_workers`.
 - `Cannot start worker '<name>': this deployment already has its limit of <n> named workers.` - try again later, or raise `MINDROOM_KUBERNETES_NAMED_WORKERS_MAX`.
-- `Worker '<name>' was started with resource_profile <profile> in this reply; omit resource_profile, or name another worker.` - a name keeps the size its first call gave it.
-- `A named worker belongs to a reply in a conversation, and this call runs outside one, or after its reply and that reply's background jobs ended.` - the call came from a background script, an API request, or a job that outlived a restart.
+- `Worker '<name>' was started with resource_profile <profile> in this run; omit resource_profile, or name another worker.` - a name keeps the size its first call gave it.
+- `A named worker needs a live reply or job; this call has no active owner.` - the call has no live run to own the worker, for example, when a detached background script tries to name a worker.
 
 ### Per-workspace environment
 

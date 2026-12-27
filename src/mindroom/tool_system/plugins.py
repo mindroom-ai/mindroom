@@ -17,21 +17,25 @@ import threading
 import tokenize
 import weakref
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Never, cast
 
+from mindroom.asgi_scope import ROUTE_TEMPLATE_SCOPE_KEY
 from mindroom.automations.registry import iter_module_automations
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
 from mindroom.config.resolution import memory_plugin_selectors
 from mindroom.egress_broker.env import egress_tool_unavailable
+from mindroom.file_watcher import tree_snapshot
 from mindroom.hooks.decorators import iter_module_hooks
 from mindroom.hooks.registry import HookRegistry
 from mindroom.logging_config import get_logger
 from mindroom.tool_system import plugin_imports
+from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.plugin_imports import PluginValidationError, SkippedPlugin
 from mindroom.tool_system.registry import (
     CANDIDATE_PLUGIN_MODULE_PREFIX,
@@ -59,11 +63,13 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import HookCallback
+    from mindroom.llm.provider import ModelIdentity
     from mindroom.mcp.config import MCPServerConfig
     from mindroom.memory.contracts import MemoryProvider
     from mindroom.memory.runtime import MemoryRuntime
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.plugin_lifecycle import PluginLifespan
+    from mindroom.providers.pipeline.wrapped import ModelStage
     from mindroom.tool_system.declarations import ToolMetadata
     from mindroom.tool_system.registry import ToolkitGrants
 
@@ -76,12 +82,14 @@ __all__ = [
     "PluginInactiveError",
     "PluginReloadResult",
     "PluginRoutesApp",
+    "StageBinding",
     "candidate_tool_registry",
     "config_plugins",
     "dispose_plugins",
     "get_configured_plugin_roots",
     "load_headless_plugins",
     "mask_runtime_unavailable_tools",
+    "model_stage_binding",
     "plugin_process_state",
     "preload_plugins",
     "prepare_plugins",
@@ -104,6 +112,10 @@ _CANDIDATE_NAMESPACES = itertools.count()
 _EMPTY_HOOKS = HookRegistry.empty()
 
 type MemoryFactory = Callable[[dict[str, Any], RuntimePaths], Awaitable[MemoryProvider]]
+type _ModelBinder = Callable[[str, str, ModelIdentity], ModelStage | None]
+type _ModelStageFactory = Callable[[dict[str, Any], Path], _ModelBinder]
+type _StageKey = tuple[Path, Path, str, Path, object, tuple[tuple[Path, float], ...]]
+type StageBinding = tuple[_StageKey, _ModelBinder]
 type _HookKey = tuple[tuple[Path, int, Hashable], ...]
 
 
@@ -157,6 +169,7 @@ class _LoadedPlugin:
     memory_modules: bool
     memory_source: tuple[tuple[Path, float], ...]
     memory_factory: MemoryFactory | None
+    model_factory: _ModelStageFactory | None
     # The plugin's router as an app of its own, built by staged loads (the primary's and the CLI checks'); worker loads
     # never import a routes module.
     routes_app: PluginRoutesApp | None
@@ -185,6 +198,7 @@ class PluginGeneration:
     module_cache: Mapping[str, plugin_imports.ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
     memory: MemoryRuntime | None = field(default=None, repr=False)
+    model_stage: StageBinding | None = field(default=None, repr=False)
     # Worker snapshots extend the primary publication without taking over its ownership.
     _primary_publication: PluginGeneration | None = field(default=None, repr=False, kw_only=True)
     _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
@@ -464,6 +478,14 @@ def _forget_config_plugins(config_id: int, config_ref: weakref.ref[Config]) -> N
             del _CONFIG_PLUGINS[config_id]
 
 
+def model_stage_binding(config: Config, paths: RuntimePaths) -> StageBinding | None:
+    """Return the stage prepared for this invocation or the primary publication for these paths."""
+    binding = config._headless_model_stage if config._headless_model_stage is not None else _PUBLISHED.model_stage
+    if isinstance(binding, tuple) and binding[0][:2] == (paths.config_path, paths.storage_root):
+        return cast("StageBinding", binding)
+    return None
+
+
 def config_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
     """Capture the published plugin generation once and return ``config``'s view of it."""
     generation = _PUBLISHED
@@ -673,11 +695,17 @@ def prepare_plugins(config: Config, runtime_paths: RuntimePaths) -> PluginGenera
 
 
 @contextmanager
-def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[PluginGeneration]:
+def staged_plugins(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    check_model_modules: bool = False,
+) -> Iterator[PluginGeneration]:
     """Load ``config``'s plugins fresh, as ``prepare_plugins`` does, with their modules importable during the block.
 
     The installed modules return when the block ends, so code the block runs, such as a plugin callback's lazy relative
     import, finds the staged modules; another thread's import meanwhile can see them too.
+    A compatibility check imports every declared model module without preparing a binder.
     """
     with _PLUGIN_LOCK:
         installed_modules = _canonical_plugin_modules()
@@ -686,8 +714,9 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
         try:
             _install_canonical_modules({}, {})
             plugin_imports.PLUGIN_CACHE.clear()
-            plugins, skipped, _ = _load_plugins(config, runtime_paths, previous=None, mode="primary")
-            generation = _installed_generation(plugins, skipped, primary_owned=True)
+            mode = "check" if check_model_modules else "primary"
+            plugins, skipped, _, binding = _load_plugins(config, runtime_paths, previous=None, mode=mode)
+            generation = replace(_installed_generation(plugins, skipped, primary_owned=True), model_stage=binding)
             _log_loaded_plugins(generation)
             yield generation
         finally:
@@ -759,8 +788,9 @@ def refresh_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugin
 def load_headless_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
     """Load plugins additively for headless runs, refusing enabled plugins in a primary-owned process."""
     with _PLUGIN_LOCK:
-        if not any(entry.enabled for entry in config.plugins):
+        if config.model_stage is None and not any(entry.enabled for entry in config.plugins):
             validate_memory_plugins(config, ())
+            config._headless_model_stage = False
             return config_plugins(config, runtime_paths)
         if _PUBLISHED.primary_owned:
             msg = (
@@ -777,7 +807,9 @@ def _refresh_plugins_locked(
     mode: Literal["headless", "worker"],
 ) -> ConfigPlugins:
     published = _PUBLISHED
-    plugins, skipped, replaced = _load_plugins(config, runtime_paths, previous=published, mode=mode)
+    plugins, skipped, replaced, binding = _load_plugins(config, runtime_paths, previous=published, mode=mode)
+    if mode == "headless":
+        config._headless_model_stage = binding or False
     failed_roots = {
         root
         for plugin in skipped
@@ -796,6 +828,7 @@ def _refresh_plugins_locked(
             memory=published.memory,
             primary_publication=published.primary_publication,
         )
+        generation = replace(generation, model_stage=published.model_stage)
         if changed:
             _log_loaded_plugins(generation)
         publish_plugins(generation)
@@ -834,7 +867,7 @@ def preload_plugins(config: Config, runtime_paths: RuntimePaths) -> bool:
     Returns False when one of them did not load, which leaves this process unfit to fork from.
     """
     with _PLUGIN_LOCK:
-        plugins, skipped, _ = _load_plugins(config, runtime_paths, previous=None, mode="worker")
+        plugins, skipped, _, _ = _load_plugins(config, runtime_paths, previous=None, mode="worker")
         if not skipped:
             publish_plugins(_installed_generation(plugins))
     return not skipped
@@ -857,6 +890,11 @@ def validate_memory_plugins(
             raise PluginValidationError(msg)
 
 
+def _missing_model_stage(selector: str) -> Never:
+    msg = f"model_stage: {selector} requires an enabled, loadable plugin with a model_module"
+    raise PluginValidationError(msg)
+
+
 def candidate_tool_registry(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -876,6 +914,7 @@ def candidate_tool_registry(
         plugin_bases, skipped, _ = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
         if not runner_mode:
             validate_memory_plugins(config, {base.name for base, _ in plugin_bases if base.memory_module_path})
+        model_found = False
         unresolved = {plugin.path for plugin in skipped}
         plugin_tools: dict[str, tuple[str, ToolMetadata]] = {}
         plugin_commands: list[RegisteredPluginCommand] = []
@@ -883,8 +922,10 @@ def candidate_tool_registry(
         # These caches assume symlinks are not retargeted during candidate validation.
         resolved_files: dict[str, str] = {}
         dir_cache: dict[str, str] = {}
-        for collected, plugin_entry in plugin_bases:
-            loaded = _PUBLISHED.plugins.get(collected.root)
+        for plugin, plugin_entry in plugin_bases:
+            loaded = _PUBLISHED.plugins.get(plugin.root)
+            needs_model = not runner_mode and config.model_stage == f"plugin:{plugin.name}"
+            collected = plugin if needs_model else replace(plugin, model_module_path=None)
             if loaded is not None and _loaded_from_current_source(loaded, collected):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
                 commands = loaded.discovered_commands
@@ -908,8 +949,12 @@ def candidate_tool_registry(
                     unavailable.update(registrations)
                     continue
                 tools = registrations
+            if collected.model_module_path is not None:
+                model_found = True
             _add_plugin_tools(plugin_tools, collected.name, tools)
             plugin_commands.extend(commands)
+        if not runner_mode and config.model_stage is not None and not model_found:
+            _missing_model_stage(config.model_stage)
         CommandRegistry(plugin_commands)
         registry = compose_tool_registry(
             {name: metadata for name, (_, metadata) in plugin_tools.items()},
@@ -952,6 +997,7 @@ def _execute_candidate_plugin(
             ("tools", plugin.tools_module_path),
             ("hooks", plugin.hooks_module_path),
             ("oauth", plugin.oauth_module_path),
+            ("model", plugin.model_module_path),
         ):
             entry = _load_plugin_module(plugin, module_path, kind=kind, prefix=prefix)
             if entry is None:
@@ -960,6 +1006,8 @@ def _execute_candidate_plugin(
                 registrations.update(entry.registrations)
             if kind == "oauth":
                 _oauth_provider_callback(entry.module)
+            elif kind == "model":
+                _model_stage_factory(entry.module)
             else:
                 command_modules.append(entry.module)
             completed.append(kind)
@@ -1039,7 +1087,9 @@ def _loaded_from_current_source(loaded: _LoadedPlugin, plugin: plugin_imports.Pl
 
 def _plugin_source(plugin: plugin_imports.PluginBase) -> tuple[tuple[Path, float], ...] | None:
     """Return the paths and mtimes of one plugin's modules, or None when one cannot be read."""
-    return _module_source(plugin.tools_module_path, plugin.hooks_module_path, plugin.oauth_module_path)
+    if plugin.model_module_path is None:
+        return _module_source(plugin.tools_module_path, plugin.hooks_module_path, plugin.oauth_module_path)
+    return tuple(sorted(tree_snapshot(plugin.root).items()))
 
 
 def _module_source(*modules: Path | None) -> tuple[tuple[Path, float], ...] | None:
@@ -1054,13 +1104,35 @@ def _compile_commands(plugins: Iterable[_LoadedPlugin]) -> CommandRegistry:
     return CommandRegistry(item for plugin in plugins for item in plugin.discovered_commands)
 
 
+def _prepare_model_stage(config: Config, paths: RuntimePaths, generation: PluginGeneration) -> StageBinding | None:
+    selector = config.model_stage
+    if selector is None:
+        return None
+    for plugin in ConfigPlugins.of(generation, config, paths)._configured:
+        loaded = plugin.loaded
+        if loaded and selector == f"plugin:{loaded.name}" and (factory := loaded.model_factory):
+            msg = f"model_stage: {selector} could not prepare its model binder"
+            settings = deepcopy(plugin.entry_config.settings)
+            try:
+                bind = factory(deepcopy(settings), plugin_state_root(paths.storage_root, loaded.name))
+                if callable(bind) and not inspect.iscoroutinefunction(bind):
+                    inspect.signature(bind).bind(None, None, None)
+                    inputs = plugin.entry_config.hook_inputs_key() or settings
+                    key = (paths.config_path, paths.storage_root, selector, loaded.root, inputs, loaded.source)
+                    return key, bind
+            except (Exception, SystemExit):
+                raise PluginValidationError(msg) from None
+            raise PluginValidationError(msg)
+    _missing_model_stage(selector)
+
+
 def _load_plugins(
     config: Config,
     runtime_paths: RuntimePaths,
     *,
     previous: PluginGeneration | None,
-    mode: Literal["primary", "headless", "worker"],
-) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
+    mode: Literal["primary", "headless", "worker", "check"],
+) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType], StageBinding | None]:
     """Load ``config``'s enabled plugins through the canonical module cache, skipping each one that fails.
 
     Their routes, origin, and lifecycle modules are imported only in primary mode. Also returns the modules
@@ -1076,20 +1148,22 @@ def _load_plugins(
             config,
             runtime_paths,
             previous=previous,
-            primary_modules=mode == "primary",
-            memory_modules=mode != "worker",
+            mode=mode,
         )
         _compile_commands(plugins.values())
+        binding = None
         if mode != "worker":
             raise_if_required_plugin_skipped(config, skipped)
             validate_memory_plugins(config, {p.name for p in plugins.values() if p.memory_factory is not None})
+            if mode != "check":
+                binding = _prepare_model_stage(config, runtime_paths, PluginGeneration(plugins))
     except BaseException:
         installed = {id(module) for module in installed_modules.values()}
         _cancel_module_tasks(module for module in _canonical_plugin_modules().values() if id(module) not in installed)
         _install_canonical_modules(installed_modules, installed_cache)
         raise
     else:
-        return plugins, skipped, replaced
+        return plugins, skipped, replaced, binding
 
 
 def _load_each_plugin(
@@ -1097,9 +1171,10 @@ def _load_each_plugin(
     runtime_paths: RuntimePaths,
     *,
     previous: PluginGeneration | None,
-    primary_modules: bool,
-    memory_modules: bool,
+    mode: Literal["primary", "headless", "worker", "check"],
 ) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
+    primary_modules = mode in {"primary", "check"}
+    memory_modules = mode != "worker"
     retained = (
         {root: plugin for root, plugin in previous.plugins.items() if plugin.primary_modules}
         if not primary_modules and previous is not None and previous.primary_owned
@@ -1112,7 +1187,9 @@ def _load_each_plugin(
     )
     plugins = {root: retained[root] for root in retained_roots}
     replaced: dict[str, ModuleType] = {}
-    for collected, plugin_entry in plugin_bases:
+    for base, plugin_entry in plugin_bases:
+        needs_model = mode == "check" or (memory_modules and config.model_stage == f"plugin:{base.name}")
+        collected = base if needs_model else replace(base, model_module_path=None)
         loaded = previous.plugins.get(collected.root) if previous is not None else None
         if (
             loaded is not None
@@ -1195,6 +1272,7 @@ def _materialize_plugin(
     oauth_entry = _load_plugin_module(plugin, plugin.oauth_module_path, kind="oauth")
     memory_entry = _load_plugin_module(plugin, memory_path, kind="memory")
     memory_factory = _memory_factory(memory_entry.module) if memory_entry is not None else None
+    model_entry = _load_plugin_module(plugin, plugin.model_module_path, kind="model")
     # A broken routes, origin, or lifecycle module costs only what it serves: a reload must not take the plugin's tools
     # from agents. The lifecycle module loads last, so a helper module it shares with the tools module registers its
     # tools while the tools module loads.
@@ -1242,6 +1320,7 @@ def _materialize_plugin(
         memory_modules=memory_modules,
         memory_source=memory_source or (),
         memory_factory=memory_factory,
+        model_factory=_model_stage_factory(model_entry.module) if model_entry is not None else None,
         routes_app=routes_app,
         routes_error=routes_error,
         lifespan=lifespan,
@@ -1290,6 +1369,16 @@ def _memory_factory(module: ModuleType) -> MemoryFactory:
     except (TypeError, ValueError):
         raise PluginValidationError(msg) from None
     return factory
+
+
+def _model_stage_factory(module: ModuleType) -> _ModelStageFactory:
+    factory = vars(module).get("create_model_stage")
+    if callable(factory) and not inspect.iscoroutinefunction(factory):
+        with suppress(TypeError, ValueError):
+            inspect.signature(factory).bind(None, None)
+            return cast("_ModelStageFactory", factory)
+    msg = "Model plugin module must define synchronous create_model_stage(settings, state_root)"
+    raise PluginValidationError(msg)
 
 
 def _plugin_lifespan(module: ModuleType) -> PluginLifespan:
@@ -1426,6 +1515,7 @@ class PluginRoutesApp:
             async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
                 original = self._route.original_route
                 scope["route"] = original
+                scope[ROUTE_TEMPLATE_SCOPE_KEY] = f"{scope.get('root_path', '')}{self._route.path_format}"
                 _apply_router_form_limits(scope, self._form_limits)
                 with _plugin_route_dispatch_context(self._route, scope):
                     await original.handle(scope, receive, send)

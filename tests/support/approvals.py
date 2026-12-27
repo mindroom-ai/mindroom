@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import nio
+
 from mindroom.approval.manager import (
     ApprovalActionResult,
     ApprovalManager,
@@ -23,6 +25,29 @@ from mindroom.event_journal.models import (
 if TYPE_CHECKING:
     from mindroom.approval.recovery import ApprovalRecovery
     from mindroom.event_journal.views import ApprovalDeliveryView
+
+
+def undecryptable_target(room_id: str, event_id: str) -> nio.RoomGetEventResponse:
+    """Return the single-event response nio leaves encrypted when the session key is missing."""
+    response = nio.RoomGetEventResponse.from_dict(
+        {
+            "type": "m.room.encrypted",
+            "room_id": room_id,
+            "event_id": event_id,
+            "sender": "@mindroom_code:localhost",
+            "origin_server_ts": 0,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "ciphertext",
+                "device_id": "DEVICE",
+                "sender_key": "sender-key",
+                "session_id": "session",
+            },
+        },
+    )
+    assert isinstance(response, nio.RoomGetEventResponse)
+    assert isinstance(response.event, nio.MegolmEvent)
+    return response
 
 
 async def _no_approval_event(

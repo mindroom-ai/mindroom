@@ -513,13 +513,13 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
 
 def _inline_worker_authority(call: ToolCall, exact: JobCall | None) -> AbstractContextManager[None]:
     """Keep the native worker call's exact grant even when jobs are disabled."""
-    context = get_tool_runtime_context()
+    owner = current_execution_identity()
     if (
         exact is not None
-        and context is not None
+        and owner is not None
         and (call.function.registered_toolkit, call.function.name) == ("shell", "run_worker_command")
     ):
-        return authorized_tool_call(context.execution_identity, exact)
+        return authorized_tool_call(owner, exact)
     return nullcontext()
 
 
@@ -551,7 +551,7 @@ async def _admit_detached(
         and owner is not None
         and job_call is not None
         and isinstance(job_call.tool.toolkit, JobTools)
-        else nullcontext()
+        else _inline_worker_authority(call, job_call)
     ):
         check_current_execution_authority()
         if denial := check_turn_restrictions(
