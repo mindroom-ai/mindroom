@@ -980,7 +980,7 @@ def test_a_background_script_cannot_run_commands_in_named_workers(capsys, monkey
     assert not submitted
     output = capsys.readouterr()
     assert output.out == ""
-    assert "A named worker belongs to a reply in a conversation" in output.err
+    assert "A named worker needs a live reply or job" in output.err
     assert "background script" in output.err
 
 

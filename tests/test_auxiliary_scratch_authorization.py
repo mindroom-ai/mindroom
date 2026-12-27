@@ -81,9 +81,10 @@ from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fakes import ready_runtime
 from tests.support.turn_inputs import make_ingress_facts
 from tests.support.turn_mocks import install_model_providers, make_turn_context
+from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
 from tests.test_event_journal_store import admit
 from tests.test_ingress_validation import _route, _text
-from tests.test_named_workers import _FakeBackend, _retired
+from tests.test_named_workers import _FakeBackend, _retired, file_transfer_runner  # noqa: F401 - pytest fixture
 from tests.test_sandbox_proxy import (
     _recording_client_class,
     _runner_routes_responder,
@@ -93,9 +94,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+    from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.workers.models import WorkerHandle, WorkerSpec
 
 
 @pytest.mark.asyncio
@@ -348,6 +351,78 @@ async def test_native_auxiliary_shell_keeps_its_exact_grant_without_background_j
             assert "requires a live tool grant" in result.failure_text
             assert not backend.specs
         client.assert_not_called()
+    finally:
+        coordinator.release_instance()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("approval_rule", [False, True], ids=["auto-approve", "worker-approval-rule"])
+@pytest.mark.parametrize("exports", [False, True], ids=["plain", "env"])
+async def test_standard_reply_runs_named_worker_through_cli(
+    paths: RuntimePaths,
+    config: Config,
+    reply: ToolRuntimeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    file_transfer_runner: tuple[str, str],  # noqa: F811 - pytest fixture
+    *,
+    approval_rule: bool,
+    exports: bool,
+) -> None:
+    """The standard shell CLI offers named workers only when the tool can run without an approval gate."""
+    if approval_rule:
+        config.tool_approval = ToolApprovalConfig(
+            rules=[
+                ApprovalRuleConfig(
+                    match="run_worker_command",
+                    arguments={"worker": "exports-py*"},
+                    action="require_approval",
+                ),
+            ],
+        )
+    reply = await _room_granted_reply(paths, config, reply)
+    reply.orchestrator.agent_cli_registry = running_api
+    backend = _FakeBackend()
+    route_scratch(monkeypatch, backend)
+    ensure = backend.ensure_worker
+    endpoint, token = file_transfer_runner
+
+    def reach_runner(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
+        return replace(ensure(spec, **kwargs), endpoint=endpoint, auth_token=token)
+
+    monkeypatch.setattr(backend, "ensure_worker", reach_runner)
+    flags = "--env SCRATCH_CLI_EXPORT" if exports else ""
+    body = 'printf "%s" "$SCRATCH_CLI_EXPORT"' if exports else "printf cli-plain-ok"
+    command = f"export SCRATCH_CLI_EXPORT=cli-env-ok; mindroom-agent workers run exports-cli-a {flags} -- '{body}'"
+    model = ScriptedModel([calls(tool_call("run_shell_command", "outer", args=command)), answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    turn = replace(
+        make_turn_context(
+            "code",
+            session_id=reply.session_id,
+            room_id=reply.room_id,
+            thread_id=reply.resolved_thread_id,
+            requester_id=reply.requester_id,
+        ),
+        execution_identity=reply.execution_identity,
+        supports_native_tool_approval=True,
+    )
+    coordinator = reply.orchestrator._tool_job_runtime
+    coordinator.publish_authorizer()
+    try:
+        with idle_worker_cleanup_owner(auxiliary_scratch=True), tool_runtime_context(reply):
+            await ai_response(turn, paths, config)
+        [output] = [message.get_content_string() for message in model.requests[1].messages if message.role == "tool"]
+        if approval_rule:
+            assert output.startswith("Exit code 255"), output
+            assert "Toolkit 'shell' has no function 'run_worker_command'" in output, output
+            assert not backend.specs
+        else:
+            assert not output.startswith("Exit code"), output
+            assert ("cli-env-ok" if exports else "cli-plain-ok") in output, output
+            [worker] = backend.specs
+            assert await _retired(backend) == [worker.worker_key]
     finally:
         coordinator.release_instance()
 

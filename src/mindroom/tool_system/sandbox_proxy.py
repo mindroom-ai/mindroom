@@ -1200,7 +1200,6 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
             request = request.model_copy(
                 update={
                     "execution_env": env,
-                    "environment": CallEnvironment(set_names=sorted(env)),
                     "scratch_env": True,
                 },
             )
@@ -1332,7 +1331,10 @@ def _dispatch_proxy_sync(
                     },
                 )
             except ValueError:
-                msg = "Invalid transfer paths; use up to eight distinct relative file paths per direction (hidden inputs only)."
+                msg = (
+                    "Invalid transfer paths; use up to eight distinct relative file paths per direction "
+                    "(inputs may be hidden; outputs may not)."
+                )
                 raise NamedWorkerError(msg) from None
             return _dispatch_named_shell_sync(
                 stand_ins,
@@ -1511,7 +1513,6 @@ def _resolve_named_shell_dispatch(
     )
 
     if auxiliary_scratch:
-        _check_named_shell_authority(require_live=True)
         # Charge the live requester and agent, regardless of its ordinary worker scope.
         stand_ins = replace(
             stand_ins,

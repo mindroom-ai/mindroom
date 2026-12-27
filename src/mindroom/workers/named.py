@@ -1,9 +1,9 @@
 """Workers an agent's shell calls address by name, each a worker of its own beside the agent's normal worker.
 
-A reply owns the named workers its calls start. They are removed when the reply and the background jobs it started
-have ended, and the backend's cleanup removes any that outlive their reply, as after a restart, so nothing here is
-kept on disk. A worker's key holds the reply's digest of the name, never the name itself: another reply's calls,
-and a later reply's calls with the same name, reach workers of their own.
+A reply or job owns the named workers its calls start. They are removed when the owner's execution resources and
+any operations retaining them have ended. Backend cleanup removes workers that outlive their owner, as after a
+restart. A worker's key holds an owner-specific digest of the name, never the name itself: another run's calls
+reach workers of their own even with the same name.
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ _SCOPE_REFUSAL = (
 
 # Guards the fleets and the starts below; never held across a backend call, so the event loop may take it.
 _lock = threading.Lock()
-# The fleet of each live reply or workflow owner, separated by lane across a placement change.
+# The fleet of each live reply or job, separated by lane across a placement change.
 _fleets: dict[tuple[str, bool], _NamedWorkerFleet] = {}
 
 
@@ -192,13 +192,12 @@ def resolve_locked_worker_options(
     if resource_profile not in (None, effective_profile):
         size = f"resource_profile {effective_profile}" if effective_profile else "no resource_profile"
         msg = (
-            f"Worker '{worker_name}' was {verb} with {size} in this {scope}; "
-            "omit resource_profile, or name another worker."
+            f"Worker '{worker_name}' was {verb} with {size} in this run; omit resource_profile, or name another worker."
         )
         raise NamedWorkerError(msg)
     if sandbox_specified and sandbox != effective_sandbox:
         msg = (
-            f"Worker '{worker_name}' was {verb} {_describe_sandbox(effective_sandbox)} in this {scope}; "
+            f"Worker '{worker_name}' was {verb} {_describe_sandbox(effective_sandbox)} in this run; "
             "omit sandbox options to reuse it, or name another worker."
         )
         raise NamedWorkerError(msg)
@@ -218,7 +217,7 @@ class _NamedWorker:
 
 @dataclass(eq=False, slots=True)
 class _NamedWorkerFleet:
-    """The named workers of one reply or workflow owner and its active child operations."""
+    """The named workers of one reply or job and its active child operations."""
 
     owner_id: str
     nonce: str = field(default_factory=lambda: secrets.token_hex(16))
@@ -248,7 +247,7 @@ class _NamedWorkerFleet:
         A later call omitting them reuses those locked settings; one asking for different settings is refused.
         """
         if self.holders < 1:
-            msg = f"Cannot run in worker '{call.name}': its reply and that reply's background jobs have ended."
+            msg = f"Cannot run in worker '{call.name}': its owning reply or job has ended."
             raise NamedWorkerError(msg)
         worker = self.workers.get(worker_key)
         if worker is not None and call.environment is not None and worker.environment != call.environment:
@@ -300,16 +299,16 @@ class _NamedWorkerFleet:
             # A blocking start can outlive its cancelled caller; its last starter retires it instead.
             worker_keys = tuple(key for key in self.workers if key not in _starting)
         if worker_keys and self.runtime_paths is not None:
-            # Removal waits for each pod to stop, which the reply that just ended does not wait for.
+            # Removal waits for each pod to stop without holding up the owner that just ended.
             create_background_task(
-                _retire_reply_workers(self.runtime_paths, worker_keys, auxiliary_scratch=self.auxiliary_scratch),
+                _retire_fleet_workers(self.runtime_paths, worker_keys, auxiliary_scratch=self.auxiliary_scratch),
                 name="named_worker_retire",
             )
 
 
 @dataclass(frozen=True, slots=True)
 class NamedWorkerCall:
-    """One call's request to run in a named worker of its reply."""
+    """One call's request to run in a named worker of its reply or job."""
 
     name: str
     resource_profile: ScriptResourceProfileName | None
@@ -523,6 +522,8 @@ def named_shell_refusal(
     """Use the same shell placement rules for discovery and live named-worker authorization."""
     auxiliary_scratch = auxiliary_scratch_selected(runtime_paths)
     if auxiliary_scratch:
+        if identity is not None and identity.channel == "mcp":
+            return "The MCP gateway cannot run auxiliary scratch shells."
         if identity is not None and identity.channel == "openai_compat" and identity.requester_id is None:
             return "Auxiliary scratch requires a requester-mapped API key."
         if routed:
@@ -754,10 +755,7 @@ def named_worker_call(
     )
     fleet = _owned_fleet(turn_id, auxiliary_scratch=auxiliary_scratch)
     if fleet is None:
-        msg = (
-            "A named worker belongs to a reply in a conversation, and this call runs outside one, "
-            "or after its reply and that reply's background jobs ended."
-        )
+        msg = "A named worker needs a live reply or job; this call has no active owner."
         raise NamedWorkerError(msg)
     return NamedWorkerCall(
         name=validated_name,
@@ -811,14 +809,14 @@ def ensure_named_worker(
                 if mine >= call.agent_limit:
                     msg = (
                         f"Cannot start worker '{call.name}': this agent already has {mine} of the {call.agent_limit} "
-                        "named workers it may have for you. Run the command in a worker this reply started, or wait: "
+                        "named workers it may have for you. Run the command in a worker this run started, or wait: "
                         "a named worker no command runs in is removed after a few minutes."
                     )
                     raise NamedWorkerError(msg)
                 if len(counted) >= backend.named_workers_max:
                     msg = (
                         f"Cannot start worker '{call.name}': this deployment already has its limit of "
-                        f"{backend.named_workers_max} named workers. Run the command in a worker this reply started, "
+                        f"{backend.named_workers_max} named workers. Run the command in a worker this run started, "
                         "or try again later."
                     )
                     raise NamedWorkerError(msg)
@@ -855,7 +853,7 @@ def _retire_named_worker(backend: WorkerBackend, worker_key: str) -> None:
         logger.warning("named_worker_retire_failed", worker=worker_log_id(worker_key), exc_info=True)
 
 
-async def _retire_reply_workers(
+async def _retire_fleet_workers(
     runtime_paths: RuntimePaths,
     worker_keys: tuple[str, ...],
     *,

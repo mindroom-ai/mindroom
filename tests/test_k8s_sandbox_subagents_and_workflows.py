@@ -2505,7 +2505,7 @@ def test_resolve_locked_worker_options_policy() -> None:
     ) == ("small", sb_repo)
 
     # Conflicting profile / sandbox raise NamedWorkerError with scope-appropriate wording.
-    with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this reply"):
+    with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this run"):
         resolve_locked_worker_options(
             ("small", sb_repo),
             worker_name="box",
@@ -2523,7 +2523,7 @@ def test_resolve_locked_worker_options_policy() -> None:
             sandbox_specified=False,
             scope="run",
         )
-    with pytest.raises(NamedWorkerError, match=r"was started in sandbox mode .* in this reply"):
+    with pytest.raises(NamedWorkerError, match=r"was started in sandbox mode .* in this run"):
         resolve_locked_worker_options(
             ("small", sb_repo),
             worker_name="box",

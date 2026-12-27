@@ -2924,7 +2924,7 @@ async def test_background_script_sdk_refuses_named_shell_without_starting_a_work
         ) as port:
             monkeypatch.setenv(GATEWAY_URL_ENV, f"http://127.0.0.1:{port}/api/script-gateway")
             assert (await asyncio.to_thread(shell, "printf plain")).output == "plain"
-            with pytest.raises(ToolError, match="A named worker belongs to a reply in a conversation"):
+            with pytest.raises(ToolError, match="A named worker needs a live reply or job"):
                 await asyncio.to_thread(shell, "true", worker="box")
     assert not backend.specs
     assert not backend.workers

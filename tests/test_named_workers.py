@@ -321,7 +321,7 @@ async def test_a_call_that_asks_for_another_size_of_a_running_worker_is_refused(
     async with execution_resources(response=True):
         _run(backend, _call(runtime_paths, "build", "small"))
 
-        with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this reply"):
+        with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this run"):
             _run(backend, _call(runtime_paths, "build", "large"))
         assert [spec.resource_profile for spec in backend.specs] == ["small"]
 
@@ -377,7 +377,7 @@ async def test_the_workers_of_a_reply_are_removed_when_it_ends(
 
     assert await _retired(backend) == keys
     assert backend.workers == {}
-    with pytest.raises(NamedWorkerError, match="belongs to a reply"):
+    with pytest.raises(NamedWorkerError, match="needs a live reply or job"):
         _call(runtime_paths, "a")
 
 
@@ -661,7 +661,7 @@ async def test_a_call_whose_reply_ended_starts_no_worker(runtime_paths: RuntimeP
         call = _call(runtime_paths, "late")
         spec = call.worker_spec(WorkerSpec(_ALICE))
 
-    with pytest.raises(NamedWorkerError, match="its reply and that reply's background jobs have ended"):
+    with pytest.raises(NamedWorkerError, match="its owning reply or job has ended"):
         ensure_named_worker(cast("WorkerBackend", backend), spec, call)
     assert backend.specs == []
 
@@ -699,7 +699,7 @@ async def test_a_removal_that_fails_is_left_to_cleanup(
         ("a/b", None, "worker must be 1 to 32 lowercase letters"),
         (3, None, "worker must be 1 to 32 lowercase letters"),
         ("ok", "huge", "resource_profile must be small, standard, or large"),
-        ("ok", None, "belongs to a reply"),
+        ("ok", None, "needs a live reply or job"),
     ],
 )
 def test_a_call_names_a_worker_only_with_usable_arguments_inside_a_reply(
@@ -1703,7 +1703,7 @@ async def test_a_refused_shell_call_fails_with_the_reason_and_starts_nothing(
 
     with (
         tool_runtime_context(_tool_context(runtime_paths)),
-        pytest.raises(NamedWorkerError, match="belongs to a reply"),
+        pytest.raises(NamedWorkerError, match="needs a live reply or job"),
     ):
         await shell("e2e-0", "true")
 
@@ -1982,10 +1982,10 @@ async def test_a_response_turn_owns_the_named_workers_of_its_calls(
         yield AttemptResolved(CompletedAttempt(replayable_text="done", has_visible_content=True))
 
     with tool_runtime_context(_tool_context(runtime_paths)):
-        with pytest.raises(NamedWorkerError, match="belongs to a reply"):
+        with pytest.raises(NamedWorkerError, match="needs a live reply or job"):
             _call(runtime_paths, "e2e-0")
         await _collect_turn(attempt)
-        with pytest.raises(NamedWorkerError, match="belongs to a reply"):
+        with pytest.raises(NamedWorkerError, match="needs a live reply or job"):
             _call(runtime_paths, "e2e-0")
 
     assert len(started) == 1
@@ -3536,7 +3536,8 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
                 if lane == "cli-exports":
                     request = posts[-1][1]
                     assert request["execution_env"] == {"EXAMPLE_CLI_EXPORT": "value-only-in-calling-shell"}
-                    assert request["environment"]["set_names"] == ["EXAMPLE_CLI_EXPORT"]
+                    assert request["scratch_env"] is True
+                    assert not request["environment"]["set_names"]
                     assert "value-only-in-calling-shell" not in repr(request["kwargs"])
                     assert "value-only-in-calling-shell" not in repr(owner._calls)
                 if lane == "plugin-isolated":

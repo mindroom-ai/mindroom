@@ -1339,10 +1339,10 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
         call_environment=call_environment,
         call_path_prepend=call_path_prepend,
         scratch_exports={
-            name: request.execution_env[name]
-            for name in request.environment.set_names
-            if request.scratch_env and name in request.execution_env and name not in KUBERNETES_POD_LIMIT_ENV_NAMES
-        },
+            name: value for name, value in request.execution_env.items() if name not in KUBERNETES_POD_LIMIT_ENV_NAMES
+        }
+        if request.scratch_env
+        else {},
         runtime_overrides=runtime_overrides,
         tool_output_workspace_root=tool_output_workspace_root,
         sandbox=request.sandbox,

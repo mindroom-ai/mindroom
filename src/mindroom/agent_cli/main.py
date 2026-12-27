@@ -597,7 +597,7 @@ def _submit_once(client: AgentCliClient, payload: dict[str, object]) -> dict[str
         return None
 
 
-def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
+def _worker_run_arguments(args: argparse.Namespace, *, env_names: list[str]) -> dict[str, object]:
     """Build `run_worker_command` arguments for `workers run`, omitting unset optional flags."""
     # `tail` stays an argument, as before output was streamed, so approval, hooks and audit see the same call.
     arguments: dict[str, object] = {
@@ -606,6 +606,8 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
         "kill_after": args.timeout,
         "tail": args.tail,
     }
+    if env_names:
+        arguments["pass_env"] = env_names
     if args.environment is not None:
         arguments["environment"] = args.environment
     if args.input:
@@ -625,6 +627,11 @@ def _worker_run_arguments(args: argparse.Namespace) -> dict[str, object]:
 
 def _workers(args: argparse.Namespace) -> int:
     if args.action == "run":
+        if os.environ.get(RUN_ID_ENV):
+            _WorkerStderr().note(
+                "mindroom-agent: A named worker needs a live reply or job; it cannot run from a background script.",
+            )
+            return _EXIT_NOT_RUN
         return _run_in_worker(args)
     described = AgentCliClient().operation(
         {
@@ -639,7 +646,7 @@ def _workers(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - relay, cancellation, and exit reporting
+def _run_in_worker(args: argparse.Namespace) -> int:
     """Run one command in a named worker with its output streamed as it arrives, and return its exit code.
 
     The command is a call of the agent's own shell tool that names the worker, so it runs under the same rules as
@@ -648,21 +655,13 @@ def _run_in_worker(args: argparse.Namespace) -> int:  # noqa: C901 - relay, canc
     under the signal handlers it started with.
     """
     stderr = _WorkerStderr()
-    if os.environ.get(RUN_ID_ENV):
-        stderr.note(
-            "mindroom-agent: A named worker belongs to a reply in a conversation; "
-            "it cannot run from a background script.",
-        )
-        return _EXIT_NOT_RUN
-    arguments = _worker_run_arguments(args)
     worker_env = {}
-    if args.env:
-        for name in args.env:
-            if name not in os.environ:
-                stderr.note(f"mindroom-agent: environment variable {name!r} is not set")
-                return _EXIT_NOT_RUN
-            worker_env[name] = os.environ[name]
-        arguments["pass_env"] = list(worker_env)
+    for name in args.env or ():
+        if name not in os.environ:
+            stderr.note(f"mindroom-agent: environment variable {name!r} is not set")
+            return _EXIT_NOT_RUN
+        worker_env[name] = os.environ[name]
+    arguments = _worker_run_arguments(args, env_names=list(worker_env))
     call_id = str(uuid4())
     client: AgentCliClient | None = None
     result: dict[str, object] | None = None
