@@ -38,4 +38,4 @@ def require_partner() -> PartnerClient:
     return _PARTNER_CLIENT
 
 
-__all__ = ["PartnerClient", "PartnerUnavailableError", "ULTRA_AUTH_MODE", "ULTRA_MODELS", "require_partner"]
+__all__ = ["ULTRA_AUTH_MODE", "ULTRA_MODELS", "PartnerClient", "PartnerUnavailableError", "require_partner"]
