@@ -56,7 +56,7 @@ async def test_two_bots_share_admission_and_drain_cancels_stragglers(
     target = MatrixHttpTarget(app, EPOCH)
     bots = [make_bot(target, paths), make_bot(target, paths, bot_id="@mindroom_other:example.org")]
     raw = mxc_request(body_mxc={**MXC_BODY, "size": MAX_MXC_BODY_BYTES}) if bytes_budget else GET_REQUEST
-    admitted = 2 if bytes_budget else 6
+    admitted = 2 if bytes_budget else 12
     tasks = [asyncio.create_task(bots[i % 2].receive({**raw, "request_id": f"held-{i}"})) for i in range(admitted)]
     async with asyncio.timeout(3):
         for _ in tasks:
