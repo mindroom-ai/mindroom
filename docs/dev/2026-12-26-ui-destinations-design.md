@@ -135,7 +135,9 @@ Every emitted `m.notice` also includes a readable plain-text fallback `body` des
 6. **Draft, room, Back/swipe, and non-trapping ingress**: Opening Settings, Room Settings, room panels, or dialogs keeps the active room and thread mounted underneath so composer drafts survive untouched.
    Full-page destinations (`connections/*`, `page/*`, `page/plugin/*`) push history with `DESTINATION_RETURN_STATE` (`{ returnToOrigin: true, phoneNavDrawerClosed: true }`), preserved in `historyStack.ts` across same-page `REPLACE` navigations so filter or query normalization never drops the return marker and section-index pages never pop open the phone drawer on arrival.
    One shell-level `useDestinationReturnBack` hook enables `useEdgeSwipeBack` across all destination-opened full pages (including Audit, Threads, Activity, Explore, Search, Create/Join room, Usage, Canvases, Connections, and Plugin pages), `PhoneBackButton` honors `isDestinationReturnActive`, and `ConnectionsHost` keeps its existing `onBack` chevron without adding a second chevron.
-   `/ui/*` (`DestinationRoute`) and `/settings/:page?/` (`SettingsDeepLink`) always resolve via `{ replace: true }` (or `navigate(-1)` for warm in-app overlay opens) so `/ui/...` never stays in browser history and never traps Back on warm or cold launches.
+   Warm native links open directly in the mounted app, preserving Forward.
+   If access is not yet confirmed, Chat shows the destination as unavailable immediately and never replays the link in the background; retap once ready.
+   Cold links routed through `/ui/*` (`DestinationRoute`) wait for initial readiness, and transient `/ui/*` and `/settings/:page?/` (`SettingsDeepLink`) routes are consumed so they do not trap Back.
 
 ## Explicitly non-linkable UI and rationale
 
@@ -149,5 +151,7 @@ The following surfaces are intentionally excluded from `mindroom://ui/` and enfo
 ## Delivery and cross-repo handoff
 
 1. **Sync the catalog**: Use Chat's `scripts/export-ui-destinations-catalog.mjs --out` to write the backend's `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, refresh Chat's fixture from the backend's `tests.chat_ui_contract_fixture` exporter, and check both with `sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`.
-2. **Roll out independently**: Chat can be ahead of the backend catalog, and the contract tests check new wire cases when the fixture has them, so either PR can merge first while reciprocal `Depends-On` verifies full compatibility before merge.
+2. **Verify the backend against Chat main first**: The reusable workflow on Chat main exports the default 30-case legacy fixture, even with a branch override.
+   Set `Depends-On: mindroom-ai/mindroom#<number>` on the Chat PR so it can verify the extended 50-case fixture exported with `--include-destinations`.
+   Do not add a reciprocal `Depends-On` during rollout.
    Older Chat builds still honor `open_settings`, `open_panel`, and `show_computer` and render fallback text for newer notices.
