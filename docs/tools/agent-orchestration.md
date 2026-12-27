@@ -110,6 +110,8 @@ continue_subagent(
 
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
 Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
+A child of another agent runs under that agent's own [trust zone](../ai-policy.md#agent-trust-zones-allow_ai_tags).
+When that zone allows a destination the caller's run may not use, the child does not get the files the caller's turn registered, such as downloads or screenshots, though it still gets the conversation's attachments.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
 Omitting `agent_name` selects the caller itself, which still requires its own name in `delegate_to`.
 Set `model` to an alias from `models:`, or `name@level` for one of its [reasoning levels](../configuration/models.md#reasoning-levels), to override the child's model; it takes precedence over thread and room model choices.

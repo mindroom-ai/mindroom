@@ -244,9 +244,14 @@ An unrestricted rule adds no constraint; no nested scope can widen the result, e
 For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an embedder even if it carries both tags, because the allowlists have no tag in common.
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
-- **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, as it would if you messaged that agent directly, so an agent can delegate to one with a wider zone.
-  A copy of the caller stays in the caller's zone.
-  The subagent gets the caller's task and messages and the conversation's files, but not files the caller's turn registered, such as downloads or screenshots.
+  A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
+- **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
+  The zone governs where the subagent's AI calls go, not what it can read.
+  It gets the caller's task and messages, can read the conversation it was started from and that conversation's attachments, and its Matrix tools act through the caller's account.
+  So it can also read another room that the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member of the room.
+  When the subagent's zone allows a destination the caller's run may not use, it does not get the files the caller's turn registered, such as downloads or screenshots.
+  Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
+  To keep a narrow-zone agent's work inside its zone, remove every agent with a wider zone from its `delegate_to`.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).

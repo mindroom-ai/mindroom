@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
-from mindroom.ai_policy import subagent_ai_policy_scope
+from mindroom.ai_policy import subagent_ai_policy_scope, subagent_widens_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -245,6 +245,8 @@ class ChildRunObservation:
     steering: SteeringChannel | None = None
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
     retained_attachment_ids: tuple[str, ...] = ()
+    # Whether the child's own zone is wider than its caller's run, so the files its caller's turn registered stay out.
+    withholds_caller_files: bool = False
     tool_context: ToolRuntimeContext | None = None
     response: RunRecord | None = None
     # The live record of the child's own run that last reached a request, in which the loop counts each request that
@@ -403,13 +405,17 @@ def child_tool_runtime_context(
     assert observation is not None, "A child's tool context is built inside the child's run"
     # A model switch can rebuild the context without starting a new child turn.
     previous = observation.tool_context
-    own_copy = child.child_agent_name == child.caller_agent_name
     # A workflow self-copy keeps its caller's grant, but cannot regain team access once delegated.
-    is_workflow_self_copy = not context.is_delegated_child and delegation_grant(child) == "workflow" and own_copy
-    # Another agent's child, which may run in a wider zone, keeps the conversation's files but not the ones its caller's
-    # turn registered, such as downloads or screenshots.
-    caller_files = context.runtime_attachment_ids if own_copy else []
-    caller_media = context.runtime_media_attachments if own_copy else {}
+    is_workflow_self_copy = (
+        not context.is_delegated_child
+        and delegation_grant(child) == "workflow"
+        and child.child_agent_name == child.caller_agent_name
+    )
+    # A child in a wider zone keeps the conversation's files, but not the ones its caller's turn registered, such as
+    # downloads or screenshots.
+    withheld = observation.withholds_caller_files
+    caller_files = [] if withheld else context.runtime_attachment_ids
+    caller_media = {} if withheld else context.runtime_media_attachments
     observation.tool_context = replace(
         context,
         agent_name=child.child_agent_name,
@@ -1185,6 +1191,11 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     try:
         # The operator's current setting decides, not the snapshot the parent's response started with.
         live = live_delegation_config(config)
+        observation.withholds_caller_files = subagent_widens_ai_policy_scope(
+            live,
+            child.caller_agent_name,
+            child.child_agent_name,
+        )
         placement = child_placement(child, live, runtime_paths)
         # The child's run collects what its subagents cost, a resumed run too, which has no turn of its own.
         # A parent's structured result request is for the delegation call, not the child's tools.

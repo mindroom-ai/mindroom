@@ -144,7 +144,7 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
     async def child_body(turn: DelegationChild, **_kwargs: object) -> str:
         context = child_tool_runtime_context(parent, turn, config=config)
-        assert context.runtime_media_attachments == {}
+        assert context.runtime_media_attachments == {inherited.attachment_id: inherited}
         register_tool_runtime_media_attachment(context, ephemeral)
         with tool_runtime_context(context):
             toolkit = SubagentParentTools.build(enabled=True)
@@ -188,10 +188,28 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
 
 @pytest.mark.asyncio
-async def test_only_a_self_copy_inherits_its_callers_turn_files(tmp_path: Path) -> None:
-    """Another agent's child keeps the conversation's files but not those its caller's turn registered."""
+@pytest.mark.parametrize(
+    ("caller_zone", "target_zone", "inherits"),
+    [
+        (None, None, True),
+        (["local", "remote"], ["local"], True),
+        (["local"], ["remote"], False),
+        (["local"], "any", False),
+    ],
+    ids=["no-zones", "narrower", "other", "wider"],
+)
+async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
+    tmp_path: Path,
+    caller_zone: list[str] | None,
+    target_zone: list[str] | str | None,
+    *,
+    inherits: bool,
+) -> None:
+    """Only another agent's child whose zone allows more than its caller's misses the files its caller's turn registered."""
     paths = _runtime_paths(tmp_path)
     config, owner, child = _prepared_child(paths)
+    config.agents["leader"].allow_ai_tags = caller_zone
+    config.agents["code"].allow_ai_tags = target_zone
     copy = prepare_child_turn(
         "leader",
         "leader",
@@ -239,10 +257,8 @@ async def test_only_a_self_copy_inherits_its_callers_turn_files(tmp_path: Path) 
                     context.runtime_attachment_ids,
                     context.runtime_media_attachments,
                 )
-    assert seen == {
-        "code": (("att_conversation",), [], {}),
-        "leader": (("att_conversation",), ["att_download"], {media.attachment_id: media}),
-    }
+    turn_files = (("att_conversation",), ["att_download"], {media.attachment_id: media})
+    assert seen == {"code": turn_files if inherits else (("att_conversation",), [], {}), "leader": turn_files}
 
 
 @pytest.mark.asyncio

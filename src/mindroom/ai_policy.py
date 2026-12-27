@@ -45,6 +45,7 @@ __all__ = [
     "restricted_ai_policy_scope",
     "retained_destination",
     "subagent_ai_policy_scope",
+    "subagent_widens_ai_policy_scope",
     "team_ai_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
@@ -151,6 +152,22 @@ def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) 
     if agent_name == caller_name or agent_name not in config.agents:
         return agent_ai_policy_scope(config, agent_name)
     return _own_agent_ai_policy_scope(config, agent_name)
+
+
+def subagent_widens_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> bool:
+    """Return whether the subagent's own zone allows a destination its caller's active run may not use."""
+    if agent_name == caller_name or (agent := config.agents.get(agent_name)) is None:
+        return False
+    caller = config.agents.get(caller_name)
+    scope = current_ai_policy_scope()
+    caller_allowed = intersect_allowlists(
+        scope.allowed if scope is not None else None,
+        caller.allow_ai_tags if caller is not None else None,
+    )
+    if caller_allowed is None:
+        return False
+    allowed = intersect_allowlists(agent.allow_ai_tags)
+    return allowed is None or not allowed <= caller_allowed
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:

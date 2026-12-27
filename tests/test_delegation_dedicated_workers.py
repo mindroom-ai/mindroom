@@ -15,8 +15,10 @@ from mindroom.ai_policy import (
     agent_ai_policy_scope,
     allowed_tags,
     current_ai_policy_scope,
+    team_ai_policy_scope,
 )
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
@@ -386,7 +388,7 @@ async def test_an_attempt_follows_the_live_setting_not_its_responses_snapshot(tm
 
 @pytest.mark.asyncio
 async def test_child_execution_uses_its_own_live_zone(tmp_path: Path) -> None:
-    """Another agent's child runs under its own live zone, as a grandchild does; a self-copy keeps its caller's scope."""
+    """Another agent's child, a grandchild too, runs under its own live zone, in a team too, within the instance policy."""
     paths = _paths(tmp_path, _KUBERNETES)
     snapshot, live = _config(paths), _config(paths)
     live.agents["leader"].allow_ai_tags = ["local"]
@@ -419,6 +421,11 @@ async def test_child_execution_uses_its_own_live_zone(tmp_path: Path) -> None:
             async with child_run_context(copy, config=snapshot, runtime_paths=paths):
                 assert allowed_tags(None, "chat") == set()
         assert allowed_tags(None, "chat") == {"local"}
+        with team_ai_policy_scope(live, ("leader", "code")):
+            assert allowed_tags(None, "chat") == set()
+            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == {"remote"}
+                assert allowed_tags(AIPolicyConfig(default=["local"]), "chat") == set()
         live.agents["code"].allow_ai_tags = "any"
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
             assert allowed_tags(None, "chat") is None
