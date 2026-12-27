@@ -14,6 +14,7 @@ from PIL import Image
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.model_policy import selectable_models
 from mindroom.model_catalog import ModelCatalog
 from tests.runtime_fixture_helpers import test_runtime_paths
 
@@ -269,7 +270,9 @@ async def test_catalog_publishes_only_models_every_picker_entity_may_run(tmp_pat
             },
         },
     )
-    entries, _ = await catalog.snapshot(config, only=frozenset({"local"}))
+    # The receiver computes the filter from the addressable entities; verify it passes the intersection.
+    entities = ("coder",)
+    entries, _ = await catalog.snapshot(config, only=selectable_models(config, entities))
     assert [entry["key"] for entry in entries] == ["local"]
     # Without a restriction the whole table publishes, so an unfenced deployment is unchanged.
     assert len((await catalog.snapshot(config))[0]) == 2

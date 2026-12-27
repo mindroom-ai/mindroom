@@ -197,17 +197,17 @@ class ThreadModelTools(Toolkit):
         # later turns, and this turn cannot continue on one added since.
         current = context.current_config
         entity_names = self._addressable_entities(context)
-        # One override covers every entity the requester may address, so it must suit all of them.
-        switchable = (
-            context.config.models.keys() & current.models.keys() & selectable_models(context.config, entity_names)
-        )
+        # One override covers every entity the requester may address, so it must suit all of them. The fence is read
+        # from the live config, so a reload that tightened a fence since the turn started cannot save an override the
+        # new fence would refuse for later turns.
+        switchable = current.models.keys() & selectable_models(current, entity_names)
         allowed = self._child_allowed_models(context, immediate=when == "after-toolcall")
         if allowed is not None:
             switchable &= allowed
         available = sorted(switchable)
-        refusal = _fence_refusal(context.config, model_name, entity_names) or _switch_refusal(
+        refusal = _fence_refusal(current, model_name, entity_names) or _switch_refusal(
             model_name,
-            context.config.models,
+            current.models,
             current.models,
             allowed,
             available,

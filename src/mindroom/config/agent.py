@@ -410,8 +410,8 @@ class AgentConfig(BaseModel):
         default=None,
         description=(
             "Optional allowlist of configured model aliases (without @<level>) this agent may itself run, covering "
-            "its replies, compaction, cheap, judgment, listen, and skill-review models, and provider fallbacks; "
-            "null allows all configured models"
+            "its replies, compaction, cheap, listen, and skill-review models, and provider fallbacks; judgment models "
+            "stay under the shared ai_policy instead; null allows all configured models"
         ),
         json_schema_extra=dashboard_hint(reference="model"),
     )

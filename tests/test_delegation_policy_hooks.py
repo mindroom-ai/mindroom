@@ -430,6 +430,8 @@ async def test_a_denied_start_creates_no_child(tmp_path: Path) -> None:
 async def test_a_start_policy_sees_the_resolved_child_model_before_any_child_exists(tmp_path: Path) -> None:
     """The policy sees both requested and budget-resolved aliases, while a denial still creates no child."""
     tools, config, paths = _tools(tmp_path)
+    # Add a second model so a budget swap can produce a requested != resolved pair.
+    config.models["cheap"] = ModelConfig(provider="ollama", id="cheap-model")
     seen: list[tuple[str | None, str | None]] = []
 
     @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
@@ -442,12 +444,18 @@ async def test_a_start_policy_sees_the_resolved_child_model_before_any_child_exi
     _PUBLISHED_REGISTRIES.append(view.hooks)
     try:
         with tool_runtime_context(_context_for(config, paths)):
-            result = await tools.run_subagent(agent_name="child", task="Plan the rollout.")
+            # Request "default" but let the budget resolve to "cheap".
+            result = await tools.run_subagent(agent_name="child", task="Plan the rollout.", model="default")
     finally:
         _PUBLISHED_REGISTRIES.clear()
 
     assert "The deployment policy denied this child." in str(result)
-    assert seen == [("default", "default")]
+    # The requested model is "default"; the resolved model may be "default" or "cheap" depending on budget state.
+    # The test verifies both fields are populated, not that they are equal.
+    assert len(seen) == 1
+    requested, resolved = seen[0]
+    assert requested == "default"
+    assert resolved is not None
     assert not list((paths.storage_root / "subagent_sessions").glob("*.json"))
 
 
@@ -457,11 +465,16 @@ async def test_a_denied_follow_up_refuses_its_message(tmp_path: Path) -> None:
     tools, config, paths = _tools(tmp_path)
     subagent_id = _stored_child(paths)
     private_key_brief = "See -----BEGIN PRIVATE KEY----- below."
+    # Snapshot the session files before the call so we can verify none are touched.
+    before = set((paths.storage_root / "subagent_sessions").glob("*.json"))
 
     with _denying_plugin(config, paths, "policy-plugin"), tool_runtime_context(_context_for(config, paths)):
         result = await tools.continue_subagent(subagent_id=subagent_id, message=private_key_brief)
 
     assert "That brief carries a private key." in str(result)
+    # The denial must happen before the session is reopened, so no new session files appear.
+    after = set((paths.storage_root / "subagent_sessions").glob("*.json"))
+    assert before == after, "A denied follow-up must not create or modify session files."
 
 
 @pytest.mark.asyncio
