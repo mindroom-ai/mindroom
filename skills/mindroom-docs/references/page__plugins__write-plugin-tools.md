@@ -129,7 +129,7 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `workspace_writers` | tuple of strings | `()` | The functions that change files in the agent's workspace, by writing them or by running code there, which decide `files` as [Workspace Files](https://docs.mindroom.chat/workspace-files/#who-may-open-and-change-a-workspace) describes; a tool that names none counts every function when it sets `executes_code`; a plugin that passes it states `"mindroom_plugin_api": "1.19"` |
 | `supports_toolkit_filters` | bool | `True` | Accept the [`include_tools` and `exclude_tools`](https://docs.mindroom.chat/tools/#filtering-toolkit-functions) inline overrides |
 | `worker_inert_agent_functions` | tuple of strings | `()` | Legacy metadata field retained for compatibility; native tool functions cannot accept an `agent` parameter |
-| `approval_aliases` | dict of function name to `ApprovalAlias` | `None` | Functions whose calls another function's approval rules judge too (see [Approval aliases](#approval-aliases)) |
+| `approval_aliases` | mapping of function name to `ApprovalAlias` or a tuple of `ApprovalAlias` | `None` | Functions whose calls other functions' approval rules judge too (see [Approval aliases](#approval-aliases)) |
 | `action_scoped_grants` | sequence of strings | `()` | Action-dispatched function names whose timed approval grants bind to `(tool_name, action)` instead of only `tool_name` (and whose scheduled calls never offer approving any arguments); a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `retired_functions` | dict of retired name to replacement name | `None` | Retired function names mapped to their replacement function name so config validation fails closed when `tool_approval.rules` still decides a retired name differently from its replacement; a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `function_action_toggles` | mapping of function name to tuple of setting names | `None` | Omit a function from the settings preview if all its constructor action toggles are off and `all` is not set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
@@ -185,6 +185,14 @@ def lines_tools() -> type[LineTools]:
 A call then needs approval when its own rules ask for it or when the `judged_as` rules would ask about any call `judge` returns, so a rule that auto-approves `run_line` does not lift a `run_shell_command` rule.
 `judge` reads only the call's arguments, since an approval covers exactly those: return an empty list for a call that amounts to no call of `judged_as`, and `None` when the arguments cannot tell, which asks whenever the `judged_as` rules may ask.
 The returned calls are judged by the `judged_as` function's own rules, never by an alias of its own, and an alias applies only to the toolkit that declares it.
+
+To apply multiple aliases to one function, map its name to a tuple of `ApprovalAlias` objects; any of them can require approval, but none can waive a requirement from another alias or the function's own rules.
+Set `equivalent_spellings=True` (default `False`) when `judge` returns different argument spellings of the same call rather than separate calls.
+The first mapping follows normal first-match rule evaluation, including approval scripts.
+A later spelling cannot relax that decision and can only add an approval requirement if it selects a different argument-filtered `require_approval` or script rule.
+A script selected only by a later spelling is not run; the call requires approval instead.
+Plugins using a tuple or setting `equivalent_spellings` declare `"mindroom_plugin_api": "1.75"` in their manifest.
+
 Each key must name one of the toolkit's functions: a toolkit with an alias for any other name fails to build, and the log names the alias.
 When an option can turn an aliased function off, pass every function the toolkit can offer as `function_names` to `register_tool_with_metadata`, so the toolkit still builds without it.
 In a [background script](https://docs.mindroom.chat/tools/background-scripts/#which-tools-a-script-can-call-and-when-it-needs-approval), listing the toolkit in `allowed_tools` does not pre-approve the `judged_as` function: unless a toolkit with that function is pre-approved for the same script, a call asks whenever `judge` returns a call that no rule auto-approves or lets through.
