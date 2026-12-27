@@ -10,6 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.native import configure_native_history, with_native_history
 from mindroom.history.native_checkpoint import (
@@ -41,11 +42,14 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
     SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
     SCHEDULED_TASK_ID_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.lanes import run_session_storage_operation
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -181,7 +185,12 @@ def _prepared_alias(metadata: Mapping[str, object], answering_alias: str | None)
 
 def _ordinary_route(run: AnyRunRecord, model_name: str) -> bool:
     metadata = run.metadata or {}
-    if SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY in metadata or _prepared_alias(metadata, run.model_name) != model_name:
+    if (
+        SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY in metadata
+        or metadata.get(TURN_INTENT_RUN_METADATA_KEY) == TurnIntent.SCHEDULED_FIRE
+        or metadata.get(AUTOMATION_ORIGIN_RUN_METADATA_KEY) in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
+        or _prepared_alias(metadata, run.model_name) != model_name
+    ):
         return False
     match metadata.get(AI_RUN_METADATA_KEY):
         case {
@@ -191,50 +200,61 @@ def _ordinary_route(run: AnyRunRecord, model_name: str) -> bool:
     return True
 
 
-def _capped_schedule_bounds(
+def _scheduled_replay_bounds(
     storage: ConversationStore,
     session: ConversationSession,
-    runs: Sequence[AnyRunRecord],
     history_settings: ResolvedHistorySettings,
 ) -> tuple[int, int | None]:
     # A fold hides payloads from replay, not the routes that will consume the next summary.
-    recorded = (
-        storage.capped_run_metadata(session.session_id, owner_scope(session))
-        if session.summary is not None
-        else [(run.model_name, run.metadata or {}) for run in runs]
-    )
+    recorded = storage.scheduled_run_metadata(session.session_id, owner_scope(session))
     budgets: dict[tuple[int, str | None, str | None], dict[tuple[int, int], int]] = {}
+    legacy_headroom = None
     for answering_alias, metadata in recorded:
-        if not (cap := _scheduled_history_limit(metadata)):
+        cap = _scheduled_history_limit(metadata)
+        if cap == 0 or (cap is None and SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY in metadata):
             continue
-        task = metadata.get(SCHEDULED_TASK_ID_RUN_METADATA_KEY)
-        task_id = task if isinstance(task, str) else None
-        diagnostics = metadata.get(AI_RUN_METADATA_KEY)
-        alias = _prepared_alias(metadata, answering_alias)
-        if answering_alias is not None and answering_alias != alias:
-            # The answering fallback also replays the summary, but this run did not measure its budget.
-            budgets.setdefault((cap, answering_alias, task_id), {})
-        windows = budgets.setdefault((cap, alias, task_id), {})
-        match diagnostics:
+        windows = None
+        if cap is not None:
+            task = metadata.get(SCHEDULED_TASK_ID_RUN_METADATA_KEY)
+            task_id = task if isinstance(task, str) else None
+            alias = _prepared_alias(metadata, answering_alias)
+            if answering_alias is not None and answering_alias != alias:
+                # The answering fallback also replays the summary, but this run did not measure its budget.
+                budgets.setdefault((cap, answering_alias, task_id), {})
+            windows = budgets.setdefault((cap, alias, task_id), {})
+        match metadata.get(AI_RUN_METADATA_KEY):
             case {
                 "prepared_context": {"tokens": int(total)},
                 "compaction": {
-                    "trigger_tokens": int(trigger),
                     "limit_tokens": int(input_limit),
-                    "replay_plan": {"mode": "configured" | "limited", "estimated_tokens": int(history)},
+                    "replay_plan": {
+                        "mode": "configured" | "limited" | "disabled" as mode,
+                        "estimated_tokens": int(history),
+                    },
+                    **decision,
                 },
-            } if type(total) is type(history) is type(trigger) is type(input_limit) is int and 0 <= history <= total:
-                # Keep the latest sizing per effective window. Replace its summary and tail, not the static prompt.
-                windows[trigger, input_limit] = min(trigger, input_limit) - (total - history)
+            } if type(total) is type(history) is type(input_limit) is int and 0 <= history <= total:
+                static = total - history
+                if windows is not None:
+                    trigger = decision.get("trigger_tokens")
+                    if type(trigger) is int and mode != "disabled":
+                        # Keep the latest sizing per effective window. Replace history, not the static prompt.
+                        windows[trigger, input_limit] = min(trigger, input_limit) - static
+                elif history and input_limit > 0 and decision.get("reason") != "scheduled_history_disabled":
+                    # LEGACY_COMPAT: Pre-upgrade scheduled runs did not persist their numeric raw cap.
+                    # Legacy format/last release: scheduled provenance and replay diagnostics through v2026.12.709.
+                    # Handling: a measured consumer bounds the mandatory summary, not the optional raw tail.
+                    # Coverage: tests/test_idle_compaction.py::test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget
+                    available = input_limit - static
+                    legacy_headroom = available if legacy_headroom is None else min(legacy_headroom, available)
     tails = {cap: _scheduled_tail_bound(session, history_settings, cap) for cap in {route[0] for route in budgets}}
-    headroom = min(
-        (
-            min(windows.values(), default=0) - tail if (tail := tails[cap]) is not None else 0
-            for (cap, *_), windows in budgets.items()
-        ),
-        default=None,
-    )
-    return max(tails, default=0), headroom
+    headrooms = [
+        min(windows.values(), default=0) - tail if (tail := tails[cap]) is not None else 0
+        for (cap, *_), windows in budgets.items()
+    ]
+    if legacy_headroom is not None:
+        headrooms.append(legacy_headroom)
+    return max(tails, default=0), min(headrooms, default=None)
 
 
 def _scheduled_summary_bound(summary: str) -> int:
@@ -613,6 +633,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         return None
     ordinary_runs = [run for run in runs if _ordinary_route(run, plan.active_model_name)]
     history_budget = history_budget_for_runs(ordinary_runs, limit)
+    static_tokens = limit - history_budget
     estimate = partial(estimate_prompt_visible_history_tokens, history_settings=inputs.history_settings, model=model)
 
     def estimate_current_replay() -> int:
@@ -623,7 +644,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
             session=session,
             allowed=True,
             runs=runs,
-            static_tokens=limit - history_budget,
+            static_tokens=static_tokens,
         )
         return estimate(session=session, template=with_native_history(ModelRequest(messages=()), native))
 
@@ -642,10 +663,9 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         )
 
     scheduled_limit, headroom = await asyncio.to_thread(
-        _capped_schedule_bounds,
+        _scheduled_replay_bounds,
         storage,
         session,
-        runs,
         inputs.history_settings,
     )
     if headroom is not None and headroom <= _scheduled_summary_bound(""):
@@ -659,7 +679,9 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         estimate,
         session=replace(session, runs=list(runs[-keep_recent_runs:]), summary=None),
     )
-    cap = min(trigger - retained, limit // 2, history_budget - retained)
+    # When the static prompt alone reaches the trigger, foreground already treats it as unreachable.
+    target = trigger if static_tokens < trigger else limit
+    cap = min(target - static_tokens - retained, limit // 2)
     if headroom is not None:
         cap = min(cap, headroom)
     if cap <= 0:

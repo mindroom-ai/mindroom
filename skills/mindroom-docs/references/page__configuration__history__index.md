@@ -77,8 +77,8 @@ Set these fields under `defaults.compaction`, an agent's `compaction`, or a team
 
 An agent or team `compaction` block overrides `defaults.compaction` field by field, and setting a field to `null` clears the inherited value.
 Setting either threshold in an override replaces an inherited value of the other.
-A `compaction` block that sets any field enables compaction for that scope, even when `defaults.compaction` disables it, unless it sets `enabled` to `false` or `null`.
-A block that only clears `model` with `null` keeps the inherited enabled state.
+A `compaction` block can enable foreground compaction for a scope even when `defaults.compaction` disables it.
+An explicit `enabled` takes precedence (`false` or `null` disables it); otherwise an override enables it unless it only changes `idle`, clears `model` with `null`, or does both.
 Set `defaults.compaction: null` or `enabled: false` to turn compaction off everywhere that does not override it.
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.

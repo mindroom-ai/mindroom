@@ -1556,6 +1556,8 @@ depends_on = [
     "mindroom.session_storage.types",
     "mindroom.sqlite_utils",
     "mindroom.usage.storage",
+    "mindroom.dispatch_source",
+    "mindroom.turn_origin",
 ]
 
 [[interfaces]]
@@ -5994,6 +5996,8 @@ depends_on = [
     "mindroom.providers.identity",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.session_storage.lanes",
+    "mindroom.dispatch_source",
+    "mindroom.turn_origin",
 ]
 visibility = ["mindroom.orchestration.idle_compaction_runtime"]
 

@@ -46,6 +46,7 @@ from mindroom.execution_preparation import prepare_execution_context
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, native_checkpoint, summary_call
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
+from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_text_tokens
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import (
     create_scope_session_storage,
@@ -95,10 +96,12 @@ from mindroom.response_lifecycle import ResponseLifecycleCoordinator
 from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
     PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
     SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
     SCHEDULED_TASK_ID_RUN_METADATA_KEY,
+    TURN_INTENT_RUN_METADATA_KEY,
 )
 from mindroom.session_storage.dialect import relation, table
 from mindroom.session_storage.dialect import scope as store_scope
@@ -2156,11 +2159,11 @@ def _stamp_prepared_tick(run: RunRecord | TeamRunRecord, prepared: PreparedExecu
         run.metadata[PREPARED_HISTORY_MODEL_RUN_METADATA_KEY] = alias
 
 
-async def _prepare_capped_tick(
+async def _prepare_tick(
     case: _Environment,
     model: ModelProvider,
     route: str,
-    limit: int,
+    limit: int | None,
     *,
     prompt: str = "Scheduled check",
     first_use: bool = False,
@@ -2169,7 +2172,7 @@ async def _prepare_capped_tick(
     ctx = make_turn_context(
         "agent",
         reply_to_event_id="$tick",
-        scheduled_history_budget=ScheduledHistoryBudget(limit, "$tick"),
+        scheduled_history_budget=ScheduledHistoryBudget(limit, "$tick") if limit is not None else None,
     )
     if unseen:
         ctx = replace(
@@ -2236,7 +2239,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
     case.config.models["schedule"].context_window = schedule_window
     schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
     if earlier_reason is not None:
-        previous_tick = await _prepare_capped_tick(
+        previous_tick = await _prepare_tick(
             case,
             schedule_model,
             "schedule",
@@ -2267,7 +2270,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
         case.xml.turns[:] = [summary_steps("Old detail. " * 130)]
 
     async def capped_replay(*, stamp: bool = False) -> tuple[list[str | list[dict[str, Any]] | None], str | None]:
-        prepared = await _prepare_capped_tick(case, schedule_model, "schedule", limit)
+        prepared = await _prepare_tick(case, schedule_model, "schedule", limit)
         decision = prepared.prepared_history.compaction_decision
         assert decision is not None
         assert decision.mode == "none"
@@ -2323,9 +2326,22 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "latest_kind",
-    ["large_schedule", "large_alias", "ordinary", "after_fold", "wider_raw_cap", "fallback", "fallback_only"],
+    [
+        "large_schedule",
+        "large_alias",
+        "ordinary",
+        "after_fold",
+        "wider_raw_cap",
+        "fallback",
+        "fallback_only",
+        "legacy",
+        "legacy_after_fold",
+        "legacy_fits",
+        "legacy_zero",
+        "legacy_unmeasured",
+    ],
 )
-async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: PLR0915 - compare replay across the idle fold
+async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: C901, PLR0915 - compare real replay across the fold
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     conversation_database: ResolvedStoreDatabase,
@@ -2335,7 +2351,14 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     case = idle_compaction_env
     _configure_conversation_database(case, conversation_database)
     store = _seed_cold(case, monkeypatch, older_runs=0)
-    small_cap = 3 if latest_kind == "wider_raw_cap" else 2
+    legacy = latest_kind.startswith("legacy")
+    small_cap = {"wider_raw_cap": 3, "legacy_zero": 0}.get(latest_kind, 2)
+    small_prompt = "Review and report the latest status. " * 12 if legacy else "Scheduled check"
+    if legacy:
+        settings = case.config.defaults.compaction
+        assert settings is not None
+        settings.threshold_tokens = None
+        settings.threshold_percent = 0.4
     small_id = case.config.models["schedule"].id if latest_kind in ("large_alias", "after_fold") else "small-model"
     case.config.models["small"] = ModelConfig(provider="synthetic", id=small_id, context_window=2_100)
     small_model = ScriptedModel(
@@ -2349,14 +2372,28 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         small_model.identity.provider,
         "small",
     )
-    prepared = await _prepare_capped_tick(case, small_model, "small", small_cap)
+    prepared = await _prepare_tick(
+        case,
+        small_model,
+        "small",
+        small_cap,
+        prompt=small_prompt,
+        first_use=latest_kind == "legacy_unmeasured",
+    )
     assert small.metadata is not None
     _stamp_prepared_tick(small, prepared)
-    small.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = small_cap
+    # Older direct and relayed schedules had trusted provenance, but no numeric raw cap in the run metadata.
+    if latest_kind == "legacy_after_fold":
+        small.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.ROUTER_HANDOFF.value
+        small.metadata[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = SILENT_SCHEDULE_SOURCE_KIND
+    elif legacy:
+        small.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.SCHEDULED_FIRE.value
+    else:
+        small.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = small_cap
     session = _stored(store)
     if latest_kind != "fallback_only":
         assert store.save_run(session, small, record_usage=False) == "written"
-    previous_summary = "Earlier work was summarized." if latest_kind == "after_fold" else None
+    previous_summary = "Earlier work was summarized." if latest_kind.endswith("after_fold") else None
     if previous_summary is not None:
         compact_runs(store, session, [run.run_id for run in session.runs], previous_summary)
         assert not _stored(store).runs
@@ -2374,26 +2411,28 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         assert store.save_run(session, _run("recent", "Short tick", at=_T0 + 15), record_usage=False) == "written"
     latest = _run("last-tick", "Latest short question", at=_T0 + 15)
     assert latest.metadata is not None
-    if latest_kind != "ordinary":
+    if latest_kind != "ordinary" and not legacy:
         schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
         latest.model, latest.model_provider, latest.model_name = (
             schedule_model.identity.id,
             schedule_model.identity.provider,
             "schedule",
         )
-        larger = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
+        larger = await _prepare_tick(case, schedule_model, "schedule", 2)
         latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
         if took_fallback:
             await _answer_capped_tick_on_fallback(larger, latest, schedule_model, small_model)
         _stamp_prepared_tick(latest, larger)
     assert store.save_run(session, latest, record_usage=False) == "written"
-    before = await _prepare_capped_tick(case, small_model, "small", small_cap)
+    before = await _prepare_tick(case, small_model, "small", small_cap, prompt=small_prompt)
     decision = before.prepared_history.compaction_decision
     assert decision is not None
     assert decision.mode == "none"
-    summary = "Short durable recap." if small_cap == 3 else "Old detail. " * 130
-    if latest_kind == "fallback_only":
-        summary = "Old detail. " * 195  # Fits the prepared route, but exceeds the fallback's window.
+    accepted = latest_kind in {"wider_raw_cap", "legacy_fits", "legacy_zero", "legacy_unmeasured"}
+    summary = {
+        "legacy_fits": "Small recap. " * 50 + "Done.",  # Over the schedule's trigger, within its hard limit.
+        "fallback_only": "Old detail. " * 195,  # Fits the prepared route, but exceeds the fallback's window.
+    }.get(latest_kind, "Short durable recap." if accepted else "Old detail. " * 130)
     case.xml.turns[:] = [summary_steps(summary)]
     case.note()
     case.now += 60
@@ -2403,15 +2442,19 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         # The same scheduled request must still reach the smaller fallback on the next unchanged tick.
         primary = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
         small_model.requests.clear()
-        next_tick = await _prepare_capped_tick(case, primary, "schedule", 2)
+        next_tick = await _prepare_tick(case, primary, "schedule", 2)
         await _answer_capped_tick_on_fallback(next_tick, _run("next-tick"), primary, small_model)
     assert len(case.xml.requests) == (0 if latest_kind == "fallback_only" else 1)
-    after = await _prepare_capped_tick(case, small_model, "small", small_cap)
+    saved_summary = _stored(store).summary
+    assert (saved_summary.text if saved_summary is not None else None) == (summary if accepted else previous_summary)
+    after = await _prepare_tick(case, small_model, "small", small_cap, prompt=small_prompt)
     decision = after.prepared_history.compaction_decision
     assert decision is not None
     assert decision.mode == "none"
+    if latest_kind == "legacy_fits":
+        assert decision.reason == "trigger_unreachable"
     assert (after.summary.text if after.summary is not None else None) == (
-        summary if small_cap == 3 else previous_summary
+        (summary if accepted else previous_summary) if small_cap else None
     )
     assert [message.content for message in after.history] == [message.content for message in before.history]
 
@@ -2457,7 +2500,7 @@ async def test_cold_idle_does_not_charge_a_schedules_static_prompt_to_the_ordina
     settings.threshold_percent = 0.4
     case.config.models["schedule"] = case.config.models["default"].model_copy(update={"context_window": 64_000})
     schedule_model = ScriptedModel([], identity=case.model.identity)
-    prepared = await _prepare_capped_tick(case, schedule_model, "schedule", 2, prompt="Check the files. " * 5_000)
+    prepared = await _prepare_tick(case, schedule_model, "schedule", 2, prompt="Check the files. " * 5_000)
     session = _stored(store)
     latest = session.runs[-1]
     latest.model = case.model.identity.id
@@ -2471,6 +2514,68 @@ async def test_cold_idle_does_not_charge_a_schedules_static_prompt_to_the_ordina
 
     assert len(case.xml.requests) == 1
     assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("over_by", "unreachable"),
+    [(0, False), (1, False), (0, True), (1, True)],
+    ids=["at-trigger", "over-trigger", "static-at-trigger", "static-over-trigger"],
+)
+async def test_cold_idle_fits_summary_and_retained_tail_beside_ordinary_static_prompt(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    over_by: int,
+    unreachable: bool,
+) -> None:
+    """Target the trigger when reachable, or the hard limit when the ordinary prompt alone reaches the trigger."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    case.model.token_counter = TokenCounter(estimate=utf8_byte_bound)
+    prompt = "Detailed ordinary instructions. " * 60
+    prepared = await _prepare_tick(case, case.model, "default", None, prompt=prompt, first_use=True)
+    assert prepared.prepared_history.prepared_context_tokens is not None
+    session = _stored(store)
+    latest = _run("ordinary", "Short question", at=_T0 + 20)
+    latest.model_name = "default"
+    _stamp_prepared_tick(latest, prepared)
+    assert store.save_run(session, latest, record_usage=False) == "written"
+    summary = "Durable recap. " * 40 + "Done."
+    settings = case.config.defaults.compaction
+    assert settings is not None
+    settings.threshold_tokens = prepared.prepared_history.prepared_context_tokens - over_by
+    if unreachable:
+        # A short capped tick follows a one-off large ordinary prompt before idle work runs.
+        schedule = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+        tick = await _prepare_tick(case, schedule, "schedule", 2)
+        latest = _run("scheduled-after-ordinary", "Short scheduled question", at=_T0 + 21)
+        latest.model_name = "schedule"
+        _stamp_prepared_tick(latest, tick)
+        assert latest.metadata is not None
+        latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
+        assert store.save_run(session, latest, record_usage=False) == "written"
+    else:
+        retained = estimate_prompt_visible_history_tokens(
+            session=replace(session, runs=[latest]),
+            history_settings=case.config.resolve_scope("agent").history_settings,
+            model=case.model,
+        )
+        settings.threshold_tokens += retained + estimate_summary_text_tokens(summary, case.model)
+    case.xml.turns[:] = [summary_steps(summary)]
+    case.note()
+    case.now += 60
+    await case.due()
+    assert len(case.xml.requests) == 1
+    saved = _stored(store).summary
+    accepted = unreachable or not over_by
+    assert (saved.text if saved is not None else None) == (summary if accepted else None)
+    if accepted:
+        next_turn = await _prepare_tick(case, case.model, "default", None, prompt=prompt)
+        decision = next_turn.prepared_history.compaction_decision
+        assert decision is not None
+        assert decision.reason == ("trigger_unreachable" if unreachable else "under_trigger")
+        if not unreachable:
+            assert decision.request_tokens == settings.threshold_tokens
 
 
 @pytest.mark.asyncio
@@ -2519,7 +2624,7 @@ async def test_cold_idle_replaces_summary_instead_of_charging_for_both(
     previous_summary = "Earlier folded detail. " * 1_000
     seed_summary(store, session, HistoryScope("agent", "agent"), previous_summary)
     schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
-    before = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
+    before = await _prepare_tick(case, schedule_model, "schedule", 2)
     decision = before.prepared_history.compaction_decision
     assert decision is not None
     assert decision.reason == "trigger_unreachable"
@@ -2532,7 +2637,7 @@ async def test_cold_idle_replaces_summary_instead_of_charging_for_both(
     case.now += 60
     await case.due()
 
-    after = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
+    after = await _prepare_tick(case, schedule_model, "schedule", 2)
     assert after.summary is not None
     assert after.summary.text == "Short durable recap."
     assert [message.content for message in after.history] == [message.content for message in before.history]
@@ -2752,7 +2857,7 @@ async def test_cold_idle_keeps_both_task_budgets_on_the_same_alias(
     model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
     session = _stored(store)
     for index, (task_id, prompt) in enumerate((("long", "Long task. " * 1_680), ("short", "Check"))):
-        tick = await _prepare_capped_tick(case, model, "schedule", 2, prompt=prompt)
+        tick = await _prepare_tick(case, model, "schedule", 2, prompt=prompt)
         run = _run(f"task-{index}", "Short input", at=_T0 + 11 + index)
         run.model_name = "schedule"
         assert run.metadata is not None
@@ -3045,7 +3150,13 @@ def _idle_runtime(case: _Environment) -> _MultiAgentOrchestrator:
 
 
 @pytest.mark.asyncio
-async def test_idle_remains_queued_for_replacement_bots_first_sync(idle_compaction_env: _Environment) -> None:
+@pytest.mark.parametrize("retrying_start", [False, True])
+async def test_idle_remains_queued_for_replacement_bots_first_sync(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    retrying_start: bool,
+) -> None:
     """The next ready notification rechecks work that became due before the room was visible."""
     case = idle_compaction_env
     store = case.seed()
@@ -3058,9 +3169,13 @@ async def test_idle_remains_queued_for_replacement_bots_first_sync(idle_compacti
 
     case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("observed", [after])]))
     case.note()
-    rooms = case.bot.client.rooms
-    case.bot.client.rooms = {}
+    client = case.bot.client
+    rooms = client.rooms
+    client.rooms = {}
     case.bot.first_sync_complete = False
+    if retrying_start:
+        case.bot.running = False
+        monkeypatch.setattr(case.bot, "client", None)
     case.now += 204
     await case.service.sync(case.config.model_copy(deep=True))
     try:
@@ -3068,6 +3183,11 @@ async def test_idle_remains_queued_for_replacement_bots_first_sync(idle_compacti
             await asyncio.sleep(0)  # The already due work is observed while the new bot has no rooms.
             case.now += 3
             assert not case.model.requests
+            if retrying_start:
+                case.bot.running = True
+                monkeypatch.setattr(case.bot, "client", client)
+                await asyncio.sleep(0)
+                assert not case.model.requests
             case.bot.client.rooms = rooms
             case.bot.first_sync_complete = True
             await runtime.handle_bot_ready(cast("AgentBot", case.bot))

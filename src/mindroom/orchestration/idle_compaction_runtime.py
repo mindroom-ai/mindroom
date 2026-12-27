@@ -181,8 +181,8 @@ class IdleCompactionService:
         if self._long_attempt is not None:
             _cancel(self._long_attempt[1], _REPLACEMENT_CANCELLATION)
 
-    def bot_ready(self) -> None:
-        """Wake the queue on first sync without polling or waiting on an unready bot."""
+    def bot_state_changed(self) -> None:
+        """Wake parked work on first sync or permanent startup failure."""
         self._wake.set()
 
     def begin_shutdown(self) -> None:
@@ -222,7 +222,7 @@ class IdleCompactionService:
 
     def _awaiting_first_sync(self, entity: str) -> bool:
         bot = self.bot_provider(entity)
-        return bot is not None and bot.running and not bot.first_sync_complete
+        return bot is not None and not (bot.running and bot.first_sync_complete)
 
     async def _run(self) -> None:
         while True:
@@ -484,6 +484,7 @@ class IdleCompactionService:
                 or task.cancelling()
                 or self.bot_provider(entity) is not bot
                 or not bot.running
+                or not bot.first_sync_complete
                 or not bot.accepting_work
                 or (candidate.work != "warm" and sync_blocked())
                 or self._pending.get(key, candidate) is not candidate

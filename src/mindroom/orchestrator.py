@@ -579,7 +579,7 @@ class _MultiAgentOrchestrator:
         self._idle_compaction = IdleCompactionService(
             runtime_paths=self.runtime_paths,
             config_provider=lambda: self.config,
-            bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
+            bot_provider=lambda entity: None if self.fleet.is_disabled(entity) else self.agent_bots.get(entity),
             budget_monitor=self._budgets,
             admission=self.response_admission_gate,
             plugin_generation=lambda: self._plugin_generation,
@@ -1043,6 +1043,8 @@ class _MultiAgentOrchestrator:
     async def _entities_started(self, results: EntityStartResults) -> None:
         """Publish one batch of start outcomes to the runtime services that depend on live bots."""
         self._bind_started_runtime_support_services()
+        if results.permanently_failed_entities:
+            self._idle_compaction.bot_state_changed()
         await self._approval_recovery.reconcile_unavailable_entities(results.permanently_failed_entities)
         self.turn_recovery.schedule()
 
@@ -1436,7 +1438,7 @@ class _MultiAgentOrchestrator:
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
         self._desktop_shares_changed.set()
-        self._idle_compaction.bot_ready()
+        self._idle_compaction.bot_state_changed()
         if self.config.personal_room_settings_for(bot.agent_name) is not None:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
