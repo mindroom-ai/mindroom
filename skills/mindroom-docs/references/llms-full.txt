@@ -6926,7 +6926,7 @@ It works with all three call profiles; with `live`, the voice model skips it whe
 The agent gets the snapshot only when you are a member of the room the call came from, the agent's `access` admits you there, and the agent has joined it.
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
-When you hang up, the agent posts the [eligible transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+When you hang up, the agent posts the [transcript](#transcripts-and-memory) back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
 For a main-timeline call in [thread mode](https://docs.mindroom.chat/configuration/threads/#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
@@ -6967,6 +6967,7 @@ Calls write a markdown transcript as they go.
 MindRoom keeps all speech in the live, saved, and posted transcripts during and after screen or camera sharing, including after a reconnect.
 Shared frames and stills are never added to transcripts.
 Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started, where anyone who can read that room can see them.
+A shared agent with file memory or Mem0 can also recall them later in conversations with other people.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
@@ -21349,7 +21350,7 @@ Without media E2EE the caller trusts the media server not to read or alter speec
 Only window sharing can grant paired control, for which the helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
 After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
-Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
+Speech during and after sharing is still transcribed, so the posted transcript, the agent's memory, and ordinary agent text and tool history can describe the view; frames and stills are never added to a transcript.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.

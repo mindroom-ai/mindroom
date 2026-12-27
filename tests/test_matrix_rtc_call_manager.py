@@ -9725,6 +9725,7 @@ async def test_olm_consent_binds_the_full_call_roster_and_pinned_device(  # noqa
             assert markdown.count("_tools used: lookup_") == 2
             assert "synthetic" not in markdown
             assert "image/jpeg" not in markdown
+            assert "/9j/" not in markdown  # A JPEG's first bytes in base64.
             await _until(lambda: send.await_count == 2)
             assert send.await_args.kwargs["content"] == {**ack["content"], "active": False}
             await manager.on_to_device_event(event(share=str(uuid4())))
