@@ -1701,12 +1701,12 @@ def test_audits_each_users_zone_without_global_policy_or_agents(
 
 @pytest.mark.parametrize(
     ("user_tag", "unknown", "exit_code"),
-    [("lcoal", "lcoal", 1), (" lcoal ", "lcoal", 1), (" local ", None, 0)],
-    ids=["typo", "padded-typo", "padded"],
+    [("lcoal", "lcoal", 1), (" lcoal ", "lcoal", 1), (" local ", None, 0), (b"lcoal", "lcoal", 1)],
+    ids=["typo", "padded-typo", "padded", "binary-typo"],
 )
 def test_audit_warns_about_user_tags_that_narrowing_drops(
     tmp_path: Path,
-    user_tag: str,
+    user_tag: str | bytes,
     unknown: str | None,
     exit_code: int,
 ) -> None:

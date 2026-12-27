@@ -7,6 +7,8 @@ from itertools import combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
+from pydantic import TypeAdapter
+
 from mindroom.ai_policy import (
     allowed_tags,
     check_tags_allowed,
@@ -15,7 +17,7 @@ from mindroom.ai_policy import (
 )
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
-from mindroom.config.ai_policy import AI_PURPOSES
+from mindroom.config.ai_policy import AI_PURPOSES, AITagAllowlist
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.personal_agents import apply_user_overrides
@@ -65,6 +67,8 @@ class _Warning(NamedTuple):
 
 
 type AIPolicyAuditReport = dict[str, Any]  # JSON, shared directly by the CLI and startup warnings.
+
+_AI_ZONE: TypeAdapter[AITagAllowlist | None] = TypeAdapter(AITagAllowlist | None)
 
 
 def _host(value: object) -> str:
@@ -573,11 +577,11 @@ def _tag_findings(configured: set[str], referenced: set[str], *, active: bool) -
         yield "warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"
 
 
-def _user_zones(config: Config) -> Iterator[object]:
-    """Yield allow_ai_tags of every users override as written, including tags narrowing drops from the agent."""
+def _user_zones(config: Config) -> Iterator[AITagAllowlist | None]:
+    """Yield allow_ai_tags of every users override, including tags narrowing drops from the agent."""
     for template in config.personal_agents.values():
         for overrides in template.users.values():
-            yield overrides.get("allow_ai_tags")
+            yield _AI_ZONE.validate_python(overrides.get("allow_ai_tags"))
 
 
 def has_ai_policy(config: Config) -> bool:
@@ -603,7 +607,7 @@ def audit_ai_policy(
     allowlists = (policy.default, *policy.purposes.values()) if policy else ()
     referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
     zones = (*(agent.allow_ai_tags for agent in config.agents.values()), *_user_zones(config))
-    referenced.update(tag.strip() for tags in zones if isinstance(tags, list) for tag in tags)
+    referenced.update(tag for tags in zones if isinstance(tags, list) for tag in tags)
     configured = _configured_tags(config)
     by_tag = {
         tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]
