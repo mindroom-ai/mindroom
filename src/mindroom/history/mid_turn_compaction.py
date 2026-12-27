@@ -112,9 +112,15 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Run metadata keys holding usage that belongs to the run whose record holds them, which a run seeded from it drops.
-_PRIOR_USAGE_KEYS = (PRIOR_USAGE_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY)
-_RUN_USAGE_METADATA_KEYS = frozenset({COMPACTED_REQUESTS_METADATA_KEY, PROVIDER_CALLS_INCOMPLETE, *_PRIOR_USAGE_KEYS})
+_RUN_SEED_EXCLUDED_METADATA_KEYS = frozenset(
+    {
+        APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY,
+        COMPACTED_REQUESTS_METADATA_KEY,
+        PRIOR_USAGE_BY_RUN_METADATA_KEY,
+        PRIOR_USAGE_RUN_METADATA_KEY,
+        PROVIDER_CALLS_INCOMPLETE,
+    },
+)
 
 
 @dataclass
@@ -390,8 +396,7 @@ def without_run_usage(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
     """
     if metadata is None:
         return None
-    seeded = {key: value for key, value in metadata.items() if key not in _RUN_USAGE_METADATA_KEYS}
-    seeded.pop(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY, None)
+    seeded = {key: value for key, value in metadata.items() if key not in _RUN_SEED_EXCLUDED_METADATA_KEYS}
     ai_run = seeded.get(AI_RUN_METADATA_KEY)
     if isinstance(ai_run, dict):
         seeded[AI_RUN_METADATA_KEY] = {key: value for key, value in ai_run.items() if key != "prepared_context"}

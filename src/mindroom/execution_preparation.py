@@ -753,31 +753,6 @@ def _prepared_history_with_scheduled_limit(
     )
 
 
-def _intersect_saved_replay_bound(plan: ResolvedReplayPlan, bound: object) -> ResolvedReplayPlan:
-    """Apply a saved restriction without widening the current plan, ignoring unreadable metadata."""
-    if not plan.add_history_to_context or not isinstance(bound, dict):
-        return plan
-    replay, cut_to_fit = bound.get("replay"), bound.get("cut_to_fit")
-    runs, messages = bound.get("runs"), bound.get("messages")
-    if not isinstance(replay, bool) or not isinstance(cut_to_fit, bool):
-        return plan
-    if any(limit is not None and (type(limit) is not int or limit < 0) for limit in (runs, messages)):
-        return plan
-    if not replay:
-        return NO_STORED_HISTORY
-    if runs is None and messages is None:
-        return plan
-    runs = min((n for n in (runs, plan.num_history_runs) if n is not None), default=None)
-    messages = min((n for n in (messages, plan.num_history_messages) if n is not None), default=None)
-    return replace(
-        plan,
-        mode="disabled" if 0 in (runs, messages) else "limited",
-        num_history_runs=runs,
-        num_history_messages=messages,
-        cut_to_fit=cut_to_fit,
-    )
-
-
 def restore_prepared_history(
     history_settings: ResolvedHistorySettings,
     metadata: Mapping[str, object] | None,
@@ -792,7 +767,7 @@ def restore_prepared_history(
         estimated_tokens=0,
         add_history_to_context=replay_history,
     )
-    plan = _intersect_saved_replay_bound(plan, (metadata or {}).get(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY))
+    plan = plan.with_bound_from_metadata((metadata or {}).get(APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY))
     history = PreparedHistoryState(
         replay_plan=plan,
         replays_persisted_history=plan.add_history_to_context,

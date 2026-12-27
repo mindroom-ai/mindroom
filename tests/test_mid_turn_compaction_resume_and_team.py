@@ -663,7 +663,9 @@ async def test_agent_approval_keeps_the_history_that_fit_before_the_pause(
     monkeypatch: pytest.MonkeyPatch,
     message_limit: int | None,
 ) -> None:
-    model = ScriptedModel([calls(tool_call("approve_me", "gate"), metrics=usage(5, 1)), answer("Done.")])
+    gates = ("gate", "gate-again") if message_limit is None else ("gate",)
+    turns = [calls(tool_call("approve_me", gate), metrics=usage(5, 1)) for gate in gates]
+    model = ScriptedModel([*turns, answer("Done.")])
     agent = _resumable(tmp_path, monkeypatch, model, context_window=16_000)
     assert agent.config.defaults.compaction is not None
     agent.config.defaults.compaction.enabled = False
@@ -674,15 +676,22 @@ async def test_agent_approval_keeps_the_history_that_fit_before_the_pause(
     ctx = replace(make_turn_context(session_id="session-1"), prompt="Check it.", supports_native_tool_approval=True)
 
     paused = await _pause_agent_reply(agent, ctx)
-    if message_limit is not None:
+    if message_limit is None:
+        with pytest.raises(ResponsePausedForApproval):
+            await _resume(agent, paused)
+        paused_again = agent.stored_runs()[-1]
+        assert paused_again.run_id == paused.run_id
+        paused = paused_again
+    else:
         agent.config.agents["test_agent"].num_history_runs = None
         agent.config.agents["test_agent"].num_history_messages = message_limit
     await _resume(agent, paused)
 
-    first, resumed = model.requests
+    first, *resumed = model.requests
     fitted = _replayed_exchange(first)
     assert fitted == [("user", "recent question"), ("assistant", "recent answer")]
-    assert _replayed_exchange(resumed) == (fitted[-message_limit:] if message_limit is not None else fitted)
+    expected = fitted[-message_limit:] if message_limit is not None else fitted
+    assert [_replayed_exchange(request) for request in resumed] == [expected] * len(gates)
 
 
 @pytest.mark.asyncio

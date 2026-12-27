@@ -182,12 +182,7 @@ def build_prepared_history_metadata_content(prepared_history: PreparedHistorySta
     payload = _prepared_history_payload(prepared_history)
     metadata = {AI_RUN_METADATA_KEY: {"version": AI_RUN_METADATA_VERSION, **payload}}
     if (plan := prepared_history.replay_plan) is not None and plan.mode != "configured":
-        metadata[APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY] = {
-            "replay": plan.add_history_to_context,
-            "runs": plan.num_history_runs,
-            "messages": plan.num_history_messages,
-            "cut_to_fit": plan.cut_to_fit,
-        }
+        metadata[APPROVAL_REPLAY_BOUND_RUN_METADATA_KEY] = plan.to_metadata()
     return metadata
 
 
