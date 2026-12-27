@@ -20839,7 +20839,7 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 If your own personal agent or a shared agent you can use offers `matrix_user`, select **Connect** under **Agents & tools** and approve the device code as the same Matrix account you are using in Connections.
 This lets the agent use your account in unencrypted rooms; it does not give it your encryption keys.
 Use **Reconnect** if the saved login stops working, or **Disconnect** to remove it and revoke the device on the homeserver.
-If remote revocation fails, remove the device in your Matrix client.
+If Connections warns that it could not revoke the old login, remove the device in your Matrix client.
 If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
 Agents you can use only through `access.current_room_members` do not open Connections.
 The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
@@ -20847,7 +20847,8 @@ Tuwunel supports this with `well_known.client` set and either `authentication.oi
 If `MATRIX_HOMESERVER` is an internal address, set [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) to the homeserver URL browsers can reach, for example `http://localhost:8008` for a local Compose stack.
 When the OAuth issuer uses that public origin, the browser still opens the public verification link while MindRoom sends credentials to the internal homeserver.
 The issuer and browser verification links must use HTTPS or loopback HTTP.
-If the issuer stays on a separate origin, it still receives its own OAuth requests directly, and changing the public URL does not require reconnecting.
+An issuer on a separate origin receives its own OAuth requests directly.
+If the public origin changes, reconnect logins routed through the internal homeserver; logins that go directly to their issuer keep working as long as `MATRIX_HOMESERVER` is unchanged and still usable.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
 If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 
@@ -21323,7 +21324,7 @@ Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, c
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
 Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
 Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
-With `MATRIX_PUBLIC_HOMESERVER` set, plain HTTP is allowed to the operator-configured internal `MATRIX_HOMESERVER`, so that network must be trusted because it carries people's Matrix tokens unencrypted.
+With `MATRIX_PUBLIC_HOMESERVER` or its fallback `MINDROOM_DESKTOP_MATRIX_HOMESERVER` set to a homeserver URL, plain HTTP is allowed to the operator-configured internal `MATRIX_HOMESERVER`, so that network must be trusted because it carries people's Matrix tokens unencrypted.
 Agent access is checked when a turn is admitted, so a turn already running when access is revoked can finish using the requester’s own Matrix login.
 A pending sign-in is bound to the authenticated owner and homeserver when it starts, and the homeserver must confirm the exact account and device before MindRoom saves the grant.
 The orderly process shutdown closer cancels pending attempts, drains them, and tries to revoke any grant they received but did not save.

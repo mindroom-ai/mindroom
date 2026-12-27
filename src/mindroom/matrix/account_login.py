@@ -70,9 +70,11 @@ class MatrixLoginTemporaryError(MatrixAccountError):
     """The saved login was not refused and can be tried again."""
 
 
-def _needs_reconnect(grant: MatrixGrant, *, margin: float = 0) -> bool:
-    return grant.rejected or (
-        grant.refresh_token is None and grant.expires_at is not None and grant.expires_at <= time.time() + margin
+def _needs_reconnect(grant: MatrixGrant, homeserver: str, *, margin: float = 0) -> bool:
+    return (
+        grant.rejected
+        or grant.homeserver != homeserver
+        or (grant.refresh_token is None and grant.expires_at is not None and grant.expires_at <= time.time() + margin)
     )
 
 
@@ -236,6 +238,10 @@ class _MatrixLoginManager:
         self._uses: WeakValueDictionary[_Owner, asyncio.Lock] = WeakValueDictionary()
         self._recent: dict[_Owner, tuple[str | None, str | None, float]] = {}
 
+    @staticmethod
+    def _home(paths: RuntimePaths) -> str:
+        return runtime_matrix_homeserver(paths).rstrip("/")
+
     async def snapshot(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
         """Read login availability and status without refreshing the saved tokens."""
         owner = _owner(paths, user_id)
@@ -264,7 +270,7 @@ class _MatrixLoginManager:
         except MatrixLoginReconnectError:
             state = "reconnect"
         if grant is not None:
-            state = "reconnect" if _needs_reconnect(grant) else "connected"
+            state = "reconnect" if _needs_reconnect(grant, self._home(paths)) else "connected"
         error, recent_reason, deadline = self._recent.get(owner, (None, None, 0))
         if deadline > time.monotonic():
             reason = reason or recent_reason
@@ -314,7 +320,7 @@ class _MatrixLoginManager:
             self._note(owner, _LOGIN_ERROR)
 
     async def _run_login(self, paths: RuntimePaths, owner: _Owner, login: _Login) -> None:
-        homeserver = runtime_matrix_homeserver(paths).rstrip("/")
+        homeserver = self._home(paths)
         try:
             _key(paths)
             async with account_oauth.http_client(paths) as client:
@@ -355,16 +361,19 @@ class _MatrixLoginManager:
                 error = f"Sign in as {owner.user_id}; the homeserver returned a different account or device."
             else:
                 async with self._uses.setdefault(owner, asyncio.Lock()):
-                    previous = None
                     if login.cancelled.is_set():
                         return
-                    with suppress(MatrixLoginReconnectError):
+                    unrevoked = False
+                    try:
                         previous = await asyncio.to_thread(_load, paths, owner)
+                    except MatrixLoginReconnectError:
+                        previous = None
+                        unrevoked = True
                     if login.cancelled.is_set():
                         return
                     await run_blocking_until_complete(_save, paths, owner, grant)
                     login.saved = True
-                    if previous is not None and not await account_oauth.revoke(client, previous, paths):
+                    if unrevoked or (previous is not None and not await account_oauth.revoke(client, previous, paths)):
                         self._note(owner, "The new login is connected, but the old Matrix login could not be revoked.")
         finally:
             if not login.saved and not await account_oauth.revoke(client, grant, paths):
@@ -428,7 +437,7 @@ class _MatrixLoginManager:
         async with self._uses.setdefault(owner, asyncio.Lock()):
             grant = await asyncio.to_thread(_load, paths, owner)
             if grant is not None:
-                if _needs_reconnect(grant, margin=5):
+                if _needs_reconnect(grant, self._home(paths), margin=5):
                     raise MatrixLoginReconnectError
                 expires = grant.expires_at
                 if grant.refresh_token is not None and expires is not None and expires <= time.time() + 5:

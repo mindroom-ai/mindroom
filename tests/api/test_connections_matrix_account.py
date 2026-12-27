@@ -359,7 +359,10 @@ async def _tool(paths: RuntimePaths, user: str = _ALICE, *, send: bool = False, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["direct", "split", "separate-issuer"])
+@pytest.mark.parametrize(
+    "route",
+    ["direct", "split", "separate-issuer", "MATRIX_PUBLIC_HOMESERVER", "MINDROOM_DESKTOP_MATRIX_HOMESERVER"],
+)
 async def test_connect_refresh_restart_and_disconnect(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
@@ -369,8 +372,9 @@ async def test_connect_refresh_restart_and_disconnect(
     client, paths = portal
     internal = homeserver.origin
     if route != "direct":
-        internal = internal.replace("127.0.0.1", _INTERNAL_HOST)
         homeserver.origin = homeserver.origin.replace("127.0.0.1", "localhost")
+    if route in {"split", "separate-issuer"}:
+        internal = internal.replace("127.0.0.1", _INTERNAL_HOST)
         public = homeserver.origin if route == "split" else "https://matrix.example.test"
         paths = _matrix_env(paths, MATRIX_HOMESERVER=internal, MATRIX_PUBLIC_HOMESERVER=public)
     assert (await _get(client))["state"] == "disconnected"
@@ -389,6 +393,9 @@ async def test_connect_refresh_restart_and_disconnect(
     [file] = list((paths.storage_root / "matrix_account_logins").glob("*.json"))
     assert file.read_bytes().startswith(b"MINDROOM-CREDENTIALS-V1\n")
     assert b"old-refresh" not in file.read_bytes()
+    if route in {"MATRIX_PUBLIC_HOMESERVER", "MINDROOM_DESKTOP_MATRIX_HOMESERVER"}:
+        paths = _matrix_env(paths, **{route: homeserver.origin})
+        assert (await _get(client))["state"] == "connected"
     for response in await asyncio.gather(_tool(paths), _tool(paths)):
         assert response["status"] == "ok", response
     assert homeserver.refreshes == ["old-refresh"]
@@ -416,7 +423,7 @@ async def test_connect_refresh_restart_and_disconnect(
     assert (await delete).json()["state"] == "disconnected"
     assert not file.exists()
     assert homeserver.revocations == ["new-refresh", "new-access"]
-    oauth_origin = homeserver.origin if route == "separate-issuer" else internal
+    oauth_origin = internal if route == "split" else homeserver.origin
     for path, host in homeserver.requests:
         expected = oauth_origin if path in {"/register", "/device", "/token", "/revoke"} else internal
         assert host == httpx.URL(expected).netloc.decode()
@@ -436,33 +443,55 @@ async def test_desktop_url_does_not_break_direct_matrix_login(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["disconnect", "reconnect"])
 @pytest.mark.parametrize("change", ["MATRIX_PUBLIC_HOMESERVER", "MATRIX_HOMESERVER", "public-unset", "direct-home"])
-async def test_changed_matrix_route_never_uses_saved_credentials(
+async def test_changed_matrix_route_blocks_use_and_only_revokes_direct_grants(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
     change: str,
+    action: str,
 ) -> None:
     client, paths = portal
+    direct = change == "direct-home"
     local = homeserver.origin.replace("127.0.0.1", "localhost")
-    internal = homeserver.origin.replace("127.0.0.1", _INTERNAL_HOST)
-    if change != "direct-home":
+    internal = homeserver.origin if change == "public-unset" else homeserver.origin.replace("127.0.0.1", _INTERNAL_HOST)
+    if not direct:
         homeserver.origin = "https://matrix.example.test"
         paths = _matrix_env(paths, MATRIX_HOMESERVER=internal, MATRIX_PUBLIC_HOMESERVER=homeserver.origin)
+    old_issuer = homeserver.origin
     assert (await _login(client))["state"] == "connected"
     homeserver.requests.clear()
     if change in {"MATRIX_HOMESERVER", "direct-home"}:
         paths = _matrix_env(paths, MATRIX_HOMESERVER=local)
     else:
-        paths = _matrix_env(
-            paths,
-            MATRIX_PUBLIC_HOMESERVER="" if change == "public-unset" else "https://new.example.test",
-        )
+        paths = _matrix_env(paths, MATRIX_PUBLIC_HOMESERVER="" if change == "public-unset" else local)
     assert (await _get(client))["state"] == "reconnect"
     assert "Reconnect" in (await _tool(paths))["message"]
-    status = (await client.delete(_PATH, headers=_identity(_ALICE))).json()
-    assert status["state"] == "disconnected"
-    assert "could not be revoked" in status["error"]
     assert not homeserver.requests
+
+    if action == "reconnect":
+        homeserver.origin = local
+        homeserver.login_tokens = ("replacement-access", "replacement-refresh")
+        await _login(client, wait=False)
+        [login] = account_login.MATRIX_LOGINS._active.values()
+        async with asyncio.timeout(5):
+            await asyncio.shield(login.task)
+        status = await _get(client)
+        assert status["state"] == "connected"
+    else:
+        status = (await client.delete(_PATH, headers=_identity(_ALICE))).json()
+        assert status["state"] == "disconnected"
+    if direct:
+        assert status["error"] is None
+        assert homeserver.revocations == ["old-refresh", "old-access"]
+        assert [host for path, host in homeserver.requests if path == "/revoke"] == [
+            httpx.URL(old_issuer).netloc.decode(),
+        ] * 2
+    else:
+        assert "could not be revoked" in (status["error"] or "")
+        assert not homeserver.revocations
+        if action == "disconnect":
+            assert not homeserver.requests
 
 
 @pytest.mark.asyncio

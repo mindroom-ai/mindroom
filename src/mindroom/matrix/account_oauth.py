@@ -83,18 +83,20 @@ def _https_origin(url: object, *, internal_origin: str | None = None) -> str:
 
 
 def _endpoint(value: str, origin: str, *, internal_origin: str | None = None) -> str:
-    if _https_origin(value, internal_origin=internal_origin) != origin:
+    if _https_origin(value, internal_origin=internal_origin) not in (origin, internal_origin):
         msg = "The Matrix homeserver advertised a login URL outside its issuer's origin."
         raise MatrixAccountUnavailableError(msg)
     return value
 
 
-def _public_origin(paths: RuntimePaths) -> str | None:
-    return normalized_origin(runtime_matrix_public_homeserver(paths))
-
-
-def _homeserver_origin(homeserver: str, public_origin: str | None) -> str:
-    return _https_origin(homeserver, internal_origin=normalized_origin(homeserver) if public_origin else None)
+def _homeserver_origins(paths: RuntimePaths, homeserver: str) -> tuple[str, str | None]:
+    public_origin = (
+        normalized_origin(runtime_matrix_public_homeserver(paths))
+        if homeserver == runtime_matrix_homeserver(paths).rstrip("/")
+        else None
+    )
+    internal_origin = normalized_origin(homeserver) if public_origin else None
+    return _https_origin(homeserver, internal_origin=internal_origin), public_origin
 
 
 def http_client(paths: RuntimePaths) -> httpx.AsyncClient:
@@ -120,8 +122,7 @@ class _Metadata(BaseModel):
 async def discover(client: httpx.AsyncClient, paths: RuntimePaths) -> _Metadata:
     """Read and validate metadata from the configured server before routing any credentials."""
     homeserver = runtime_matrix_homeserver(paths).rstrip("/")
-    public_origin = _public_origin(paths)
-    home_origin = _homeserver_origin(homeserver, public_origin)
+    home_origin, public_origin = _homeserver_origins(paths, homeserver)
     try:
         response = await client.get(f"{homeserver}/_matrix/client/v1/auth_metadata")
         response.raise_for_status()
@@ -233,17 +234,12 @@ class MatrixGrant(BaseModel):
     rejected: bool = False
 
     def validate_endpoints(self, paths: RuntimePaths) -> None:
-        """Fail closed if stored destinations no longer match the configured route."""
-        if self.homeserver != runtime_matrix_homeserver(paths).rstrip("/"):
-            msg = "The configured Matrix homeserver has changed."
-            raise MatrixAccountUnavailableError(msg)
-        public_origin = _public_origin(paths)
-        home_origin = _homeserver_origin(self.homeserver, public_origin)
+        """Allow issuer endpoints, and internal endpoints only while their configured route still matches."""
+        home_origin, public_origin = _homeserver_origins(paths, self.homeserver)
         issuer_origin = _https_origin(self.issuer)
         internal_origin = home_origin if issuer_origin == public_origin else None
-        expected_origin = internal_origin or issuer_origin
-        _endpoint(self.token_endpoint, expected_origin, internal_origin=internal_origin)
-        _endpoint(self.revocation_endpoint, expected_origin, internal_origin=internal_origin)
+        _endpoint(self.token_endpoint, issuer_origin, internal_origin=internal_origin)
+        _endpoint(self.revocation_endpoint, issuer_origin, internal_origin=internal_origin)
 
 
 async def poll(  # noqa: C901 - keep RFC 8628 timing and provider outcomes together
