@@ -1427,9 +1427,7 @@ class PluginRoutesApp:
             async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
                 original = self._route.original_route
                 scope["route"] = original
-                template = self._route.path_format
-                assert template is not None  # Only APIRoutes are admitted.
-                scope[ROUTE_TEMPLATE_SCOPE_KEY] = f"{scope.get('root_path', '')}{template}"
+                scope[ROUTE_TEMPLATE_SCOPE_KEY] = f"{scope.get('root_path', '')}{self._route.path_format}"
                 _apply_router_form_limits(scope, self._form_limits)
                 with _plugin_route_dispatch_context(self._route, scope):
                     await original.handle(scope, receive, send)
