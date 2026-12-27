@@ -6,8 +6,7 @@ import asyncio
 import json
 
 import nio
-from nio.durable import DurableSyncConfig
-from nio.durable.transport import HttpError, Transport
+from nio.durable.transport import HttpError
 
 __all__ = ["read_joined_members", "read_joined_room", "read_plain_joined_members", "require_joined_member_ids"]
 
@@ -56,21 +55,17 @@ async def read_plain_joined_members(client: nio.AsyncClient, room_id: str) -> ni
     client._assert_logged_in()
     session = client._durable_session
     if session is None:
-        transport = Transport(client, DurableSyncConfig().max_response_bytes)
-    else:
-        session._assert_active()
-        transport = session._transport
+        msg = "Plain member reads require a durable sync session"
+        raise nio.LocalProtocolError(msg)
+    session._assert_active()
     try:
-        body = await transport.request(*nio.Api.joined_members("", room_id))
-    except (HttpError, RecursionError):
+        body = await session._transport.request(*nio.Api.joined_members("", room_id))
+    except HttpError:
         return None  # Never surface server-supplied error text.
-    if session is None:
-        client._assert_logged_in()
-    else:
-        session._assert_active()
+    session._assert_active()
     try:
         response = nio.JoinedMembersResponse.from_dict(json.loads(body), room_id)
-    except (ValueError, RecursionError):
+    except ValueError:
         return None
     return response if isinstance(response, nio.JoinedMembersResponse) else None
 

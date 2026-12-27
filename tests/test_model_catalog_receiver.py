@@ -102,11 +102,16 @@ def receiver_setup(
 
 
 @pytest.mark.asyncio
-async def test_authenticated_catalog_reply_and_live_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_authenticated_catalog_reply_and_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_plain_member_reads: AsyncMock,
+) -> None:
     """Discovery returns exact allowlisted scope and current inherited model."""
     callback, client, current, sent, _, agent = receiver_setup(tmp_path, monkeypatch)
     with capture_logs() as logs:
         await callback(request())
+    fake_plain_member_reads.assert_awaited_once_with(client, ROOM)
     [answered] = logs
     assert answered["event"] == "model_catalog_answered"
     assert answered["log_level"] == "info"

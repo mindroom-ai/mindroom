@@ -175,10 +175,14 @@ async def test_dispatch_failure_buckets_use_elapsed_time_without_exception_detai
     assert logs == [*debug_logs, _failure_summary("warning", ("request", "dispatch", code, {"<1s": 1, ">=15s": 1}))]
 
 
-async def test_room_eligibility_does_not_restrict_addressed_agent_hello(paths: RuntimePaths) -> None:
+async def test_room_eligibility_does_not_restrict_addressed_agent_hello(
+    paths: RuntimePaths,
+    fake_plain_member_reads: AsyncMock,
+) -> None:
     bot = make_bot(MatrixHttpTarget(unexpected_asgi, EPOCH), paths)
     await bot.receive(HELLO_ROOM, HTTP_HELLO_REQUEST_TYPE)
     assert bot.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
+    fake_plain_member_reads.assert_awaited_once_with(bot.client, ROOM_ID)
     bot.client.encrypted_to_device.reset_mock()
     bot.eligible = False
     assert bot.schedule({**HELLO_ROOM, "request_id": "another"}, HTTP_HELLO_REQUEST_TYPE) is None

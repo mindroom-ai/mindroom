@@ -181,7 +181,10 @@ async def test_checks_live_destination_after_membership_lookup(tmp_path: Path, c
 
 
 @pytest.mark.asyncio
-async def test_catalog_is_encrypted_to_the_requesting_device_and_tracks_live_reload(tmp_path: Path) -> None:
+async def test_catalog_is_encrypted_to_the_requesting_device_and_tracks_live_reload(
+    tmp_path: Path,
+    fake_plain_member_reads: AsyncMock,
+) -> None:
     """An ordinary room member gets exact schema and sees plugin edits without restarting the receiver."""
     harness = _setup(tmp_path)
     source = "@command('hello', description={description!r}, aliases=('greet',))\nasync def hello(ctx): return 'hi'\n"
@@ -191,6 +194,7 @@ async def test_catalog_is_encrypted_to_the_requesting_device_and_tracks_live_rel
     publish_plugins(prepare_plugins(harness.config, harness.paths))
     assert USER not in harness.config.administrators
     await harness.callback(_request())
+    fake_plain_member_reads.assert_awaited_once_with(harness.client, ROOM)
     [call] = harness.client.encrypted_to_device.await_args_list
     [message] = call.args
     assert call.kwargs == {"recipient_ed25519": "REQUESTER"}

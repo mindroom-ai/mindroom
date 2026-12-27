@@ -34,16 +34,18 @@ def commands_aimed_at_bot_under_test(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def fake_plain_member_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reuse existing roster stubs in tests whose clients don't have an HTTP transport."""
+def fake_plain_member_reads(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Record plain reads separately while reusing roster stubs for clients without HTTP."""
     import nio  # noqa: PLC0415 - load Matrix support only for consumers of this fixture
 
     async def read(client: nio.AsyncClient, room_id: str) -> nio.JoinedMembersResponse | None:
         response = await client.joined_members(room_id)
         return response if isinstance(response, nio.JoinedMembersResponse) else None
 
-    monkeypatch.setattr("mindroom.matrix.joined_members.read_plain_joined_members", read)
-    monkeypatch.setattr("mindroom.orchestration.plugin_http_runtime.read_plain_joined_members", read)
+    plain_read = AsyncMock(side_effect=read)
+    monkeypatch.setattr("mindroom.matrix.joined_members.read_plain_joined_members", plain_read)
+    monkeypatch.setattr("mindroom.orchestration.plugin_http_runtime.read_plain_joined_members", plain_read)
+    return plain_read
 
 
 @pytest.fixture

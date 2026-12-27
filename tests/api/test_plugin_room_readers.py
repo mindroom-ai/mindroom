@@ -685,8 +685,7 @@ async def test_a_failed_state_read_after_a_clean_direct_message_read_answers_503
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("fake_plain_member_reads")
-async def test_client_rooms_keeps_the_joined_candidates_in_order() -> None:
+async def test_client_rooms_keeps_the_joined_candidates_in_order(fake_plain_member_reads: AsyncMock) -> None:
     """Only candidates the session's user is joined to now come back, in the given order; a failed lookup leaves its room out."""
     client = _client(joined_rooms=(ROOM, OTHER_ROOM, THIRD_ROOM))
     answers = {
@@ -698,6 +697,7 @@ async def test_client_rooms_keeps_the_joined_candidates_in_order() -> None:
     app = _bound(client)
     candidates = iter([ROOM, THIRD_ROOM, "!nobot:example.org", OTHER_ROOM])
     assert await client_rooms(_request(app), candidates) == [ROOM, OTHER_ROOM]
+    fake_plain_member_reads.assert_any_await(client, ROOM)
     assert await client_rooms(_request(app, BOB), [OTHER_ROOM, ROOM, THIRD_ROOM]) == [ROOM]
     no_session = Request({"type": "http", "app": app, "headers": []})
     assert (await _answer(client_rooms(no_session, [ROOM])))[0] == 401
