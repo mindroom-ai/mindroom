@@ -141,6 +141,8 @@ class _Journey:
     device: dict[str, Any] | None = None
     token_number: int = 0
     scope: str = _SCOPE
+    refresh_expires: int | None = 600
+    refresh_error: tuple[int, str] | None = None
 
     def cli(self, command: str) -> Result:
         return CliRunner().invoke(app, ["google-ai-ultra", command], input="y\n")
@@ -182,6 +184,9 @@ class _Journey:
             assert device == self.device
             assert params["refresh_token"] == [f"{_PLACEHOLDER}-refresh-{self.token_number}"]
         self.token_posts.append(grant_type)
+        if grant_type == "refresh_token" and self.refresh_error is not None:
+            status, code = self.refresh_error
+            return httpx.Response(status, json={"error": code, "error_description": _PLACEHOLDER})
         self.token_number += 1
         return httpx.Response(
             200,
@@ -191,7 +196,7 @@ class _Journey:
                 "scope": self.scope,
                 "token_type": "DPoP",
                 "expires_in": 120,
-                "refresh_token_expires_in": 600,
+                **({"refresh_token_expires_in": self.refresh_expires} if self.refresh_expires is not None else {}),
                 "id_token": "not-a-valid-id-token-and-never-read",
             },
         )

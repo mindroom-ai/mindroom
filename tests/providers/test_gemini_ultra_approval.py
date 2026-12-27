@@ -14,8 +14,8 @@ from mindroom.agent_cli.session import TurnToolRegistry
 from mindroom.ai import ai_response
 from mindroom.config.main import Config
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
-from mindroom.llm.errors import AuthenticationFailed
-from mindroom.llm.provider import ModelIdentity
+from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
+from mindroom.llm.provider import ModelIdentity, complete
 from mindroom.providers import registry
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, apply_exact_approval_decisions
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -31,18 +31,45 @@ from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import agent_cli_api as agent_cli_api  # noqa: PLC0414 - pytest fixture
 from tests.minimal_agent_fixtures import cli_window, install_scripted_shell, settled_receipt, shell_cli_owner
-from tests.providers.test_gemini_ultra_journey import _IDENTITY, _finished, _step
+from tests.providers.test_gemini_ultra_journey import _IDENTITY, _REQUEST, _finished, _step
 from tests.providers.test_gemini_ultra_journey import journey as journey  # noqa: PLC0414 - pytest fixture
 from tests.providers.test_gemini_ultra_journey import offline as offline  # noqa: PLC0414 - pytest fixture
 from tests.support.turn_mocks import make_turn_context
 
 if TYPE_CHECKING:
     from mindroom.llm.runs import RunRequirement
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from tests.providers.test_gemini_ultra_journey import _Journey
 
 
+async def _fail_refresh(
+    offline: _Journey,
+    config: Config,
+    identity: ToolExecutionIdentity,
+    *,
+    rejected: bool,
+) -> None:
+    provider = registry.build_model_provider(config, offline.paths, "default", execution_identity=identity)
+    offline.now += 120
+    if rejected:
+        offline.refresh_error = (400, "invalid_grant")
+        with pytest.raises(AuthenticationFailed, match="Reconnect"):
+            await complete(provider, _REQUEST)
+        assert offline.cli("status").output == "Not signed in.\n"
+        with pytest.raises(AuthenticationFailed, match="Reconnect"):
+            registry.build_model_provider(config, offline.paths, "default", execution_identity=identity)
+    else:
+        offline.refresh_error = (503, "temporarily_unavailable")
+        with pytest.raises(ProviderUnavailable):
+            await complete(provider, _REQUEST)
+        assert offline.cli("status").output == "Signed in locally.\n"
+        offline.refresh_error = None
+    assert offline.token_posts == ["authorization_code", "refresh_token"]
+    assert len(offline.bodies) == 1
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [None, "login", "paid"])
+@pytest.mark.parametrize("change", [None, "login", "paid", "rejected_refresh", "transient_refresh"])
 async def test_matrix_approval_is_pinned_to_the_ultra_route_and_login(
     offline: _Journey,
     monkeypatch: pytest.MonkeyPatch,
@@ -70,6 +97,7 @@ async def test_matrix_approval_is_pinned_to_the_ultra_route_and_login(
         session_id="session",
     )
     entity_ids(config, paths)
+    offline.refresh_expires = None
     offline.login()
     offline.response_frames = [
         *_step(0, "function_call", name="write_report", id="report_call", arguments={}),
@@ -90,6 +118,8 @@ async def test_matrix_approval_is_pinned_to_the_ultra_route_and_login(
         elif change == "login":
             assert offline.cli("logout").exit_code == 0
             offline.login()
+        elif change in {"rejected_refresh", "transient_refresh"}:
+            await _fail_refresh(offline, config, identity, rejected=change == "rejected_refresh")
         offline.response_frames = [*_step(0, "model_output", {"type": "text", "text": "Report done."}), _finished()]
 
         async def resume_report() -> CompletedApprovalRun | PausedAttempt:
@@ -104,9 +134,12 @@ async def test_matrix_approval_is_pinned_to_the_ultra_route_and_login(
                 decisions={"report_call": True},
             )
 
-        if change:
-            with pytest.raises(AuthenticationFailed, match="start a new turn"):
+        if change in {"login", "paid", "rejected_refresh"}:
+            error = "Reconnect" if change == "rejected_refresh" else "start a new turn"
+            with pytest.raises(AuthenticationFailed, match=error):
                 await resume_report()
+            if change == "rejected_refresh":
+                assert offline.token_posts == ["authorization_code", "refresh_token"]
             assert report.written == []
             assert not paid.requests
             assert len(offline.bodies) == 1

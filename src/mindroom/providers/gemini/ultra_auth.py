@@ -131,8 +131,12 @@ class _Grant(BaseModel):
         return key
 
 
-def _sign_in_required() -> AuthenticationFailed:
-    return AuthenticationFailed("Reconnect with `mindroom google-ai-ultra login`.", provider=ULTRA_AUTH_MODE)
+def _sign_in_required(*, provider_code: str | None = None) -> AuthenticationFailed:
+    return AuthenticationFailed(
+        "Reconnect with `mindroom google-ai-ultra login`.",
+        provider=ULTRA_AUTH_MODE,
+        provider_code=provider_code,
+    )
 
 
 def _token_request(client: PartnerClient, key: ec.EllipticCurvePrivateKey, form: dict[str, str]) -> dict[str, Any]:
@@ -152,8 +156,9 @@ def _token_request(client: PartnerClient, key: ec.EllipticCurvePrivateKey, form:
         if isinstance(payload, dict):
             if reply.is_success:
                 return payload
-            if payload.get("error") in ("invalid_grant", "invalid_scope", "access_denied"):
-                raise _sign_in_required()
+            error = payload.get("error")
+            if error in ("invalid_grant", "invalid_scope", "access_denied"):
+                raise _sign_in_required(provider_code=error)
     msg = "Google AI Ultra sign-in could not be completed."
     raise ProviderUnavailable(msg, provider=ULTRA_AUTH_MODE)
 
@@ -299,7 +304,13 @@ class OwnerLogin:
                 raise _sign_in_required() from None
             if grant.access_until <= now + 30:
                 form = {"grant_type": "refresh_token", "refresh_token": grant.refresh_token}
-                grant = grant.model_copy(update=_token_fields(_token_request(self.client, key, form), grant))
+                try:
+                    payload = _token_request(self.client, key, form)
+                except AuthenticationFailed as exc:
+                    if exc.provider_code == "invalid_grant":
+                        self.store.delete_credentials(_SERVICE)
+                    raise
+                grant = grant.model_copy(update=_token_fields(payload, grant))
                 self.store.save_credentials(_SERVICE, grant.model_dump())
             return {
                 "Authorization": f"DPoP {grant.access_token}",

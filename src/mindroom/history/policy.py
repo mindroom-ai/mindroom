@@ -270,6 +270,10 @@ def _same_compaction_connection(config: Config, primary: str, active_config: Con
 
 def same_compaction_connection(summary: ModelConfig | None, active: ModelConfig | None) -> bool:
     """Allow implicit compaction routing only within the selected subscription connection."""
+    summary_ultra = summary is not None and summary.uses_google_ai_ultra
+    active_ultra = active is not None and active.uses_google_ai_ultra
+    if summary_ultra != active_ultra:
+        return False
     summary_slot = summary.codex_connection if summary is not None else None
     active_slot = active.codex_connection if active is not None else None
     summary_guarded = summary is not None and summary.requires_included_usage

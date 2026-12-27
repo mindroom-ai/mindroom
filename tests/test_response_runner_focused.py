@@ -7706,6 +7706,7 @@ async def _cold_cache_reply_model(
     media: MediaInputs | None = None,
     inherit_cheap_model: bool = False,
     cold_cache_enabled: bool = True,
+    ultra_alias: str | None = None,
     thread_id: str | None = "$event",
     replies: int = 1,
 ) -> tuple[list[str | None], list[dict[str, object]]]:
@@ -7715,6 +7716,12 @@ async def _cold_cache_reply_model(
     config = coordinator.deps.runtime.config
     config.models["cheap"] = ModelConfig(provider="openai", id="cheap-model")
     config.models["cheap2"] = ModelConfig(provider="openai", id="cheap2-model")
+    if ultra_alias is not None:
+        config.models[ultra_alias] = ModelConfig(
+            provider="google",
+            id="gemini-4-neon",
+            extra_kwargs={"auth_mode": "google_ai_ultra"},
+        )
     config.agents["general"] = config.agents["general"].model_copy(
         update={"cheap_model": None if inherit_cheap_model else "cheap"},
     )
@@ -7815,6 +7822,24 @@ async def test_cold_cache_can_disable_the_inherited_feature(tmp_path: Path) -> N
     active_models, selector_calls = await _cold_cache_reply_model(tmp_path, cold_cache_enabled=False)
     assert active_models == ["default"]
     assert selector_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ultra_alias", ["default", "cheap"])
+async def test_inherited_cold_cache_does_not_judge_or_persist_across_ultra_boundary(
+    tmp_path: Path,
+    ultra_alias: str,
+) -> None:
+    """Incompatible inherited models never reach the judgment or thread override."""
+    with patch("mindroom.response_runner.set_thread_model_override") as save:
+        active_models, selector_calls = await _cold_cache_reply_model(
+            tmp_path,
+            inherit_cheap_model=True,
+            ultra_alias=ultra_alias,
+        )
+    assert active_models == ["default"]
+    assert selector_calls == []
+    save.assert_not_called()
 
 
 @pytest.mark.asyncio

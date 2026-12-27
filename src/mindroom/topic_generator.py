@@ -11,6 +11,7 @@ from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.helper_usage import record_system_usage
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
 from mindroom.matrix import state as matrix_state
@@ -98,7 +99,7 @@ Generate the topic:"""
 
     try:
         provider = await provider_registry.abuild_model_provider(config, runtime_paths, "default", purpose="summary")
-    except AIPolicyError:
+    except (AIPolicyError, ProviderError):
         return None
 
     try:

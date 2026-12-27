@@ -10,6 +10,7 @@ import nio
 import pytest
 
 from mindroom.access_policy import resolve_room_policy
+from mindroom.config.models import ModelConfig
 from mindroom.matrix import client_room_admin
 from mindroom.matrix import rooms as matrix_rooms
 from tests.access_schema_support import membership_config
@@ -268,6 +269,33 @@ async def test_ensure_all_rooms_passes_resolved_policy(
 
     assert result == {"lobby": "!lobby:example.com"}
     assert captured_policies == [resolve_room_policy(config, "lobby")]
+
+
+@pytest.mark.asyncio
+async def test_ensure_all_rooms_creates_room_without_topic_when_ultra_default_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A disabled provider must not abort setup of a managed room with no configured description."""
+    config = membership_config(tmp_path, agent_rooms=["lobby"])
+    config.models["default"] = ModelConfig(
+        provider="google",
+        id="gemini-4-neon",
+        extra_kwargs={"auth_mode": "google_ai_ultra"},
+    )
+    client = AsyncMock(homeserver="https://example.com")
+    create = AsyncMock(return_value="!lobby:example.com")
+    resolve_alias = AsyncMock(return_value=matrix_rooms._AliasResolution.CREATE_WITH_ALIAS)
+    monkeypatch.setattr(matrix_rooms, "_resolve_managed_alias", resolve_alias)
+    monkeypatch.setattr(matrix_rooms, "create_room", create)
+    monkeypatch.setattr(matrix_rooms, "_configure_managed_room_access", AsyncMock())
+    monkeypatch.setattr(matrix_rooms, "_set_room_avatar", AsyncMock())
+
+    assert await matrix_rooms.ensure_all_rooms_exist(client, config, runtime_paths_for(config)) == {
+        "lobby": "!lobby:example.com",
+    }
+    assert create.await_args is not None
+    assert create.await_args.kwargs["topic"] is None
 
 
 @pytest.mark.asyncio
