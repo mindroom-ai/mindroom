@@ -43,7 +43,7 @@ from tests.contacts.test_tools import CAROL, _setup
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
 from tests.runtime_fixture_helpers import test_runtime_paths
-from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test
+from tests.support.approvals import approval_manager_for_test, handle_card_response_for_test, undecryptable_target
 from tests.support.turn_inputs import message_origin
 from tests.test_generated_agents import OWNER
 
@@ -397,6 +397,42 @@ async def test_click_is_verified_by_the_sender_when_another_account_cannot_read_
     bots["code"].client.room_get_event = AsyncMock(return_value=forbidden)
     with pytest.raises(UnverifiableApprovalCardError):
         await transport.resolve_approval_action_delivery(_ROOM, "$card")
+
+
+@pytest.mark.asyncio
+async def test_click_is_verified_by_the_sender_when_another_account_cannot_decrypt_the_card() -> None:
+    """The sender can still verify its card after another joined bot fetched only ciphertext."""
+    bots = {"other": _bot("other"), "code": _bot("code")}
+    bots["other"].client.room_get_event = AsyncMock(return_value=undecryptable_target(_ROOM, "$card"))
+    bots["code"].client.room_get_event = AsyncMock(return_value=_card_event(bots["code"].client.user_id))
+
+    assert await _transport(bots).resolve_approval_action_delivery(_ROOM, "$card") == "card-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [None, "M_FORBIDDEN", "M_NOT_FOUND"])
+async def test_undecryptable_target_is_not_claimed(refusal: str | None) -> None:
+    """A fetched encrypted target is not an approval, even if another bot is refused access."""
+    bots = {"code": _bot("code")}
+    bots["code"].client.room_get_event = AsyncMock(return_value=undecryptable_target(_ROOM, "$card"))
+    if refusal is not None:
+        bots["other"] = _bot("other")
+        bots["other"].client.room_get_event = AsyncMock(return_value=nio.RoomGetEventError("unavailable", refusal))
+
+    assert await _transport(bots).resolve_approval_action_delivery(_ROOM, "$card") is None
+
+
+@pytest.mark.asyncio
+async def test_undecryptable_target_does_not_mask_another_bots_transient_failure() -> None:
+    """A joined bot whose fetch failed transiently may be able to decrypt the card on retry."""
+    bots = {"other": _bot("other"), "code": _bot("code")}
+    bots["other"].client.room_get_event = AsyncMock(
+        return_value=nio.RoomGetEventError("rate limited", status_code="M_LIMIT_EXCEEDED"),
+    )
+    bots["code"].client.room_get_event = AsyncMock(return_value=undecryptable_target(_ROOM, "$card"))
+
+    with pytest.raises(ToolApprovalTransportError, match="M_LIMIT_EXCEEDED"):
+        await _transport(bots).resolve_approval_action_delivery(_ROOM, "$card")
 
 
 @pytest.mark.asyncio
