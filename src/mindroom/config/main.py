@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import yaml
 from pydantic import (
@@ -369,6 +369,7 @@ class Config(BaseModel):
     # use mindroom.config.runtime.load_config or validate_config_with_runtime.
     # Config carries API keys, so rendered validation errors must never echo input values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    _headless_model_stage: object = PrivateAttr(default=None)
     _source_files: frozenset[Path] = PrivateAttr(default=frozenset())
     _source_fingerprint: str | None = PrivateAttr(default=None)
     _uses_includes: bool = PrivateAttr(default=False)
@@ -412,6 +413,10 @@ class Config(BaseModel):
         default_factory=dict,
         description="Room-specific model overrides for automatic thread summaries",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
+    )
+    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = Field(
+        default=None,
+        description="Plugin model stage to apply to configured model requests",
     )
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
     debug: DebugConfig = Field(default_factory=DebugConfig, description="Debug and diagnostic settings")

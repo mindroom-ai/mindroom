@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "connections_account_user",
     "connections_api_cors_origins",
     "exchange",
     "is_connections_data_path",
@@ -164,6 +165,21 @@ async def require_connections_bearer_user(request: Request) -> SignedMatrixUser:
         request,
         SignedMatrixUser(session.user_id, None, AuthSource.CONNECTIONS_BEARER, session.user_id),
     )
+
+
+async def connections_account_user(request: Request) -> SignedMatrixUser:
+    """Authenticate an account request without caching or accepting a target override."""
+    try:
+        user = await require_connections_api_user(request)
+    except HTTPException as error:
+        raise HTTPException(
+            error.status_code,
+            error.detail,
+            headers={**(error.headers or {}), **CONNECTIONS_HEADERS},
+        ) from None
+    if request.query_params:
+        raise HTTPException(400, "Connection target overrides are not accepted", headers=CONNECTIONS_HEADERS)
+    return user
 
 
 def require_connections_api_mutation(

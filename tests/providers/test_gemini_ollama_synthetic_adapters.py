@@ -35,6 +35,7 @@ from mindroom.llm.errors import (
     InvalidRequest,
     ModelOutputLimitError,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -3400,3 +3401,25 @@ def test_synthetic_ignores_an_api_key() -> None:
 
     assert provider.settings.seed == 4
     assert provider.identity.provider == "Synthetic"
+
+
+@pytest.mark.asyncio
+async def test_gemini_checks_stage_again_before_uploading_attachment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request can lose its stage binding while awaiting the Files API's content lookup."""
+    monkeypatch.setattr(gemini_wire, "_INLINE_MEDIA_LIMIT_BYTES", 4)
+    path = tmp_path / "notes.txt"
+    path.write_text("Unfiltered attachment body.")
+    message = Message(role="user", content="Read", files=[File(filepath=str(path), mime_type="text/plain")])
+    server = _MediaServer()
+
+    def check() -> None:
+        if server.requests:
+            msg = "Stage changed during lookup"
+            raise ModelStageError(msg)
+
+    with pytest.raises(ModelStageError, match="Stage changed during lookup"):
+        await _stream_media(GEMINI, replace(_request(message), check_dispatch=check), tmp_path, server, monkeypatch)
+    assert [request.method for request in server.requests] == ["GET"]

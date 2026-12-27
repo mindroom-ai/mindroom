@@ -1,4 +1,4 @@
-"""Tool configuration for acting in Matrix as a personal agent's owner."""
+"""Tool configuration for acting in Matrix as the requester."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ __all__ = ["matrix_user_tools"]
 @register_tool_with_metadata(
     name="matrix_user",
     file_access=ToolFileAccess.NONE,
-    display_name="Matrix as the Owner",
+    display_name="Matrix as the Requester",
     description=(
-        "The owner's own Matrix account: catch up on their rooms and DMs, search, read, and, when they ask for "
+        "The requester's Matrix account: catch up on rooms and DMs, search, read, and, when they ask for "
         "exactly that, write as them"
     ),
     category=ToolCategory.COMMUNICATION,
@@ -38,7 +38,7 @@ __all__ = ["matrix_user_tools"]
     ),
 )
 def matrix_user_tools() -> type[MatrixUserTools]:
-    """Return the toolkit that acts in Matrix as a personal agent's owner."""
+    """Return the toolkit that acts in Matrix as the requester."""
     from mindroom.custom_tools.matrix_user import MatrixUserTools
 
     return MatrixUserTools

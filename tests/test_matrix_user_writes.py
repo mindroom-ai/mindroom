@@ -84,11 +84,11 @@ REACTION_KEY = "emoji must be one emoji, at most 8 characters and without spaces
 MEGOLM = {"algorithm": "m.megolm.v1.aes-sha2"}
 # What a send to Bob, who has no DM with the owner, answers.
 NO_DM = (
-    f"There is no DM with {BOB} yet. Your owner can start one in their Matrix client, "
+    f"There is no DM with {BOB} yet. The requester can start one in their Matrix client, "
     "or you can make a room with create_room, invite them, and send to that room."
 )
 ROOM_UNCONFIRMED = (
-    "The homeserver did not confirm the room. It may have been made: list your owner's rooms before making it again."
+    "The homeserver did not confirm the room. It may have been made: list the requester's rooms before making it again."
 )
 UNCONFIRMED = "The homeserver did not confirm the message. It may have been sent: read the room before sending again."
 
@@ -561,7 +561,7 @@ async def test_an_ephemeral_attachment_is_named_as_such(
 
     assert json.loads(result) == error_result(
         "send",
-        "Attachment att_media has no stored file and cannot be sent as your owner.",
+        "Attachment att_media has no stored file and cannot be sent as the requester.",
     )
     assert homeserver.requests == []
 
@@ -834,7 +834,7 @@ async def test_edit_and_redact_refuse_another_persons_event(
 
     assert result == error_result(
         arguments["action"],
-        f"Only your owner's own events can be changed, and $theirs was sent by {BOB}.",
+        f"Only the requester's own events can be changed, and $theirs was sent by {BOB}.",
     )
     assert _changes(homeserver) == []
 

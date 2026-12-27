@@ -142,6 +142,7 @@ class ClaudeCodeProvider:
                 system=system,
                 tools=tools,
                 replaces=session,
+                check_dispatch=request.check_dispatch,
                 thinking=None if request.overrides.omit_thinking_setting else thinking,
                 **self._launch_options,
             )

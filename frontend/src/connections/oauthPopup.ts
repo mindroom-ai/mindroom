@@ -1,7 +1,7 @@
 import {
   subscribeOAuthConnected,
   watchOAuthCompletion,
-} from "@/lib/oauthCompletion";
+} from "../lib/oauthCompletion.js";
 import { requestConnection } from "./request";
 
 export interface OAuthAuthorization {
