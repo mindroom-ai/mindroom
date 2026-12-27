@@ -187,7 +187,11 @@ def provider_error(error: Exception, *, provider: str, endpoint: str | None = No
             and message == _LLAMA_CPP_VIDEO_UNSUPPORTED
         ):
             return InvalidRequest(
-                message, provider=provider, status_code=500, provider_code=code, explicit_rejection=True,
+                message,
+                provider=provider,
+                status_code=500,
+                provider_code=code,
+                explicit_rejection=True,
             )
         classify_text = message if message is not None else (error.response.text or str(error))
         retry_after = retry_after_seconds(error.response.headers)
