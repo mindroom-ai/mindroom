@@ -413,7 +413,10 @@ class Config(BaseModel):
         description="Room-specific model overrides for automatic thread summaries",
         json_schema_extra=dashboard_hint(key_reference="room", reference="model"),
     )
-    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = None
+    model_stage: Annotated[str, Field(pattern=r"^plugin:[a-z0-9_-]+$")] | None = Field(
+        default=None,
+        description="Plugin model stage to apply to configured model requests",
+    )
     plugins: list[PluginEntryConfig] = Field(default_factory=list, description="Plugin entries")
     debug: DebugConfig = Field(default_factory=DebugConfig, description="Debug and diagnostic settings")
     prompts: dict[str, str] = Field(

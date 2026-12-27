@@ -7789,6 +7789,7 @@
         }
       ],
       "default": null,
+      "description": "Plugin model stage to apply to configured model requests",
       "title": "Model Stage"
     },
     "plugins": {
