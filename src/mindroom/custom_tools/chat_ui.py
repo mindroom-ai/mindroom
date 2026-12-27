@@ -520,7 +520,7 @@ class ChatUITools(Toolkit):
     ) -> tuple[str, dict[str, object]]:
         # LEGACY_COMPAT: Retain v1 notices accepted by Chat clients predating open_destination.
         # Legacy format: section/panel fields and a dedicated Computer action from Chat's immutable v1 protocol.
-        # Last legacy release: v2026.12.702 is the latest backend tag before the destination implementation.
+        # Last legacy release: v2026.12.720 is the latest backend tag before the destination implementation.
         # Handling: use only the exact legacy action and value declared for the resolved destination.
         # Coverage: tests/test_chat_ui_contract_fixture.py and tests/test_chat_ui_tools.py.
         wire = resolved.wire

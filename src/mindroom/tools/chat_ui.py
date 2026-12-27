@@ -62,7 +62,7 @@ __all__ = ["chat_ui_tools"]
     function_names=("find_ui", "open_ui", "show_canvas", "read_canvas_state"),
     # LEGACY_COMPAT: Refuse config that still relies on the retired navigation functions.
     # Legacy format: chat_ui filters or approval rules naming open_settings or open_panel.
-    # Last legacy release: v2026.12.719 shipped both functions; open_ui replaces them.
+    # Last legacy release: v2026.12.720 shipped both functions; open_ui replaces them.
     # Handling: refuse retired filter names and approval rules that would decide open_ui differently.
     # Coverage: tests/test_dynamic_toolkits.py::test_retired_chat_ui_filter_names_require_open_ui and
     # tests/test_dynamic_toolkits.py::test_retired_chat_ui_approval_requires_equivalent_open_ui_policy.
