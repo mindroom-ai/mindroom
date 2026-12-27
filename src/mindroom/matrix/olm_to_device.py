@@ -90,7 +90,10 @@ async def send_encrypted_to_device(
     delivery_key: str | None = None,
     volatile: bool = False,
 ) -> None:
-    """Let NIO own pinned encryption and retries, optionally gated by live policy."""
+    """Let NIO own pinned encryption and retries, optionally gated by live policy.
+
+    ``volatile`` is for short-lived replies: faster when an Olm session exists, but a crash can lose them.
+    """
     if volatile and (authorize is not None or delivery_key is not None):
         msg = "volatile=True cannot be combined with authorize or delivery_key."
         raise OlmToDeviceError(msg)
