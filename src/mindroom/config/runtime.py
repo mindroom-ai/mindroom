@@ -34,6 +34,7 @@ from mindroom.config.main import (
 from mindroom.config.models import ToolConfigEntry, unsupported_level_message
 from mindroom.config.personal_agents import (
     PersonalAgentRoster,
+    apply_user_overrides,
     expand_personal_agents,
     personal_agent_roster_lock_path,
     read_personal_agent_roster_file,
@@ -436,7 +437,9 @@ def _template_approval_availability(config: Config, tools: ToolRegistry) -> tupl
         base = template.agent.model_dump(exclude_unset=True)
         for overrides in ({}, *template.users.values()):
             try:
-                agent = AgentConfig.model_validate(base | overrides) if overrides else template.agent
+                agent = (
+                    AgentConfig.model_validate(apply_user_overrides(base, overrides)) if overrides else template.agent
+                )
             except ValidationError:
                 # The generated-agent template validator reports malformed overrides with their exact path.
                 continue

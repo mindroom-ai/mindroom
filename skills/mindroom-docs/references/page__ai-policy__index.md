@@ -245,8 +245,12 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
 - **Delegation and subagents:** The child runs under both the caller's and the child's zones.
-- **Personal agents:** Set the zone on the authored agent or the operator-authored `personal_agents.<template>.agent`.
-  It cannot be set through `self_config`, `personal_agents.<template>.users` overrides, or edits to a generated agent.
+- **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
+  A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
+  Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).
+  The override applies to that owner's personal agent and any agents it creates.
+  `mindroom config ai-policy` does not read that file, so it cannot flag an incorrect ID.
+  It cannot be set through `self_config` or edits to a generated agent.
 - **Inbound Matrix voice messages:** Before choosing a responder, MindRoom applies the instance policy and the intersection of the zones of all agents and teams available to the sender in the room.
   If `voice.stt` is blocked while voice is enabled, MindRoom does not download or process the audio and posts a Matrix notice where it can reply.
   If only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript without model cleanup.
@@ -254,7 +258,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 New, resumed, and detached work uses the live policy when it executes.
 Changes to `ai_policy` or destination tags restart bots in active Matrix calls.
 
-**Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation, human-to-human call transcripts and their notes, room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
+**Global policy only:** AI responder selection (both `router.model` with any applicable overrides and router judgments), call speech transport, composer dictation and text edits, Find anything search embeddings, avatar generation, human-to-human call transcripts (and their notes and thread titles), room topics, and shared background knowledge-base refreshes do not use an agent trust zone.
 Automatic thread titles for an agent's own call transcript follow that agent's trust zone as well as the global `summary` policy.
 In a `realtime` or `live` call, the speech-to-speech model receives the agent's prompt and follows the instance-wide `speech` policy, not the agent's zone.
 Within calls, the agent's zone still applies to tool calls and MindRoom responder turns, including `cascaded` replies and `live` delegated turns.

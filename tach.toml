@@ -14797,6 +14797,7 @@ depends_on = [
     "mindroom.reactive_triggers.store",
     "mindroom.providers.key_checks",
     "mindroom.config.agent",
+    "mindroom.config.personal_agents",
     "mindroom.ai_policy",
     "mindroom.config.ai_policy",
     "mindroom.config.judgment",
@@ -22091,8 +22092,10 @@ depends_on = ["mindroom.config.schema_hints", "mindroom.config.validation", "min
 [[modules]]
 path = "mindroom.config.personal_agents"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.access",
     "mindroom.config.agent",
+    "mindroom.config.ai_policy",
     "mindroom.config.schema_hints",
     "mindroom.config.validation",
     "mindroom.constants",
