@@ -219,16 +219,6 @@ export function MatrixAccount({
               onCancel={() => void mutate("DELETE")}
             />
           )}
-          {pending && !challenge && (
-            <Button
-              variant="ghost"
-              className={action}
-              disabled={busy}
-              onClick={() => void mutate("DELETE")}
-            >
-              {text.deviceCode.cancel}
-            </Button>
-          )}
           {account && !pending && (account.available || hasLogin) && (
             <div className="flex flex-wrap items-center gap-2 border-t pt-3">
               {(account.state === "reconnect" ||
