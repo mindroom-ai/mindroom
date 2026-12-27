@@ -712,7 +712,9 @@ def _resolve_config_init_selections(
     )
     interactive_wizard = interactive_provider_wizard or prompt_matrix_server
     replace_env_file = not print_config and _should_replace_env_file(
-        runtime_paths.env_path, force=force, no_input=no_input,
+        runtime_paths.env_path,
+        force=force,
+        no_input=no_input,
     )
     saved_key_assignment = (
         env_assignments(runtime_paths.env_path, CREDENTIALS_ENCRYPTION_KEY_ENV, resolve_from=runtime_paths.process_env)

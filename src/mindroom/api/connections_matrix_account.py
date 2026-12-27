@@ -33,10 +33,8 @@ async def _owner(request: Request, response: Response) -> ConnectionUserContext:
     user_id = auth.matrix_user_id
     user = require_visible_connections_user(request, user_id)
     paths = user.runtime_paths
-    if (
-        canonical_human_requester_id(user_id, user.config, paths) != user_id
-        or split_matrix_user_id(user_id)[1] != runtime_matrix_domain(paths)
-    ):
+    _, domain = split_matrix_user_id(user_id)
+    if canonical_human_requester_id(user_id, user.config, paths) != user_id or domain != runtime_matrix_domain(paths):
         raise HTTPException(
             403,
             "Matrix login requires a human account on the configured homeserver",

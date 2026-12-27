@@ -438,7 +438,10 @@ class _MatrixLoginManager:
                         raise MatrixLoginReconnectError
                     if client.auth_failure == "expired":
                         await run_blocking_until_complete(
-                            _save, paths, owner, grant.model_copy(update={"expires_at": 0}),
+                            _save,
+                            paths,
+                            owner,
+                            grant.model_copy(update={"expires_at": 0}),
                         )
                         msg = "Your Matrix access token expired; try again."
                         raise MatrixLoginTemporaryError(msg)

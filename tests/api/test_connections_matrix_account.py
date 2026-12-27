@@ -597,7 +597,8 @@ async def test_no_agent_owner_keeps_main_connections_policy(
     client, paths = portal
     await _login(client)
     monkeypatch.setattr(
-        "mindroom.api.connections_api_session.verify_bound_matrix_openid", AsyncMock(return_value=_ALICE),
+        "mindroom.api.connections_api_session.verify_bound_matrix_openid",
+        AsyncMock(return_value=_ALICE),
     )
     monkeypatch.setattr("mindroom.api.connections_session.verify_matrix_openid", AsyncMock(return_value=_ALICE))
     openid = {
@@ -643,7 +644,8 @@ async def test_no_agent_owner_keeps_main_connections_policy(
         assert response.json() == denied
 
     client.cookies.set(
-        connections_session_cookie(_ORIGIN), issue_connections_session(_ALICE, now=time.time(), dashboard=False),
+        connections_session_cookie(_ORIGIN),
+        issue_connections_session(_ALICE, now=time.time(), dashboard=False),
     )
     for path in (session_path, "/api/connections/me"):
         response = await client.get(path, headers=origin)

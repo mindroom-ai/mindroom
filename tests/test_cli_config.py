@@ -46,7 +46,7 @@ from mindroom.cli.main import (
 from mindroom.cli.main import main as cli_main
 from mindroom.cli.service import _shell_service_keys
 from mindroom.cli.setup_detection import detect_single_provider
-from mindroom.cli.setup_wizard import PROVIDER_PRESETS, ProviderPreset
+from mindroom.cli.setup_wizard import PROVIDER_PRESETS, ProviderPreset, default_model_selection
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
@@ -1781,7 +1781,7 @@ class TestConfigInit:
 
         def write_credentials(*_args: object, **_kwargs: object) -> tuple[object, None]:
             (tmp_path / "codex-credentials").write_text("fake login", encoding="utf-8")
-            return config_cli.default_model_selection("codex"), None
+            return default_model_selection("codex"), None
 
         sign_in = Mock(side_effect=write_credentials)
         monkeypatch.setattr(config_cli, "resolve_interactive_setup", sign_in)
