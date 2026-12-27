@@ -100,15 +100,11 @@ class ResponsesWire:
     default_instructions: str
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
-    # A bound stage with no authored storage setting defaults to self-contained replay.
-    unstored_stage_default: bool = False
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
-    """Resolve the storage setting for rendering, replay, and response metadata."""
-    if request.native_compaction is not None or request.live_vision is not None or wire.unstored_stage_default:
-        return False
-    return wire.store
+    """Return the request's storage setting; native compaction replays self-contained history, never stored."""
+    return False if request.native_compaction is not None or request.live_vision is not None else wire.store
 
 
 # --- Input ----------------------------------------------------------------------------------------------------
@@ -503,17 +499,12 @@ def _add_continuation(params: dict[str, Any], store: bool | None, replay: Respon
         params["previous_response_id"] = replay.previous_response_id
 
 
-def _add_replay_policy(params: dict[str, Any], request: ModelRequest, *, unstored_stage_default: bool) -> None:
-    if request.portable_replay or unstored_stage_default:
+def _add_replay_policy(params: dict[str, Any], request: ModelRequest) -> None:
+    if request.portable_replay:
         # An authored ``previous_response_id`` would chain a request that replays its history explicitly.
         params.pop("previous_response_id", None)
         if isinstance(extra_body := params.get("extra_body"), Mapping):
-            body = {key: value for key, value in extra_body.items() if key != "previous_response_id"}
-            if unstored_stage_default:
-                body.pop("store", None)  # An authored null is still unset.
-                if "include" in body:
-                    _with_encrypted_reasoning(body)
-            params["extra_body"] = body
+            params["extra_body"] = {key: value for key, value in extra_body.items() if key != "previous_response_id"}
         _with_encrypted_reasoning(params)
     if request.native_compaction is not None:
         params["context_management"] = [
@@ -554,7 +545,7 @@ def responses_request_kwargs(
     _add_continuation(params, store, replay)
     # ``store`` in request_params already became the route's storage setting.
     params.update({key: value for key, value in (settings.request_params or {}).items() if key != "store"})
-    _add_replay_policy(params, request, unstored_stage_default=wire.unstored_stage_default)
+    _add_replay_policy(params, request)
     params = disable_tool_selection(
         request_params_with_deferred_tool_search(params, request.deferred_tools.names),
         request.tool_choice,

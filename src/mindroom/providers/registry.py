@@ -642,10 +642,8 @@ def _build_single_provider(
         codex_requester_id=codex_owner,
     )
     model_stage = _stage(binding, model_name, adapter.identity) if binding else None
-    if model_stage is not None and isinstance(adapter, ResponsesAdapter):
-        settings = adapter.settings
-        if settings.effective_body_field("store", settings.store) is None:
-            adapter = replace(adapter, wire=replace(adapter.wire, unstored_stage_default=True))
+    if model_stage is not None and isinstance(adapter, ResponsesAdapter) and adapter.wire.store is None:
+        adapter = replace(adapter, wire=replace(adapter.wire, store=False))
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))

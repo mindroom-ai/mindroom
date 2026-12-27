@@ -23768,7 +23768,7 @@ Use string mapping keys in plugin settings, since a knowledge refresh child rece
 Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
 The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
 A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
-A bound stage also defaults Responses requests to `store: false` for explicit replay, without changing an authored storage setting.
+A bound stage also defaults Responses requests to `store: false` for explicit replay when `store` is not set.
 The stage is responsible for projecting the history it passes to the adapter.
 A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
 `RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
