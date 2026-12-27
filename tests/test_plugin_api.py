@@ -974,7 +974,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 75), "RECOMPUTE_AFTER_REBASE")
+_PINNED_VERSION = ((1, 76), "d0a8d920dd7e0193c9117b6551c8187e9aef717e0d7aa9a216e94724e159a4b7")
 
 
 def _is_enum(obj: object) -> bool:
