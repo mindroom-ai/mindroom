@@ -815,6 +815,28 @@ async def test_settings_specific_requirements_win_over_an_equivalent_allowlist(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("open_ui", {"destination": "settings/appearance"}),
+        ("open_settings", {"section": "appearance"}),
+    ],
+)
+async def test_settings_alternate_can_select_a_later_overlapping_requirement(
+    tmp_path: Path,
+    tool_name: str,
+    arguments: dict[str, object],
+) -> None:
+    """General selects the allowlist, but Appearance selects the overlapping requirement."""
+    config, paths = _config(
+        tmp_path,
+        {"match": "open_settings", "arguments": {"section": "general"}, "action": "auto_approve"},
+        {"match": "open_settings", "arguments": {"section": ["general", "appearance"]}, "action": "require_approval"},
+    )
+    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("tool_name", "arguments", "expected"),
     [
         ("open_settings", {"section": "general"}, {"section": "general"}),

@@ -461,10 +461,11 @@ async def _evaluate_alias(
                 rule = (await match(dict(args))).rule
                 if (
                     rule is not None
+                    and rule is not primary_match.rule
                     and rule.arguments is not None
-                    and not rule.matches_arguments(primary)
                     and rule.action != "auto_approve"
                 ):
+                    # Overlapping filters can still select different rules under first-match ordering.
                     # An alternate-specific script must not receive invented arguments.
                     decision = True, policy.rule_timeout(rule, default_timeout)
                     break
