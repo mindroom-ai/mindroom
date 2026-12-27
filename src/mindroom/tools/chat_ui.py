@@ -42,19 +42,31 @@ def _settings_sections(resolved: ValidatedDestination, *, supplied: str | None =
     return sections if preferred is None else (preferred, *(section for section in sections if section != preferred))
 
 
-def _settings_arguments(resolved: ValidatedDestination, section: str | None) -> dict[str, object]:
-    """Project validated focus without adding an omitted section or a null setting."""
-    arguments: dict[str, object] = {"section": section} if section is not None else {}
+def _settings_arguments(
+    arguments: Mapping[str, object],
+    resolved: ValidatedDestination,
+    section: str | None,
+) -> dict[str, object]:
+    """Project only Settings fields, keeping effective framework arguments and legacy omissions."""
+    projected = {name: value for name, value in arguments.items() if name not in {"section", "setting"}}
+    if section is not None:
+        projected["section"] = section
     if (setting := resolved.params.get("setting")) is not None:
-        arguments["setting"] = setting
-    return arguments
+        projected["setting"] = setting
+    return projected
+
+
+def _legacy_arguments(arguments: Mapping[str, object]) -> dict[str, object]:
+    """Leave effective framework arguments intact when replacing open_ui's catalog fields."""
+    return {name: value for name, value in arguments.items() if name not in {"destination", "params"}}
 
 
 def _judge_open_ui_as_settings(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
     resolved = _resolve_call(arguments.get("destination"), arguments.get("params"))
     if resolved is None:
         return None
-    return [_settings_arguments(resolved, section) for section in _settings_sections(resolved)]
+    legacy = _legacy_arguments(arguments)
+    return [_settings_arguments(legacy, resolved, section) for section in _settings_sections(resolved)]
 
 
 def _judge_open_ui_as_panel(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
@@ -63,7 +75,7 @@ def _judge_open_ui_as_panel(arguments: Mapping[str, object]) -> list[Mapping[str
         return None
     if resolved.legacy_tool != "open_panel":
         return []
-    return [{"panel": resolved.destination.removeprefix("room/panel/")}]
+    return [{**_legacy_arguments(arguments), "panel": resolved.destination.removeprefix("room/panel/")}]
 
 
 def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
@@ -76,9 +88,11 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
         return None
     sections = _settings_sections(resolved, supplied=section)
     # Keep the legacy omission; new spellings use the established wire section.
-    spellings: list[Mapping[str, object]] = [_settings_arguments(resolved, equivalent) for equivalent in sections]
+    spellings: list[Mapping[str, object]] = [
+        _settings_arguments(arguments, resolved, equivalent) for equivalent in sections
+    ]
     if "section" not in arguments:
-        spellings.insert(0, _settings_arguments(resolved, None))
+        spellings.insert(0, _settings_arguments(arguments, resolved, None))
     return spellings
 
 
