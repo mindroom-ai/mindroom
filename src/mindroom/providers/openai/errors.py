@@ -52,6 +52,7 @@ _PART_KINDS: dict[str, MediaKind] = {
     "input_audio": "audio",
     "video_url": "video",
     "input_video": "video",
+    "input_video_reference": "video",
     "file": "file",
     "input_file": "file",
 }

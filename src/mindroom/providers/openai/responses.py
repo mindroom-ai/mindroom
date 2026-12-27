@@ -72,12 +72,14 @@ from mindroom.providers.openai.responses_wire import (
     conversation_digest,
     is_heartbeat_event,
     replays_encrypted_state,
+    request_has_hosted_video,
     request_replay,
     request_store,
     responses_request_kwargs,
     responses_stop_reason,
     usage_report,
 )
+from mindroom.providers.openai.video_upload import TemporaryVideos
 from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import route_request_tokens
@@ -416,6 +418,8 @@ class ResponsesAdapter:
             self.wire.explicit_breakpoint and self.settings.cache_system_prompt and request.overrides.prompt_cache,
             request.strip_encrypted_replay,
         )
+        if request_has_hosted_video(self.wire, request):
+            flags = (*flags, "hosted_video")
         return wire_context_key(
             cache_route_key=cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
@@ -478,6 +482,8 @@ class ResponsesAdapter:
         replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
         if route is not None and (self.wire.reset_scope is not None or self.wire.route == "codex"):
             replay = replace(replay, inline_file_ids={})
+        if route is not None and request_has_hosted_video(self.wire, request):
+            replay = replace(replay, video_uploads=[])
         return self._request_kwargs(request, replay, auth=auth), replay
 
     def _attribute_rejected_media(
@@ -632,6 +638,7 @@ class ResponsesAdapter:
             compact_on_demand=request.compact_on_demand,
             conversation_digest=digest,
             sent_messages=replay.history[replay.sent_from :],
+            hosted_video=bool(replay.video_uploads),
             encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
             encrypted_owner=encrypted_owner,
         )
@@ -657,6 +664,7 @@ class ResponsesAdapter:
         # Even a preflight failure spends the image; login recovery and retries are text-only.
         current = request.live_vision.claim() if request.live_vision is not None else None
         live_client = None
+        videos = None
         personal = self.settings.auth_scope == "user"
         try:
             client = await self.clients.client()
@@ -699,6 +707,14 @@ class ResponsesAdapter:
             )
             allowance_scope, generation = await self._before_send(request, client, auth, force_fresh=not refresh_login)
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
+            if replay.video_uploads:
+                file_headers = {
+                    key: value
+                    for key, value in merge_headers(kwargs.get("extra_headers")).items()
+                    if key.lower() in {"authorization", "openai-organization", "openai-project"}
+                }
+                videos = TemporaryVideos(client, self.identity.provider, file_headers)
+                await videos.bind(replay.video_uploads)
             if current is not None and self.capabilities.live_screen:
                 live_client = LiveImageClient(client._client, current, self.identity.provider)
                 # with_options rereads OPENAI_CUSTOM_HEADERS, including a foreign Codex account ID.
@@ -709,6 +725,9 @@ class ResponsesAdapter:
             async with closing_async_stream(events):
                 async for event in events:
                     yield event
+            if videos is not None:
+                finished_videos, videos = videos, None
+                await finished_videos.close()
         except sdk_failures() as error:
             failure = provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint)
             self._record_codex_failure(failure, auth, allowance_scope, error)
@@ -730,6 +749,9 @@ class ResponsesAdapter:
                     dispatched if request.rejected_inline_files is not None else None,
                 )
             if live_client is None or not live_client.attempted:
+                if videos is not None:
+                    videos.without_ids(failure)
+                    raise failure from None
                 raise failure from (None if managed else error)
             screen_failure = failure
         except ProviderError as failure:
@@ -739,6 +761,8 @@ class ResponsesAdapter:
             else:
                 self._record_codex_failure(failure, auth, allowance_scope)
             self._marked(failure, dashboard=managed and not personal)
+            if videos is not None:
+                videos.without_ids(failure)
             if live_client is None or not live_client.attempted:
                 raise
             screen_failure = failure
@@ -778,6 +802,8 @@ class ResponsesAdapter:
                     yield event
             return
         finally:
+            if videos is not None:
+                await videos.close()
             if allowance_scope is not None and not completed:
                 invalidate_included_usage(allowance_scope)
         # Keep the failure class and status, not provider echoes or transport frames. Raising inside

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import http.client
 import importlib
@@ -137,6 +138,7 @@ _USAGE = {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54}
 _RESPONSE_USAGE = {"input_tokens": 42, "output_tokens": 12, "total_tokens": 54}
 _OPENAI_CHAT = {"provider": "openai", "api": "chat_completions", "id": "gpt-6-astra", "api_key": "test-key"}
 _OPENAI_RESPONSES = {"provider": "openai", "api": "responses", "id": "gpt-6-astra", "api_key": "test-key"}
+_ASTRA_RESPONSES = {**_OPENAI_RESPONSES, "id": "gpt-6.3-astra"}
 _CALL_ID = "call_1"
 _CALL = {"id": _CALL_ID, "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
 # A new id a Chat turn stores a call under: when its server sent none, or one outside the id rule Chat requests keep.
@@ -1949,8 +1951,251 @@ async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_vide
     assert built.body(2)["input"][0]["content"] == "Plain"
 
 
-def test_video_omitted_media_is_enabled_only_on_openrouter_routes(tmp_path: Path) -> None:
-    """OpenRouter Chat and Responses admit video, while OpenAI and other Chat routes keep video omitted."""
+@pytest.mark.asyncio
+async def test_llama_cpp_sends_native_video(tmp_path: Path) -> None:
+    """llama.cpp takes the original bytes in a Chat video_url part."""
+    config = {"provider": "llama_cpp", "id": "glimmer"}
+    built = _Built(tmp_path, config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    video = Video(id="att_clip", content=b"clip", mime_type="video/mp4")
+
+    await _turn(built, ModelRequest(messages=[Message(role="user", content="Watch", videos=[video])]))
+
+    assert built.body()["messages"][0]["content"] == [
+        {"type": "text", "text": "Watch"},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,Y2xpcA=="}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "codex"])
+async def test_astra_responses_sends_inline_audio_with_image(tmp_path: Path, provider: str) -> None:
+    """Responses sends audio as a data URL alongside the other attachments, but does not replay answered audio."""
+    config = (
+        _ASTRA_RESPONSES
+        if provider == "openai"
+        else {
+            "provider": "codex",
+            "id": "gpt-6.3-astra",
+            "extra_kwargs": {"codex_home": "<codex_home>"},
+        }
+    )
+    built = _Built(tmp_path, config, _responses_reply(*_text_events("ok"), _completed()))
+    clip = tmp_path / "opaque.bin"
+    clip.write_bytes(b"clip")
+    message = Message(
+        role="user",
+        content="Listen",
+        images=[Image(content=b"image", mime_type="image/png")],
+        audio=[Audio(id="att_clip", filepath=str(clip), mime_type="audio/mpeg")],
+    )
+
+    answer = await _turn(built, ModelRequest(messages=[message]))
+    await _turn(built, ModelRequest(messages=[message, answer.message, Message(role="user", content="Next")]))
+
+    assert built.body()["input"][0]["content"] == [
+        {"type": "input_text", "text": "Listen"},
+        {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
+        {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,Y2xpcA=="},
+    ]
+    assert _ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]
+    assert "input_audio" not in json.dumps(built.body(1))
+
+
+def _files_reply(file_id: str) -> httpx.Response:
+    return httpx.Response(200, json={"id": file_id, "object": "file", "purpose": "user_data"})
+
+
+@pytest.mark.asyncio
+async def test_astra_hosted_video_is_temporary_and_reuploaded_from_history(tmp_path: Path) -> None:
+    """Each request that includes video uses a fresh upload, with neither reference nor read output saved for replay."""
+    outputs = [
+        {"type": "video_read_call", "file_id": "file-first", "call_id": "vread"},
+        {"type": "video_read_call_output", "output": {"frames": ["private frames"]}, "call_id": "vread"},
+    ]
+    wire = Wire(
+        _files_reply("file-first"),
+        encoded_response(_responses_reply(*_text_events("Saw video"), _completed(outputs))),
+        httpx.Response(200, json={"id": "file-first", "deleted": True, "object": "file"}),
+        _files_reply("file-next"),
+        encoded_response(_responses_reply(*_text_events("Saw it again"), _completed())),
+        httpx.Response(200, json={"id": "file-next", "deleted": True, "object": "file"}),
+    )
+    config = {**_ASTRA_RESPONSES, "extra_kwargs": {"extra_body": {"tools": [{"type": "web_search"}]}}}
+    provider = pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond))
+    clip = tmp_path / "private-upload.mp4"
+    clip.write_bytes(b"pretend-video-bytes")
+    message = Message(role="user", content="Watch", videos=[Video(id="att_video", filepath=str(clip))])
+    observed: list[str] = []
+
+    async def on_send(body: dict[str, Any]) -> None:
+        observed.append(json.dumps(body))
+
+    request = ModelRequest(messages=[message], on_send=on_send)
+    assert provider.request_tokens(request) > 0
+    assert provider.context_key(request) is not None
+    assert not wire.requests
+    with bind_request_headers(lambda: {"OpenAI-Project": "project-test"}):
+        result = await complete(provider, request)
+        await complete(provider, replace(request, messages=[message, result.message, _user("Again")]))
+
+    assert [(req.method, req.url.path) for req in wire.requests] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/responses"),
+        ("DELETE", "/v1/files/file-first"),
+        ("POST", "/v1/files"),
+        ("POST", "/v1/responses"),
+        ("DELETE", "/v1/files/file-next"),
+    ]
+    assert {req.headers["openai-project"] for req in wire.requests} == {"project-test"}
+    for upload_index, file_id in [(0, "file-first"), (3, "file-next")]:
+        upload = wire.requests[upload_index].content
+        assert b"pretend-video-bytes" in upload
+        assert b"private-upload" not in upload
+        assert b'name="expires_after[seconds]"\r\n\r\n3600' in upload
+        assert b'name="purpose"\r\n\r\nuser_data' in upload
+        body = wire.body(upload_index + 1)
+        assert body["store"] is False
+        assert "previous_response_id" not in body
+        assert body["tools"] == [{"type": "web_search"}, {"type": "video_read", "execution": "server"}]
+        assert body["input"][0]["content"][1] == {
+            "type": "input_video_reference",
+            "execution": "server",
+            "file_id": file_id,
+        }
+    for value in (*observed, json.dumps(result.message.provider_data), json.dumps(wire.body(4))):
+        assert all(private not in value for private in ("file-first", "private frames", "private-upload"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"extra_kwargs": {"store": False}},
+        {"extra_kwargs": {"request_params": {"tool_choice": "none"}}},
+        {"tags": ["zdr"]},
+        {"extra_kwargs": {"extra_body": {"input": "authored"}}},
+        {"extra_kwargs": {"client_params": {"base_url": "https://proxy.example/v1"}}},
+        {"id": "gpt-6.2-sol"},
+        {"provider": "codex", "api": None, "extra_kwargs": {"codex_home": "<codex_home>"}},
+    ],
+)
+async def test_astra_hosted_video_never_uploads_on_inapplicable_routes(tmp_path: Path, change: dict[str, Any]) -> None:
+    """No Files request runs for overridden input, a nonofficial route, ZDR, or an unsupported model."""
+    built = _Built(tmp_path, {**_ASTRA_RESPONSES, **change}, _responses_reply(*_text_events("OK"), _completed()))
+    await _turn(built, ModelRequest(messages=[Message(role="user", content="Watch", videos=[Video(content=b"clip")])]))
+    assert len(built.requests) == 1
+    assert built.requests[0].url.path.endswith("/responses")
+    assert "video_read" not in json.dumps(built.body())
+
+
+@pytest.mark.asyncio
+async def test_astra_tool_free_request_does_not_upload_video(tmp_path: Path) -> None:
+    """A request that forbids tools cannot inspect hosted video or send a file to the Files API."""
+    built = _Built(tmp_path, _ASTRA_RESPONSES, _responses_reply(*_text_events("OK"), _completed()))
+    message = Message(role="user", content="Watch", videos=[Video(content=b"clip")])
+    await _turn(built, ModelRequest(messages=[message]).without_tools())
+
+    assert [request.url.path for request in built.requests] == ["/v1/responses"]
+    assert "Video not inspected" in json.dumps(built.body())
+    assert "video_read" not in json.dumps(built.body())
+    assert "input_video_reference" not in json.dumps(built.body())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect_upload", [False, True])
+async def test_astra_hosted_video_cannot_redirect_to_another_origin(tmp_path: Path, redirect_upload: bool) -> None:
+    """A 307 cannot move either the original bytes or the reference off the admitted destination."""
+    redirect = httpx.Response(307, headers={"Location": "https://unapproved.example/video"})
+    replied = encoded_response(_responses_reply(*_text_events("OK"), _completed()))
+    deleted = httpx.Response(200, json={"id": "file-first", "deleted": True, "object": "file"})
+    wire = Wire(*([redirect] if redirect_upload else [_files_reply("file-first"), redirect, deleted]), replied)
+    runtime = replace(_runtime(tmp_path), http_client=wire.client)
+    wire.client.follow_redirects = True
+    provider = pipeline_provider(build_provider(ModelConfig(**_ASTRA_RESPONSES), runtime))
+    message = Message(role="user", content="Watch", videos=[Video(content=b"clip")])
+
+    await complete(provider, ModelRequest(messages=[message]))
+
+    assert {request.url.host for request in wire.requests} == {"api.openai.com"}
+    assert [request.url.path for request in wire.requests] == [
+        "/v1/files",
+        *([] if redirect_upload else ["/v1/responses", "/v1/files/file-first"]),
+        "/v1/responses",
+    ]
+    assert _FALLBACK_MARKER in json.dumps(wire.body())
+
+
+@pytest.mark.asyncio
+async def test_astra_cancellation_during_upload_still_deletes_the_file(tmp_path: Path) -> None:
+    """Cancellation after the upload starts awaits its ID for cleanup without sending a model request."""
+    started, finish_upload = asyncio.Event(), asyncio.Event()
+    calls: list[tuple[str, str]] = []
+
+    async def respond(req: httpx2.Request) -> httpx2.Response:
+        calls.append((req.method, req.url.path))
+        if req.method == "POST":
+            started.set()
+            await finish_upload.wait()
+            return httpx2.Response(200, json={"id": "file-owned", "object": "file", "purpose": "user_data"})
+        return httpx2.Response(200, json={"id": "file-owned", "deleted": True, "object": "file"})
+
+    runtime = replace(_runtime(tmp_path), http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
+    provider = build_provider(ModelConfig(**_ASTRA_RESPONSES), runtime)
+    message = Message(role="user", content="Watch", videos=[Video(content=b"video")])
+    task = asyncio.create_task(complete(provider, ModelRequest(messages=[message])))
+    await asyncio.wait_for(started.wait(), timeout=3)
+    task.cancel()
+    finish_upload.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == [("POST", "/v1/files"), ("DELETE", "/v1/files/file-owned")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_upload", [False, True])
+async def test_astra_rejection_keeps_image_and_deletes_only_owned_files(tmp_path: Path, reject_upload: bool) -> None:
+    """An upload or model rejection keeps the other media and removes every temporary reference from the retry."""
+    rejected = httpx.Response(
+        400,
+        json={
+            "error": {
+                "message": "Invalid video: file-first",
+                "type": "invalid_request_error",
+                "param": "input[0].content[2]",
+            },
+        },
+    )
+    prepared = (
+        []
+        if reject_upload
+        else [
+            _files_reply("file-first"),
+            rejected,
+            httpx.Response(200, json={"id": "file-first", "deleted": True, "object": "file"}),
+        ]
+    )
+    wire = Wire(*(prepared or [rejected]), encoded_response(_responses_reply(*_text_events("No clip"), _completed())))
+    provider = pipeline_provider(openai_family_adapter(_ASTRA_RESPONSES, tmp_path, wire.respond))
+    message = Message(
+        role="user",
+        content="Watch",
+        images=[Image(content=b"photo")],
+        videos=[Video(id="att_clip", content=b"video")],
+    )
+    await complete(provider, ModelRequest(messages=[message]))
+
+    assert [req.url.path for req in wire.requests] == [
+        "/v1/files",
+        *([] if reject_upload else ["/v1/responses", "/v1/files/file-first"]),
+        "/v1/responses",
+    ]
+    assert [part["type"] for part in wire.body()["input"][0]["content"]] == ["input_text", "input_image"]
+    assert _FALLBACK_MARKER in wire.body()["input"][0]["content"][0]["text"]
+
+
+def test_video_capabilities_for_existing_routes(tmp_path: Path) -> None:
+    """OpenRouter and llama.cpp admit video while unsupported models and Chat routes omit it."""
     runtime = _runtime(tmp_path)
     or_chat = build_provider(ModelConfig(provider="openrouter", id="google/gemini-4-neon"), runtime).capabilities
     or_resp = build_provider(
@@ -1975,7 +2220,8 @@ def test_video_omitted_media_is_enabled_only_on_openrouter_routes(tmp_path: Path
     assert (or_resp.omitted_media, or_resp.url_media) == (frozenset({"audio"}), frozenset({"file", "image"}))
     assert "video" in openai_chat.omitted_media
     assert openai_resp.omitted_media == frozenset({"audio", "video"})
-    for route in ("azure", "deepseek", "zai", "llama_cpp", "kimi", "groq", "cerebras"):
+    assert "video" not in build_provider(ModelConfig(provider="llama_cpp", id="m"), runtime).capabilities.omitted_media
+    for route in ("azure", "deepseek", "zai", "kimi", "groq", "cerebras"):
         assert "video" in build_provider(ModelConfig(provider=route, id="m"), runtime).capabilities.omitted_media
 
 

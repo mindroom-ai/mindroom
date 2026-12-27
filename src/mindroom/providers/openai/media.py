@@ -26,9 +26,11 @@ __all__ = [
     "chat_image_part",
     "chat_video_part",
     "file_part_name",
+    "responses_audio_part",
     "responses_file_part",
     "responses_image_part",
     "responses_video_part",
+    "video_mime_type",
 ]
 
 
@@ -83,7 +85,33 @@ def chat_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
     }
 
 
-def _video_mime_type(video: Video) -> str:
+def responses_audio_part(audio: Audio, *, provider: str) -> dict[str, Any] | None:
+    """Return the original audio as an inline Responses ``input_audio`` URL."""
+    data = (
+        audio.content
+        if audio.filepath is None
+        else read_media_bytes(
+            audio.filepath,
+            media_id=audio.id,
+            kind="audio",
+            provider=provider,
+        )
+    )
+    if not data:
+        return None
+    mime_type = canonical_mime_type(audio.mime_type)
+    if not mime_type or not mime_type.startswith("audio/"):
+        name = f"audio.{audio.format.strip().lstrip('.')}" if audio.format else audio.filepath or "audio.wav"
+        mime_type = named_mime_type(name) or "audio/wav"
+    mime_type = {"audio/mp3": "audio/mpeg", "audio/x-wav": "audio/wav", "audio/x-m4a": "audio/mp4"}.get(
+        mime_type,
+        mime_type,
+    )
+    return {"type": "input_audio", "audio_url": f"data:{mime_type};base64,{base64.b64encode(data).decode()}"}
+
+
+def video_mime_type(video: Video) -> str:
+    """Return a video MIME from its declaration, format, or path, defaulting to MP4."""
     if (declared := canonical_mime_type(video.mime_type)) and declared.startswith("video/"):
         return declared
     if video.format and (fmt := video.format.strip().lstrip(".").lower()):
@@ -103,7 +131,7 @@ def _video_url(video: Video, provider: str) -> str | None:
         data = read_media_bytes(video.filepath, media_id=video.id, kind="video", provider=provider)
     if not data:
         return None
-    return f"data:{_video_mime_type(video)};base64,{base64.b64encode(data).decode('utf-8')}"
+    return f"data:{video_mime_type(video)};base64,{base64.b64encode(data).decode('utf-8')}"
 
 
 def chat_video_part(video: Video, *, provider: str) -> dict[str, Any] | None:

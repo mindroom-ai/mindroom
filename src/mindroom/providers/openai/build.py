@@ -164,6 +164,7 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "llama_cpp": _ChatRoute(
         api_key_env=None,
         base_url="http://127.0.0.1:8080/v1",
+        omitted_media=frozenset(),
         accepted=CHAT_FIELDS | {"replay_reasoning_content"},
     ),
     "kimi": _ChatRoute(
@@ -522,6 +523,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
     capabilities = Capabilities(
         structured_output=structured_output,
         omitted_media=route.omitted_media,
+        media_protocol="chat",
         url_media=frozenset({"image"}),
         provider_default_sampling=_provider_default_sampling(sent_model_id or identity.id),
         prompt_cache=configured_prompt_cache_policy(model_config),
@@ -745,6 +747,17 @@ def _build_responses(
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
     fixed_model_id = sent_model_id or ""
+    official_openai = route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT
+    inline_audio = fixed_model_id == "gpt-6.3-astra" and (official_openai or endpoint == CODEX_BASE_URL)
+    hosted_video = (
+        inline_audio
+        and official_openai
+        # The Files API is not eligible for Zero Data Retention.
+        and store is not False
+        and "zdr" not in model_config.tags
+        and settings.effective_body_field("tool_choice") != "none"
+        and not settings.has_body_overrides(("input", "previous_response_id", "conversation", "background"))
+    )
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
         store = False
@@ -765,7 +778,10 @@ def _build_responses(
     )
     capabilities = Capabilities(
         structured_output="native",
-        omitted_media=frozenset({"audio"}) if openrouter else frozenset({"audio", "video"}),
+        omitted_media=frozenset(
+            kind for kind, enabled in (("audio", inline_audio), ("video", openrouter or hosted_video)) if not enabled
+        ),
+        media_protocol="responses",
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
         native_tool_search=openai_native_tool_search_supported(wire_route, fixed_model_id, base_url=base_url),
@@ -781,6 +797,7 @@ def _build_responses(
         explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
+        hosted_video=hosted_video,
     )
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)

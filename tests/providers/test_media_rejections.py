@@ -444,6 +444,32 @@ async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_g
     assert not sends(second, b"mp4 video")
 
 
+@pytest.mark.asyncio
+async def test_learned_video_rejection_stays_on_the_provider_and_wire_that_rejected_it(tmp_path: Path) -> None:
+    """A Chat rejection cannot suppress video on Responses or another provider, even with the same model and URL."""
+    config = {"provider": "openrouter", "id": "same-model-video", "api_key": "test-key"}
+    chat, responses = FAMILIES["openai_chat"], FAMILIES["openai_responses"]
+    reject = httpx.Response(400, json={"error": {"message": "This model does not support video input"}})
+    chat_wire = Wire(reject, chat.reply(), chat.reply())
+    chat_provider = pipeline_provider(replace(chat, config=config).adapter(tmp_path, chat_wire))
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, videos=[Video(content=b"clip")])])
+
+    await complete(chat_provider, request)
+    await complete(chat_provider, request)
+    assert [sends(chat_wire.body(index), b"clip") for index in range(3)] == [True, False, False]
+    for family, route_config, part in [
+        (responses, {**config, "api": "responses"}, "input_video"),
+        (
+            chat,
+            {**config, "provider": "llama_cpp", "extra_kwargs": {"base_url": OPENROUTER_BASE_URL_DEFAULT}},
+            "video_url",
+        ),
+    ]:
+        wire = Wire(family.reply())
+        await complete(pipeline_provider(replace(family, config=route_config).adapter(tmp_path, wire)), request)
+        assert user_parts(wire.body())[1]["type"] == part
+
+
 def _webp_photo(*, animated: bool = False) -> Image:
     from PIL import Image as PILImage  # noqa: PLC0415
 

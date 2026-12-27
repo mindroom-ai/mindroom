@@ -9,7 +9,11 @@ import openai
 from openai._base_client import _merge_mappings
 from openai._utils._json import openapi_dumps
 
+from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
+
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from openai._models import FinalRequestOptions
 
 __all__ = ["AsyncOpenAI"]
@@ -45,6 +49,12 @@ class AsyncOpenAI(openai.AsyncOpenAI):
     async def _prepare_options(self, options: FinalRequestOptions) -> FinalRequestOptions:
         options = await super()._prepare_options(options)
         body = options.json_data
+        if str(self.base_url).rstrip("/") == OPENAI_BASE_URL_DEFAULT and (
+            options.url == "/files"
+            or options.url.startswith("/files/")
+            or (options.url == "/responses" and _hosted_video(options.extra_json))
+        ):
+            options = options.model_copy(update={"follow_redirects": False})
         # The SDK builds the multipart form of a request with files or a multipart content type from the mapping, and
         # refuses a request that also has content.
         if (
@@ -59,3 +69,12 @@ class AsyncOpenAI(openai.AsyncOpenAI):
         options.content = await asyncio.to_thread(_encoded_body, body)
         options.json_data = options.extra_json = None
         return options
+
+
+def _hosted_video(body: Mapping[str, object] | None) -> bool:
+    # The adapter moves the effective tools to extra_json for the SDK's large-field fast path.
+    tools = (body or {}).get("tools")
+    return isinstance(tools, (list, tuple)) and any(
+        isinstance(tool, dict) and tool.get("type") == "video_read" and tool.get("execution") == "server"
+        for tool in tools
+    )
