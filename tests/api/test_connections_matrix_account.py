@@ -8,7 +8,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock
 
 import httpx
@@ -39,7 +39,12 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    import nio
+
     from mindroom.constants import RuntimePaths
+    from mindroom.custom_tools.matrix_user_authority import MatrixUserActor
+    from mindroom.custom_tools.matrix_user_writes import MatrixUserWrite
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
@@ -67,6 +72,7 @@ class _Homeserver:
     account: str = _ALICE
     device_id: str = ""
     poll_error: str | None = None
+    poll_failure: int | None = None
     register_status: int = 201
     revoke_status: int = 200
     sync_error: dict[str, object] | None = None
@@ -76,7 +82,7 @@ class _Homeserver:
     refresh_error: int | str | None = None
     whoami_calls: int = 0
     mismatch_device: bool = False
-    foreign_endpoint: bool = False
+    foreign_endpoint: Literal["unused", "token"] | None = None
     redirect_calls: int = 0
     refreshes: list[str] = field(default_factory=list)
     revocations: list[str] = field(default_factory=list)
@@ -98,10 +104,14 @@ class _Homeserver:
                         "issuer": self.origin,
                         "registration_endpoint": f"{self.origin}/register",
                         "device_authorization_endpoint": f"{self.origin}/device",
-                        "token_endpoint": f"{self.origin}/token",
+                        "token_endpoint": (
+                            "https://elsewhere.example.test/token"
+                            if self.foreign_endpoint == "token"
+                            else f"{self.origin}/token"
+                        ),
                         "revocation_endpoint": f"{self.origin}/revoke",
                         "jwks_uri": "https://elsewhere.example.test/keys"
-                        if self.foreign_endpoint
+                        if self.foreign_endpoint == "unused"
                         else f"{self.origin}/keys",
                     },
                 )
@@ -148,6 +158,12 @@ class _Homeserver:
                     )
                 assert form["grant_type"] == "urn:ietf:params:oauth:grant-type:device_code"
                 assert form["device_code"] == "private-device-code"
+                if (status := self.poll_failure) is not None:
+                    self.poll_failure = None
+                    if not status:
+                        assert request.transport is not None
+                        request.transport.abort()
+                    return web.Response(status=status or 500)
                 if self.poll_error:
                     return web.json_response({"error": self.poll_error}, status=400)
                 access, refresh = self.login_tokens
@@ -378,6 +394,7 @@ async def test_connect_refresh_restart_and_disconnect(
     [
         ("account", f"Sign in as {_ALICE}"),
         ("device", f"Sign in as {_ALICE}"),
+        ("account-and-revoke", f"Sign in as {_ALICE}"),
         ("access_denied", "denied"),
         ("expired_token", "expired"),
     ],
@@ -389,8 +406,10 @@ async def test_failed_approval_saves_nothing(
     error: str,
 ) -> None:
     client, paths = portal
-    if mode == "account":
+    if mode.startswith("account"):
         homeserver.account = _BOB
+        if mode == "account-and-revoke":
+            homeserver.revoke_status = 502
     elif mode == "device":
         homeserver.mismatch_device = True
     else:
@@ -399,7 +418,11 @@ async def test_failed_approval_saves_nothing(
     assert status["state"] == "disconnected"
     assert error in status["error"]
     assert not list((paths.storage_root / "matrix_account_logins").glob("*.json"))
-    assert homeserver.revocations == (["old-refresh", "old-access"] if mode in {"account", "device"} else [])
+    if mode == "account-and-revoke":
+        assert "could not be revoked" in status["error"]
+    assert homeserver.revocations == (
+        ["old-refresh", "old-access"] if mode.startswith("account") or mode == "device" else []
+    )
 
 
 @pytest.mark.asyncio
@@ -408,14 +431,28 @@ async def test_registration_refusal_and_unsafe_metadata(
     homeserver: _Homeserver,
 ) -> None:
     client, _ = portal
+    homeserver.foreign_endpoint = "unused"
+    assert (await _get(client))["available"]
     homeserver.register_status = 403
     status = (await client.post(_PATH, headers=_identity(_ALICE), json={})).json()
     assert not status["available"]
     assert "HTTP 403" in status["reason"]
     assert "administrator" in status["error"]
     assert homeserver.device_id == ""
-    homeserver.foreign_endpoint = True
+    homeserver.foreign_endpoint = "token"
     assert "issuer's origin" in (await _get(client))["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [0, 503], ids=["connection-lost", "server-restarting"])
+async def test_poll_survives_transient_failure(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+    failure: int,
+) -> None:
+    client, _ = portal
+    homeserver.poll_failure = failure
+    assert (await _login(client))["state"] == "connected"
 
 
 @pytest.mark.asyncio
@@ -466,7 +503,9 @@ async def test_gate_cancel_and_saved_entry(portal: tuple[httpx.AsyncClient, Runt
     assert (await client.get(_PATH, headers=_identity(_BOB))).status_code == 404
     assert (await _get(client))["state"] == "connected"
     assert (await client.post(_PATH, headers=_identity(_ALICE), json={})).status_code == 404
-    assert (await client.delete(_PATH, headers=_identity(_ALICE))).json()["state"] == "disconnected"
+    status = (await client.delete(_PATH, headers=_identity(_ALICE))).json()
+    assert status["state"] == "disconnected"
+    assert not status["available"]
 
 
 @pytest.mark.asyncio
@@ -578,6 +617,38 @@ async def test_bad_401_does_not_retry_or_change_the_slot(
     assert "try again" in result["message"]
     assert homeserver.operation_tokens == ["Bearer new-access"]
     assert slot.read_bytes() == saved
+
+
+@pytest.mark.asyncio
+async def test_soft_logout_after_success_does_not_mask_write(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    homeserver: _Homeserver,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, paths = portal
+    await _login(client)
+    homeserver.sync_error = {"errcode": "M_UNKNOWN_TOKEN", "soft_logout": True}
+    write = MatrixUserTools._write
+
+    async def write_then_check(
+        self: MatrixUserTools,
+        matrix: nio.AsyncClient,
+        actor: MatrixUserActor,
+        turn: ToolRuntimeContext,
+        action: MatrixUserWrite,
+    ) -> dict[str, object]:
+        result = await write(self, matrix, actor, turn, action)
+        await matrix.sync()
+        return result
+
+    monkeypatch.setattr(MatrixUserTools, "_write", write_then_check)
+    result = await _tool(paths, send=True)
+    assert len(homeserver.sends) == 1
+    assert result["status"] == "ok"
+    assert homeserver.refreshes == ["old-refresh"]
+    homeserver.sync_error = None
+    assert (await _tool(paths))["status"] == "ok"
+    assert homeserver.refreshes == ["old-refresh", "new-refresh"]
 
 
 @pytest.mark.asyncio

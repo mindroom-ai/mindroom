@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -84,6 +85,7 @@ async def disconnect(request: Request, owner: _CurrentOwner, _body: EmptyMutatio
     """Cancel any pending login and disconnect this person's saved grant."""
     require_connections_api_mutation(request)
     try:
-        return await MATRIX_LOGINS.disconnect(owner.runtime_paths, owner.owner.authenticated_user_id)
+        status = await MATRIX_LOGINS.disconnect(owner.runtime_paths, owner.owner.authenticated_user_id)
     except OSError:
         raise HTTPException(503, "Could not delete the saved Matrix login.", headers=CONNECTIONS_HEADERS) from None
+    return status if _can_connect(owner) else replace(status, available=False)

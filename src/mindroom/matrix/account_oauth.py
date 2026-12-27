@@ -7,7 +7,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated
 
 import httpx
 from pydantic import BaseModel, Field, PositiveInt, StringConstraints
@@ -113,14 +113,15 @@ async def discover(client: httpx.AsyncClient, homeserver: str) -> _Metadata:
     try:
         response = await client.get(f"{homeserver}/_matrix/client/v1/auth_metadata")
         response.raise_for_status()
-        fields: dict[str, Any] = response.json()
-        metadata = _Metadata.model_validate(fields)
+        metadata = _Metadata.model_validate(response.json())
         origin = _https_origin(metadata.issuer)
-        for key, value in fields.items():
-            if value is not None and key.endswith(("_endpoint", "_uri")):
-                if not isinstance(value, str):
-                    raise ValueError
-                _endpoint(value, origin)
+        for endpoint in (
+            metadata.registration_endpoint,
+            metadata.device_authorization_endpoint,
+            metadata.token_endpoint,
+            metadata.revocation_endpoint,
+        ):
+            _endpoint(endpoint, origin)
     except _NETWORK_ERRORS:
         raise MatrixAccountUnavailableError(_NO_DEVICE) from None
     if (metadata.grant_types_supported is not None and _DEVICE_GRANT not in metadata.grant_types_supported) or (
@@ -222,7 +223,7 @@ class MatrixGrant(BaseModel):
         _endpoint(self.revocation_endpoint, origin)
 
 
-async def poll(
+async def poll(  # noqa: C901 - keep RFC 8628 timing and provider outcomes together
     client: httpx.AsyncClient,
     pending: _PendingDevice,
     cancelled: asyncio.Event,
@@ -248,7 +249,9 @@ async def poll(
                     "device_code": pending.device.device_code,
                 },
             )
-        except httpx.TimeoutException:
+        except httpx.TransportError:
+            response = None
+        if response is None or response.is_server_error:
             interval *= 2
             continue
         if response.is_success:

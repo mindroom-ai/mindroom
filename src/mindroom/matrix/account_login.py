@@ -70,6 +70,14 @@ class MatrixLoginTemporaryError(MatrixAccountError):
     """The saved login was not refused and can be tried again."""
 
 
+def _needs_reconnect(grant: MatrixGrant, homeserver: str, *, margin: float = 0) -> bool:
+    return (
+        grant.rejected
+        or grant.homeserver != homeserver
+        or (grant.refresh_token is None and grant.expires_at is not None and grant.expires_at <= time.time() + margin)
+    )
+
+
 async def _unknown_token(response: ClientResponse) -> Literal["expired", "rejected"] | None:
     # Peek at a small error body and put the bytes back for nio and streaming readers.
     limit = 16_384
@@ -262,13 +270,7 @@ class _MatrixLoginManager:
         except MatrixLoginReconnectError:
             state = "reconnect"
         if grant is not None:
-            expired_without_refresh = (
-                grant.refresh_token is None and grant.expires_at is not None and grant.expires_at <= time.time()
-            )
-            if grant.rejected or grant.homeserver != self._home(paths) or expired_without_refresh:
-                state = "reconnect"
-            else:
-                state = "connected"
+            state = "reconnect" if _needs_reconnect(grant, self._home(paths)) else "connected"
         error, recent_reason, deadline = self._recent.get(owner, (None, None, 0))
         if deadline > time.monotonic():
             reason = reason or recent_reason
@@ -351,27 +353,31 @@ class _MatrixLoginManager:
         client: httpx.AsyncClient,
         grant: MatrixGrant,
     ) -> None:
+        error = None
         try:
             if login.cancelled.is_set():
                 return
             if not await account_oauth.whoami_matches(client, grant):
-                msg = f"Sign in as {owner.user_id}; the homeserver returned a different account or device."
-                raise MatrixAccountError(msg)
-            async with self._uses.setdefault(owner, asyncio.Lock()):
-                previous = None
-                if login.cancelled.is_set():
-                    return
-                with suppress(MatrixLoginReconnectError):
-                    previous = await asyncio.to_thread(_load, paths, owner)
-                if login.cancelled.is_set():
-                    return
-                await run_blocking_until_complete(_save, paths, owner, grant)
-                login.saved = True
-                if previous is not None and not await account_oauth.revoke(client, previous):
-                    self._note(owner, "The new login is connected, but the previous Matrix login could not be revoked.")
+                error = f"Sign in as {owner.user_id}; the homeserver returned a different account or device."
+            else:
+                async with self._uses.setdefault(owner, asyncio.Lock()):
+                    previous = None
+                    if login.cancelled.is_set():
+                        return
+                    with suppress(MatrixLoginReconnectError):
+                        previous = await asyncio.to_thread(_load, paths, owner)
+                    if login.cancelled.is_set():
+                        return
+                    await run_blocking_until_complete(_save, paths, owner, grant)
+                    login.saved = True
+                    if previous is not None and not await account_oauth.revoke(client, previous):
+                        self._note(owner, "The new login is connected, but the old Matrix login could not be revoked.")
         finally:
             if not login.saved and not await account_oauth.revoke(client, grant):
-                self._note(owner, "The unused Matrix login could not be revoked. Remove it from your Matrix devices.")
+                warning = "The unused Matrix login could not be revoked. Remove it from your Matrix devices."
+                error = f"{error} {warning}" if error else warning
+            if error:
+                self._note(owner, error)
 
     async def _cancel(self, owner: _Owner) -> None:
         login = self._active.get(owner)
@@ -428,33 +434,37 @@ class _MatrixLoginManager:
         async with self._uses.setdefault(owner, asyncio.Lock()):
             grant = await asyncio.to_thread(_load, paths, owner)
             if grant is not None:
-                if grant.rejected or grant.homeserver != self._home(paths):
+                if _needs_reconnect(grant, self._home(paths), margin=5):
                     raise MatrixLoginReconnectError
-                if grant.expires_at is not None and grant.expires_at <= time.time() + 5:
-                    if grant.refresh_token is None:
-                        raise MatrixLoginReconnectError
+                expires = grant.expires_at
+                if grant.refresh_token is not None and expires is not None and expires <= time.time() + 5:
                     grant = await run_coroutine_until_complete(self._refresh(paths, owner, grant))
                 client = _client(paths, grant, agent_user_id)
+                completed = False
                 try:
                     try:
                         yield client
+                        completed = True
                     finally:
                         await client.close()
                 finally:
+                    error: MatrixAccountError | None = None
                     if client.auth_failure == "rejected":
                         await self._reject(paths, owner, grant)
-                        raise MatrixLoginReconnectError
-                    if client.auth_failure == "expired":
-                        await run_blocking_until_complete(
-                            _save,
-                            paths,
-                            owner,
-                            grant.model_copy(update={"expires_at": 0}),
-                        )
-                        msg = "Your Matrix access token expired; try again."
-                        raise MatrixLoginTemporaryError(msg)
-                    if client.auth_failure == "invalid":
-                        raise MatrixLoginTemporaryError(_BAD_401)
+                        error = MatrixLoginReconnectError()
+                    elif client.auth_failure == "expired":
+                        with suppress(OSError, ValueError):
+                            await run_blocking_until_complete(
+                                _save,
+                                paths,
+                                owner,
+                                grant.model_copy(update={"expires_at": 0}),
+                            )
+                        error = MatrixLoginTemporaryError("Your Matrix access token expired; try again.")
+                    elif client.auth_failure == "invalid":
+                        error = MatrixLoginTemporaryError(_BAD_401)
+                    if error is not None and not completed:
+                        raise error
                 return
         yield None
 
