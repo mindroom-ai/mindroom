@@ -15,7 +15,7 @@ from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.models import TOOL_PRESETS, ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
-from mindroom.custom_tools.ui_destinations import validate_ui_destination
+from mindroom.custom_tools.ui_destinations import settings_destination_call, validate_ui_destination
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
 from mindroom.tool_system.placement import primary_owns_tool_settings
@@ -23,6 +23,8 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import build_agent_toolkit_worker_target, build_requester_execution_identity
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mindroom.config.main import Config
     from mindroom.config.personal_agents import PersonalAgentTemplateConfig
     from mindroom.constants import RuntimePaths
@@ -47,6 +49,7 @@ __all__ = [
     "requires_exact_chat_navigation_approval",
     "requires_exact_worker_approval",
     "valid_auto_approve_seconds",
+    "validate_chat_navigation_approval_target",
 ]
 
 AUTO_APPROVE_OPTIONS = (300, 600, 1800)
@@ -333,6 +336,18 @@ def _browser_targets_computer(
     )
 
 
+def validate_chat_navigation_approval_target(tool_name: str, arguments: Mapping[str, object]) -> None:
+    """Reject invalid catalog targets before requesting or claiming scheduled Chat navigation approval."""
+    if tool_name == "open_ui":
+        validate_ui_destination(arguments.get("destination"), arguments.get("params"))
+    elif tool_name == "open_settings":
+        section = arguments.get("section", "general")
+        if not isinstance(section, str):
+            msg = "Use a Settings section name."
+            raise ValueError(msg)
+        validate_ui_destination(*settings_destination_call(section, arguments.get("setting")))
+
+
 def requires_exact_chat_navigation_approval(
     config: Config,
     tool_name: str,
@@ -348,7 +363,7 @@ def requires_exact_chat_navigation_approval(
     if tool_name == "open_ui" or arguments.get("setting") is not None or not isinstance(section, str):
         return True
     try:
-        wire = validate_ui_destination(f"settings/{section}").wire
+        wire = validate_ui_destination(*settings_destination_call(section)).wire
     except ValueError:
         return True
     return wire is None or wire.legacy_action != "open_settings"

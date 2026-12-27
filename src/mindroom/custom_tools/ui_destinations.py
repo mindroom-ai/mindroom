@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ValidatedDestination",
     "search_ui_destinations",
+    "settings_destination_call",
     "ui_settings_sections",
     "validate_ui_destination",
 ]
@@ -318,6 +319,11 @@ def ui_settings_sections() -> list[str]:
         for destination in (entry.id, *entry.aliases)
         if destination.startswith("settings/")
     )
+
+
+def settings_destination_call(section: str, setting: object = None) -> tuple[str, dict[str, object] | None]:
+    """Project the legacy Settings wrapper's arguments into the destination catalog."""
+    return f"settings/{section}", {"setting": setting} if setting is not None else None
 
 
 def _active_settings_target(catalog: _Catalog, params: Mapping[str, str]) -> str:

@@ -81,6 +81,7 @@ from tests.agent_tool_helpers import detached_policy
 from tests.approval_card_helpers import card_is_terminal, pending_card
 from tests.approval_continuation_helpers import approval_continuation
 from tests.auxiliary_shell_helpers import scratch_runtime_paths
+from tests.chat_ui_contract_fixture import make_chat_ui_context, sent_chat_ui_content
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.journal_membership_helpers import admit_room_membership
 from tests.reply_span_helpers import paused_for_approval
@@ -3438,26 +3439,10 @@ async def test_cancelled_task_runs_nothing_and_offers_no_other_way(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "arguments_json"),
-    [
-        ("post_slack_message", '{"channel": "U1", "txet": "typo"}'),
-        ("open_settings", '{"section": "notifcations"}'),
-    ],
-    ids=["argument-name", "settings-section"],
-)
-async def test_misspelled_argument_is_refused_when_scheduling(tool_name: str, arguments_json: str) -> None:
+async def test_misspelled_argument_is_refused_when_scheduling() -> None:
     """An invalid argument is refused up front, before posting an approval card."""
-    context = _tool_context(_gated_config(tool_name))
+    context = _tool_context(_gated_config())
     request = AsyncMock(return_value=True)
-    agent = (
-        _live_agent()
-        if tool_name == "post_slack_message"
-        else _live_agent(
-            toolkit=ChatUITools(),
-            toolkit_name="chat_ui",
-        )
-    )
 
     with (
         scheduled_call_approvals(request_scheduled_call_approval=request),
@@ -3465,31 +3450,101 @@ async def test_misspelled_argument_is_refused_when_scheduling(tool_name: str, ar
         _responders(context.config, "general"),
         pytest.raises(SchedulingError, match="current parameters"),
     ):
-        await agent.call(
-            "schedule_tool_call",
-            tool_name=tool_name,
-            arguments_json=arguments_json,
-            execute_at="2030-01-02T09:00:00-05:00",
-            description="Misspelled argument",
-        )
+        await _schedule_from_tool(arguments_json='{"channel": "U1", "txet": "typo"}')
 
     request.assert_not_awaited()
     context.client.room_put_state.assert_not_awaited()
 
 
+_CHAT_NAVIGATION_SCHEDULE_CASES = (
+    pytest.param("open_settings", '{"section": "notifcations"}', "current parameters", id="misspelled-section"),
+    pytest.param(
+        "open_settings",
+        '{"section": "notifications", "setting": "messageSpacing"}',
+        "Chat destination catalog",
+        id="setting-on-wrong-page",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "settings/unknown"}',
+        "Chat destination catalog",
+        id="unknown-destination",
+    ),
+    pytest.param(
+        "open_settings",
+        '{"section": "general", "setting": "messageSpacing"}',
+        None,
+        id="focused-legacy-alias",
+    ),
+    pytest.param(
+        "open_ui",
+        '{"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}',
+        None,
+        id="focused-destination",
+    ),
+)
+
+
 @pytest.mark.asyncio
-async def test_invalid_stored_settings_section_does_not_spend_scheduled_approval(
+@pytest.mark.parametrize(("tool_name", "arguments_json", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_schedule_chat_navigation_checks_catalog_before_posting_approval(
+    tool_name: str,
+    arguments_json: str,
+    error: str | None,
+) -> None:
+    """Only supported Chat navigation arguments reach the approval card."""
+    context = _tool_context(_gated_config(tool_name))
+    request = AsyncMock(return_value=True)
+    agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+
+    with (
+        scheduled_call_approvals(request_scheduled_call_approval=request),
+        tool_runtime_context(context),
+        _responders(context.config, "general"),
+        pytest.raises(SchedulingError, match=error) if error is not None else nullcontext(),
+    ):
+        await agent.call(
+            "schedule_tool_call",
+            tool_name=tool_name,
+            arguments_json=arguments_json,
+            execute_at="2030-01-02T09:00:00-05:00",
+            description="Open Chat Settings",
+        )
+
+    if error is None:
+        request.assert_awaited_once()
+        assert request.await_args.args[0].arguments_json == canonical_arguments(json.loads(arguments_json))
+        assert request.await_args.kwargs["any_arguments_offered"] is False
+    else:
+        request.assert_not_awaited()
+        context.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_name", "arguments_json", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+async def test_scheduled_chat_navigation_checks_catalog_before_spending_approval(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
+    tool_name: str,
+    arguments_json: str,
+    error: str | None,
 ) -> None:
-    """A previously stored invalid section is refused by the live tool's schema before claiming its approval."""
+    """Valid stored calls send once, and invalid stored arguments leave their approval untouched."""
     journal = journal_database()
     manager = _manager(journal, tmp_path, [])
+    context = make_chat_ui_context(
+        tmp_path,
+        room_id=_ROOM,
+        thread_id=_THREAD,
+        requester_id=_REQUESTER,
+        agent_name="general",
+    )
     binding = replace(
         _binding(),
+        agent_name=context.agent_name,
         toolkit_name="chat_ui",
-        tool_name="open_settings",
-        arguments_json=canonical_arguments({"section": "notifcations"}),
+        tool_name=tool_name,
+        arguments_json=canonical_arguments(json.loads(arguments_json)),
     )
     try:
         assert await manager.request_scheduled_call_approval(
@@ -3501,10 +3556,21 @@ async def test_invalid_stored_settings_section_does_not_spend_scheduled_approval
         assert (await _decide(manager, "approved", scheduled_scope=EXACT_ARGUMENTS)).consumed
         assert await _arm(manager) == "armed"
 
-        result = await _run(manager, _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui"))
+        result = await _run(manager, _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui"), context=context)
 
-        assert "current parameters" in _failed_answer(result)
-        assert await _binding_column(journal, "consumed_at_ns") is None
+        if error is None:
+            assert isinstance(result, str)
+            assert json.loads(result)["status"] == "ok"
+            assert await _binding_column(journal, "outcome") == "completed"
+            context.client.room_send.assert_awaited_once()
+            action = sent_chat_ui_content(context)["io.mindroom.ui_action"]
+            assert isinstance(action, dict)
+            assert action["destination"] == "settings/appearance"
+            assert action["params"] == {"setting": "messageSpacing"}
+        else:
+            assert error in _failed_answer(result)
+            assert await _binding_column(journal, "consumed_at_ns") is None
+            context.client.room_send.assert_not_awaited()
     finally:
         await manager.shutdown()
 

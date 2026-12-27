@@ -16,7 +16,12 @@ import nio
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.custom_tools.ui_destinations import search_ui_destinations, ui_settings_sections, validate_ui_destination
+from mindroom.custom_tools.ui_destinations import (
+    search_ui_destinations,
+    settings_destination_call,
+    ui_settings_sections,
+    validate_ui_destination,
+)
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
@@ -467,11 +472,7 @@ class ChatUITools(Toolkit):
 
     async def open_settings(self, section: str = "general", setting: str | None = None) -> str:
         """Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened."""
-        return await self._open_destination(
-            f"settings/{section}",
-            {"setting": setting} if setting is not None else None,
-            source="open_settings",
-        )
+        return await self._open_destination(*settings_destination_call(section, setting), source="open_settings")
 
     async def open_panel(self, panel: _SidePanel = "members") -> str:
         """Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.
@@ -485,7 +486,7 @@ class ChatUITools(Toolkit):
     async def _open_destination(
         self,
         destination: str,
-        params: dict[str, str] | None,
+        params: object,
         *,
         source: str,
     ) -> str:

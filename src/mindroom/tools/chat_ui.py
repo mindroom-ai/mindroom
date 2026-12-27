@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.custom_tools.ui_destinations import validate_ui_destination
+from mindroom.custom_tools.ui_destinations import settings_destination_call, validate_ui_destination
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
     SetupType,
@@ -71,8 +71,7 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
     section = arguments.get("section", "general")
     if not isinstance(section, str):
         return None
-    setting = arguments.get("setting")
-    resolved = _resolve_call(f"settings/{section}", {"setting": setting} if setting is not None else None)
+    resolved = _resolve_call(*settings_destination_call(section, arguments.get("setting")))
     if resolved is None:
         return None
     sections = _settings_sections(resolved, supplied=section)

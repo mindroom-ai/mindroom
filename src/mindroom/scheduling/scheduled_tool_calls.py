@@ -28,6 +28,7 @@ from mindroom.tool_approval_grants import (
     is_shell_toolkit,
     requires_exact_chat_navigation_approval,
     requires_exact_worker_approval,
+    validate_chat_navigation_approval_target,
 )
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -368,7 +369,7 @@ def _hidden_entrypoint_arguments_valid(
 
 
 def _invalid_arguments(function: ToolFunction, arguments: dict[str, object]) -> str | None:
-    """Return why arguments do not fit the function's current schema, or None."""
+    """Return why arguments do not fit the function's current schema or catalog, or None."""
     schema = dict(function.parameters)
     unknown = set(arguments) - set(schema.get("properties", {}))
     try:
@@ -386,6 +387,11 @@ def _invalid_arguments(function: ToolFunction, arguments: dict[str, object]) -> 
         )
     ):
         return "the arguments do not match the tool's current parameters"
+    if function.registered_toolkit == "chat_ui":
+        try:
+            validate_chat_navigation_approval_target(function.name, arguments)
+        except ValueError:
+            return "the arguments do not match the Chat destination catalog"
     return None
 
 
