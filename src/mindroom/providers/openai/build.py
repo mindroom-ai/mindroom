@@ -789,7 +789,6 @@ def _build_responses(
         explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
-        inline_audio=inline_audio,
     )
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)

@@ -105,7 +105,6 @@ class ResponsesWire:
     default_instructions: str
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
-    inline_audio: bool = False
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
@@ -281,41 +280,41 @@ def _prompt_item(
     message: Message,
     provider: str,
     inline_file_ids: dict[int, str] | None,
-    *,
-    inline_audio: bool,
 ) -> dict[str, Any]:
     """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
-    if isinstance(content := message.content, list):
-        # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
-        item["content"] = [
-            {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
-            for part in content
-        ]
-    elif content is not None:
-        item["content"] = content
-    audio = message.audio if inline_audio else None
-    audio_parts = [part for clip in audio or () if (part := responses_audio_part(clip, provider=provider)) is not None]
-    images = message.images if isinstance(content, str) or audio_parts else None
+    content = message.content
+    # The media pipeline has already omitted the kinds the route does not support.
     media = [
-        *(part for image in images or () if (part := responses_image_part(image, provider=provider)) is not None),
-        *audio_parts,
+        *(
+            part
+            for image in message.images or ()
+            if (part := responses_image_part(image, provider=provider)) is not None
+        ),
+        *(part for clip in message.audio or () if (part := responses_audio_part(clip, provider=provider)) is not None),
         *(
             part
             for video in message.videos or ()
             if (part := responses_video_part(video, provider=provider)) is not None
         ),
     ]
-    if images or media or message.files:
-        content = item.get("content")
-        parts: list[Any] = [*content] if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]
+    for file in message.files or ():
+        if (part := responses_file_part(file, provider=provider)) is not None:
+            media.append(part)
+            if inline_file_ids is not None and "file_data" in part:
+                inline_file_ids[id(part)] = file.id
+    if isinstance(content, list):
+        # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
+        parts = [
+            {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
+            for part in content
+        ]
         parts.extend(media)
-        for file in message.files or ():
-            if (part := responses_file_part(file, provider=provider)) is not None:
-                parts.append(part)
-                if inline_file_ids is not None and "file_data" in part:
-                    inline_file_ids[id(part)] = file.id
         item["content"] = parts
+    elif media or message.files or (message.images and isinstance(content, str)):
+        item["content"] = [{"type": "input_text", "text": content or ""}, *media]
+    elif content is not None:
+        item["content"] = content
     return item
 
 
@@ -336,7 +335,7 @@ def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> l
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
-def _input_items(replay: ResponsesReplay, provider: str, *, inline_audio: bool) -> list[Any]:
+def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
     Another provider's calls carry ids outside the Responses rule, so every message converts after the ids are
@@ -347,7 +346,7 @@ def _input_items(replay: ResponsesReplay, provider: str, *, inline_audio: bool) 
     items: list[Any] = []
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            items.append(_prompt_item(message, provider, replay.inline_file_ids, inline_audio=inline_audio))
+            items.append(_prompt_item(message, provider, replay.inline_file_ids))
         elif message.role == "tool":
             result = tool_result_view(message)
             if result.call_id:
@@ -390,13 +389,12 @@ def _responses_input(
     cache_system_prompt: bool,
     explicit_breakpoint: bool,
     provider: str,
-    inline_audio: bool = False,
 ) -> list[Any]:
     """Return the ``input`` items for one request.
 
     ``provider`` names the adapter in the error for an attachment file that cannot be read.
     """
-    formatted = _input_items(replay, provider, inline_audio=inline_audio)
+    formatted = _input_items(replay, provider)
     if cache_system_prompt and explicit_breakpoint:
         formatted = _with_system_prefix_breakpoint(formatted)
     return formatted
@@ -572,7 +570,6 @@ def responses_request_kwargs(
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
-        inline_audio=wire.inline_audio,
     )
     if request.compact_on_demand:
         formatted_input.append({"type": "compaction_trigger"})

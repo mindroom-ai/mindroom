@@ -513,11 +513,8 @@ def extract_media_caption(
     default: str,
 ) -> str:
     """Extract user caption from Matrix media event content using MSC2530 semantics."""
-    source = event.source
-    content = source.get("content", {}) if isinstance(source, dict) else {}
-    filename = content.get("filename")
     body = event.body
-    if isinstance(filename, str) and filename and isinstance(body, str) and body and filename != body:
+    if isinstance(body, str) and body and media_filename(event) != body:
         return body
     return default
 

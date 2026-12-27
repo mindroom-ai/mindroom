@@ -1586,7 +1586,7 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
 async def test_responses_rejecting_an_extension_leaves_the_continued_response_chained(tmp_path: Path) -> None:
     """Only the files the request sent are named, so the stored response's conversation stays as it was.
 
-    The earlier turn's audio, which Responses never takes, keeps the plain note that turn was stored with.
+    This Responses route omits audio, so the earlier turn keeps the plain note it was stored with.
     """
     earlier = Message(
         role="user",

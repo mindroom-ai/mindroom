@@ -1908,7 +1908,7 @@ async def test_openrouter_chat_sends_video_parts_with_mime_resolution_and_canoni
 
 @pytest.mark.asyncio
 async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_videos(tmp_path: Path) -> None:
-    """OpenRouter Responses sends input_video parts in canonical order and leaves empty-video content untouched."""
+    """OpenRouter Responses sends video in canonical order, leaving out audio and empty videos."""
     clip = tmp_path / "clip.mov"
     clip.write_bytes(b"mov-bytes")
     empty = tmp_path / "empty.mp4"
@@ -1918,6 +1918,7 @@ async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_vide
         role="user",
         content="Inspect",
         images=[Image(content=b"\x89PNG\r\n\x1a\n" + bytes(8), mime_type="image/png")],
+        audio=[Audio(content=b"clip", mime_type="audio/mpeg")],
         videos=[
             Video(content=b"mp4-bytes", mime_type="video/mp4"),
             Video(filepath=str(clip)),
@@ -1933,6 +1934,7 @@ async def test_openrouter_responses_sends_input_video_parts_and_omits_empty_vide
     content = built.body()["input"][0]["content"]
     part_types = [part["type"] for part in content]
     assert part_types == ["input_text", "input_image", "input_video", "input_video", "input_file"]
+    assert _FALLBACK_MARKER in content[0]["text"]
     assert [part["video_url"] for part in content if part["type"] == "input_video"] == [
         f"data:video/mp4;base64,{base64.b64encode(b'mp4-bytes').decode()}",
         f"data:video/quicktime;base64,{base64.b64encode(b'mov-bytes').decode()}",
@@ -2035,6 +2037,35 @@ async def test_astra_responses_omits_video_without_disrupting_audio_or_tools(
     await _turn(built, replace(request, messages=[message, answer.message, result]))
     assert _ANSWERED_AUDIO_MARKER in built.body(1)["input"][0]["content"][0]["text"]
     assert "input_audio" not in json.dumps(built.body(1))
+
+
+@pytest.mark.asyncio
+async def test_astra_responses_keeps_images_when_answered_audio_is_omitted(tmp_path: Path) -> None:
+    """Replaying a block-based turn without its audio still carries its separately declared images."""
+    built = _Built(tmp_path, _ASTRA_RESPONSES, _responses_reply(*_text_events("ok"), _completed()))
+    text = {"type": "text", "text": "Listen and look."}
+    message = Message(
+        role="user",
+        content=[text.copy()],
+        images=[Image(content=b"image", mime_type="image/png")],
+        audio=[Audio(id="att_clip", content=b"clip", mime_type="audio/mpeg")],
+    )
+    request = ModelRequest(messages=[message], portable_replay=True)
+
+    answer = await _turn(built, request)
+    await _turn(built, replace(request, messages=[message, answer.message, _user("Next")]))
+
+    image = {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="}
+    assert built.body()["input"][0]["content"] == [
+        {**text, "type": "input_text"},
+        image,
+        {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,Y2xpcA=="},
+    ]
+    original, omission, kept = built.body(1)["input"][0]["content"]
+    assert original == {**text, "type": "input_text"}
+    assert _ANSWERED_AUDIO_MARKER in omission["text"]
+    assert kept == image
+    assert message.content == [text]
 
 
 @pytest.mark.asyncio

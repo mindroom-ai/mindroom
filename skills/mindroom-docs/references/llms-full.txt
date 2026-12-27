@@ -7217,6 +7217,7 @@ When a provider rejects inline media, MindRoom retries without it and tells the 
 Some provider integrations never send certain media kinds, so MindRoom leaves those out from the start with the same note.
 Video can go directly to models using `google`, `llama_cpp`, or `openrouter`, including OpenRouter's Responses endpoint, when the model supports video input.
 GPT-6.3 Astra receives audio on the official OpenAI Responses API and can receive it on Codex if the subscription endpoint accepts it.
+Other models and endpoints using the Responses API, including OpenRouter, omit inline audio.
 The direct OpenAI and Codex Responses routes omit inline video; the agent can still use the attachment ID to save the original file.
 Claude models do not receive inline audio, Ollama and Groq models receive only images, and Cerebras models receive no media.
 Claude models (the `anthropic`, `vertexai_claude`, and `bedrock_claude` providers) and models using the `google` provider read documents only as PDF or text; other file types, such as Office files and archives, reach them as a note naming the file type.
