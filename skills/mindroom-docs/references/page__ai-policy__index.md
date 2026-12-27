@@ -245,8 +245,9 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
 - **Delegation and subagents:** The child runs under both the caller's and the child's zones.
-- **Personal agents:** Set the zone on the authored agent or the operator-authored `personal_agents.<template>.agent`.
-  It cannot be set through `self_config`, `personal_agents.<template>.users` overrides, or edits to a generated agent.
+- **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
+  A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
+  It cannot be set through `self_config` or edits to a generated agent.
 - **Inbound Matrix voice messages:** Before choosing a responder, MindRoom applies the instance policy and the intersection of the zones of all agents and teams available to the sender in the room.
   If `voice.stt` is blocked while voice is enabled, MindRoom does not download or process the audio and posts a Matrix notice where it can reply.
   If only `voice.intelligence.model` is blocked, MindRoom uses the raw transcript without model cleanup.

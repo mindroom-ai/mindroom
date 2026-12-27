@@ -1661,6 +1661,62 @@ def test_strict_audits_agent_team_and_personal_zones(tmp_path: Path, global_poli
     assert "typo" in result.output
 
 
+@pytest.mark.parametrize(
+    ("template_zone", "user_zone"),
+    [(None, ["local"]), (["local"], ["local", "cloud"]), (["local"], "any"), (["local"], None)],
+    ids=["user-only", "wider-list", "any", "null"],
+)
+def test_audits_each_users_zone_without_global_policy_or_agents(
+    tmp_path: Path,
+    template_zone: list[str] | None,
+    user_zone: object,
+) -> None:
+    """One user's override is audited under the narrowed zone before that user has an agent."""
+    source = {
+        "models": {"default": {"provider": "openai", "id": "test", "tags": ["cloud"]}},
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet", "allow_ai_tags": template_zone},
+                "users": {"@alice:example.org": {"allow_ai_tags": user_zone}, "@bob:example.org": {"role": "Help"}},
+            },
+        },
+        "memory": "none",
+    }
+    path = _write_config(tmp_path, source)
+    zoned = ["personal_agents.pet.users[@alice:example.org]"]
+    if template_zone is not None:
+        zoned += ["personal_agents.pet.agent", "personal_agents.pet.users[@bob:example.org]"]
+
+    report = _strict_report(path, exit_code=1, blocked_only=True)
+
+    assert report["active"]
+    assert {row["site"] for row in report["entries"]} == {
+        f"{site}{suffix}" for site in zoned for suffix in ("", ".thread_summary")
+    }
+    config = Config.model_validate(source)
+    with capture_logs() as logs:
+        warn_about_config_risks(config, test_runtime_paths(tmp_path / "runtime"))
+    assert any(f"{zoned[0]}: models.default is blocked" in log["event"] for log in logs)
+
+
+def test_audit_warns_about_user_tags_that_narrowing_drops(tmp_path: Path) -> None:
+    """A misspelled user tag under a template zone denies everything, so it is still reported as unknown."""
+    source = {
+        "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet", "allow_ai_tags": ["local"]},
+                "users": {"@alice:example.org": {"allow_ai_tags": ["lcoal"]}},
+            },
+        },
+        "memory": "none",
+    }
+
+    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+
+    assert ["warning", "ai_policy tags matching no configured destination: lcoal"] in report["findings"]
+
+
 @pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
 def test_strict_audits_zoned_thread_summaries(tmp_path: Path, collection: str, name: str) -> None:
     """A zoned entity may override a disallowed default summary model with a local model."""

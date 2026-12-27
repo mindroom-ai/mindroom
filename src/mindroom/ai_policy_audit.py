@@ -18,6 +18,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
+from mindroom.config.personal_agents import apply_user_overrides
 from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.history.policy import static_compaction_fallbacks
@@ -561,7 +562,7 @@ def _with_templates(config: Config) -> Config:
         agents[f"{site}.agent"] = template.agent
         base = template.agent.model_dump(exclude_unset=True)
         for user, overrides in template.users.items():
-            agents[f"{site}.users[{user}]"] = AgentConfig.model_validate(base | overrides)
+            agents[f"{site}.users[{user}]"] = AgentConfig.model_validate(apply_user_overrides(base, overrides))
     return config.model_copy(update={"agents": agents})
 
 
@@ -572,10 +573,18 @@ def _tag_findings(configured: set[str], referenced: set[str], *, active: bool) -
         yield "warning", f"Destination tags not referenced by ai_policy: {', '.join(sorted(unused))}"
 
 
+def _user_zones(config: Config) -> Iterator[object]:
+    """Yield allow_ai_tags of every users override as written, including tags narrowing drops from the agent."""
+    for template in config.personal_agents.values():
+        for overrides in template.users.values():
+            yield overrides.get("allow_ai_tags")
+
+
 def has_ai_policy(config: Config) -> bool:
     """Return whether this config opts into instance or agent AI policy."""
     agents = (*config.agents.values(), *(template.agent for template in config.personal_agents.values()))
-    return config.ai_policy is not None or any(agent.allow_ai_tags not in (None, "any") for agent in agents)
+    zones = (*(agent.allow_ai_tags for agent in agents), *_user_zones(config))
+    return config.ai_policy is not None or any(zone not in (None, "any") for zone in zones)
 
 
 def audit_ai_policy(
@@ -593,9 +602,8 @@ def audit_ai_policy(
     accepted = {p: "any" if (tags := allowed_tags(policy, p)) is None else sorted(tags) for p in AI_PURPOSES}
     allowlists = (policy.default, *policy.purposes.values()) if policy else ()
     referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
-    referenced.update(
-        tag for agent in config.agents.values() if isinstance(tags := agent.allow_ai_tags, list) for tag in tags
-    )
+    zones = (*(agent.allow_ai_tags for agent in config.agents.values()), *_user_zones(config))
+    referenced.update(tag for tags in zones if isinstance(tags, list) for tag in tags)
     configured = _configured_tags(config)
     by_tag = {
         tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]
