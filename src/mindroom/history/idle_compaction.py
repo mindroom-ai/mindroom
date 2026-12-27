@@ -605,6 +605,17 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     before = await asyncio.to_thread(estimate_current_replay)
     if before <= trigger:
         return None
+
+    def skip_cold(reason: str) -> None:
+        logger.info(
+            "Idle compaction skipped",
+            kind="idle",
+            reason=reason,
+            scope=owner_scope(session).key,
+            session_id=session.session_id,
+            threshold_tokens=trigger,
+        )
+
     scheduled_limit, headroom = await asyncio.to_thread(
         _capped_schedule_bounds,
         storage,
@@ -613,9 +624,11 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         inputs.history_settings,
     )
     if headroom is not None and headroom <= _scheduled_summary_bound(""):
+        skip_cold("capped_replay_headroom_unproven")
         return None
     keep_recent_runs = _cold_retained_runs(runs, scheduled_limit)
     if keep_recent_runs == len(runs):
+        skip_cold("no_foldable_prefix")
         return None
     retained = await asyncio.to_thread(
         estimate,
@@ -625,6 +638,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     if headroom is not None:
         cap = min(cap, headroom)
     if cap <= 0:
+        skip_cold("insufficient_headroom")
         return None
 
     return await compact_text(

@@ -982,7 +982,7 @@ class ResponseLifecycleCoordinator:
         if (
             self.is_conversation_busy(key.room_id, key.thread_id)
             or not runtime.accepting_work
-            or not runtime.response_admission_gate.admit(preempt=preempt)
+            or not runtime.response_admission_gate.admit()
         ):
             return False, None
         conversation = self._conversation_for_key(key)
@@ -998,7 +998,7 @@ class ResponseLifecycleCoordinator:
             conversation.pins -= 1
             if not self._conversation_in_use(conversation) and self._conversations.get(key) is conversation:
                 del self._conversations[key]
-            runtime.response_admission_gate.release(preempt=preempt)
+            runtime.response_admission_gate.release()
 
     async def run_locked_response(
         self,

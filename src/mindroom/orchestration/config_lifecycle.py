@@ -156,6 +156,7 @@ class ConfigReloadLifecycle:
     # two publication flows can interleave their read-plan-apply sequences.
     config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     shutdown_pending: Callable[[], bool] = lambda: False
+    preempt_idle_work: Callable[[], None] = lambda: None
     _response_admission_apply_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _reload_task: asyncio.Task | None = field(default=None, init=False)
     _requested_at: float | None = field(default=None, init=False)
@@ -552,6 +553,7 @@ class ConfigReloadLifecycle:
         gate = self.response_admission_gate
         with gate.defer_idle_work():
             while request_is_current():
+                self.preempt_idle_work()
                 if gate.close_if_idle():
                     if drain_state.waiting_for_idle:
                         logger.info(

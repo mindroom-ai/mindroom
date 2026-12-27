@@ -147,6 +147,7 @@ def make_config_reload_lifecycle(
     agent_bots: Mapping[str, AgentBot] | None = None,
     response_admission_gate: ResponseAdmissionGate | None = None,
     load_config: Callable[[], ConfigLoad] | None = None,
+    preempt_idle_work: Callable[[], None] = lambda: None,
 ) -> ConfigReloadLifecycle:
     """Return a running reload lifecycle with stubbed runtime hooks; it loads the config file unless told otherwise."""
     runtime_config = current_config if current_config is not None else Config()
@@ -159,6 +160,7 @@ def make_config_reload_lifecycle(
         apply_update_plan=AsyncMock(return_value=True),
         response_admission_gate=response_admission_gate or ResponseAdmissionGate(),
         before_runtime_replacement=AsyncMock(),
+        preempt_idle_work=preempt_idle_work,
         rebind_published_config_consumers=MagicMock(),
         finish_reload=AsyncMock(),
         after_reload=AsyncMock(),

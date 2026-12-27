@@ -26,7 +26,6 @@ from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
-from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
@@ -684,7 +683,7 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
             assert not case.model.requests
             case.now = _T0 + 204
             case.service._wake.set()  # Deliver the fake clock's deadline.
-            while case.service._pending:  # noqa: ASYNC110 - Wait for the attempt and its cleanup.
+            while case.service._pending or case.bot.response_admission_gate.in_flight_response_count:  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
         (request,) = case.model.requests
         assert [message.role for message in request.messages] == ["user", "assistant", "user"]
@@ -1175,10 +1174,15 @@ async def test_ineligible_snapshot_never_sends(
         read_tag = case.bot.client.room_get_state_event
 
         async def change_before_dispatch(*_args: str) -> nio.RoomGetStateEventError:
+            read_tag.side_effect = None
             if reason == "expires-at-dispatch":
                 case.now = _T0 + 240
             else:
-                case.config = case.config.model_copy(update={"ai_policy": AIPolicyConfig(default=["local"])})
+                case.config = case.config.model_copy(deep=True)
+                new_compaction = case.config.defaults.compaction
+                assert new_compaction is not None
+                assert new_compaction.idle is not None
+                new_compaction.idle.enabled = False
             return read_tag.return_value
 
         read_tag.side_effect = change_before_dispatch
@@ -1942,7 +1946,7 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case_kind", ["miss", "failed", "failed_during_reload"])
+@pytest.mark.parametrize("case_kind", ["miss", "failed", "failed_during_live_reload", "failed_during_draining_reload"])
 async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     idle_compaction_env: _Environment,
     case_kind: str,
@@ -1968,8 +1972,8 @@ async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     store = case.seed(wrong_frame=wrong_frame, older_runs=3, report_usage=False)
     case.note()
     case.now += 41  # Before the conservative warm cutoff for a nominal one-minute cache.
-    if case_kind == "failed_during_reload":
-        await _drain_during_failed_warm_request(case)
+    if case_kind.startswith("failed_during_"):
+        await _reload_during_failed_warm_request(case, drain=case_kind == "failed_during_draining_reload")
         assert len(case.model.requests) == 1
         assert not case.xml.requests
         assert _stored(store).summary is None
@@ -1984,7 +1988,7 @@ async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     assert (_stored(store).summary is not None) is wrong_frame
 
 
-async def _drain_during_failed_warm_request(case: _Environment) -> None:
+async def _reload_during_failed_warm_request(case: _Environment, *, drain: bool) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def hold_request() -> None:
@@ -1993,27 +1997,36 @@ async def _drain_during_failed_warm_request(case: _Environment) -> None:
 
     case.model.turns[0] = [Await(hold_request), *case.model.turns[0]]
     await case.service.sync(case.config)
-    lifecycle = make_config_reload_lifecycle(case.paths, response_admission_gate=case.bot.response_admission_gate)
+    gate = case.bot.response_admission_gate
+    lifecycle = make_config_reload_lifecycle(case.paths, response_admission_gate=gate)
 
-    def request_is_current() -> bool:
-        # This runs inside the drain, before the first poll. Short warm work still owns admission.
+    def expire_and_release() -> None:
         case.now = _T0 + 60
         release.set()
+
+    def request_is_current() -> bool:
+        if drain:
+            # The short warm request still owns admission on the first drain poll.
+            expire_and_release()
         return True
 
     async def apply() -> None:
         case.config = case.config.model_copy(deep=True)
         await case.service.sync(case.config)
-        assert not case.service._pending, "A finished warm request must not be rearmed"
+        assert not release.is_set() or drain, "Live reload must publish while the short warm request is held"
 
     try:
         async with asyncio.timeout(5):
             await entered.wait()
-            await lifecycle.apply_with_response_admission(
+            assert await lifecycle._apply_after_response_drain(
                 apply,
                 operation_name="test reload",
                 request_is_current=request_is_current,
+                wait_for_idle=drain,
             )
+            expire_and_release()
+            while case.service._pending or gate.in_flight_response_count or case.service._long_attempt is not None:  # noqa: ASYNC110
+                await asyncio.sleep(0)
     finally:
         release.set()
         await case.service.stop()
@@ -2587,6 +2600,7 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: C901,
                     locked_operation=reply,
                 )
             elif boundary == "reload":
+                case.service.preempt_for_replacement()
                 assert not gate.close_if_idle()
                 case.config = _config(enabled=False)
                 await case.service.sync(case.config)
@@ -2748,20 +2762,19 @@ async def test_failed_prompt_only_schedule_does_not_enqueue_cold_work(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("drain", [False, True])
+@pytest.mark.parametrize("replacement", ["sync", "live", "drain", "superseded", "failed"])
 async def test_cold_idle_keeps_active_and_queued_candidates_on_reload(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    drain: bool,
+    replacement: str,
 ) -> None:
-    """The active attempt yields, but both quiet conversations are rechecked on the new config."""
+    """Both quiet conversations are rechecked even if a replacement does not publish or sync."""
     case = idle_compaction_env
     first = _seed_cold(case, monkeypatch)
     other = MessageTarget.resolve(_ROOM, "$other", None)
-    second = first
     seed_session(
-        second,
+        first,
         ConversationSession(
             session_id=other.session_id,
             kind="agent",
@@ -2795,6 +2808,9 @@ async def test_cold_idle_keeps_active_and_queued_candidates_on_reload(
 
     async def apply() -> None:
         assert len(case.xml.requests) == 1, "Queued idle work must not start during the drain"
+        if replacement == "failed":
+            msg = "Replacement failed before publication"
+            raise RuntimeError(msg)
         case.config = case.config.model_copy(deep=True)
         await case.service.sync(case.config)
 
@@ -2803,21 +2819,91 @@ async def test_cold_idle_keeps_active_and_queued_candidates_on_reload(
             await entered.wait()
             case.note(other)
             case.now += 204
-            if drain:
+            if replacement == "sync":
+                await apply()
+            else:
                 lifecycle = make_config_reload_lifecycle(
                     case.paths,
                     response_admission_gate=case.bot.response_admission_gate,
+                    preempt_idle_work=case.service.preempt_for_replacement,
                 )
-                await lifecycle.apply_with_response_admission(
-                    apply,
-                    operation_name="test reload",
-                    request_is_current=lambda: True,
-                )
-            else:
-                await apply()
+                checks = iter((True, False))
+                with (
+                    pytest.raises(RuntimeError, match="Replacement failed")
+                    if replacement == "failed"
+                    else nullcontext()
+                ):
+                    applied = await lifecycle._apply_after_response_drain(
+                        apply,
+                        operation_name="test reload",
+                        request_is_current=lambda: replacement != "superseded" or next(checks),
+                        wait_for_idle=replacement != "live",
+                    )
+                    assert applied is (replacement != "superseded")
             await finished.wait()
     finally:
         await case.service.stop()
-    assert set(afters) == {_SESSION, other.session_id}
+    assert sorted(afters) == sorted([_SESSION, other.session_id])
+    assert len(case.xml.requests) == 3
     assert _stored(first).summary is not None
-    assert _stored(second, other.session_id).summary is not None
+    assert _stored(first, other.session_id).summary is not None
+
+
+@pytest.mark.asyncio
+async def test_live_reload_rechecks_cold_candidate_waiting_for_thread_tag(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A published config must not discard a candidate that has yet to enter admission."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    read_tag = case.bot.client.room_get_state_event
+
+    async def held_tag(*_args: object, **_kwargs: object) -> nio.RoomGetStateEventError:
+        entered.set()
+        await release.wait()
+        return nio.RoomGetStateEventError("Missing", status_code="M_NOT_FOUND")
+
+    read_tag.side_effect = held_tag
+    request = AsyncMock(wraps=summary_call._request_compaction_turn)
+    monkeypatch.setattr(summary_call, "_request_compaction_turn", request)
+    gate = case.bot.response_admission_gate
+    lifecycle = make_config_reload_lifecycle(case.paths, response_admission_gate=gate)
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+
+    async def apply() -> None:
+        assert gate.in_flight_response_count == 0
+        case.config = case.config.model_copy(deep=True)
+        settings = case.config.defaults.compaction
+        assert settings is not None
+        assert settings.idle is not None
+        settings.idle.timeout_seconds = 25
+        # Publication precedes refreshing the bots and syncing services.
+        assert case.service._long_attempt is not None
+        _, attempt = case.service._long_attempt
+        release.set()
+        await attempt
+        assert not case.xml.requests
+        await case.service.sync(case.config)
+
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert await lifecycle._apply_after_response_drain(
+                apply,
+                operation_name="test reload",
+                request_is_current=lambda: True,
+                wait_for_idle=False,
+            )
+            while case.service._pending or case.service._long_attempt is not None:  # noqa: ASYNC110
+                await asyncio.sleep(0)
+    finally:
+        release.set()
+        await case.service.stop()
+    assert len(case.xml.requests) == 1
+    assert _stored(store).summary is not None
+    assert request.await_args is not None
+    assert request.await_args.kwargs["timeout_seconds"] == 25

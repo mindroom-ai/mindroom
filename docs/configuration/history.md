@@ -86,10 +86,11 @@ A block that only clears `model` with `null` keeps the inherited enabled state.
 Set `defaults.compaction: null` or `enabled: false` to turn compaction off everywhere that does not override it.
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
-After a failed or refused summary, compaction tries the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
+For compaction before or during a reply or requested manually, a failed or refused text summary can try the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
 With a dedicated summary model, the active model is tried last if it has enough context, was not already in the chain, and would not enter or leave a [named Codex connection](models.md#separate-work-and-personal-codex-sign-ins).
-Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
-A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
+Each fallback sizes the XML history for its own window.
+A successful fallback handles the remaining chunks.
+A warm-cache fork stays on its original route, so any eligible fallback uses a fresh XML summary request rather than the warm prompt.
 
 Text compaction needs more than 2,000 tokens of summary input after `reserve_tokens` and prompt overhead are subtracted from the summary model's `context_window`.
 With the default `reserve_tokens`, a summary model with a context window of roughly 10,000 tokens or less cannot compact; lower `reserve_tokens` to make it work.
@@ -178,8 +179,12 @@ Warm compaction does not use a summary model on a different [Codex connection](m
 
 Set `defaults.compaction.idle.allow_cold: true` to pay for a fresh text summary when no usable warm prefix is available (boolean, default `false`).
 Cold compaction uses the scope's authorized summary model only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
+Idle compaction does not try alternate summary routes after a failed request or run a cold summary after a failed warm request.
+Cold and long-running warm compaction are best-effort and yield to new replies, authorized manual compaction, and runtime replacement.
 A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.
-MindRoom skips saving a cold summary if it cannot estimate that the new summary and capped tail fit the budgets of the schedule routes it has seen.
+A tight observed budget can prevent cold compaction if the new summary and capped tail cannot be shown to fit.
+Missing measurements and older, smaller measured windows can still constrain the fold, even after a larger window is seen or the earlier runs are summarized.
+One task's spare budget does not make room for another task's replay.
 A prompt-only schedule (`history_limit: 0`), a resolved thread, or an authored scope replay limit does not qualify.
 A fresh summary does not warm the conversation's cache, but it can spare the next ordinary reply from having to summarize the backlog.
 

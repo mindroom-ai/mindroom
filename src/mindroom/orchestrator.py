@@ -661,6 +661,7 @@ class _MultiAgentOrchestrator:
             apply_update_plan=self._apply_api_only_update_plan if self.no_matrix else self._apply_config_update_plan,
             response_admission_gate=self.response_admission_gate,
             before_runtime_replacement=self._thread_export_runner.prepare_runtime_replacement,
+            preempt_idle_work=self._idle_compaction.preempt_for_replacement,
             rebind_published_config_consumers=lambda: self._bind_trigger_runtimes(),
             finish_reload=self._script_runtime.finish_reload,
             after_reload=self._after_config_reload,

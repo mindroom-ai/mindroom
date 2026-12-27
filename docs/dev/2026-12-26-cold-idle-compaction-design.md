@@ -17,7 +17,8 @@ Let the operator pay that cost between replies without making healthy warm-cache
 - Charge the stored answer's requester and use the currently authorized conversation route and configured summary route, using no alternate route after a failed warm request.
 - Fresh summaries do not warm the reply prefix; the next ordinary reply can incur a cache miss where it starts using the summary.
 - Long work yields to replies, authorized manual compaction, and replacement before the provider deadline, but a storage write already accepted may finish under the existing guard.
-- Replacement pauses idle dispatch and rechecks queued conversations afterward instead of requiring them to receive another turn.
+- Replacement pauses idle dispatch and rechecks undispatched or interrupted work instead of requiring another turn.
+The queue holds only work that has not entered admission; the admitted attempt owns whether it is finished or must be queued again.
 - An interrupted idle pass still marks the last chunk it actually committed if that summary remains current; foreground failures still report as failures.
 - Reuse the queue rather than sweep at startup or block the scheduled reply, and keep long work out of the short warm worker's slot.
 - Publish no new chat notice; reuse the existing completion marker for the next visible reply.
