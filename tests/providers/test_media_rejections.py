@@ -1625,6 +1625,31 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
 
 
 @pytest.mark.asyncio
+async def test_astra_replay_does_not_claim_rejected_audio_was_heard(tmp_path: Path) -> None:
+    """Audio rejected on its first attempt gets a neutral attachment hint on replay."""
+    spec = replace(
+        FAMILIES["openai_responses"],
+        config={"provider": "openai", "api": "responses", "id": "gpt-6.3-astra", "api_key": "test-key"},
+    )
+    wire = Wire(_rejected({"message": "Could not decode audio format"}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP])
+    request = ModelRequest(messages=[message], portable_replay=True)
+
+    answer = await complete(provider, request)
+    await complete(provider, replace(request, messages=[message, answer.message, Message(role="user", content="Next")]))
+
+    assert len(wire.requests) == 3
+    assert sends(wire.body(0), b"RIFF clip")
+    assert not sends(wire.body(1), b"RIFF clip")
+    assert sends(wire.body(1), b"PNG photo")
+    assert wire.body(2)["input"][0]["content"][0]["text"] == (
+        f"{_PROMPT}\n\n[Earlier inline audio omitted]\nNot sent: audio (att_clip).\n"
+        'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
+    )
+
+
+@pytest.mark.asyncio
 async def test_responses_rejecting_an_extension_leaves_the_continued_response_chained(tmp_path: Path) -> None:
     """Only the files the request sent are named, so the stored response's conversation stays as it was.
 

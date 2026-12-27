@@ -66,7 +66,7 @@ logger = get_logger(__name__)
 
 _FALLBACK_MARKER = "[Inline media unavailable for this model]"
 _ANSWERED_AUDIO_MARKER = "[Earlier inline audio omitted]"
-_ANSWERED_AUDIO_PROMPT = 'Already sent in an earlier request; call attachment(action="get", attachment_id=..., view=True) to hear it again if needed.'
+_ANSWERED_AUDIO_PROMPT = 'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
 _UNSUPPORTED_VIEW_MESSAGE = (
     "The active model rejected the viewed image input; the retained attachment is still available."
 )
