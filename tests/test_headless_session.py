@@ -748,7 +748,7 @@ async def test_steering_is_sized_with_the_next_request(
     turns = (
         [draw_turn, answer("Done")]
         if interrupt_before_request
-        else [draw_turn, answer("The drawing was produced."), answer("Done")]
+        else [draw_turn, answer("## Goal\nThe drawing was produced."), answer("Done")]
     )
     model = ScriptedModel(turns)
     size = model.request_tokens
@@ -766,7 +766,7 @@ async def test_steering_is_sized_with_the_next_request(
         return size(request, start=start)
 
     monkeypatch.setattr(model, "request_tokens", record_size)
-    summary = ScriptedModel([answer("The drawing was produced.")])
+    summary = ScriptedModel([answer("## Goal\nThe drawing was produced.")])
     install_model_providers(monkeypatch, {"default": model, "summary": summary})
     config = _config(tools=[toolkit.name])
     config["models"]["default"]["context_window"] = 32_000
@@ -854,7 +854,7 @@ async def test_interrupt_during_warm_compaction_does_not_commit_unsent_steering(
     """A warm fork summarizes the tool exchange without seeing the steer staged for the next lead request."""
     drawing, finish_drawing, forking, finish_fork = (asyncio.Event() for _ in range(4))
     note = "Make the caption rhyme."
-    summary = Message(role="assistant", content="The requested drawing was produced.")
+    summary = Message(role="assistant", content="## Goal\nThe requested drawing was produced.")
 
     async def draw() -> str:
         drawing.set()
