@@ -37,6 +37,7 @@ __all__ = [
     "load_listable",
     "load_payload",
     "load_startup",
+    "payload_starts_with",
     "require_ownership",
     "save_many",
     "take_ownership",
@@ -442,3 +443,14 @@ def load_payload(transaction: Transaction, job_id: str) -> str | None:
     """Return one job's outcome payload, or ``None`` when it has none or no longer exists."""
     row = transaction.fetchone("SELECT result_payload_json FROM tool_jobs WHERE job_id = ?", (job_id,))
     return None if row is None or row["result_payload_json"] is None else str(row["result_payload_json"])
+
+
+def payload_starts_with(transaction: Transaction, job_id: str, prefix: str) -> bool:
+    """Check the result's envelope header without transferring its full value."""
+    return (
+        transaction.fetchone(
+            "SELECT job_id FROM tool_jobs WHERE job_id = ? AND substr(result_payload_json, 1, ?) = ?",
+            (job_id, len(prefix), prefix),
+        )
+        is not None
+    )

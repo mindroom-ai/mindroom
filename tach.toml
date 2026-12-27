@@ -16596,6 +16596,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
+    "mindroom.tool_jobs.results",
     "mindroom.agent_cli.shell_contract",
     "mindroom.redaction",
     "mindroom.session_ids",
@@ -17032,6 +17033,7 @@ visibility = [
 path = "mindroom.tool_jobs.results"
 depends_on = ["mindroom.llm", "mindroom.tool_jobs.legacy_results", "mindroom.tool_system.tool_function"]
 visibility = [
+    "mindroom.tool_jobs.runtime",
     "mindroom.custom_tools.workflow",
     "mindroom.delegation.background",
     "mindroom.tool_jobs.execution",

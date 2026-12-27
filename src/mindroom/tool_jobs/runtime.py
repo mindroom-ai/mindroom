@@ -67,6 +67,7 @@ from mindroom.tool_jobs.control import (
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
+from mindroom.tool_jobs.results import SHELL_PREVIEW_HEADER
 from mindroom.tool_jobs.wait_note import work_job_wait_note
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.context_scope import get_tool_runtime_context
@@ -186,7 +187,6 @@ _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
 _FULL_JOB_ID = re.compile(rf"[a-f0-9]{{{JOB_ID_LENGTH}}}(?:[a-f0-9]{{{64 - JOB_ID_LENGTH}}})?")
 _JOB_SUMMARY_MAX_CHARS = 500
-_INSPECTION_PREVIEW_SAFE = "inspection_preview_safe"
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
 SOURCE_TURN_KEY = "source_turn"
@@ -260,7 +260,6 @@ class BackgroundOutcome:
     result: str | None = None
     # The adapter's full result, saved beside the job; the job keeps only a summary of `result`.
     result_payload: EncodedResultPayload | None = None
-    inspection_preview_safe: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -417,7 +416,7 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not metadata added by the running job."""
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
-        ignored.update((PRE_EXECUTION_APPROVAL_KEY, DESKTOP_PAIRING_REF_KEY, _INSPECTION_PREVIEW_SAFE))
+        ignored.update((PRE_EXECUTION_APPROVAL_KEY, DESKTOP_PAIRING_REF_KEY))
     elif job.kind == "workflow":
         ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
         if DETACHED_WORKFLOW_ADMISSION in job.adapter:
@@ -602,22 +601,19 @@ def validate_job_list_bounds(limit: int, offset: int) -> None:
         raise ValueError(msg)
 
 
-def _inspection_view(job: BackgroundJob) -> BackgroundJobInspection:
+def _inspection_view(job: BackgroundJob, safe_text: str | None) -> BackgroundJobInspection:
     """Project only terminal text whose provenance and complete redaction input are known."""
-    view = BackgroundJobInspection(job_id=job.job_id, tool="shell", status=job.status, truncated=False)
-    if job.is_terminal:
-        view["truncated"] = job.summary_truncated
-        # A stored prefix can end partway through a credential, before enough context to mask it.
-        if (
-            job.adapter.get(_INSPECTION_PREVIEW_SAFE) is True
-            and not job.summary_truncated
-            and isinstance(job.result, str)
-            and job.result
-        ):
-            preview, unsafe = redact_document_text(job.result, max_input_chars=_JOB_SUMMARY_MAX_CHARS)
-            if not unsafe:
-                view["truncated"] = len(preview) > _JOB_SUMMARY_MAX_CHARS
-                view["result_preview"] = truncate_review_text(preview, _JOB_SUMMARY_MAX_CHARS)
+    view = BackgroundJobInspection(
+        job_id=job.job_id,
+        tool="shell",
+        status=job.status,
+        truncated=job.is_terminal and job.summary_truncated,
+    )
+    if safe_text:
+        preview, unsafe = redact_document_text(safe_text, max_input_chars=_JOB_SUMMARY_MAX_CHARS)
+        if not unsafe:
+            view["truncated"] = len(preview) > _JOB_SUMMARY_MAX_CHARS
+            view["result_preview"] = truncate_review_text(preview, _JOB_SUMMARY_MAX_CHARS)
     return view
 
 
@@ -1333,15 +1329,25 @@ class ToolJobRuntime:
         access_config: Callable[[ToolExecutionIdentity], Config | None],
     ) -> BackgroundJobInspection | None:
         """Read one visible shell job in place, checking current authority after any cold storage wait."""
-        if self._inspection_grant is None or _FULL_JOB_ID.fullmatch(job_id) is None:
+        inspection_grant = self._inspection_grant
+        if inspection_grant is None or _FULL_JOB_ID.fullmatch(job_id) is None:
             return None
+
+        def can_inspect(job: BackgroundJob) -> bool:
+            config = access_config(job.owner)
+            return (
+                config is not None
+                and self._grant(job) == "allowed"
+                and inspection_grant(job, config) == "allowed"
+                and job_visible_to_current_follow_up(job)
+            )
+
         async with self._lock:
             if self._shutting_down or self._closed:
                 return None
-            try:
+            entry = None
+            with suppress(ValueError):  # Invalid saved snapshot.
                 entry = await self._find_exact_entry(job_id)
-            except ValueError:  # Invalid saved snapshot.
-                return None
             if entry is None or _returned_inline(entry):
                 return None
             job = entry.job
@@ -1359,13 +1365,21 @@ class ToolJobRuntime:
                 or job.depth != 0
                 or job.silent
                 or not is_shell_command(toolkit, job.tool_name)
-                or (config := access_config(owner)) is None
-                or self._grant(job) != "allowed"
-                or self._inspection_grant(job, config) != "allowed"
-                or not job_visible_to_current_follow_up(job)
+                or not can_inspect(job)
             ):
                 return None
-            return _inspection_view(job)
+            # A stored prefix can end partway through a credential, before enough context to mask it.
+            if not (
+                job.is_terminal
+                and job.has_result_payload
+                and not job.summary_truncated
+                and isinstance(job.result, str)
+                and job.result
+            ):
+                return _inspection_view(job, None)
+            preview_safe = await self._store.payload_starts_with(job_id, SHELL_PREVIEW_HEADER)
+            # The backing store read can cross a reload, even for a retained job.
+            return _inspection_view(job, job.result if preview_safe else None) if can_inspect(job) else None
 
     async def _conversation_candidates(
         self,
@@ -1495,12 +1509,9 @@ class ToolJobRuntime:
             summary_truncated=text is not None and len(text) > _JOB_SUMMARY_MAX_CHARS,
             has_result_payload=outcome.result_payload is not None,
         )
-        # Keep the optional provenance in the existing adapter so older runtimes can still read the job.
-        preview = {_INSPECTION_PREVIEW_SAFE: True} if outcome.inspection_preview_safe else {}
         try:
-            await self._publish(entry, job, outcome.result_payload, adapter_patch=preview)
+            await self._publish(entry, job, outcome.result_payload)
         except Exception:
-            job = replace(job, adapter={**job.adapter, **preview}) if preview else job
             self._apply_published(entry, job, saved=False, payload=outcome.result_payload)
             self.changed.set()
             raise

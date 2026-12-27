@@ -578,6 +578,10 @@ class ToolJobStore:
         """Return a job's outcome payload, or ``None`` when it has none or no longer exists."""
         return await self._backend.read(lambda transaction: tool_jobs.load_payload(transaction, job_id))
 
+    async def payload_starts_with(self, job_id: str, prefix: str) -> bool:
+        """Check the result's envelope header without loading the full payload."""
+        return await self._backend.read(partial(tool_jobs.payload_starts_with, job_id=job_id, prefix=prefix))
+
     async def delete(self, job_id: str) -> None:
         """Forget a job together with its payload."""
         await self._backend.write(

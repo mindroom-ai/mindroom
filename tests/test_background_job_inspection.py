@@ -24,6 +24,7 @@ from mindroom.api.app_state import ensure_app_state
 from mindroom.api.client_sessions import client_session_store
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.main import Config
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.llm.events import ToolCompleted
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
@@ -32,6 +33,7 @@ from mindroom.response_turn import ResponseTurnContext
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_ids import create_session_id
 from mindroom.tool_jobs.authorization import authority_snapshot
+from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.construction import tool_config_signature
 from mindroom.tool_system.plugins import config_plugins
@@ -180,7 +182,11 @@ def _spec(
 
 
 async def _result(text: str) -> BackgroundOutcome:
-    return BackgroundOutcome("completed", text, inspection_preview_safe=True)
+    return BackgroundOutcome(
+        "completed",
+        text,
+        encode_result_payload(ToolResultPayload(text, inspectable_shell_preview=True)),
+    )
 
 
 async def test_inspection_leaves_collection_and_cold_storage_alone(
@@ -270,6 +276,29 @@ async def test_inspection_requires_exact_conversation_and_current_human_grant(
     publish_api_config(main.app, Config.model_validate(payload))
     coordinator.config_provider().agents["helper"].access = ResponderAccessConfig(users=[_BOB])
     assert (await client.get(_path(), params=params)).status_code == 404  # Applied denial also wins.
+
+
+async def test_inspection_rechecks_grant_after_reading_preview_provenance(
+    client_and_jobs: tuple[AsyncClient, ToolJobRuntimeCoordinator],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live access change during the stored result read prevents disclosure."""
+    client, coordinator = client_and_jobs
+    runtime = coordinator.runtime
+    await start_job(runtime, _JOB_ID, **_spec(coordinator, partial(_result, "Example output.")))
+    waited = await runtime.wait(_JOB_ID, owner=_OWNER, depth=0)
+    await runtime.release_wait(_JOB_ID, waited.claim)
+    payload_starts_with = ToolJobStore.payload_starts_with
+
+    async def revoke_access_on_read(store: ToolJobStore, job_id: str, prefix: str) -> bool:
+        result = await payload_starts_with(store, job_id, prefix)
+        coordinator.config_provider().agents["helper"].access = ResponderAccessConfig(users=[_BOB])
+        return result
+
+    monkeypatch.setattr(ToolJobStore, "payload_starts_with", revoke_access_on_read)
+    response = await client.get(_path(), params=_params(coordinator))
+    assert response.status_code == 404
+    assert "Example output." not in response.text
 
 
 async def test_inspection_filters_jobs_and_omits_unsafe_output(

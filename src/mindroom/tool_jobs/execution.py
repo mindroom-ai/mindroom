@@ -1103,6 +1103,7 @@ def _saved_outcome(
             state_delta=session_state_delta(baseline, state),
             error=failure,
             counts_as_tool_failure=counts_as_tool_failure,
+            inspectable_shell_preview=preview_safe,
         )
         encoded = encode_result_payload(payload)
     except Exception as error:
@@ -1117,7 +1118,6 @@ def _saved_outcome(
         "completed" if failure is None else "failed",
         result=failure if failure is not None else value.content if isinstance(value, ToolValue) else str(value),
         result_payload=encoded,
-        inspection_preview_safe=preview_safe,
     )
 
 
