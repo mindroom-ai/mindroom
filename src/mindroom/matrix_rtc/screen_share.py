@@ -406,7 +406,7 @@ class ScreenConsent:
             self._confirmed = True
             if generation is not None:
                 assert self._native_admit is not None
-                self._native_admit()  # Pin the caller and fence public transcripts before releasing pixels.
+                self._native_admit()  # Pin the sharing device before releasing pixels.
                 self._send({"type": "AdmitScreen", "generation": generation})
             if self._ack is not None:
                 self._ack(True)
