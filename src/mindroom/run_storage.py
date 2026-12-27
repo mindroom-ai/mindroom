@@ -160,7 +160,8 @@ def persist_into[R: AnyRunRecord](
 
     async def persist(record: AnyRunRecord) -> None:
         if (
-            (prepared := storage.prepared_history_model) is not None
+            record.model_name
+            and (prepared := storage.prepared_history_model) is not None
             and record.model_name != prepared
             and record.parent_run_id is None
         ):

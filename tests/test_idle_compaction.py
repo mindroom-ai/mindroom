@@ -1914,6 +1914,66 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("omitted", [False, True], ids=["whole-prefix", "omitted-prefix"])
+async def test_capped_idle_uses_warm_prefix_evidence_without_delaying_cold(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    omitted: bool,
+) -> None:
+    """A positive cap permits a proven whole-prefix warm fold, but cannot delay cold work on a truncated prefix."""
+    case = idle_compaction_env
+    case.compaction.threshold_tokens = 5_000
+    case.idle.allow_cold = True
+    case.xml.turns[:] = [summary_steps("Short durable recap.")]
+    store = case.seed(frame=not omitted, older_runs=4 if omitted else 0, text="Scheduled check" if omitted else _LARGE)
+    if omitted:
+        # The latest answer saw only one short run, not the three other runs the fold would replace.
+        session = _stored(store)
+        previous, latest = session.runs[-2:]
+        previous.messages[0].content = "Previous scheduled check"
+        monkeypatch.setattr("mindroom.session_storage.store.time", lambda: _T0)
+        assert store.save_interrupted_record(session, previous) == "written"
+        request = ModelRequest(messages=(*previous.messages, latest.messages[0]))
+        reply = latest.messages[-1]
+        reply.meta = replace(reply.meta, request_identity=None, cache_routing=None)
+        reply.metrics = usage(input_tokens=55, output_tokens=10)
+        stamp_request_identity(reply, case.model, request)
+        assert store.save_interrupted_record(session, latest) == "written"
+        remember_fork_frame(warm_frame_key(store.path, HistoryScope("agent", "agent"), _SESSION), request)
+    assert store.patch_run_metadata(
+        _SESSION,
+        "warm",
+        {
+            SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY: 2 if omitted else 100,
+            AI_RUN_METADATA_KEY: {
+                "prepared_context": {"tokens": 55 if omitted else 2_600},
+                "compaction": {
+                    "trigger_tokens": 5_000,
+                    "limit_tokens": 11_500,
+                    "replay_plan": {"mode": "limited", "estimated_tokens": 30 if omitted else 0},
+                },
+            },
+        },
+    )
+
+    await case.run_after_quiet(59)
+    assert not case.model.requests
+    assert not case.xml.requests
+    case.now += 1
+    await case.due()
+
+    assert _stored(store).summary is not None
+    assert len(case.xml.requests) == int(omitted)
+    assert len(case.model.requests) == int(not omitted)
+    if not omitted:
+        assert case.model.requests[0].overrides.warm_cache_only
+    case.now += 144  # The cache's usual warm deadline does not cause a second send.
+    await case.due()
+    assert len(case.model.requests) + len(case.xml.requests) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case_kind",
     ["miss", "send_time_miss", "failed", "failed_during_live_reload", "failed_during_draining_reload"],
@@ -2226,7 +2286,7 @@ async def _prepare_tick(
         (100, True, 3, 64_000, True, None),
     ],
 )
-async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # noqa: PLR0915 - exercise consecutive ticks and idle together
+async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # noqa: C901, PLR0915 - exercise consecutive ticks and idle together
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -2245,6 +2305,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
         case.compaction.threshold_tokens = None
         case.compaction.threshold_percent = 0.4
     schedule_model = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+    large_prompt = "Earlier large prompt. " * 1_000
     if earlier_reason is not None:
         previous_tick = await _prepare_tick(
             case,
@@ -2253,7 +2314,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
             limit,
             first_use=earlier_reason == "missing_session",
             unseen=limit if earlier_reason == "scheduled_history_disabled" else 0,
-            prompt="Earlier large prompt. " * 1_000 if earlier_reason == "trigger_unreachable" else "Scheduled check",
+            prompt=large_prompt if earlier_reason == "trigger_unreachable" else "Scheduled check",
         )
         decision = previous_tick.prepared_history.compaction_decision
         assert decision is not None
@@ -2265,7 +2326,8 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
             latest.model_provider,
             latest.model_name,
         )
-        _stamp_prepared_tick(previous, previous_tick, limit=limit)
+        large_task_id = "large-prompt" if earlier_reason == "trigger_unreachable" else None
+        _stamp_prepared_tick(previous, previous_tick, limit=limit, task_id=large_task_id)
         assert store.save_interrupted_record(session, previous) == "written"
     if schedule_window == 600:
         case.xml.turns[:] = [summary_steps("Old detail. " * 80)]
@@ -2333,6 +2395,20 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
         assert read_scope_state(saved).pending_idle_compaction is not None
         assert "Details about a fictional project" in str(case.xml.requests[0].messages[-1].content)
         assert "Latest scheduled question" not in str(case.xml.requests[0].messages[-1].content)
+    if earlier_reason == "trigger_unreachable":
+        repeat = await _prepare_tick(case, schedule_model, "schedule", limit, prompt=large_prompt)
+        history = repeat.prepared_history
+        assert (decision := history.compaction_decision) is not None
+        assert decision.mode == "none"
+        assert decision.reason == "trigger_unreachable"
+        assert decision.limit_tokens is not None
+        assert history.prepared_context_tokens is not None
+        assert history.prepared_context_tokens <= decision.limit_tokens
+        assert history.replay_plan is not None
+        assert not history.replay_plan.cut_to_fit
+        assert [message.content for message in repeat.history] == expected
+        assert repeat.summary is not None
+        assert repeat.summary.text == "Short durable recap."
 
 
 @pytest.mark.asyncio
@@ -2872,7 +2948,7 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: C901,
     "change",
     ["folded-redaction", "retry-redaction", "before-store-redaction", "raw-redaction", "competing-fold"],
 )
-async def test_cold_idle_reports_only_its_surviving_chunk(  # noqa: C901 - separate journal and CAS probes
+async def test_cold_idle_reports_only_its_surviving_chunk(  # noqa: C901, PLR0915 - separate journal and CAS probes
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     journal_store: EventJournalStore,
@@ -2885,14 +2961,24 @@ async def test_cold_idle_reports_only_its_surviving_chunk(  # noqa: C901 - separ
     first = "First durable recap."
     winner = "Competing durable recap."
     completed: list[int | None] = []
+    before_transcripts: list[tuple[str, ...]] = []
+    after_transcripts: list[tuple[str, ...]] = []
+    deleted_canary = None
+    if change == "raw-redaction":
+        session = _stored(store)
+        for run in session.runs[1:-1]:
+            run.messages[0].content = f"Canary for {run.run_id}: {_LARGE}"
+            assert store.save_interrupted_record(session, run) == "written"
 
     @hook(EVENT_COMPACTION_BEFORE)
-    async def before_store(_ctx: CompactionHookContext) -> None:
+    async def before_store(ctx: CompactionHookContext) -> None:
+        before_transcripts.append(tuple(line.text for line in ctx.transcript))
         if change == "before-store-redaction" and _stored(store).summary is not None:
             await change_history()
 
     @hook(EVENT_COMPACTION_AFTER)
-    async def on_complete(_ctx: CompactionHookContext) -> None:
+    async def on_complete(ctx: CompactionHookContext) -> None:
+        after_transcripts.append(tuple(line.text for line in ctx.transcript))
         completed.append(latest_summary_row_id(store, _stored(store)))
 
     case.bot.hooks = HookBindings(
@@ -2905,13 +2991,18 @@ async def test_cold_idle_reports_only_its_surviving_chunk(  # noqa: C901 - separ
     monkeypatch.setattr(case.bot, "redacted_history_events_for_room", redactions)
 
     async def change_history() -> None:
+        nonlocal deleted_canary
         saved = _stored(store)
         assert saved.summary is not None
         assert saved.summary.text == first
         if change == "competing-fold":
             compact_runs(store, saved, [saved.runs[0].run_id], winner)
             return
-        event = f"$event-{saved.runs[0].run_id}" if change == "raw-redaction" else "$event-warm"
+        if change == "raw-redaction":
+            deleted_canary = f"Canary for {saved.runs[0].run_id}:"
+            event = f"$event-{saved.runs[0].run_id}"
+        else:
+            event = "$event-warm"
         await case.bot.principal.admit(
             InboundEvent(
                 event_id="$delete",
@@ -2961,6 +3052,14 @@ async def test_cold_idle_reports_only_its_surviving_chunk(  # noqa: C901 - separ
     pending = read_scope_state(saved).pending_idle_compaction
     assert (pending.summary_row_id if pending else None) == (row_id if change == "raw-redaction" else None)
     assert completed == ([row_id] if change == "raw-redaction" else [])
+
+    if change == "raw-redaction":
+        assert deleted_canary is not None
+        assert all(deleted_canary not in text for transcript in before_transcripts for text in transcript)
+        assert len(before_transcripts) == 1
+        assert after_transcripts == before_transcripts
+    elif change == "before-store-redaction":
+        assert len(before_transcripts) == 2  # The second hook introduced the redaction before storage.
 
 
 @pytest.mark.asyncio

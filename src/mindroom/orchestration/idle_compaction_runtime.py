@@ -411,17 +411,14 @@ class IdleCompactionService:
             if idle.allow_cold or self.config_provider() is not config:
                 reschedule(replace(candidate, wake_at=cold_at, work="cold"))
 
+        capped_cold_opt_in = idle.allow_cold and scheduled_limit is not None
         warm_threshold, warm_expires_at = None, None
         fire_at = cold_at
         if not cold:
             warm_threshold = resolve_idle_compaction_threshold(plan, idle)
             window = None
             if warm_threshold is not None and (
-                not idle.allow_cold
-                or (
-                    scheduled_limit is None
-                    and has_fork_frame(warm_frame_key(context.storage.identity_key, scope, session_id))
-                )
+                not idle.allow_cold or has_fork_frame(warm_frame_key(context.storage.identity_key, scope, session_id))
             ):
                 window = idle_compaction_window(
                     session.updated_at,
@@ -434,6 +431,9 @@ class IdleCompactionService:
                 queue_cold()
                 return
             fire_at, warm_expires_at = window
+            if capped_cold_opt_in:
+                # A cap may leave the whole prefix warm; try the normal proof without postponing a cold miss.
+                fire_at = min(fire_at, cold_at)
         if fire_at > now:
             reschedule(replace(candidate, wake_at=fire_at))
             return
@@ -450,10 +450,14 @@ class IdleCompactionService:
         model_config = config.models.get(model_name)
 
         def below_warm_threshold(visible: Sequence[AnyRunRecord]) -> bool:
-            return warm_threshold is not None and fast_below_idle_threshold(
-                visible,
-                model_config=model_config,
-                idle_threshold=warm_threshold,
+            return (
+                warm_threshold is not None
+                and not capped_cold_opt_in
+                and fast_below_idle_threshold(
+                    visible,
+                    model_config=model_config,
+                    idle_threshold=warm_threshold,
+                )
             )
 
         if below_warm_threshold(runs):

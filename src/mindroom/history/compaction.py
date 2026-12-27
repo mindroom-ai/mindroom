@@ -273,7 +273,8 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
         replay_cap = before_tokens - 1
         max_summary_tokens = replay_cap if max_summary_tokens is None else min(max_summary_tokens, replay_cap)
 
-    hooks_registered = compaction_hooks_registered()
+    before_hook_registered = compaction_hooks_registered(EVENT_COMPACTION_BEFORE)
+    after_hook_registered = compaction_hooks_registered(EVENT_COMPACTION_AFTER)
     compacted_transcript: list[TranscriptLine] = []
     resolved_workspace: Path | _UnsetWorkspaceRoot | None = _UNSET_WORKSPACE_ROOT
     estimate_tokens = partial(estimate_prompt_visible_history_tokens, history_settings=history_settings, model=model)
@@ -282,23 +283,26 @@ async def compact_scope_history(  # noqa: C901 - shared chunk lifecycle and repo
 
     async def before_persist(included_runs: Sequence[AnyRunRecord]) -> None:
         nonlocal resolved_workspace
-        resolved_workspace = await emit_compaction_hook(
-            event_name=EVENT_COMPACTION_BEFORE,
-            scope=scope,
-            transcript=_compaction_transcript(included_runs) if hooks_registered else (),
-            session_id=session.session_id,
-            token_count_before=before_tokens,
-            kind=kind,
-            mode=mode,
-            workspace_root=resolved_workspace,
-        )
+        if before_hook_registered:
+            if before_store is not None:
+                await before_store()  # Do not disclose events redacted while the summary request was outstanding.
+            resolved_workspace = await emit_compaction_hook(
+                event_name=EVENT_COMPACTION_BEFORE,
+                scope=scope,
+                transcript=_compaction_transcript(included_runs),
+                session_id=session.session_id,
+                token_count_before=before_tokens,
+                kind=kind,
+                mode=mode,
+                workspace_root=resolved_workspace,
+            )
         if before_store is not None:
             await before_store()
 
     def on_chunk_committed(chunk: SummaryChunk) -> None:
         nonlocal summary_row_id
         summary_row_id = session.summary.row_id if session.summary is not None else None
-        if hooks_registered:
+        if after_hook_registered:
             compacted_transcript.extend(_compaction_transcript(chunk.included_runs))
 
     async def after_persist(

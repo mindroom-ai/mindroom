@@ -211,6 +211,11 @@ def _ordinary_route(run: AnyRunRecord, model_name: str) -> bool:
     return True
 
 
+def _replay_fit_target(trigger: int, limit: int, static_tokens: int) -> int:
+    # Foreground treats a soft trigger the static prompt already reaches as unreachable.
+    return min(trigger, limit) if static_tokens < trigger else limit
+
+
 def _scheduled_replay_budgets(  # noqa: C901 - one pass across modern windows and older measurements
     storage: ConversationStore,
     session: ConversationSession,
@@ -253,7 +258,7 @@ def _scheduled_replay_budgets(  # noqa: C901 - one pass across modern windows an
                     trigger = decision.get("trigger_tokens")
                     if type(trigger) is int and mode != "disabled":
                         # Keep the latest sizing per effective window. Replace history, not the static prompt.
-                        windows[trigger, input_limit] = min(trigger, input_limit) - static
+                        windows[trigger, input_limit] = _replay_fit_target(trigger, input_limit, static) - static
                 elif history and input_limit > 0 and decision.get("reason") != "scheduled_history_disabled":
                     # LEGACY_COMPAT: Pre-upgrade scheduled runs did not persist their numeric raw cap.
                     # Legacy format/last release: scheduled provenance and replay diagnostics through v2026.12.709.
@@ -336,7 +341,7 @@ def _latest_usage_anchor(
 ) -> tuple[Message, int] | None:
     if (run.model, run.model_provider) != (identity.id, identity.provider):
         return None
-    # A reply that omitted history cannot anchor a whole-history replay.
+    # Limited diagnostics do not establish a whole-history usage anchor for this shortcut.
     match (run.metadata or {}).get(AI_RUN_METADATA_KEY):
         case {"compaction": {"replay_plan": {"mode": "limited" | "disabled"}}}:
             return None
@@ -683,8 +688,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
 
     budgets = await asyncio.to_thread(_scheduled_replay_budgets, storage, session)
     scheduled_limit = max((cap for cap in budgets if cap is not None), default=0)
-    # When the static prompt alone reaches the trigger, foreground already treats it as unreachable.
-    target = trigger if static_tokens < trigger else limit
+    target = _replay_fit_target(trigger, limit, static_tokens)
 
     def choose_suffix() -> tuple[int, int] | None:
         wide = len(_cold_retained_runs(reversed(runs), scheduled_limit))
