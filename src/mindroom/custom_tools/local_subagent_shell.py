@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from subprocess import DEVNULL
 from typing import TYPE_CHECKING
@@ -14,8 +15,6 @@ from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_resolution import ResolvedAgentRuntime
     from mindroom.workers.models import WorkerSandboxConfig
@@ -27,20 +26,14 @@ def local_child_launch_settings(
     paths: RuntimePaths,
     sandbox: WorkerSandboxConfig,
     workspace: Path,
-    broker_env: Mapping[str, str] | None = None,
 ) -> tuple[LocalSandboxPolicy, dict[str, str]]:
     """Validate the mount and build only its dedicated shell policy."""
-    mount = Path(sandbox.mount_dir or "")
-    if not mount.is_absolute():
-        msg = "Local sandbox needs an absolute mount_dir."
-        raise LocalSandboxError(msg)
     return local_sandbox_launch_settings(
         paths,
         mode="read_only" if sandbox.mount_read_only else "workspace_write",
         network="broker_only" if sandbox.network else "off",
-        workspace=mount,
+        workspace=Path(sandbox.mount_dir or ""),
         directory_sandbox=workspace,
-        broker_env=broker_env,
     )
 
 
@@ -65,17 +58,13 @@ class LocalSubagentShell(Toolkit):
         if not 1 <= kill_after <= 120:
             return ToolOutcome(content="kill_after must be between 1 and 120 seconds.", is_error=True)
         try:
-            target = self._runtime.execution.worker_target
-            broker_env = execution_env_for_local_child(target) if self._sandbox.network else None
-            policy, env = local_child_launch_settings(
-                self._paths,
-                self._sandbox,
-                self._runtime.workspace.root.resolve(),
-                broker_env,
-            )
-            argv = normalize_shell_args(args)
+            workspace = self._runtime.workspace.root.resolve()
+            policy, env = local_child_launch_settings(self._paths, self._sandbox, workspace)
+            if self._sandbox.network:
+                broker_env, endpoint = execution_env_for_local_child(self._runtime.execution.worker_target)
+                policy = replace(policy, broker_env=broker_env, broker_listener=endpoint)
             result = await run_foreground(
-                argv=argv,
+                argv=normalize_shell_args(args),
                 env=env,
                 cwd=None,
                 sandbox=policy,

@@ -894,3 +894,25 @@ for path in (pathlib.Path('.git'), common / 'config'):
     result = await _run(child, "raise AssertionError('must not start')")
     assert result.failed
     assert "symlink at .git" in result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("oversized", ["pointer", "backlink"])
+async def test_directory_subagent_ignores_oversized_git_pointers(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    oversized: str,
+) -> None:
+    """Even a syntactically valid pointer is ignored if it exceeds the read limit."""
+    common = tmp_path / "common"
+    target = common / "worktrees" / "project"
+    target.mkdir(parents=True)
+    pointer, backlink = policy.workspace / ".git", target / "gitdir"
+    padding = " " * 65536
+    pointer.write_text(f"gitdir: {target}\n" + (padding if oversized == "pointer" else ""))
+    backlink.write_text(f"{pointer}\n" + (padding if oversized == "backlink" else ""))
+    child = replace(policy, directory_sandbox=tmp_path)
+    result = await _run(child, "import pathlib, sys; assert not pathlib.Path(sys.argv[1]).exists()", str(common))
+    assert not result.failed, result.message

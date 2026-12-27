@@ -13303,6 +13303,7 @@ The child shares the host kernel, gets a fresh temporary `HOME` per command, and
 Git metadata is read-only and Git configuration is hidden, so the child can inspect changes but should leave commits to the parent; SSH Git is unsupported.
 By default the child can reach public HTTP/HTTPS through the running egress broker without Agent Keys, so anything in the mounted directory can be sent out.
 Use `network=false` to disable internet access or when the broker is unavailable.
+A filesystem Unix socket in the mounted directory can still reach its host peer even with `network=false`.
 Give the child only the files it needs and review its changes before executing them on the host.
 Follow-ups reuse the mount and recheck the caller's permissions; forks and workflows cannot use this mode.
 

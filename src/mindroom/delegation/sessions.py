@@ -339,11 +339,8 @@ async def reserve_subagent_turn(
                     raise RuntimeError(msg)
             elif child.previous_delegation_id is not None:
                 raise SubagentSessionError(_UNAVAILABLE)
-            write_json_file_durable(
-                path,
-                {"owner": _owner(owner), "child": child.to_dict()},
-                strict_atomic_replace=True,
-            )
+            record = {"owner": _owner(owner), "child": child.to_dict()}
+            write_json_file_durable(path, record, strict_atomic_replace=True)
         return None
 
     return await run_blocking_until_complete(reserve)

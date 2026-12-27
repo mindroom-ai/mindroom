@@ -967,6 +967,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.hooks.context",
     "mindroom.history.context_gauge",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
@@ -1200,7 +1201,6 @@ visibility = [
 path = "mindroom.agents"
 depends_on = [
     "mindroom.custom_tools.local_subagent_shell",
-    "mindroom.hooks.registry",
     "mindroom.config.worker_backend",
     "mindroom.mcp.registry",
     "mindroom.goal_mode",
@@ -19437,6 +19437,7 @@ visibility = ["mindroom.shell.local_sandbox"]
 [[modules]]
 path = "mindroom.shell.local_sandbox"
 depends_on = [
+    "mindroom.path_confinement",
     "mindroom.constants",
     "mindroom.runtime_env_policy",
     "mindroom.shell._bwrap",

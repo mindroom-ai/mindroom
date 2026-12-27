@@ -21,6 +21,9 @@ from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn,
 from mindroom.delegation.state import DelegationChild, DelegationExecutor
 from mindroom.delegation.targets import resolve_fresh_target
 from mindroom.delegation.workers import child_placement, dedicated_worker_refusal
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TURN_BEFORE_REQUEST
 from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
@@ -44,12 +47,14 @@ from tests.delegation_helpers import (
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import BeforeRequestContext, RequestMessage, ToolBeforeCallContext
 
 _REQUESTER = "@alice:example.org"
 _KUBERNETES = {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30"}
@@ -538,7 +543,10 @@ def test_local_directory_sandbox_options(tmp_path: Path, monkeypatch: pytest.Mon
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
-async def test_local_directory_subagent_continues_from_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - one run exercises the stored lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Exercise the actual child response, shell-only tool surface, and persisted mount through the delegate API."""
     try:
         _probe_local_sandbox()
@@ -569,7 +577,24 @@ async def test_local_directory_subagent_continues_from_disk(tmp_path: Path, monk
         ],
     )
     ScriptedAgents({"leader": model, "default": model}).install(monkeypatch)
-    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=_identity())):
+    seen_tools = []
+    seen_requests = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(context: ToolBeforeCallContext) -> None:
+        seen_tools.append(context.tool_name)
+        if context.tool_name == "run_shell_command":
+            context.decline("The parent hook must not run inside the child.")
+
+    @hook(EVENT_TURN_BEFORE_REQUEST)
+    async def before_request(context: BeforeRequestContext) -> list[RequestMessage]:
+        seen_requests.append((context.session_id, context.requester_id))
+        return list(context.messages)
+
+    registry = HookRegistry.from_plugins([_plugin("parent-policy", [before, before_request])])
+    with tool_runtime_context(
+        _delegate_runtime_context(config, paths, execution_identity=_identity(), hook_registry=registry),
+    ):
         tools = _tools(config, paths)
         result = await tools.run_subagent(
             "Write a file",
@@ -592,6 +617,9 @@ async def test_local_directory_subagent_continues_from_disk(tmp_path: Path, monk
         fork = await tools.run_subagent("Fork it", fork_of=subagent_id)
         assert "Cannot fork a local directory sandbox" in direct_failure_text(fork)
         ordinary = subagent_id_from_result(await tools.run_subagent("Ordinary child"))
+        ordinary_session = json.loads((subagent_sessions_dir(paths) / f"{ordinary}.json").read_text())["child"][
+            "session_id"
+        ]
         fork = await tools.run_subagent("Fork it", fork_of=ordinary, mount_dir="project")
         assert "Cannot fork into a local directory sandbox" in direct_failure_text(fork)
         online = subagent_id_from_result(await tools.run_subagent("Online child", mount_dir="project"))
@@ -612,3 +640,5 @@ async def test_local_directory_subagent_continues_from_disk(tmp_path: Path, monk
     assert "Keep it short." in system_prompts(model)[0]
     assert "Internet is disabled" in system_prompts(model)[0]
     assert "Public HTTP/HTTPS only" in system_prompts(model)[-1]
+    assert "run_shell_command" not in seen_tools
+    assert seen_requests == [(ordinary_session, _REQUESTER)]

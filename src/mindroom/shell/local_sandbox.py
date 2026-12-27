@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
+
 from mindroom.constants import runtime_env_path, secret_path_env_names
+from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV, shell_path_prepend_entries
 from mindroom.shell import _bwrap, _seatbelt
 from mindroom.shell.environment import (
@@ -67,6 +71,7 @@ class LocalSandboxPolicy:
     deny_paths: tuple[Path, ...] = ()
     broker_env: Mapping[str, str] | None = None
     directory_sandbox: Path | None = None  # Caller's workspace, for the hidden-tree exception and private HOME.
+    broker_listener: tuple[str, int] | None = None  # Set only from the running broker for a directory child.
 
 
 @dataclass(frozen=True)
@@ -266,17 +271,13 @@ def _granted_mounts(
             msg = "An authorized local shell sandbox root changed after toolkit construction."
             raise LocalSandboxError(msg)
         caller = policy.directory_sandbox
-        allowed_leaf = (
-            caller is not None
-            and path.is_relative_to(caller)
-            and not any(p.startswith(".") for p in path.relative_to(caller).parts)
-            and path != caller
-        )
+        parts = path.relative_to(caller).parts if caller is not None and path.is_relative_to(caller) else ()
+        blocked_hidden = caller is not None and (not parts or any(p.startswith(".") for p in parts))
         if (
             not path.is_dir()
             or any(_path_is_within(p, path) for p in protected)
             or any(_path_is_within(path, blocked) for blocked in sensitive)
-            or (caller is not None and not allowed_leaf and any(path.is_relative_to(p) for p in hidden))
+            or (blocked_hidden and any(path.is_relative_to(p) for p in hidden))
         ):
             msg = f"Unsafe local shell sandbox root: {root}"
             raise LocalSandboxError(msg)
@@ -286,19 +287,14 @@ def _granted_mounts(
 
 def _linked_git_common(git: Path) -> Path | None:
     with suppress(OSError, ValueError, RuntimeError):
-        prefix, _, dest = git.read_text().strip().partition(":")
-        if prefix == "gitdir":
-            target = (git.parent / dest.strip()).resolve(strict=True)
-            back = target / "gitdir"
+        pointer = read_regular_file_within_root(git.parent, git.name, max_bytes=8192).decode().strip()
+        if pointer.startswith("gitdir:"):
+            target = (git.parent / pointer.removeprefix("gitdir:").strip()).resolve(strict=True)
             common = target.parent.parent
-            if (
-                target.parent.name == "worktrees"
-                and not back.is_symlink()
-                and back.is_file()
-                and (target / back.read_text().strip()).resolve(strict=True) == git
-                and not git.is_relative_to(common)
-            ):
-                return common
+            if target.parent.name == "worktrees" and not git.is_relative_to(common):
+                back = read_regular_file_within_root(target, "gitdir", max_bytes=8192).decode().strip()
+                if (target / back).resolve(strict=True) == git:
+                    return common
     return None
 
 
@@ -399,7 +395,11 @@ def _stage_certs(policy: LocalSandboxPolicy, stage: Path, env: dict[str, str]) -
             raise LocalSandboxError(msg)
         if path not in copied:
             copied[path] = stage / f"ca-{len(copied)}.pem"
-            shutil.copyfile(path, copied[path])
+            if policy.directory_sandbox is None:
+                shutil.copyfile(path, copied[path])
+            else:
+                certs = x509.load_pem_x509_certificates(path.read_bytes())
+                copied[path].write_bytes(b"".join(cert.public_bytes(Encoding.PEM) for cert in certs))
         env[name] = str(copied[path])
     return tuple(copied.values())
 
@@ -443,7 +443,13 @@ def prepare_local_sandbox(
             if policy.network != "off" and policy.broker_env:
                 env.update(sandbox_broker_environment(policy.broker_env))
                 certs = _stage_certs(policy, stage, env)
-            endpoint = _broker_endpoint(env if policy.broker_env else {}) if policy.network == "broker_only" else None
+            endpoint = None
+            if policy.network == "broker_only":
+                if policy.directory_sandbox is None:
+                    endpoint = _broker_endpoint(env if policy.broker_env else {})
+                elif (endpoint := policy.broker_listener) is None or not policy.broker_env:
+                    msg = "Local sandbox internet needs a running egress broker; use network=false."
+                    raise LocalSandboxError(msg)  # noqa: TRY301 - ExitStack cleans the stage.
             if linux:
                 broker_socket = None
                 if endpoint is not None:

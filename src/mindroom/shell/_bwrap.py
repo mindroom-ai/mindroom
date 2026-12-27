@@ -47,13 +47,14 @@ def _inner_proxy() -> str:
         """
 from __future__ import annotations
 import os, select, socket, socketserver, subprocess, sys, threading
+from contextlib import suppress
 from urllib.parse import urlsplit
 """
         + inspect.getsource(_relay)
         + """
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
-        with socket.socket(socket.AF_UNIX) as target:
+        with suppress(OSError), socket.socket(socket.AF_UNIX) as target:
             target.connect(sys.argv[1])
             _relay(self.request, target, lambda: False)
 

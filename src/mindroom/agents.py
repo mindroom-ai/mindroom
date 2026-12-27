@@ -68,7 +68,6 @@ from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_fa
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings
-from mindroom.hooks.registry import HookRegistry
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
     DeferredTools,
@@ -2274,7 +2273,6 @@ def _create_sandbox_agent(
             surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
             tool_policy=(),
             tool_jobs=None,
-            tool_hook_registry=HookRegistry.empty(),
         )
     narrowed_tools = persona.tools if persona is not None else tool_names
     agent_tools = AgentTools(config=config, facts=agent.tools, tools=plugins.tools)

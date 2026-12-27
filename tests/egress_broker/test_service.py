@@ -2409,14 +2409,17 @@ async def test_a_service_limited_to_some_agents_refuses_the_others(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
-async def test_directory_child_broker_policy(
+@pytest.mark.parametrize("broker_host", ["127.0.0.1", "127.0.0.2"])
+async def test_directory_child_broker_policy(  # noqa: PLR0915 - one broker lifecycle covers the related policies
     tmp_runtime_paths: Callable[..., RuntimePaths],
     manager: CredentialsManager,
     http_upstream: Upstream,
     tls_upstream: Upstream,
     trust_upstream: None,  # noqa: ARG001 - trust the fake upstream CA
+    upstream_ca: UpstreamCA,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    broker_host: str,
 ) -> None:
     """Use the running broker from a real shell namespace, substituting only the public upstream's final dial."""
     try:
@@ -2430,7 +2433,23 @@ async def test_directory_child_broker_policy(
     workspace = tmp_path / "workspace"
     root = workspace / "project"
     root.mkdir(parents=True)
-    paths = tmp_runtime_paths(**_broker_env(free_port()))
+    combined_pem = tmp_path / "combined.pem"
+    combined_pem.write_bytes(
+        upstream_ca.pem.encode()
+        + upstream_ca.key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
+    )
+    paths = tmp_runtime_paths(
+        **_broker_env(
+            free_port(),
+            MINDROOM_EGRESS_BROKER_HOST=broker_host,
+            REQUESTS_CA_BUNDLE=str(combined_pem),
+            NODE_EXTRA_CA_CERTS=str(combined_pem),
+        ),
+    )
     target = _routable_target()
     runtime = SimpleNamespace(
         execution=SimpleNamespace(worker_target=target),
@@ -2487,8 +2506,13 @@ async def test_directory_child_broker_policy(
 
     monkeypatch.setattr("mindroom.egress_broker.dial._dial", dial)
     script = """
-import os, ssl, sys, urllib.error, urllib.request
+import os, pathlib, ssl, sys, urllib.error, urllib.request
 assert 'PUBLIC_TEST_KEY' not in os.environ
+if 'HTTPS_PROXY' in os.environ:
+    for name in ('REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS'):
+        bundle = pathlib.Path(os.environ[name]).read_text()
+        assert 'PRIVATE KEY' not in bundle
+        assert bundle.count('-----BEGIN CERTIFICATE-----') >= 2
 os.environ.pop('NO_PROXY', None)
 os.environ.pop('no_proxy', None)
 try:
@@ -2506,6 +2530,10 @@ except urllib.error.URLError:
         return result
 
     async with serve_egress_broker(paths, config_provider=lambda: config, credentials_manager=manager):
+        broker = service._active.runtime
+        assert broker is not None
+        for name in ("REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
+            assert b"PRIVATE KEY" in Path(broker.primary_ca_env[name]).read_bytes()
         assert "200" in await get(f"http://{public}/echo")
         assert http_upstream.requests[-1].headers.get("authorization") is None
         assert "200" in await get(f"https://{public}/echo")

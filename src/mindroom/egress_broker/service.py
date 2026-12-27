@@ -126,6 +126,7 @@ class _BrokerRuntime:
     credentials_manager: CredentialsManager
     primary_url: str
     primary_ca_env: Mapping[str, str]
+    listener: tuple[str, int]
 
 
 @dataclass
@@ -479,6 +480,7 @@ class _BrokerService:
                 **trusted_tool_runtime_env_values(self._runtime_paths),
             },
         )
+        host, port = broker.listener_address
         self.runtime = _BrokerRuntime(
             url=self._settings.url,
             signer=signer,
@@ -486,8 +488,9 @@ class _BrokerService:
             audit=audit,
             credentials_manager=credentials_manager,
             # The bound port, which the system picks for the default broker.
-            primary_url=replace(self._settings, port=broker.port).primary_url,
+            primary_url=replace(self._settings, port=port).primary_url,
             primary_ca_env=primary_ca_env,
+            listener=(_WILDCARD_LOOPBACK.get(host, host), port),
         )
 
     def stop(self) -> None:
@@ -683,8 +686,8 @@ def execution_env_for_primary_shell(
     )
 
 
-def execution_env_for_local_child(target: ResolvedWorkerTarget) -> dict[str, str]:
-    """Issue a public-only proxy environment without consulting credential or placeholder stores."""
+def execution_env_for_local_child(target: ResolvedWorkerTarget) -> tuple[dict[str, str], tuple[str, int]]:
+    """Return the public-only proxy environment and the trusted host relay destination."""
     runtime = _active.runtime
     claims = WorkerClaims.from_worker_target(_signable_target(target))
     if runtime is None or claims is None:
@@ -697,8 +700,8 @@ def execution_env_for_local_child(target: ResolvedWorkerTarget) -> dict[str, str
         placeholder_env={},
         extra_no_proxy_hosts=(),
     )
-    env.pop(BROKER_CA_PEM_ENV)
-    return {**env, **runtime.primary_ca_env}
+    del env[BROKER_CA_PEM_ENV]
+    return {**env, **runtime.primary_ca_env}, runtime.listener
 
 
 def _execution_env(

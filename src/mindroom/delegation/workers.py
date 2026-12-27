@@ -126,8 +126,9 @@ def local_sandbox_eligible(
             if entry.name == "shell" and entry.defer != "code_mode":
                 target = resolve_agent_execution(caller, config, paths, identity).worker_target
                 functions, _ = tools.functions_for(entry, paths, target)
-                off = tools.deferred_shell_uses_private_scratch(entry, paths, target)
-                return off and SHELL_FUNCTION in (functions or ())
+                return tools.deferred_shell_uses_private_scratch(entry, paths, target) and SHELL_FUNCTION in (
+                    functions or ()
+                )
     return False
 
 
@@ -269,20 +270,13 @@ def _validate_sandbox_execution(  # noqa: C901, PLR0911, PLR0912 - shared placem
 ) -> str | None:
     """Validate sandbox execution eligibility; only authorized callers may check the mount on disk."""
     if sandbox.network is not None:
-        if caller_name != child_name or not local_sandbox_eligible(
-            caller_name,
-            config,
-            runtime_paths,
-            execution_identity,
-        ):
+        eligible = local_sandbox_eligible(caller_name, config, runtime_paths, execution_identity)
+        if caller_name != child_name or not eligible:
             return "Local directory sandbox requires unrestricted self-copy shell access in the Linux primary."
         if check_mount:
             try:
-                workspace = resolve_agent_storage(caller_name, config, runtime_paths, execution_identity).workspace(
-                    config,
-                    runtime_paths,
-                    create=False,
-                )
+                storage = resolve_agent_storage(caller_name, config, runtime_paths, execution_identity)
+                workspace = storage.workspace(config, runtime_paths, create=False)
                 local_child_launch_settings(runtime_paths, sandbox, workspace.root.resolve())
             except (LocalSandboxError, OSError, ValueError) as exc:
                 return f"Cannot run local directory sandbox: {exc}"
@@ -417,18 +411,11 @@ def child_placement(
     """Recheck placement for this attempt; only ordinary non-sandboxed children may fall back."""
     if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:
         raise _SandboxedSubagentUnavailableError(refusal)
-    if child.worker_sandbox is not None and child.worker_sandbox.network is not None:
+    if not child.dedicated_worker:
         return None
     if child.worker_sandbox is None:
-        if not child.dedicated_worker:
-            return None
-        refusal = dedicated_worker_refusal(
-            child.caller_agent_name,
-            config,
-            runtime_paths,
-            resource_profile=child.worker_resource_profile,
-        )
-        if refusal is not None:
+        caller, profile = child.caller_agent_name, child.worker_resource_profile
+        if refusal := dedicated_worker_refusal(caller, config, runtime_paths, resource_profile=profile):
             if child.workflow_fork_policy is not None:
                 raise SessionForkError(refusal)
             return None
