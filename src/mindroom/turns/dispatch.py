@@ -40,7 +40,7 @@ from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.hooks.types import EVENT_BOT_READY, split_hook_source
 from mindroom.logging_config import bound_log_context
-from mindroom.matrix.event_info import EventInfo
+from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.media import is_matrix_media_msgtype
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_diagnostics import (
@@ -104,6 +104,7 @@ from mindroom.turn_record import (
     RevisionSnapshotChangedError,
     SourceDisposition,
     TurnRecord,
+    canonical_optional_string,
     canonicalize_turn_record,
 )
 
@@ -331,8 +332,7 @@ def _scheduled_model_for_dispatch(event: DispatchEvent, origin_intent: TurnInten
     content = event.source.get("content") if isinstance(event.source, dict) else None
     if not isinstance(content, dict):
         return None
-    model = content.get(SCHEDULED_MODEL_KEY)
-    return model if isinstance(model, str) and model else None
+    return canonical_optional_string(content.get(SCHEDULED_MODEL_KEY))
 
 
 def _scheduled_history_budget_for_dispatch(
@@ -349,9 +349,7 @@ def _scheduled_history_budget_for_dispatch(
     if history_limit is None:
         return None
     source_event_id = (
-        event.event_id
-        if origin_intent is TurnIntent.SCHEDULED_FIRE
-        else EventInfo.from_event(event.source).reply_to_event_id
+        event.event_id if origin_intent is TurnIntent.SCHEDULED_FIRE else reply_to_event_id_from_content(content)
     )
     if source_event_id is None:
         return None
@@ -360,7 +358,7 @@ def _scheduled_history_budget_for_dispatch(
     return ScheduledHistoryBudget(
         limit=history_limit,
         source_event_id=source_event_id,
-        task_id=task_id if isinstance(task_id, str) and task_id else None,
+        task_id=canonical_optional_string(task_id),
     )
 
 

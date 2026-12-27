@@ -85,7 +85,7 @@ A dedicated `model` must name an entry under `models:` that defines `context_win
 For compaction before or during a reply or requested manually, a failed or refused text summary can try the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
 With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins) or enter or leave one.
 If either model explicitly selects a [Claude Code profile](https://docs.mindroom.chat/configuration/models/#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
-To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model’s `fallbacks`.
+To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
 Each fallback sizes the XML history for its own window.
 A successful fallback handles the remaining chunks.
 A warm-cache fork stays on its original route, so any eligible fallback uses a fresh XML summary request rather than the warm prompt.
@@ -196,6 +196,8 @@ Direct Anthropic native compaction uses a 600-second transport timeout by defaul
 
 Set `defaults.compaction.idle.enabled: false` or `defaults.compaction.idle: null` to turn it off without changing foreground compaction.
 Agents and teams inherit these settings and can override individual fields or set `compaction.idle: null` to opt out.
+With foreground compaction already enabled, setting `allow_cold: true` or a non-null idle interval, threshold, or timeout also opts in when inherited idle compaction is disabled or null.
+An explicit `compaction.idle.enabled` takes precedence; `allow_cold: false` or null clears alone do not opt in.
 An agent or team can clear an inherited `allow_cold` or `timeout_seconds` with `null`, restoring `false` or `60` respectively.
 Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.
 It also appears in logs, the usage ledger, and `compaction:before` and `compaction:after` hooks with `kind="idle"`.

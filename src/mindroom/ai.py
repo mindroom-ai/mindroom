@@ -530,6 +530,8 @@ def _begin_attempt(
         ),
         usage_kind=run_context.turn.usage_kind,
     )
+    if (inputs := prepared.prepared_history.resolved_inputs) is not None:
+        storage = replace(storage, prepared_history_model=inputs.execution_plan.active_model_name)
     budget = run.model_call_budget
     settles_limits = run_context.loop_control is not None or (budget is not None and budget.limit is not None)
     if prepared.before_persist is not None or settles_limits:

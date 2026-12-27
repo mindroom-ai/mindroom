@@ -2,6 +2,7 @@
 
 A small scheduled replay can keep its request below the compaction trigger while durable history grows past it, leaving the next ordinary reply to pay the full cost.
 Let the operator pay that cost between replies without making healthy warm-cache routes pay for a second request.
+See [Idle compaction](../configuration/history.md#idle-compaction) for configuration and user-facing behavior.
 
 - Reuse the reply-finished idle queue, warm fork and checkpoint paths, and the ordinary text summarizer and guarded chunk commits.
 - Keep the current warm deadline and threshold when a full warm prefix is usable.
@@ -18,9 +19,7 @@ Let the operator pay that cost between replies without making healthy warm-cache
 - Fresh summaries do not warm the reply prefix; the next ordinary reply can incur a cache miss where it starts using the summary.
 - Long work yields to replies, authorized manual compaction, and replacement before the provider deadline, but a storage write already accepted may finish under the existing guard.
 - Replacement pauses idle dispatch and rechecks undispatched or interrupted work instead of requiring another turn.
-The queue holds only work that has not entered admission; the admitted attempt owns whether it is finished or must be queued again.
+- The queue retains work through lock admission and preflight; the first provider send retires that candidate, unless replacement interrupts it before the terminal write.
 - An interrupted idle pass still marks the last chunk it actually committed if that summary remains current; foreground failures still report as failures.
 - Reuse the queue rather than sweep at startup or block the scheduled reply, and keep long work out of the short warm worker's slot.
 - Publish no new chat notice; reuse the existing completion marker for the next visible reply.
-
-Synthetic regressions cover capped and zero replay, model authority, per-request deadlines, and cancellation at provider and storage boundaries.

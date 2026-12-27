@@ -582,6 +582,7 @@ class _MultiAgentOrchestrator:
             bot_provider=lambda entity_name: self.agent_bots.get(entity_name),
             budget_monitor=self._budgets,
             admission=self.response_admission_gate,
+            plugin_generation=lambda: self._plugin_generation,
         )
         self._listening = ListeningService(
             self.runtime_paths,
@@ -1110,6 +1111,7 @@ class _MultiAgentOrchestrator:
         self._plugin_generation = staged.generation
         self.config = config
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
+        self._idle_compaction.preempt_for_replacement()
         if staged.watch is not None:
             self.plugin_watch.replace_snapshots(*staged.watch)
         reset_worker_launch_config()
@@ -1434,6 +1436,7 @@ class _MultiAgentOrchestrator:
     async def handle_bot_ready(self, bot: AgentBot) -> None:
         """Handle bot-ready notifications through the public runtime protocol."""
         self._desktop_shares_changed.set()
+        self._idle_compaction.bot_ready()
         if self.config.personal_room_settings_for(bot.agent_name) is not None:
             for observer in self.agent_bots.values():
                 observer.personal_room_target_ready()
@@ -2095,6 +2098,7 @@ class _MultiAgentOrchestrator:
     def begin_shutdown(self) -> None:
         """Fence reloads and wake API waiters before waiting for listeners to drain."""
         self._stopping = True
+        self._idle_compaction.begin_shutdown()
         for bot in self.agent_bots.values():
             bot.begin_call_shutdown()
         self.reactive_triggers.begin_shutdown()

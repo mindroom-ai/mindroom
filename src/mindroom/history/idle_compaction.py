@@ -26,10 +26,11 @@ from mindroom.history.replay import (
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
 from mindroom.history.storage import read_scope_state, record_summary_usage, set_pending_idle_compaction
 from mindroom.history.summarizer import Summarizer, SummaryModel
-from mindroom.history.summary_call import SummaryBudgetExceededError
+from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import PendingIdleCompaction, owner_scope
+from mindroom.llm.errors import ProviderError
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
 from mindroom.llm.runs import RunStatus
@@ -40,6 +41,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
+    PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
     SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
     SCHEDULED_TASK_ID_RUN_METADATA_KEY,
 )
@@ -172,6 +174,23 @@ def _scheduled_tail_bound(
     )
 
 
+def _prepared_alias(metadata: Mapping[str, object], answering_alias: str | None) -> str | None:
+    prepared = metadata.get(PREPARED_HISTORY_MODEL_RUN_METADATA_KEY)
+    return prepared if isinstance(prepared, str) else answering_alias
+
+
+def _ordinary_route(run: AnyRunRecord, model_name: str) -> bool:
+    metadata = run.metadata or {}
+    if SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY in metadata or _prepared_alias(metadata, run.model_name) != model_name:
+        return False
+    match metadata.get(AI_RUN_METADATA_KEY):
+        case {
+            "compaction": {"reason": "scheduled_history_disabled"} | {"replay_plan": {"mode": "limited" | "disabled"}},
+        }:
+            return False  # A legacy cap cannot establish an ordinary replay budget, or prove a raw-tail minimum.
+    return True
+
+
 def _capped_schedule_bounds(
     storage: ConversationStore,
     session: ConversationSession,
@@ -191,10 +210,7 @@ def _capped_schedule_bounds(
         task = metadata.get(SCHEDULED_TASK_ID_RUN_METADATA_KEY)
         task_id = task if isinstance(task, str) else None
         diagnostics = metadata.get(AI_RUN_METADATA_KEY)
-        alias = answering_alias
-        match diagnostics:
-            case {"compaction": {"prepared_model": str(prepared_model)}}:
-                alias = prepared_model
+        alias = _prepared_alias(metadata, answering_alias)
         if answering_alias is not None and answering_alias != alias:
             # The answering fallback also replays the summary, but this run did not measure its budget.
             budgets.setdefault((cap, answering_alias, task_id), {})
@@ -207,7 +223,7 @@ def _capped_schedule_bounds(
                     "limit_tokens": int(input_limit),
                     "replay_plan": {"mode": "configured" | "limited", "estimated_tokens": int(history)},
                 },
-            } if 0 <= history <= total:
+            } if type(total) is type(history) is type(trigger) is type(input_limit) is int and 0 <= history <= total:
                 # Keep the latest sizing per effective window. Replace its summary and tail, not the static prompt.
                 windows[trigger, input_limit] = min(trigger, input_limit) - (total - history)
     tails = {cap: _scheduled_tail_bound(session, history_settings, cap) for cap in {route[0] for route in budgets}}
@@ -410,6 +426,8 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     idle_threshold: int | None,
     cold_summarizer: Callable[[SummaryUsageRecorder], Awaitable[Summarizer]] | None = None,
     before_request: Callable[[], None] | None = None,
+    on_dispatch: Callable[[], None] | None = None,
+    on_commit: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.time,
 ) -> CompactionOutcome | Literal["warm_miss"] | None:
     """Compact warm or cold history; report a warm miss only when no warm request was made."""
@@ -423,20 +441,6 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     started_wall, started_mono = clock(), time.monotonic()
     timing = _idle_timing(session.updated_at, answer, started_wall)
     idle_elapsed_s, cache_age_s = timing
-    fork = budget = None
-    if idle_threshold is not None:
-        fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
-        if fork is not None:
-            budget = await asyncio.to_thread(
-                _idle_replay_budget,
-                fork,
-                session,
-                runs,
-                inputs,
-                idle_threshold,
-                now=clock(),
-                timing=timing,
-            )
     last_usage: MessageMetrics | None = None
 
     async def on_usage(
@@ -510,14 +514,6 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         )
         return outcome
 
-    attempted_warm = False
-
-    def warm_request() -> None:
-        nonlocal attempted_warm
-        if before_request is not None:
-            before_request()
-        attempted_warm = True
-
     compact_text = partial(
         compact_scope_history,
         storage=storage,
@@ -528,25 +524,56 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         progress=None,
         complete=persist_pending_marker,
         model=model,
-        require_unmodified_tail=True,
+        on_commit=on_commit,
     )
 
-    if fork is not None and budget is not None and idle_threshold is not None:
+    if idle_threshold is not None:
+        fork = await scope_fork_from_warm_frame(context, inputs, model=model, config=config, runs=runs, fork_only=True)
+        if fork is None:
+            return "warm_miss"
+        budget = await asyncio.to_thread(
+            _idle_replay_budget,
+            fork,
+            session,
+            runs,
+            inputs,
+            idle_threshold,
+            now=clock(),
+            timing=timing,
+        )
+        if budget is None:
+            return "warm_miss"
+        terminal_warm = False
+        original_send = fork.request.on_send
+
+        async def dispatch(body: Mapping[str, object]) -> None:
+            nonlocal terminal_warm
+            await original_send(body)
+            if on_dispatch is not None:
+                on_dispatch()
+            terminal_warm = True
+
+        fork = replace(fork, request=replace(fork.request, on_send=dispatch))
         before, cap, request_tokens, static_tokens, history_budget = budget
         if fork.request.native_compaction is not None and model.capabilities.native_compaction_on_demand:
-            outcome = await compact_native_scope(
-                context,
-                plan,
-                fork,
-                runs,
-                before_tokens=request_tokens,
-                threshold_tokens=idle_threshold,
-                warm_clock=clock,
-                before_request=warm_request,
-                on_usage=on_usage,
-                complete=persist_pending_marker,
-                max_after_tokens=static_tokens + cap,
-            )
+            try:
+                outcome = await compact_native_scope(
+                    context,
+                    plan,
+                    fork,
+                    runs,
+                    before_tokens=request_tokens,
+                    threshold_tokens=idle_threshold,
+                    warm_clock=clock,
+                    before_request=before_request,
+                    on_usage=on_usage,
+                    complete=persist_pending_marker,
+                    max_after_tokens=static_tokens + cap,
+                    on_commit=on_commit,
+                )
+            except (ProviderError, TimeoutError, CompactionSummaryIncompleteError) as error:
+                logger.debug("Idle native checkpoint unavailable", error_type=type(error).__name__)
+                outcome, terminal_warm = None, True
             if outcome is None:
                 logger.info(
                     "Idle compaction skipped",
@@ -570,7 +597,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
                     session_id=session.session_id,
                     scope=owner_scope(session),
                     on_usage=on_usage,
-                    before_request=warm_request,
+                    before_request=before_request,
                     clock=clock,
                 ),
                 threshold_tokens=idle_threshold,
@@ -579,15 +606,13 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
                 before_tokens=before,
                 fork=fork,
             )
-        if outcome is not None or attempted_warm:
-            return outcome
-    if idle_threshold is not None:
-        return "warm_miss"
+        return outcome if outcome is not None or terminal_warm else "warm_miss"
 
     trigger, limit = plan.trigger_tokens, plan.limit_tokens
     if cold_summarizer is None or not plan.text_compaction_available or trigger is None or limit is None:
         return None
-    history_budget = history_budget_for_runs(runs, limit, model.identity, uncapped_model_name=plan.active_model_name)
+    ordinary_runs = [run for run in runs if _ordinary_route(run, plan.active_model_name)]
+    history_budget = history_budget_for_runs(ordinary_runs, limit)
     estimate = partial(estimate_prompt_visible_history_tokens, history_settings=inputs.history_settings, model=model)
 
     def estimate_current_replay() -> int:
@@ -642,7 +667,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         return None
 
     return await compact_text(
-        summarizer=await cold_summarizer(on_usage),
+        summarizer=replace(await cold_summarizer(on_usage), on_dispatch=on_dispatch),
         threshold_tokens=trigger,
         available_history_budget=history_budget,
         max_summary_tokens=cap,

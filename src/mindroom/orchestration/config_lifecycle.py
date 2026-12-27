@@ -152,11 +152,11 @@ class ConfigReloadLifecycle:
     finish_reload: Callable[[], Awaitable[None]]
     # Presentation writes run after reply admission reopens.
     after_reload: Callable[[], Awaitable[None]]
+    preempt_idle_work: Callable[[], None]
     # Shared with manual plugin reloads and MCP catalog-change handling so no
     # two publication flows can interleave their read-plan-apply sequences.
     config_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     shutdown_pending: Callable[[], bool] = lambda: False
-    preempt_idle_work: Callable[[], None] = lambda: None
     _response_admission_apply_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _reload_task: asyncio.Task | None = field(default=None, init=False)
     _requested_at: float | None = field(default=None, init=False)
@@ -545,8 +545,7 @@ class ConfigReloadLifecycle:
     ) -> bool:
         """Drain responses, and report whether the serialized operation was applied.
 
-        ``wait_for_idle=False`` is only for an operation that replaces no runtime,
-        so it neither waits for responses nor runs the replacement hook.
+        A fast apply preempts idle maintenance without waiting for active responses to drain.
         """
         loop = asyncio.get_running_loop()
         drain_state = _ReplacementDrainState()
@@ -560,21 +559,18 @@ class ConfigReloadLifecycle:
                             "Active responses finished; applying replacement",
                             operation=operation_name,
                         )
-                    break
-                if wait_for_idle and await self._should_defer_replacement_for_active_responses(
+                elif wait_for_idle and await self._should_defer_replacement_for_active_responses(
                     drain_state=drain_state,
                     active_response_count=gate.in_flight_response_count,
                     loop=loop,
                     operation_name=operation_name,
                 ):
                     continue
-                gate.close()
-                break
-            else:
-                return False
-
-            await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
-        return True
+                else:
+                    gate.close()
+                await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
+                return True
+        return False
 
     async def _apply_queued_config_reload(self) -> None:
         """Apply one queued config reload attempt and log the result."""

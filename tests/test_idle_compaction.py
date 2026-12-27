@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from types import SimpleNamespace
@@ -20,12 +20,13 @@ from structlog.contextvars import get_contextvars, merge_contextvars
 from structlog.testing import capture_logs
 
 from mindroom.active_runs import ActiveRunPublisher
-from mindroom.ai_policy import AIPolicyError
+from mindroom.ai_policy import AIPolicyError, require_tags_allowed
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
+from mindroom.config.ai_policy import AIPolicyConfig, AIPurpose
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.database import StoreDatabaseConfig
 from mindroom.config.main import Config
@@ -55,7 +56,6 @@ from mindroom.history.storage import (
     append_compaction_chunk,
     latest_summary_row_id,
     persist_native_after_checkpoint,
-    read_chunk_basis,
     read_scope_state,
     remove_history_of_redacted_events,
     set_pending_idle_compaction,
@@ -84,6 +84,8 @@ from mindroom.native_compaction import (
 )
 from mindroom.orchestration import idle_compaction_runtime
 from mindroom.orchestration.idle_compaction_runtime import IdleCompactionService
+from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
@@ -94,11 +96,12 @@ from mindroom.response_sources import Owned
 from mindroom.run_metadata_keys import (
     AI_RUN_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
+    PREPARED_HISTORY_MODEL_RUN_METADATA_KEY,
     SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
     SCHEDULED_TASK_ID_RUN_METADATA_KEY,
 )
-from mindroom.session_storage.postgres_backend import PostgresSession
-from mindroom.session_storage.schema import quote_identifier
+from mindroom.session_storage.dialect import relation, table
+from mindroom.session_storage.dialect import scope as store_scope
 from mindroom.session_storage.types import ConversationSession
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.token_counting.counts import utf8_byte_bound
@@ -115,11 +118,13 @@ from mindroom.turns.interactive_selection import (
 )
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.budget_helpers import budget_monitor_with_spend
+from tests.fakes import scripted_model
 from tests.fakes.scripted_model import Await, ScriptedModel, usage
 from tests.fakes.summary_model import summary_model, summary_steps, summary_turn
 from tests.history_helpers import (
     RecordingCompactionLifecycle,
     _plugin,
+    compact_runs,
     record_native_checkpoint,
     seed_summary,
     stamp_request_identity,
@@ -213,6 +218,9 @@ class _Bot:
 
     def journal_principal(self) -> PrincipalStore:
         return self.principal
+
+    def begin_call_shutdown(self) -> None:
+        pass
 
     is_conversation_busy = AgentBot.is_conversation_busy
     idle_blocker = AgentBot.idle_blocker
@@ -319,17 +327,11 @@ class _Environment:
             ),
         )
         with store.transaction(write=True, session_id=target.session_id) as connection:
-            if isinstance(connection, PostgresSession):
-                connection.execute(
-                    f"UPDATE {connection.table(store.names.sessions)} SET updated_at = ? "  # noqa: S608
-                    "WHERE session_id = ? AND store_id = ?",
-                    (_T0, target.session_id, connection.store_id),
-                )
-            else:
-                connection.execute(
-                    f"UPDATE {quote_identifier(store.names.sessions)} SET updated_at = ? WHERE session_id = ?",  # noqa: S608
-                    (_T0, target.session_id),
-                )
+            connection.execute(
+                f"UPDATE {table(connection, store.names.sessions)} SET updated_at = ? "  # noqa: S608
+                f"WHERE {store_scope(connection)}session_id = ?",
+                (_T0, target.session_id),
+            )
         if frame:
             if wrong_frame:
                 request = ModelRequest(messages=(Message(role="system", content="Foreign prefix"), *request.messages))
@@ -456,16 +458,10 @@ def _stored(store: ConversationStore, session_id: str = _SESSION) -> Conversatio
 def _usage_snapshots(store: ConversationStore) -> list[dict[str, Any]]:
     usage_table = store.names.usage
     with store.transaction(write=False) as connection:
-        if isinstance(connection, PostgresSession):
-            rows = connection.execute(
-                f"SELECT usage_data FROM {connection.table(usage_table)} WHERE store_id = ? AND session_id = ?",  # noqa: S608
-                (connection.store_id, _SESSION),
-            ).fetchall()
-        else:
-            rows = connection.execute(
-                f"SELECT usage_data FROM {quote_identifier(usage_table)} WHERE session_id = ?",  # noqa: S608
-                (_SESSION,),
-            ).fetchall()
+        rows = connection.execute(
+            f"SELECT usage_data FROM {relation(connection, usage_table)} WHERE session_id = ?",  # noqa: S608
+            (_SESSION,),
+        ).fetchall()
     return [json.loads(raw) for (raw,) in rows]
 
 
@@ -929,15 +925,21 @@ async def test_idle_compaction_marker_survives_stopping_during_after_hook(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warm_idle", ["native"], indirect=True)
-async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
+@pytest.mark.parametrize(
+    ("warm_idle", "replacing"),
+    [("text", False), ("native", False), ("cold", False), ("cold", True)],
+    indirect=["warm_idle"],
+)
+async def test_idle_drains_a_handed_off_write(  # noqa: PLR0915 - one harness checks all durability boundaries
     warm_idle: _WarmIdle,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    replacing: bool,
 ) -> None:
     """An admitted write drains commit, after-hook, and pending marker inside the lock, then releases cleanly."""
     case, store, _, route = warm_idle
     loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    persist = persist_native_after_checkpoint
+    persist = persist_native_after_checkpoint if route is not None else append_compaction_chunk
     real_set_pending = set_pending_idle_compaction
     after_events: list[CompactionHookContext] = []
     lock_held_at_marker: list[bool] = []
@@ -957,7 +959,10 @@ async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
         assert case.bot.lifecycle._conversation_for(_TARGET).lock.locked()
         after_events.append(ctx)
 
-    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", held_write)
+    if route is None:
+        monkeypatch.setattr(history_compaction, "append_compaction_chunk", held_write)
+    else:
+        monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", held_write)
     monkeypatch.setattr(idle_compaction, "set_pending_idle_compaction", checked_set_pending)
     case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-after", [after])]))
     case.note()
@@ -966,10 +971,20 @@ async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
     try:
         async with asyncio.timeout(5):
             await writing.wait()
-            stop = asyncio.create_task(case.service.stop())
-            await asyncio.sleep(0)  # Issue cancellation while the write still holds the conversation lock.
-            release.set()
-            await stop
+            if replacing:
+                with case.bot.response_admission_gate.defer_idle_work():
+                    assert case.service._long_attempt is not None
+                    _, attempt = case.service._long_attempt
+                    case.service.preempt_for_replacement()
+                    release.set()
+                    with suppress(asyncio.CancelledError):
+                        await attempt
+                    assert not case.service._pending  # A terminal commit is not replacement work.
+            else:
+                stop = asyncio.create_task(case.service.stop())
+                await asyncio.sleep(0)  # Cancel while the handed-off write still holds the lock.
+                release.set()
+                await stop
     finally:
         release.set()
         await case.service.stop()
@@ -978,73 +993,19 @@ async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
     assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
     assert case.bot.response_admission_gate.close_if_idle()
     session = _stored(store)
-    answer = session.runs[-1].messages[-1]
-    assert after_checkpoint_items(answer, route) == [_SIGNED_CHECKPOINT]
     (event,) = after_events
     assert event.kind == "idle"
     pending = read_scope_state(session).pending_idle_compaction
     assert pending is not None
-    assert (pending.checkpoint_message_id, pending.checkpoint_route) == (answer.id, route)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("warm_idle", ["text", "cold"], indirect=True)
-async def test_text_idle_reports_when_stopped_during_the_summary_write(
-    warm_idle: _WarmIdle,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An admitted text idle write drains commit, after-hook, and pending marker inside the lock, then releases."""
-    case, store, _, _ = warm_idle
-    loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    append = append_compaction_chunk
-    real_set_pending = set_pending_idle_compaction
-    after_events: list[CompactionHookContext] = []
-    lock_held_at_marker: list[bool] = []
-
-    def held_write(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
-        loop.call_soon_threadsafe(writing.set)
-        assert release.wait(timeout=10)
-        return append(opened, **kwargs)
-
-    def checked_set_pending(opened: ConversationStore, **kwargs: Any) -> None:  # noqa: ANN401
-        lock_held_at_marker.append(case.bot.lifecycle._conversation_for(_TARGET).lock.locked())
-        real_set_pending(opened, **kwargs)
-
-    @hook(EVENT_COMPACTION_AFTER)
-    async def after(ctx: CompactionHookContext) -> None:
-        assert case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
-        assert case.bot.lifecycle._conversation_for(_TARGET).lock.locked()
-        after_events.append(ctx)
-
-    monkeypatch.setattr(history_compaction, "append_compaction_chunk", held_write)
-    monkeypatch.setattr(idle_compaction, "set_pending_idle_compaction", checked_set_pending)
-    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-after", [after])]))
-    case.note()
-    case.now += 204
-    await case.service.sync(case.config)
-    try:
-        async with asyncio.timeout(5):
-            await writing.wait()
-            stop = asyncio.create_task(case.service.stop())
-            await asyncio.sleep(0)  # Issue cancellation while the write still holds the conversation lock.
-            release.set()
-            await stop
-    finally:
-        release.set()
-        await case.service.stop()
-
-    assert lock_held_at_marker == [True]
-    assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
-    assert case.bot.response_admission_gate.close_if_idle()
-    session = _stored(store)
-    assert session.summary is not None
-    (event,) = after_events
-    assert event.kind == "idle"
-    assert event.transcript
-    pending = read_scope_state(session).pending_idle_compaction
-    assert pending is not None
-    assert pending.summary_row_id == latest_summary_row_id(store, session)
-    assert pending.checkpoint_message_id is None
+    if route is None:
+        assert session.summary is not None
+        assert event.transcript
+        assert pending.summary_row_id == latest_summary_row_id(store, session)
+        assert pending.checkpoint_message_id is None
+    else:
+        answer = session.runs[-1].messages[-1]
+        assert after_checkpoint_items(answer, route) == [_SIGNED_CHECKPOINT]
+        assert (pending.checkpoint_message_id, pending.checkpoint_route) == (answer.id, route)
 
 
 @pytest.mark.asyncio
@@ -1946,14 +1907,27 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case_kind", ["miss", "failed", "failed_during_live_reload", "failed_during_draining_reload"])
+@pytest.mark.parametrize(
+    "case_kind",
+    ["miss", "send_time_miss", "failed", "failed_during_live_reload", "failed_during_draining_reload"],
+)
 async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     idle_compaction_env: _Environment,
     case_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rejected warm prefix can fall back after the quiet interval, but a failed warm call cannot."""
     case = idle_compaction_env
     wrong_frame = case_kind == "miss"
+    if case_kind == "send_time_miss":
+        body = scripted_model.scripted_body
+        monkeypatch.setattr(
+            scripted_model,
+            "scripted_body",
+            lambda identity, request: (
+                {"model": "changed-route"} if request.overrides.warm_cache_only else body(identity, request)
+            ),
+        )
     case.config.models["default"] = ModelConfig(
         provider="ollama",
         id="scripted-model",
@@ -1984,8 +1958,9 @@ async def test_short_cache_miss_keeps_cold_deadline_but_sent_request_does_not(
     assert not case.xml.requests
     case.now += 19
     await case.due()
-    assert len(case.xml.requests) == int(wrong_frame)
-    assert (_stored(store).summary is not None) is wrong_frame
+    cold_expected = case_kind in {"miss", "send_time_miss"}
+    assert len(case.xml.requests) == int(cold_expected)
+    assert (_stored(store).summary is not None) is cold_expected
 
 
 async def _reload_during_failed_warm_request(case: _Environment, *, drain: bool) -> None:
@@ -2030,6 +2005,92 @@ async def _reload_during_failed_warm_request(case: _Environment, *, drain: bool)
     finally:
         release.set()
         await case.service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain", [False, True])
+async def test_short_warm_rechecks_after_reload_while_locked_before_send(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    drain: bool,
+) -> None:
+    """A warm candidate remains eligible when reload takes place during the locked journal check."""
+    case = idle_compaction_env
+    store = case.seed()
+    entered, release, committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reads = 0
+
+    async def journal_blocked() -> bool:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            entered.set()
+            await release.wait()
+        return False
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(_ctx: CompactionHookContext) -> None:
+        committed.set()
+
+    monkeypatch.setattr(case.bot, "idle_blocker", lambda *_: (lambda: False, journal_blocked))
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("observed", [after])]))
+    case.note()
+    case.now += 204
+    await case.service.sync(case.config)
+    gate = case.bot.response_admission_gate
+    lifecycle = make_config_reload_lifecycle(case.paths, response_admission_gate=gate)
+
+    def still_current() -> bool:
+        if drain:
+            release.set()
+        return True
+
+    async def apply() -> None:
+        case.config = case.config.model_copy(deep=True)
+        await case.service.sync(case.config)
+
+    try:
+        async with asyncio.timeout(4):
+            await entered.wait()
+            assert await lifecycle._apply_after_response_drain(
+                apply,
+                operation_name="test reload",
+                request_is_current=still_current,
+                wait_for_idle=drain,
+            )
+            release.set()
+            await committed.wait()
+    finally:
+        release.set()
+        await case.service.stop()
+    assert len(case.model.requests) == 1
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.parametrize("inherited", [None, {"enabled": False}])
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ({"allow_cold": True}, True),
+        ({"timeout_seconds": 1800}, True),
+        ({"allow_cold": False}, False),
+        ({"allow_cold": None, "timeout_seconds": None}, False),
+        ({"enabled": False, "allow_cold": True}, False),
+    ],
+)
+def test_idle_opt_in_with_inherited_opt_out(
+    inherited: dict[str, bool] | None,
+    override: dict[str, bool | int | None],
+    enabled: bool,
+) -> None:
+    """Only a configured idle knob opts in, without enabling foreground compaction."""
+    config = _config()
+    config.defaults.compaction = CompactionConfig.model_validate({"idle": inherited})
+    config.agents["agent"].compaction = CompactionOverrideConfig.model_validate({"idle": override})
+    assert config.resolve_scope("agent").history_settings.idle_compaction_enabled is enabled
+    config.defaults.compaction.enabled = False
+    assert not config.resolve_scope("agent").history_settings.idle_compaction_enabled
 
 
 def _seed_cold(
@@ -2083,6 +2144,16 @@ def _seed_cold(
     }
     assert store.save_run(session, latest, record_usage=False) == "written"
     return store
+
+
+def _stamp_prepared_tick(run: RunRecord | TeamRunRecord, prepared: PreparedExecutionContext) -> None:
+    history = prepared.prepared_history
+    assert run.metadata is not None
+    assert history.resolved_inputs is not None
+    alias = history.resolved_inputs.execution_plan.active_model_name
+    run.metadata.update(build_prepared_history_metadata_content(history))
+    if run.model_name != alias:
+        run.metadata[PREPARED_HISTORY_MODEL_RUN_METADATA_KEY] = alias
 
 
 async def _prepare_capped_tick(
@@ -2186,7 +2257,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
         )
         assert previous.metadata is not None
         previous.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = limit
-        previous.metadata.update(build_prepared_history_metadata_content(previous_tick.prepared_history))
+        _stamp_prepared_tick(previous, previous_tick)
         assert store.save_interrupted_record(session, previous) == "written"
     if schedule_window == 600:
         case.xml.turns[:] = [summary_steps("Old detail. " * 80)]
@@ -2204,7 +2275,7 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
             session = _stored(store)
             latest = session.runs[-1]
             assert latest.metadata is not None
-            latest.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
+            _stamp_prepared_tick(latest, prepared)
             assert store.save_interrupted_record(session, latest) == "written"
         return [
             msg.content for msg in prepared.history
@@ -2280,22 +2351,14 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     )
     prepared = await _prepare_capped_tick(case, small_model, "small", small_cap)
     assert small.metadata is not None
-    small.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
+    _stamp_prepared_tick(small, prepared)
     small.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = small_cap
     session = _stored(store)
     if latest_kind != "fallback_only":
         assert store.save_run(session, small, record_usage=False) == "written"
     previous_summary = "Earlier work was summarized." if latest_kind == "after_fold" else None
     if previous_summary is not None:
-        basis = read_chunk_basis(store, session, session.runs, previous_summary=None)
-        assert basis is not None
-        assert append_compaction_chunk(
-            store,
-            session=session,
-            basis=basis,
-            included_run_ids=tuple(run.run_id for run in session.runs),
-            summary=previous_summary,
-        )
+        compact_runs(store, session, [run.run_id for run in session.runs], previous_summary)
         assert not _stored(store).runs
 
         def no_logged_runs(*_args: object) -> None:
@@ -2319,10 +2382,10 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
             "schedule",
         )
         larger = await _prepare_capped_tick(case, schedule_model, "schedule", 2)
-        latest.metadata.update(build_prepared_history_metadata_content(larger.prepared_history))
         latest.metadata[SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY] = 2
         if took_fallback:
             await _answer_capped_tick_on_fallback(larger, latest, schedule_model, small_model)
+        _stamp_prepared_tick(latest, larger)
     assert store.save_run(session, latest, record_usage=False) == "written"
     before = await _prepare_capped_tick(case, small_model, "small", small_cap)
     decision = before.prepared_history.compaction_decision
@@ -2399,13 +2462,47 @@ async def test_cold_idle_does_not_charge_a_schedules_static_prompt_to_the_ordina
     latest = session.runs[-1]
     latest.model = case.model.identity.id
     assert latest.metadata is not None
-    latest.metadata.update(build_prepared_history_metadata_content(prepared.prepared_history))
+    _stamp_prepared_tick(latest, prepared)
     assert store.save_interrupted_record(session, latest) == "written"
 
     case.note()
     case.now += 60
     await case.due()
 
+    assert len(case.xml.requests) == 1
+    assert _stored(store).summary is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["scheduled_history_disabled", "limited", "disabled"])
+async def test_cold_idle_does_not_size_ordinary_replay_from_legacy_capped_runs(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Old capped measurements do not replace ordinary sizing or invent a raw cap for the backlog."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    session = _stored(store)
+    for i, (reason, replay_mode, static) in enumerate((("fits", "configured", 100), (mode, mode, 11_300))):
+        run = _run(f"older-budget-{i}", "Tiny question", at=_T0 + 11 + i)
+        run.model_name = "default"
+        assert run.metadata is not None
+        run.metadata[AI_RUN_METADATA_KEY] = {
+            "prepared_context": {"tokens": static + 20},
+            "compaction": {
+                "reason": reason,
+                "replay_plan": {
+                    "mode": "configured" if mode == reason == "scheduled_history_disabled" else replay_mode,
+                    "estimated_tokens": 20,
+                },
+            },
+        }
+        assert store.save_run(session, run, record_usage=False) == "written"
+    assert store.save_run(session, _run("ordinary", "Latest question", at=_T0 + 20), record_usage=False) == "written"
+    case.note()
+    case.now += 60
+    await case.due()
     assert len(case.xml.requests) == 1
     assert _stored(store).summary is not None
 
@@ -2428,7 +2525,7 @@ async def test_cold_idle_replaces_summary_instead_of_charging_for_both(
     assert decision.reason == "trigger_unreachable"
     latest = session.runs[-1]
     assert latest.metadata is not None
-    latest.metadata.update(build_prepared_history_metadata_content(before.prepared_history))
+    _stamp_prepared_tick(latest, before)
     assert store.save_interrupted_record(session, latest) == "written"
 
     case.note()
@@ -2641,12 +2738,13 @@ async def test_long_idle_yields_without_publishing_stale_history(  # noqa: C901,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("folded", [False, True])
+@pytest.mark.parametrize(("folded", "malformed"), [(False, False), (True, False), (True, True)])
 async def test_cold_idle_keeps_both_task_budgets_on_the_same_alias(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
     *,
     folded: bool,
+    malformed: bool,
 ) -> None:
     """A later short task cannot erase a longer task's sizing on the same alias and cap."""
     case = idle_compaction_env
@@ -2658,22 +2756,25 @@ async def test_cold_idle_keeps_both_task_budgets_on_the_same_alias(
         run = _run(f"task-{index}", "Short input", at=_T0 + 11 + index)
         run.model_name = "schedule"
         assert run.metadata is not None
-        run.metadata.update(build_prepared_history_metadata_content(tick.prepared_history))
+        _stamp_prepared_tick(run, tick)
         run.metadata.update({SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY: 2, SCHEDULED_TASK_ID_RUN_METADATA_KEY: task_id})
         assert store.save_run(session, run, record_usage=False) == "written"
         if folded and index == 0:
-            prefix = session.runs[:]
-            basis = read_chunk_basis(store, session, prefix, previous_summary=None)
-            assert basis is not None
-            assert append_compaction_chunk(
-                store,
-                session=session,
-                basis=basis,
-                included_run_ids=tuple(r.run_id for r in prefix),
-                summary="Prior recap",
-            )
+            compact_runs(store, session, [run.run_id for run in session.runs], "Prior recap")
             for i in range(3):
                 assert store.save_run(session, _run(f"debt-later-{i}", at=_T0 + 12), record_usage=False) == "written"
+        if index == 0 and malformed:
+            bad = _run("malformed", "Check", at=_T0 + 15)
+            assert bad.metadata is not None
+            bad.model_name = "schedule"
+            _stamp_prepared_tick(bad, tick)
+            bad.metadata.update(
+                {SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY: 2, SCHEDULED_TASK_ID_RUN_METADATA_KEY: task_id},
+            )
+            diagnostics = bad.metadata[AI_RUN_METADATA_KEY]
+            diagnostics["prepared_context"]["tokens"] = True
+            diagnostics["compaction"]["replay_plan"]["estimated_tokens"] = False
+            assert store.save_run(session, bad, record_usage=False) == "written"
     case.xml.turns[:] = [summary_steps("Synthetic recap. " * 110)]
     case.note()
     case.now += 60
@@ -2850,14 +2951,33 @@ async def test_cold_idle_keeps_active_and_queued_candidates_on_reload(
 
 
 @pytest.mark.asyncio
-async def test_live_reload_rechecks_cold_candidate_waiting_for_thread_tag(
+@pytest.mark.parametrize("denied", [False, True])
+async def test_live_reload_rechecks_cold_candidate_waiting_for_thread_tag(  # noqa: PLR0915 - span publish, sync, and dispatch
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    denied: bool,
 ) -> None:
     """A published config must not discard a candidate that has yet to enter admission."""
     case = idle_compaction_env
     store = _seed_cold(case, monkeypatch)
     entered, release = asyncio.Event(), asyncio.Event()
+    build = provider_registry.abuild_model_provider
+    checked: list[Config] = []
+
+    async def checked_build(
+        config: Config,
+        paths: RuntimePaths,
+        name: str,
+        *,
+        purpose: AIPurpose,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        checked.append(config)
+        require_tags_allowed(config.ai_policy, purpose=purpose, destination=name, tags=config.models[name].tags)
+        return await build(config, paths, name, purpose=purpose, execution_identity=execution_identity)
+
+    monkeypatch.setattr(provider_registry, "abuild_model_provider", checked_build)
     read_tag = case.bot.client.room_get_state_event
 
     async def held_tag(*_args: object, **_kwargs: object) -> nio.RoomGetStateEventError:
@@ -2881,6 +3001,8 @@ async def test_live_reload_rechecks_cold_candidate_waiting_for_thread_tag(
         assert settings is not None
         assert settings.idle is not None
         settings.idle.timeout_seconds = 25
+        if denied:
+            case.config.ai_policy = AIPolicyConfig(default=[])
         # Publication precedes refreshing the bots and syncing services.
         assert case.service._long_attempt is not None
         _, attempt = case.service._long_attempt
@@ -2903,7 +3025,105 @@ async def test_live_reload_rechecks_cold_candidate_waiting_for_thread_tag(
     finally:
         release.set()
         await case.service.stop()
-    assert len(case.xml.requests) == 1
+    assert len(checked) == 1
+    assert checked[0] is case.config
+    assert len(case.xml.requests) == int(not denied)
+    assert (_stored(store).summary is not None) is not denied
+    if not denied:
+        assert request.await_args is not None
+        assert request.await_args.kwargs["timeout_seconds"] == 25
+
+
+def _idle_runtime(case: _Environment) -> _MultiAgentOrchestrator:
+    runtime = _MultiAgentOrchestrator(case.paths, config=case.config)
+    runtime.running = True
+    runtime.fleet.add("agent", cast("AgentBot", case.bot))
+    case.bot.response_admission_gate = runtime.response_admission_gate
+    case.service = runtime._idle_compaction
+    case.service.clock = lambda: case.now
+    return runtime
+
+
+@pytest.mark.asyncio
+async def test_idle_remains_queued_for_replacement_bots_first_sync(idle_compaction_env: _Environment) -> None:
+    """The next ready notification rechecks work that became due before the room was visible."""
+    case = idle_compaction_env
+    store = case.seed()
+    runtime = _idle_runtime(case)
+    complete = asyncio.Event()
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(_ctx: CompactionHookContext) -> None:
+        complete.set()
+
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("observed", [after])]))
+    case.note()
+    rooms = case.bot.client.rooms
+    case.bot.client.rooms = {}
+    case.bot.first_sync_complete = False
+    case.now += 204
+    await case.service.sync(case.config.model_copy(deep=True))
+    try:
+        async with asyncio.timeout(4):
+            await asyncio.sleep(0)  # The already due work is observed while the new bot has no rooms.
+            case.now += 3
+            assert not case.model.requests
+            case.bot.client.rooms = rooms
+            case.bot.first_sync_complete = True
+            await runtime.handle_bot_ready(cast("AgentBot", case.bot))
+            await complete.wait()
+    finally:
+        await case.service.stop()
+    assert len(case.model.requests) == 1
     assert _stored(store).summary is not None
-    assert request.await_args is not None
-    assert request.await_args.kwargs["timeout_seconds"] == 25
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_idle_long_work_obeys_early_shutdown_and_plugin_publication(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shutdown: bool,
+) -> None:
+    """Real runtime boundaries invalidate old work even without a Config change."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch)
+    runtime = _idle_runtime(case)
+    entered, release, committed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_request() -> None:
+        entered.set()
+        await release.wait()
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(_ctx: CompactionHookContext) -> None:
+        committed.set()
+
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("observed", [after])]))
+    case.xml.turns[:] = [[Await(hold_request), *summary_steps("Obsolete summary")], summary_steps("New summary")]
+    case.note()
+    case.now += 204
+    try:
+        async with asyncio.timeout(5):
+            await case.service.sync(case.config)
+            await entered.wait()
+            if shutdown:
+                runtime.begin_shutdown()
+                await case.service.sync(case.config)  # A racing sync must not reopen admission.
+                case.note()
+            else:
+                await runtime.reload_plugins_now(source="command")
+                assert runtime.config is case.config
+            release.set()
+            if not shutdown:
+                await committed.wait()
+            else:
+                assert not committed.is_set()
+    finally:
+        release.set()
+        await case.service.stop()
+        await runtime._release_plugins()
+    assert len(case.xml.requests) == (1 if shutdown else 2)
+    summary = _stored(store).summary
+    assert (summary.text if summary is not None else None) == (None if shutdown else "New summary")

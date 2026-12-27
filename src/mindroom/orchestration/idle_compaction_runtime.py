@@ -109,11 +109,14 @@ def _execution_identity_key(config: Config, entity: str, requester_id: str | Non
     return requester_id if agent is not None and agent.private is not None else None
 
 
-def _warm_work(history: ResolvedHistorySettings) -> _Work:
+def _idle_timeout_seconds(history: ResolvedHistorySettings) -> float:
     compaction = history.compaction_config
     assert compaction.idle is not None
-    timeout = min(compaction.idle.timeout_seconds, compaction.timeout_seconds)
-    return "long_warm" if timeout > _SHORT_WARM_TIMEOUT_SECONDS else "warm"
+    return min(compaction.idle.timeout_seconds, compaction.timeout_seconds)
+
+
+def _warm_work(history: ResolvedHistorySettings) -> _Work:
+    return "long_warm" if _idle_timeout_seconds(history) > _SHORT_WARM_TIMEOUT_SECONDS else "warm"
 
 
 def _cancel(task: asyncio.Task[None], message: str | None = None) -> None:
@@ -133,6 +136,7 @@ class IdleCompactionService:
     budget_monitor: BudgetMonitor | None
     admission: ResponseAdmissionGate
     clock: Callable[[], float] = time.time
+    plugin_generation: Callable[[], object] = lambda: None
     _pending: dict[_CandidateKey, _PendingCandidate] = field(default_factory=dict, init=False, repr=False)
     _wake: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     _loop: SupervisedLoop = field(init=False, repr=False)
@@ -163,22 +167,34 @@ class IdleCompactionService:
 
     async def sync(self, config: Config) -> None:
         """Recheck queued scopes and deadlines under a newly published config."""
-        self._stopped = False
+        if self._stopped:
+            return
         for key, candidate in self._pending.copy().items():
             self._queue_recheck(key, candidate, config)
         await self._stop_long_task(_REPLACEMENT_CANCELLATION)
-        self._loop.start()
-        self._wake.set()
+        if not self._stopped:
+            self._loop.start()
+            self._wake.set()
 
     def preempt_for_replacement(self) -> None:
         """Interrupt long work for this replacement, without waiting for provider cleanup."""
         if self._long_attempt is not None:
             _cancel(self._long_attempt[1], _REPLACEMENT_CANCELLATION)
 
-    async def stop(self) -> None:
-        """Forget queued turns and cancel any active compaction."""
+    def bot_ready(self) -> None:
+        """Wake the queue on first sync without polling or waiting on an unready bot."""
+        self._wake.set()
+
+    def begin_shutdown(self) -> None:
+        """Fence new idle work before API grace, cancelling long work without interrupting handed-off writes."""
         self._stopped = True
         self._pending.clear()
+        if self._long_attempt is not None:
+            _cancel(self._long_attempt[1])
+
+    async def stop(self) -> None:
+        """Drain idle work and stop the queue worker."""
+        self.begin_shutdown()
         await self._stop_long_task()
         await self._loop.stop()
 
@@ -188,9 +204,8 @@ class IdleCompactionService:
             _cancel(task, message)
             await asyncio.gather(task, return_exceptions=True)
 
-    def _long_task_finished(self, task: asyncio.Task[None]) -> None:
-        if self._long_attempt is not None and self._long_attempt[1] is task:
-            self._long_attempt = None
+    def _long_task_finished(self, _task: asyncio.Task[None]) -> None:
+        self._long_attempt = None
         self._wake.set()
 
     def _queue_recheck(self, key: _CandidateKey, candidate: _PendingCandidate, config: Config) -> None:
@@ -205,6 +220,10 @@ class IdleCompactionService:
         if not self._stopped and self._pending.get(key, candidate) is candidate:
             self._pending[key] = updated
 
+    def _awaiting_first_sync(self, entity: str) -> bool:
+        bot = self.bot_provider(entity)
+        return bot is not None and bot.running and not bot.first_sync_complete
+
     async def _run(self) -> None:
         while True:
             await self.admission.wait_for_idle_work()
@@ -214,7 +233,8 @@ class IdleCompactionService:
                 (
                     (key, candidate)
                     for key, candidate in self._pending.items()
-                    if self._long_attempt is None or (candidate.work == "warm" and key != self._long_attempt[0])
+                    if not self._awaiting_first_sync(key.entity_name)
+                    and (self._long_attempt is None or (candidate.work == "warm" and key != self._long_attempt[0]))
                 ),
                 key=lambda item: item[1].wake_at,
                 default=None,
@@ -235,17 +255,40 @@ class IdleCompactionService:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=delay)
 
+    def _is_published(self, config: Config, generation: object) -> bool:
+        return self.config_provider() is config and self.plugin_generation() is generation
+
+    def _retire_undispatched(
+        self,
+        key: _CandidateKey,
+        candidate: _PendingCandidate,
+        config: Config,
+        generation: object,
+    ) -> None:
+        if self._pending.get(key) is not candidate:
+            return
+        if not self._is_published(config, generation):
+            self._queue_recheck(key, candidate, self.config_provider())
+        elif self.admission.can_start_idle_work and not self._awaiting_first_sync(key.entity_name):
+            del self._pending[key]
+
     async def _process_candidate(self, key: _CandidateKey, candidate: _PendingCandidate) -> None:
         if self._pending.get(key) is not candidate:
             return
-        config = self.config_provider()
+        config, generation = self.config_provider(), self.plugin_generation()
+        committed = False
+
+        def mark_committed() -> None:
+            nonlocal committed
+            committed = True
+
         correlation_id = f"idle-compact:{uuid4().hex}"
         log_context = _idle_log_context(key, candidate, correlation_id)
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context), ExitStack() as owner_logs:
             try:
-                await self._attempt(key, candidate, config, correlation_id, owner_logs)
+                await self._attempt(key, candidate, config, generation, correlation_id, owner_logs, mark_committed)
             except asyncio.CancelledError as exc:
-                if exc.args == (_REPLACEMENT_CANCELLATION,):
+                if not committed and exc.args == (_REPLACEMENT_CANCELLATION,):
                     self._queue_recheck(key, candidate, self.config_provider())
                 raise
             except ConversationChangedError:
@@ -261,21 +304,17 @@ class IdleCompactionService:
             except Exception:
                 logger.warning("Idle compaction failed", entity=key.entity_name, exc_info=True)
             finally:
-                # Only undispatched work can still be here. Keep it if the policy moved during preflight.
-                if self._pending.get(key) is candidate:
-                    current = self.config_provider()
-                    if config is not current:
-                        self._queue_recheck(key, candidate, current)
-                    elif self.admission.can_start_idle_work:
-                        del self._pending[key]
+                self._retire_undispatched(key, candidate, config, generation)
 
     async def _attempt(  # noqa: C901, PLR0911, PLR0912, PLR0915
         self,
         key: _CandidateKey,
         candidate: _PendingCandidate,
         config: Config,
+        generation: object,
         correlation_id: str,
         owner_logs: ExitStack,
+        mark_committed: Callable[[], None],
     ) -> None:
         entity, session_id = key.entity_name, key.session_id
         target, requester_id = candidate.target, candidate.requester_id
@@ -351,16 +390,15 @@ class IdleCompactionService:
             config=config,
             history_settings=history,
             active_model_name=model_name,
-            active_context_window=config.get_model_context_window(model_name),
         )
         plan = replace(
             inputs.execution_plan,
-            compaction_timeout_seconds=min(inputs.execution_plan.compaction_timeout_seconds, idle.timeout_seconds),
+            compaction_timeout_seconds=_idle_timeout_seconds(history),
         )
         inputs = replace(inputs, execution_plan=plan)
-        threshold = resolve_idle_compaction_threshold(plan, idle)
+        cold = candidate.work == "cold"
         now = self.clock()
-        if candidate.work == "cold" and not idle.allow_cold:
+        if cold and not idle.allow_cold:
             return
         cold_at = max(candidate.finished_at, session.updated_at) + (idle.idle_seconds or _COLD_QUIET_SECONDS)
 
@@ -372,32 +410,37 @@ class IdleCompactionService:
                 self._queue_recheck(key, candidate, current)
 
         def queue_cold() -> None:
-            if idle.allow_cold:
+            if (current := self.config_provider()) is not config:
+                self._queue_recheck(key, candidate, current)
+            elif idle.allow_cold:
                 reschedule(replace(candidate, wake_at=cold_at, work="cold"))
 
-        window = None
-        if (
-            candidate.work != "cold"
-            and threshold is not None
-            and (
-                not idle.allow_cold
-                or (
-                    scheduled_limit is None
-                    and has_fork_frame(warm_frame_key(context.storage.identity_key, scope, session_id))
+        warm_threshold, warm_expires_at = None, None
+        fire_at = cold_at
+        if not cold:
+            warm_threshold = resolve_idle_compaction_threshold(plan, idle)
+            window = (
+                idle_compaction_window(
+                    session.updated_at,
+                    runs,
+                    policy=policy,
+                    idle_seconds_override=idle.idle_seconds,
+                    now=now,
                 )
+                if warm_threshold is not None
+                and (
+                    not idle.allow_cold
+                    or (
+                        scheduled_limit is None
+                        and has_fork_frame(warm_frame_key(context.storage.identity_key, scope, session_id))
+                    )
+                )
+                else None
             )
-        ):
-            window = idle_compaction_window(
-                session.updated_at,
-                runs,
-                policy=policy,
-                idle_seconds_override=idle.idle_seconds,
-                now=now,
-            )
-        if window is None and candidate.work != "cold":
-            queue_cold()
-            return
-        fire_at, warm_expires_at = window if window is not None else (cold_at, None)
+            if window is None:
+                queue_cold()
+                return
+            fire_at, warm_expires_at = window
         if fire_at > now:
             reschedule(replace(candidate, wake_at=fire_at))
             return
@@ -414,14 +457,10 @@ class IdleCompactionService:
         model_config = config.models.get(model_name)
 
         def below_warm_threshold(visible: Sequence[AnyRunRecord]) -> bool:
-            return (
-                window is not None
-                and threshold is not None
-                and fast_below_idle_threshold(
-                    visible,
-                    model_config=model_config,
-                    idle_threshold=threshold,
-                )
+            return warm_threshold is not None and fast_below_idle_threshold(
+                visible,
+                model_config=model_config,
+                idle_threshold=warm_threshold,
             )
 
         if below_warm_threshold(runs):
@@ -438,17 +477,17 @@ class IdleCompactionService:
         task = asyncio.current_task()
         assert task is not None
 
-        cold = candidate.work == "cold"
-
         def before_request() -> None:
             # The provider is bound to this config, including its AI policy and model destination.
             if (
-                task.cancelling()
+                self._stopped
+                or task.cancelling()
+                or self.bot_provider(entity) is not bot
                 or not bot.running
                 or not bot.accepting_work
                 or (candidate.work != "warm" and sync_blocked())
                 or self._pending.get(key, candidate) is not candidate
-                or self.config_provider() is not config
+                or not self._is_published(config, generation)
                 or _enabled_history(config, entity) is None
             ):
                 raise ConversationChangedError
@@ -462,6 +501,11 @@ class IdleCompactionService:
             ):
                 raise ConversationChangedError
 
+        def dispatch() -> None:
+            before_request()
+            # Only an actual send transfers ownership; subsequent chunks have nothing to dequeue.
+            self._pending.pop(key, None)
+
         def warm_expired() -> bool:
             if warm_expires_at is None or self.clock() < warm_expires_at:
                 return False
@@ -472,7 +516,7 @@ class IdleCompactionService:
                 scope=scope.key,
                 session_id=session_id,
                 model_name=model_name,
-                threshold_tokens=threshold,
+                threshold_tokens=warm_threshold,
             )
             return True
 
@@ -510,10 +554,6 @@ class IdleCompactionService:
             )
 
             async def locked_compact() -> bool:
-                if self._pending.get(key) is not candidate or self.config_provider() is not config:
-                    raise ConversationChangedError
-                # Admission transfers this candidate from the queue to this attempt.
-                del self._pending[key]
                 # Re-check sync_blocked() after awaiting journal_blocked() in case a blocker appeared during the await.
                 if sync_blocked() or await journal_blocked() or sync_blocked():
                     return True
@@ -536,9 +576,11 @@ class IdleCompactionService:
                         inputs=inputs,
                         model=model,
                         config=config,
-                        idle_threshold=threshold if window is not None else None,
+                        idle_threshold=warm_threshold,
                         cold_summarizer=cold_summarizer if cold else None,
                         before_request=before_request,
+                        on_dispatch=dispatch,
+                        on_commit=mark_committed,
                         clock=self.clock,
                     )
                 if result == "warm_miss":

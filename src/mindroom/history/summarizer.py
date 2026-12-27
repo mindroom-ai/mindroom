@@ -115,6 +115,7 @@ class Summarizer:
     fallbacks: tuple[SummaryModel, ...] = ()
     on_model_attempt: Callable[[str], None] | None = None
     before_request: Callable[[], None] | None = None
+    on_dispatch: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
@@ -613,6 +614,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     keep_thinking_setting=candidate.keeps_thinking_setting,
                     on_usage=summarizer.on_usage,
                     committed_work=committed_work,
+                    on_dispatch=summarizer.on_dispatch,
                 )
                 await _validate_summary(
                     summary,

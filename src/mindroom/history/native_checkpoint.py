@@ -17,12 +17,12 @@ from mindroom.history.compaction import (
 from mindroom.history.native_compaction_hook import native_transcript
 from mindroom.history.replay import current_summary_text, scope_visible_runs
 from mindroom.history.storage import latest_summary_row_id, persist_native_after_checkpoint, read_chunk_basis
-from mindroom.history.summary_call import CompactionSummaryIncompleteError, request_native_compaction
+from mindroom.history.summary_call import request_native_compaction
 from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
 from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
-from mindroom.llm.errors import ProviderError, WarmCacheUnavailableError
+from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.native_compaction import (
@@ -224,6 +224,7 @@ async def compact_native_scope(
     on_usage: SummaryUsageRecorder | None = None,
     complete: _Complete | None = None,
     max_after_tokens: int | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> CompactionOutcome | None:
     """Compact only the persisted prefix, never an incoming prompt; an idle call must stay pinned and warm."""
     session, storage = context.session, context.storage
@@ -264,7 +265,7 @@ async def compact_native_scope(
             timeout_seconds=plan.compaction_timeout_seconds,
             on_usage=on_usage if on_usage is not None else scope_usage_recorder(storage, session.session_id),
         )
-    except (ProviderError, TimeoutError, WarmCacheUnavailableError, CompactionSummaryIncompleteError) as error:
+    except WarmCacheUnavailableError as error:
         if not idle:
             raise
         logger.debug("Idle native checkpoint unavailable", error_type=type(error).__name__)
@@ -322,6 +323,7 @@ async def compact_native_scope(
             runs=runs,
             checkpoint=checkpoint,
         ),
+        on_commit=on_commit,
         reload_session=session,
         before_commit=before_request,
         hook_run_count=None,

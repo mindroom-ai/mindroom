@@ -1906,7 +1906,7 @@ visibility = ["mindroom.loop_hooks"]
 
 [[modules]]
 path = "mindroom.run_storage"
-depends_on = ["mindroom.llm", "mindroom.session_storage.store"]
+depends_on = ["mindroom.llm", "mindroom.run_metadata_keys", "mindroom.session_storage.store"]
 visibility = [
     "mindroom._headless_team",
     "mindroom.ai",

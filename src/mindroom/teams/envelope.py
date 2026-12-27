@@ -220,6 +220,8 @@ def _leader_run(
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
     history = prepared.prepared_history
+    if (inputs := history.resolved_inputs) is not None:
+        storage = replace(storage, prepared_history_model=inputs.execution_plan.active_model_name)
     return LeaderRun(
         built=built,
         storage=storage,

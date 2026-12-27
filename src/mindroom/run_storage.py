@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.llm.events import RunFinished
 from mindroom.llm.runs import RunStatus, TeamRunRecord
+from mindroom.run_metadata_keys import PREPARED_HISTORY_MODEL_RUN_METADATA_KEY
 from mindroom.session_storage.store import persist_to
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ class RunStorage:
     replays: Callable[[AnyRunRecord], bool] | None = None
     usage_kind: IndependentUsageKind | None = None
     telemetry: TurnTelemetry | None = None
+    prepared_history_model: str | None = None
     # Finalize the record before observing it or taking snapshots of usage and replayable messages.
     before_persist: Callable[[AnyRunRecord], Awaitable[None] | None] | None = None
 
@@ -147,6 +149,13 @@ def persist_into[R: AnyRunRecord](
     )
 
     async def persist(record: AnyRunRecord) -> None:
+        if (
+            storage is not None
+            and (prepared := storage.prepared_history_model) is not None
+            and record.model_name != prepared
+            and (terminal is None or isinstance(record, terminal.kind))
+        ):
+            record.metadata = {**(record.metadata or {}), PREPARED_HISTORY_MODEL_RUN_METADATA_KEY: prepared}
         if (
             storage is not None
             and storage.before_persist is not None

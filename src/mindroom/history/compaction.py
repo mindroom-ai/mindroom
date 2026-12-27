@@ -244,7 +244,7 @@ async def compact_scope_history(
     model: ModelProvider,
     fork: SummaryFork | None = None,
     kind: CompactionKind = "pre_reply",
-    require_unmodified_tail: bool = False,
+    on_commit: Callable[[], None] | None = None,
     keep_recent_runs: int = 0,
     validate_summary: Callable[[str], None] | None = None,
 ) -> CompactionOutcome | None:
@@ -367,9 +367,10 @@ async def compact_scope_history(
             after_persist=after_persist,
             report=report,
             on_chunk_committed=on_chunk_committed,
+            on_commit=on_commit,
             fork=fork,
             fork_only=fork_only,
-            require_unmodified_tail=require_unmodified_tail,
+            require_unmodified_tail=kind == "idle",
             validate_summary=validate_summary,
         )
     except ConversationChangedError:
@@ -542,6 +543,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
     after_persist: Callable[[SummaryChunk, int, Sequence[AnyRunRecord]], Awaitable[None]],
     report: _ReportCompaction,
     on_chunk_committed: Callable[[SummaryChunk], None] | None = None,
+    on_commit: Callable[[], None] | None = None,
     fork: SummaryFork | None = None,
     fork_only: bool = False,
     require_unmodified_tail: bool = False,
@@ -580,6 +582,8 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
         )
         if not appended:
             return False
+        if is_terminal and on_commit is not None:
+            on_commit()
         if on_chunk_committed is not None:
             on_chunk_committed(chunk)
         last_chunk, previous_summary = chunk, replayed_summary_text(chunk.summary)
