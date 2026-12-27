@@ -71,11 +71,9 @@ class _PluginRoutesApp:
         # ``request.url_for`` and ``request.base_url`` start, so URLs a plugin generates reach its own routes.
         sub_scope = {key: value for key, value in scope.items() if key != "router"}
         sub_scope.update(root_path=plugin_root, app_root_path=plugin_root, **{PLUGIN_NAME_SCOPE_KEY: name})
-        try:
-            await routes_app(sub_scope, receive, send)
-        finally:
-            if ROUTE_TEMPLATE_SCOPE_KEY in sub_scope:
-                scope[ROUTE_TEMPLATE_SCOPE_KEY] = sub_scope[ROUTE_TEMPLATE_SCOPE_KEY]
+        await routes_app(sub_scope, receive, send)
+        if ROUTE_TEMPLATE_SCOPE_KEY in sub_scope:
+            scope[ROUTE_TEMPLATE_SCOPE_KEY] = sub_scope[ROUTE_TEMPLATE_SCOPE_KEY]
 
     def _routes_app(self, name: str) -> ASGIApp | None:
         plugins = published_plugins(self._app)
