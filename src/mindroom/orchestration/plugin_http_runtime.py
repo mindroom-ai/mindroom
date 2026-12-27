@@ -32,6 +32,8 @@ _LOOKUP_FAILED = "Room membership lookup failed; try again."
 _STATE_READ_FAILED = "Room state read failed; try again."
 _DIRECT_LOOKUP_FAILED = "Direct message lookup failed; try again."
 _HISTORY_READ_FAILED = "Room history read failed; try again."
+# Match listing batches without letting concurrent requests exhaust Matrix HTTP connections.
+_MAX_CONCURRENT_LISTING_LOOKUPS = 16
 
 
 def bind_room_members(app: FastAPI, bots: Mapping[str, AgentBot]) -> None:
@@ -44,9 +46,14 @@ def bind_room_members(app: FastAPI, bots: Mapping[str, AgentBot]) -> None:
     burst of requests makes one Matrix call; no answer is kept once its lookup ends, so a later caller asks again.
     """
     lookups: dict[tuple[str, bool], asyncio.Task[Mapping[str, str | None]]] = {}
+    listing_slots = asyncio.Semaphore(_MAX_CONCURRENT_LISTING_LOOKUPS)
+
+    async def read_listing(client: nio.AsyncClient, room_id: str) -> nio.JoinedMembersResponse | None:
+        async with listing_slots:
+            return await read_plain_joined_members(client, room_id)
 
     async def look_up(room_id: str, *, plain: bool) -> Mapping[str, str | None]:
-        read = read_plain_joined_members if plain else read_joined_members
+        read = read_listing if plain else read_joined_members
         response = await read_in_room(
             app,
             room_id,

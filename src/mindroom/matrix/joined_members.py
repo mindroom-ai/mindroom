@@ -64,6 +64,10 @@ async def read_plain_joined_members(client: nio.AsyncClient, room_id: str) -> ni
         body = await transport.request(*nio.Api.joined_members("", room_id))
     except (HttpError, RecursionError):
         return None  # Never surface server-supplied error text.
+    if session is None:
+        client._assert_logged_in()
+    else:
+        session._assert_active()
     try:
         response = nio.JoinedMembersResponse.from_dict(json.loads(body), room_id)
     except (ValueError, RecursionError):
