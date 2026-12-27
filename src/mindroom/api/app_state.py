@@ -142,6 +142,7 @@ class _MindroomAppState:
     # user with their display name in the room, and read a room's state, whether it is a direct message, and where a
     # member's view of its history begins, None once that member is not joined.
     room_members: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
+    room_members_for_listing: Callable[[str], Awaitable[Mapping[str, str | None]]] | None = None
     room_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_power_state: Callable[[str], Awaitable[RoomStateSnapshot]] | None = None
     room_direct: Callable[[str], Awaitable[bool]] | None = None

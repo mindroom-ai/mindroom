@@ -58,6 +58,7 @@ async def validate_model_picker_scope(
     room_id: str,
     requester_user_id: str,
     thread_id: str | None,
+    plain: bool = False,
 ) -> ModelPickerScope | str:
     """Require the requester, the answering account and eligible agents actually joined, and an optional root.
 
@@ -67,11 +68,11 @@ async def validate_model_picker_scope(
     registry = entity_identity_registry(config, runtime_paths)
     required = {requester_user_id, client.user_id}
     try:
-        room = await read_joined_room(client, room_id)
+        room = await read_joined_room(client, room_id, plain=plain)
         if thread_id is not None and room is not None and required.issubset(room.users):
             if (denial := await model_picker_thread_root_denial(client, room_id, thread_id)) is not None:
                 return denial
-            room = await read_joined_room(client, room_id)
+            room = await read_joined_room(client, room_id, plain=plain)
     except (nio.EncryptionError, OSError, TimeoutError):
         return "scope_check_error"
     if room is None:

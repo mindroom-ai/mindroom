@@ -12,11 +12,15 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Annotated
 from unittest.mock import AsyncMock, call
 from urllib.parse import quote
+from uuid import uuid4
 
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from nio.durable import open_durable_sync
 
 from mindroom import plugin_http
 from mindroom.api import config_lifecycle, room_reads
@@ -26,6 +30,7 @@ from mindroom.api.main import initialize_api_app
 from mindroom.config.main import Config
 from mindroom.matrix import rooms
 from mindroom.matrix.client_session import _RoomStateResponse
+from mindroom.matrix.joined_members import read_joined_room
 from mindroom.matrix.rooms import is_dm_room
 from mindroom.orchestration.plugin_http_runtime import bind_room_members, unbind_room_members
 from mindroom.plugin_http import (
@@ -33,12 +38,14 @@ from mindroom.plugin_http import (
     RoomPower,
     RoomReader,
     client_rooms,
+    require_room_member,
     require_room_reader,
     runtime_room_reader,
 )
 from tests.api.conftest import publish_api_config
 from tests.runtime_fakes import bind_test_embedded_runtime
 from tests.runtime_fixture_helpers import test_runtime_paths
+from tests.test_olm_to_device import olm_transport
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -138,7 +145,7 @@ def _client(
     )
 
 
-def _bound(client: SimpleNamespace) -> FastAPI:
+def _bound(client: SimpleNamespace | nio.AsyncClient) -> FastAPI:
     """An app whose room readers ask only a running router bot with ``client``."""
     app = FastAPI()
     bind_room_members(app, {"router": SimpleNamespace(client=client, running=True, config=Config())})  # type: ignore[dict-item]
@@ -678,7 +685,7 @@ async def test_a_failed_state_read_after_a_clean_direct_message_read_answers_503
 
 
 @pytest.mark.asyncio
-async def test_client_rooms_keeps_the_joined_candidates_in_order() -> None:
+async def test_client_rooms_keeps_the_joined_candidates_in_order(fake_plain_member_reads: AsyncMock) -> None:
     """Only candidates the session's user is joined to now come back, in the given order; a failed lookup leaves its room out."""
     client = _client(joined_rooms=(ROOM, OTHER_ROOM, THIRD_ROOM))
     answers = {
@@ -690,11 +697,150 @@ async def test_client_rooms_keeps_the_joined_candidates_in_order() -> None:
     app = _bound(client)
     candidates = iter([ROOM, THIRD_ROOM, "!nobot:example.org", OTHER_ROOM])
     assert await client_rooms(_request(app), candidates) == [ROOM, OTHER_ROOM]
+    fake_plain_member_reads.assert_any_await(client, ROOM)
     assert await client_rooms(_request(app, BOB), [OTHER_ROOM, ROOM, THIRD_ROOM]) == [ROOM]
     no_session = Request({"type": "http", "app": app, "headers": []})
     assert (await _answer(client_rooms(no_session, [ROOM])))[0] == 401
 
 
+@pytest.mark.asyncio
+async def test_plain_reads_pass_a_waiting_admission_without_touching_crypto_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither plain read waits for crypto, even with a refreshing lookup in flight for its room."""
+    async with olm_transport(
+        sender=ROUTER,
+        durable_path=tmp_path,
+        on_request=lambda _: web.json_response({"joined": {ALICE: {}}}),
+    ) as (client, _, requests, _):
+        session = client._durable_session
+        assert session is not None
+        room = nio.MatrixRoom(ROOM, ROUTER, encrypted=True)
+        room.add_member(BOB, None, None)
+        client.rooms[ROOM] = room
+        cache = session._outbound.member_cache
+        cached = cache[ROOM] = [BOB]
+        original = client.joined_members
+        refreshing = asyncio.Event()
+
+        async def refresh(room_id: str) -> nio.JoinedMembersResponse | nio.JoinedMembersError:
+            refreshing.set()
+            return await original(room_id)
+
+        monkeypatch.setattr(client, "joined_members", refresh)
+        app = _bound(client)
+        async with asyncio.TaskGroup() as group, session._crypto_lock:
+            admission = group.create_task(require_room_member(_request(app), ROOM))
+            async with asyncio.timeout(5):
+                await refreshing.wait()
+                assert await client_rooms(_request(app), [ROOM]) == [ROOM]
+                detached = await read_joined_room(client, ROOM, plain=True)
+            assert detached is not None
+            assert set(detached.users) == {ALICE}
+            assert not admission.done()
+            assert client.rooms == {ROOM: room}
+            assert client.rooms[ROOM] is room
+            assert not room.members_synced
+            assert set(room.users) == {BOB}
+            assert cache == {ROOM: [BOB]}
+            assert cache[ROOM] is cached
+        assert admission.result().user_id == ALICE
+        assert cache == {ROOM: [ALICE]}
+        assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_plain_lookup_fails_both_waiters_if_its_steward_closes(tmp_path: Path) -> None:
+    """A late waiter cannot share a successful roster from a steward that stopped during the read."""
+    headers_sent, release = asyncio.Event(), asyncio.Event()
+    requests = 0
+
+    async def joined_members(request: web.Request) -> web.StreamResponse:
+        nonlocal requests
+        requests += 1
+        response = web.StreamResponse()
+        await response.prepare(request)
+        headers_sent.set()
+        await release.wait()
+        await response.write_eof(b'{"joined":{"@alice:example.org":{}}}')
+        return response
+
+    homeserver = web.Application()
+    homeserver.router.add_get("/_matrix/client/v3/rooms/{room}/joined_members", joined_members)
+    async with TestServer(homeserver) as server:
+        client = nio.AsyncClient(str(server.make_url("/")).rstrip("/"), ROUTER, "DEVICE")
+        client.restore_login(ROUTER, "DEVICE", "test-token")
+        session = open_durable_sync(client, consumer_id=uuid4(), store_path=tmp_path)
+        client.rooms[ROOM] = nio.MatrixRoom(ROOM, ROUTER)
+        listing = ensure_app_state(_bound(client)).room_members_for_listing
+        assert listing is not None
+        try:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+                first = group.create_task(_answer(listing(ROOM)))
+                await headers_sent.wait()
+                await session.close()
+                second = group.create_task(_answer(listing(ROOM)))
+                await asyncio.sleep(0)  # The second caller reaches the in-flight lookup before its body arrives.
+                release.set()
+            assert requests == 1
+            assert [first.result()[0], second.result()[0]] == [503, 503]
+        finally:
+            release.set()
+            await session.close()
+            await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fake_plain_member_reads")
+async def test_plain_listing_bounds_concurrency_across_requests() -> None:
+    """Distinct-room listings share one cap, even when every caller lists only one room."""
+    room_ids = tuple(f"!room-{index}:example.org" for index in range(20))
+    at_limit, release = asyncio.Event(), asyncio.Event()
+    active = peak = 0
+
+    async def joined_members(room_id: str) -> nio.JoinedMembersResponse:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 16:
+            at_limit.set()
+        await release.wait()
+        active -= 1
+        return _joined(room_id, {ALICE: None})
+
+    client = _client(joined_rooms=room_ids)
+    client.joined_members.side_effect = joined_members
+    scope = _request(_bound(client)).scope
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        listings = [group.create_task(client_rooms(Request(scope.copy()), [room_id])) for room_id in room_ids]
+        await at_limit.wait()
+        release.set()
+    assert peak == 16
+    assert [listing.result() for listing in listings] == [[room_id] for room_id in room_ids]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(403, b'{"joined":{}}'), (404, b"{}"), (503, b'{"joined":{}}'), (200, b"{"), (200, b'{"joined": []}')],
+)
+async def test_plain_reads_fail_closed(tmp_path: Path, status: int, body: bytes) -> None:
+    """A refusal or malformed reply cannot authorize either plain caller."""
+    async with olm_transport(
+        sender=ROUTER,
+        durable_path=tmp_path,
+        on_request=lambda _: web.Response(status=status, body=body, headers={"Retry-After": "0"}),
+    ) as (client, _, requests, _):
+        client.rooms[ROOM] = nio.MatrixRoom(ROOM, ROUTER)
+        assert await read_joined_room(client, ROOM, plain=True) is None
+        listing = ensure_app_state(_bound(client)).room_members_for_listing
+        assert listing is not None
+        assert (await _answer(listing(ROOM)))[0] == 503
+        assert len(requests) == (10 if status == 503 else 2)
+
+
+@pytest.mark.usefixtures("fake_plain_member_reads")
 def test_routes_read_a_room_through_the_dependency() -> None:
     """A route that depends on `require_room_reader` takes its room from the path and its user from the session."""
     client = _client({ALICE: "Alice", BOB: None}, state=_state(power_levels={"users": {ALICE: 100}}))

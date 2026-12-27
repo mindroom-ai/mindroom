@@ -431,7 +431,20 @@ class BotRoomLifecycle:
             self.deps.agent_name,
             self.deps.get_agent_bot,
         )
-        return current_rooms, configured_and_retained | invited_only
+        handled = configured_and_retained | invited_only
+        await self._publish_joined_contact_rooms(current_rooms - handled)
+        return current_rooms, handled
+
+    async def _publish_joined_contact_rooms(self, candidates: set[str]) -> None:
+        """Refresh discovery for joined contacts outside setup without changing membership or recovery."""
+        if not candidates:
+            return
+        contact_rooms = await asyncio.to_thread(
+            self._retained_contact_rooms,
+            self._config(),
+            include_pending_outbound=False,
+        )
+        await asyncio.gather(*(self.deps.publish_server_state(room_id) for room_id in candidates & contact_rooms))
 
     async def _forget_unreachable_invited_room(self, room_id: str, error: HttpError) -> bool:
         """Remove a stale saved room, without dropping its pending invite or racing a new join."""

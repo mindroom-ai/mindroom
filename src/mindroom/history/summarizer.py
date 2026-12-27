@@ -17,6 +17,7 @@ from mindroom.ai_policy import (
     refresh_active_ai_policy_scope,
 )
 from mindroom.failure_text import failure_text
+from mindroom.history.policy import same_compaction_connection
 from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
@@ -246,7 +247,6 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     primary = plan.compaction_model_name
     active_config = active_config or config
     active_route = active_config.models.get(plan.active_model_name)
-    active_slot = active_route.codex_connection if active_route is not None else None
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
@@ -267,7 +267,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
             eligibility = None
             if name != primary:
                 # If a bound provider is unavailable, never load a live replacement on a different connection.
-                if use_bound_active_route and bound is None and cfg is not None and cfg.codex_connection != active_slot:
+                if use_bound_active_route and bound is None and not same_compaction_connection(cfg, active_route):
                     continue
                 eligibility = partial(
                     provider_registry.fallback_eligibility(
@@ -308,7 +308,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         assert primary_error is not None
         raise primary_error
     first, *fallbacks = models
-    # A warm fork sends on the turn's provider; two Codex slots can have identical upstream identities.
+    # A warm fork sends on the turn's provider; separate logins can have identical upstream identities.
     return Summarizer(
         first,
         config.get_prompt("COMPACTION_SUMMARY_PROMPT") + steer,

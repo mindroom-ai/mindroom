@@ -3422,6 +3422,98 @@ async def _assert_meter_wire_prefix(first: ModelRequest, second: ModelRequest, n
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("window", "compaction", "surface", "budget"),
+    [
+        (200_000, CompactionConfig(), "none", "160k/184k"),
+        (1_000_000, CompactionConfig(), "direct", "800k/984k"),
+        (200_000, CompactionConfig(), "deferred", "160k/184k"),
+        (200_000, CompactionConfig(), "filtered", "160k/184k"),
+        (200_000, CompactionConfig(threshold_tokens=199_000), "none", "184k"),
+        (200_000, CompactionConfig(threshold_tokens=183_600), "none", "184k"),
+        (200_000, CompactionConfig(enabled=False), "direct", ""),
+        (None, CompactionConfig(), "direct", ""),
+        (4_000, CompactionConfig(), "none", ""),
+    ],
+)
+async def test_reply_explains_automatic_compaction_only_when_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    window: int | None,
+    compaction: CompactionConfig,
+    surface: str,
+    budget: str,
+) -> None:
+    """The first request describes the scope's real budget and only recommends reachable tools."""
+    config, paths = _make_config(tmp_path, context_window=window, defaults_compaction=compaction)
+    config.memory.backend = "none"
+    ctx = make_turn_context("test_agent")
+    if surface != "none":
+        config.agents["test_agent"].tools = [ToolConfigEntry(name="compact_context", defer=surface != "direct")]
+    if surface == "filtered":
+        ctx = replace(ctx, tool_function_filter=lambda fn: fn.name != "call_tool")
+    model = ScriptedModel([answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    assert (await ai_response(ctx, paths, config)).text == "Done."
+    [request] = model.requests
+    if surface == "filtered":
+        assert request.deferred_tools.portable
+        assert "compact_context" in request.deferred_tools.names
+        assert "call_tool" not in {tool.name for tool in request.tools}
+    stable = request.messages[0].get_content_string()
+    if not budget:
+        assert "MindRoom compacts your context" not in stable
+        return
+    trigger, _, limit = budget.partition("/")
+    thresholds = (
+        f"between {trigger} (the second number after `ctx`) and {limit} tokens"
+        if limit
+        else f"at {trigger} tokens (the second number after `ctx`)"
+    )
+    assert (
+        f"never reply to them.\n\nMindRoom compacts your context automatically {thresholds}, "
+        "also in the middle of a turn: earlier messages become a summary and you go on with the same work. "
+        "So a filling context is never a reason to end your turn, wrap up, hand work over or skip steps."
+    ) in stable
+    assert ("compact sooner with `compact_context`" in stable) == (surface in {"direct", "deferred"})
+
+
+@pytest.mark.asyncio
+async def test_reply_keeps_system_prompt_through_automatic_mid_turn_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Several replies and a fold in the middle of one send the same system prompt."""
+    config, paths = _meter_config(tmp_path)
+    config.agents["test_agent"].tools = ["calculator"]
+    model = ScriptedModel(
+        [
+            answer("background " * 5_000, chunk=55_000),
+            answer("Second."),
+            calls(_calc("sum"), content="detail " * 21_000, metrics=usage(15_000, 36_750)),
+            answer("Done."),
+            answer("Fourth."),
+        ],
+    )
+    summary = summary_model("Earlier work summarized.", default=None)
+    install_model_providers(monkeypatch, {"default": model, "summary": summary})
+    for prompt in ("First question", "Second question", "Calculate", "Continue"):
+        await ai_response(
+            replace(make_turn_context("test_agent", session_id="session-1"), prompt=prompt),
+            paths,
+            config,
+        )
+
+    assert len(model.requests) == 5
+    assert len(summary.requests) == 1
+    assert any(is_compaction_summary(message) for message in model.requests[3].messages)
+    systems = [tuple(m.get_content_string() for m in req.messages if m.role == "system") for req in model.requests]
+    assert "MindRoom compacts your context" in systems[0][0]
+    assert all(system == systems[0] for system in systems)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("surface", "cache", "cache_label"),
     [
         (
@@ -4031,6 +4123,7 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     )
     team.config.agents["writer"].tools = ["compact_context"]
     team.config.agents["checker"].tools = []
+    team.config.models["default"].context_window = 100_000
 
     assert team.config.defaults.compaction is not None
     team.config.defaults.compaction.threshold_tokens = 20_000
@@ -4067,6 +4160,9 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     assert len(summary_calls.inputs) == 1
     writer_requests = team.models["writer-model"].requests
     assert len(writer_requests) == 2
+    member_prompt = writer_requests[0].messages[0].get_content_string()
+    assert "and 48k tokens, also in the middle of a turn:" in member_prompt
+    assert "compact sooner" not in member_prompt
     [meter] = [m for request in writer_requests for m in request.messages if is_consumable_runtime_event(m)]
     assert "[meter] ctx ~12k/20k 60% (lim 48k) |" in meter.get_content_string()
     assert not any(is_compaction_summary(message) for request in writer_requests for message in request.messages)
@@ -4076,6 +4172,9 @@ async def test_compact_context_in_team_member_compacts_leader_in_team_scope(
     )
     leader_requests = team.models["default"].requests
     assert len(leader_requests) == 2
+    leader_prompt = leader_requests[0].messages[0].get_content_string()
+    assert "and 100k tokens, also in the middle of a turn:" in leader_prompt
+    assert "compact sooner" not in leader_prompt
     assert any(message.meta.runtime_event == "wake" for message in leader_requests[0].messages)
     assert not any(is_consumable_runtime_event(message) for message in leader_requests[1].messages)
     tail = leader_requests[1].messages[-1]

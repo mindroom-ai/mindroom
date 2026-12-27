@@ -19,7 +19,6 @@ from mindroom.agent_cli.response_owner import bind_response_owner, tool_catalog
 from mindroom.agent_cli.session import headless_agent_cli_endpoint
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import CONTEXT_METER_INSTRUCTIONS
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
@@ -149,6 +148,7 @@ def minimal_turn(
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
     stored_turn_context: Sequence[Message] = (),
+    meter_instructions: str | None = None,
 ) -> MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
@@ -175,7 +175,7 @@ def minimal_turn(
             subagent_context=surface.subagent_context,
         )
         return MinimalTurn(
-            system_messages=_minimal_system_messages(bootstrap, ""),
+            system_messages=_minimal_system_messages(bootstrap, "", meter_instructions),
             transient_context=render_transient_context((session_context,)),
             context_documents={},
         )
@@ -195,7 +195,7 @@ def minimal_turn(
     required = [item for item in system_enrichment if item.minimal_required]
     turn = render_system_enrichment_block(required)
     return MinimalTurn(
-        system_messages=_minimal_system_messages(bootstrap, turn),
+        system_messages=_minimal_system_messages(bootstrap, turn, meter_instructions),
         transient_context=render_transient_context(
             (
                 session_context,
@@ -210,8 +210,8 @@ def minimal_turn(
     )
 
 
-def _minimal_system_messages(bootstrap: str, turn: str) -> tuple[Message, ...]:
-    stable = f"{bootstrap}\n\n{CONTEXT_METER_INSTRUCTIONS}"
+def _minimal_system_messages(bootstrap: str, turn: str, meter_instructions: str | None) -> tuple[Message, ...]:
+    stable = f"{bootstrap}\n\n{meter_instructions}" if meter_instructions else bootstrap
     return tuple(Message(role="system", content=text) for text in (stable, turn) if text)
 
 

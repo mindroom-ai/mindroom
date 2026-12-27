@@ -18,7 +18,7 @@ import yaml
 from mindroom.bot_room_lifecycle import BotRoomLifecycle, BotRoomLifecycleDeps
 from mindroom.constants import ORIGINAL_SENDER_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts import flow
-from mindroom.contacts.store import _contacts_path, contact_room_ids, update_contacts
+from mindroom.contacts.store import ContactParty, _contacts_path, contact_room_ids, update_contacts
 from mindroom.contacts.turns import _ContactAdmission, contact_admission, contact_room
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
@@ -840,6 +840,47 @@ async def test_a_contact_room_is_never_kept_as_an_invited_room(
 
     assert lifecycle.invited_room_ids() == {ADHOC_ROOM}
     lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY)
+
+
+@pytest.mark.asyncio
+async def test_room_setup_publishes_only_joined_active_contact_rooms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restart refreshes discovery in a kept contact room without rejoining it or handling its schedules here."""
+    config, paths = _setup(tmp_path, accept_invites=False, remote_agents=("@mindroom_*:other.org",))
+    runtime = _runtime()
+    request = await _pending(config, paths, runtime)
+    with _matrix():
+        active = await _accept(config, paths, runtime, request.id)
+    pending = active.model_copy(
+        update={
+            "id": "pending",
+            "status": "pending",
+            "room_id": FAILED_ROOM,
+            "target": ContactParty(kind="remote_agent", id="@mindroom_agent:other.org", owner=None),
+        },
+    )
+    update_contacts(
+        paths,
+        lambda book: book.contacts.extend(
+            [
+                pending,
+                active.model_copy(update={"id": "removed", "status": "removed", "room_id": REMOVED_ROOM}),
+                active.model_copy(update={"id": "unjoined", "room_id": "!unjoined:localhost"}),
+            ],
+        ),
+    )
+    joined = [CONTACT_ROOM, FAILED_ROOM, REMOVED_ROOM, ADHOC_ROOM]
+    monkeypatch.setattr("mindroom.bot_room_lifecycle.get_joined_rooms", AsyncMock(return_value=joined))
+    lifecycle = _room_lifecycle(config, paths, "mind_alice")
+
+    assert await lifecycle.join_configured_rooms() == (set(joined), set())
+
+    lifecycle.deps.publish_server_state.assert_awaited_once_with(CONTACT_ROOM)
+    lifecycle.deps.change_membership.assert_not_awaited()
+    lifecycle.deps.on_room_joined.assert_not_awaited()
+    lifecycle.deps.on_configured_room_joined.assert_not_awaited()
 
 
 @pytest.mark.asyncio

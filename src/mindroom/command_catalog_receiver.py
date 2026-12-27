@@ -137,7 +137,7 @@ class _Receiver:
         if not authenticated_sender_matches(self.client, event, target):
             raise ToDeviceDroppedError(reason="sender_device_changed")
         config = self.config_getter()
-        after = await read_joined_room(self.client, request.room_id)
+        after = await read_joined_room(self.client, request.room_id, plain=True)
         if after is None or not {event.sender, self.client.user_id}.issubset(after.users):
             raise ToDeviceDroppedError(reason="not_joined")
         candidates = responder_candidate_entities_from_cached_room(

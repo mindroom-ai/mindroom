@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 
 # ``PromptSpec.markdown`` decides whether the prompt states the Markdown output format (``PromptSpec.markdown_format``).
 MARKDOWN_OUTPUT_FORMAT = "Your replies are shown as Markdown, so format them with Markdown where it helps the reader."
-CONTEXT_METER_INSTRUCTIONS = "`[meter]` lines are runtime telemetry for your use, not messages; never reply to them."
 _MATRIX_MARKDOWN_OUTPUT_FORMAT = (
     f"{MARKDOWN_OUTPUT_FORMAT}\n"
     "- Single newlines break lines; add a language tag to fenced code blocks; supports GFM tables, Mermaid fences "
@@ -68,7 +67,7 @@ class PromptSpec:
     instructions: tuple[str, ...]
     markdown: bool = False
     markdown_format: str = MARKDOWN_OUTPUT_FORMAT
-    meter_enabled: bool = False
+    meter_instructions: str | None = None
     tool_instructions: tuple[str, ...] = ()
     skills_block: str | None = None
     knowledge_block: str | None = None
@@ -108,7 +107,7 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
             f"<your_role>\n{spec.role.strip()}\n</your_role>" if spec.role and spec.role.strip() else None,
             spec.markdown_format if spec.markdown else None,
             _render_instructions(spec.instructions) if spec.instructions else None,
-            CONTEXT_METER_INSTRUCTIONS if spec.meter_enabled else None,
+            spec.meter_instructions,
             *spec.tool_instructions,
             spec.skills_block,
             spec.knowledge_block,
@@ -119,7 +118,6 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
 
 
 __all__ = [
-    "CONTEXT_METER_INSTRUCTIONS",
     "MARKDOWN_OUTPUT_FORMAT",
     "PromptSpec",
     "join_sections",

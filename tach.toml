@@ -966,6 +966,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.history.context_gauge",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
     "mindroom.providers.login_notices",
@@ -5930,6 +5931,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summarizer"
 depends_on = [
+    "mindroom.history.policy",
     "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.history.replay",
@@ -6057,7 +6059,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.history.policy"
-depends_on = ["mindroom.history.types"]
+depends_on = ["mindroom.history.types", "mindroom.providers.claude_code", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.history.native"
@@ -7302,6 +7304,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.teams"
 depends_on = [
+    "mindroom.history.context_gauge",
     "mindroom.providers.login_notices",
     "mindroom.tool_system.owner_tools",
     "mindroom.owner_run_options",
@@ -17137,7 +17140,6 @@ path = "mindroom.agent_cli.minimal_agent"
 depends_on = [
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.bash",
-    "mindroom.agent_loop.prompt",
     "mindroom.agent_cli.context",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
@@ -17658,6 +17660,7 @@ visibility = ["mindroom.usage.codex_quota", "mindroom.usage.provider_limits"]
 path = "mindroom.usage.provider_accounts"
 depends_on = [
     "mindroom.credentials.manager",
+    "mindroom.providers.claude_code",
     "mindroom.providers.openai",
     "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
@@ -17674,6 +17677,7 @@ visibility = ["mindroom.usage.provider_limits"]
 path = "mindroom.usage.provider_analytics"
 depends_on = [
     "mindroom.providers.identity",
+    "mindroom.providers.names",
     "mindroom.providers.openai",
     "mindroom.model_usage",
     "mindroom.budgets.pricing",
@@ -17699,6 +17703,7 @@ depends_on = [
     "mindroom.model_defaults",
     "mindroom.credentials.manager",
     "mindroom.ai_policy",
+    "mindroom.providers.claude_code",
     "mindroom.providers.key_checks",
     "mindroom.providers.openai",
     "mindroom.usage.limit_store",
@@ -18556,6 +18561,7 @@ visibility = ["mindroom.automations.builtins"]
 [[modules]]
 path = "mindroom.history.context_gauge"
 depends_on = [
+    "mindroom.history.policy",
     "mindroom.budgets.run_budget",
     "mindroom.history.replay",
     "mindroom.native_compaction",
@@ -18564,7 +18570,7 @@ depends_on = [
     "mindroom.llm",
     "mindroom.token_counting.counts",
 ]
-visibility = ["mindroom.history.mid_turn_compaction", "mindroom.loop_hooks"]
+visibility = ["mindroom.ai", "mindroom.history.mid_turn_compaction", "mindroom.loop_hooks", "mindroom.teams"]
 
 [[modules]]
 path = "mindroom.history.summary_focus"
