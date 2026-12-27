@@ -475,12 +475,23 @@ _SUFFIX_MIME_TYPES = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".sh": "text/x-sh",
 }
+# Some audio suffixes are missing from MIME tables or also used for video.
+_AUDIO_SUFFIX_MIME_TYPES = {".flac": "audio/flac", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".webm": "audio/webm"}
 
 
 def named_mime_type(name: str) -> str | None:
     """Return the type a file name names; a compressed name, such as ``report.csv.gz``, names none."""
     named, encoding = mimetypes.guess_type(name)
     return _SUFFIX_MIME_TYPES.get(PurePosixPath(name).suffix.lower(), named) if encoding is None else None
+
+
+def named_audio_mime_type(name: str) -> str | None:
+    """Return the MIME type a filename names when its media kind is already known to be audio."""
+    suffix = PurePosixPath(name).suffix.lower()
+    if mime_type := _AUDIO_SUFFIX_MIME_TYPES.get(suffix):
+        return mime_type
+    named = named_mime_type(name)
+    return named if named and named.startswith("audio/") else None
 
 
 def named_by_resource[T: Image | Audio | Video | File](
@@ -533,6 +544,7 @@ __all__ = [
     "image_mime_type",
     "is_document_mime_type",
     "is_text_mime_type",
+    "named_audio_mime_type",
     "named_by_resource",
     "named_mime_type",
     "rendered_label",
