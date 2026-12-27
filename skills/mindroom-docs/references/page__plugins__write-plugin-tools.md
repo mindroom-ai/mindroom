@@ -186,9 +186,12 @@ A call then needs approval when its own rules ask for it or when the `judged_as`
 `judge` reads only the call's arguments, since an approval covers exactly those: return an empty list for a call that amounts to no call of `judged_as`, and `None` when the arguments cannot tell, which asks whenever the `judged_as` rules may ask.
 The returned calls are judged by the `judged_as` function's own rules, never by an alias of its own, and an alias applies only to the toolkit that declares it.
 
-To apply multiple aliases to one function, map its name to a tuple of `ApprovalAlias` objects; any of them can require approval, but none can waive a requirement from another alias or the function's own rules.
+To apply multiple aliases to one function, map its name to a tuple of `ApprovalAlias` objects; each can require approval, but none can waive a requirement from another alias.
+An alias that names a different function cannot waive a requirement from the called function's own rules.
 Set `equivalent_spellings=True` (default `False`) when `judge` returns different argument spellings of the same call rather than separate calls.
 The first mapping follows normal first-match rule evaluation, including approval scripts.
+When `judged_as` names the called function itself, the first mapping becomes the input to its own rules, so a filtered `auto_approve` rule can match before a catchall that would have required approval on the original arguments.
+Return the original arguments first to preserve their first-match decision.
 A later spelling cannot relax that decision and can only add an approval requirement if it selects a different argument-filtered `require_approval` or script rule.
 A script selected only by a later spelling is not run; the call requires approval instead.
 Plugins using a tuple or setting `equivalent_spellings` declare `"mindroom_plugin_api": "1.75"` in their manifest.
