@@ -2250,6 +2250,7 @@ async def _prepare_tick(
     prompt: str = "Scheduled check",
     first_use: bool = False,
     unseen: int = 0,
+    session_id: str = _SESSION,
 ) -> PreparedExecutionContext:
     ctx = make_turn_context(
         "agent",
@@ -2268,7 +2269,7 @@ async def _prepare_tick(
         ctx,
         scope_context=None
         if first_use
-        else load_scope_session(HistoryScope("agent", "agent"), _SESSION, case.paths, case.config, None),
+        else load_scope_session(HistoryScope("agent", "agent"), session_id, case.paths, case.config, None),
         model=model,
         runtime_model=resolve_turn_model(
             case.config,
@@ -2493,6 +2494,12 @@ async def test_cold_idle_prefers_the_wide_suffix_without_publishing_an_unsafe_ch
         "legacy_summary_only",
         "legacy_summary_only_fits",
         "legacy_summary_only_routed",
+        "legacy_summary_only_below_reserve",
+        "legacy_summary_only_at_reserve",
+        "legacy_summary_only_above_reserve",
+        "legacy_summary_only_routed_above_reserve",
+        "legacy_summary_only_first_use_above_reserve",
+        "legacy_summary_only_empty_above_reserve",
     ],
 )
 async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: C901, PLR0915 - compare real replay across the fold
@@ -2507,15 +2514,18 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
     store = _seed_cold(case, monkeypatch, older_runs=0)
     legacy = latest_kind.startswith("legacy")
     summary_only = latest_kind.startswith("legacy_summary_only")
+    reserve_headroom = {
+        "legacy_summary_only_below_reserve": 1,
+        "legacy_summary_only_at_reserve": 0,
+        "legacy_summary_only_above_reserve": -100,
+        "legacy_summary_only_routed_above_reserve": -100,
+        "legacy_summary_only_first_use_above_reserve": -100,
+        "legacy_summary_only_empty_above_reserve": -100,
+    }.get(latest_kind)
     wide_tail = "Prior detail. " * 60
     small_cap = None if summary_only else {"wider_raw_cap": 3, "legacy_zero": 0}.get(latest_kind, 2)
     small_prompt = "Review and report the latest status. " * 12 if legacy else "Scheduled check"
     session = _stored(store)
-    if summary_only:
-        small_prompt = "x" * 1_080
-        assert (
-            store.save_run(session, _run("wide-previous-tail", wide_tail, at=_T0 + 11), record_usage=False) == "written"
-        )
     if legacy:
         settings = case.compaction
         settings.threshold_tokens = None
@@ -2528,25 +2538,51 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         token_counter=TokenCounter(estimate=utf8_byte_bound),
     )
 
-    async def prepare_small_tick(*, first_use: bool = False) -> PreparedExecutionContext:
+    if summary_only:
+        # Measure the actual one-message frame rather than assuming the route charges only the literal prompt.
+        one_token_frame = ModelRequest(messages=(Message(role="user", content="x"),))
+        frame_overhead = small_model.request_tokens(one_token_frame) - 1
+        small_prompt = "x" * (1_080 if reserve_headroom is None else 1_600 - reserve_headroom - frame_overhead)
+        assert (
+            store.save_run(session, _run("wide-previous-tail", wide_tail, at=_T0 + 11), record_usage=False) == "written"
+        )
+
+    async def prepare_small_tick(*, observe: bool = False) -> PreparedExecutionContext:
+        first_use = observe and (latest_kind.startswith("legacy_unmeasured") or "first_use" in latest_kind)
+        session_id = _SESSION
+        if observe and latest_kind == "legacy_summary_only_empty_above_reserve":
+            session_id = f"{_SESSION}-empty"
+            seed_session(store, ConversationSession(session_id=session_id, kind="agent", owner_id="agent"))
         # In these cases the same real fitter must work before and after idle without foreground rescue.
         case.compaction.enabled = not summary_only
         try:
-            tick = await _prepare_tick(case, small_model, "small", small_cap, prompt=small_prompt, first_use=first_use)
+            tick = await _prepare_tick(
+                case,
+                small_model,
+                "small",
+                small_cap,
+                prompt=small_prompt,
+                first_use=first_use,
+                session_id=session_id,
+            )
         finally:
             case.compaction.enabled = True
         if summary_only:
             history = tick.prepared_history
             replay, decision = history.replay_plan, history.compaction_decision
             assert replay is not None
-            assert replay.mode == "disabled"
+            assert replay.mode == ("configured" if first_use or session_id != _SESSION else "disabled")
             assert replay.add_history_to_context
             if tick.summary is None:
                 assert replay.estimated_tokens == 0
             assert decision is not None
-            assert decision.limit_tokens == 1_600
-            assert history.prepared_context_tokens is not None
-            assert 0 < history.prepared_context_tokens < 1_600
+            assert (decision.reason == "missing_session") is first_use
+            assert decision.limit_tokens == (None if first_use else 1_600)
+            if reserve_headroom is not None:
+                assert history.prepared_context_tokens == 1_600 - reserve_headroom
+            else:
+                assert history.prepared_context_tokens is not None
+                assert 0 < history.prepared_context_tokens < 1_600
         return tick
 
     small = _run("small-tick", "Small scheduled question", at=_T0 + 11)
@@ -2555,12 +2591,12 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         small_model.identity.provider,
         "small",
     )
-    prepared = await prepare_small_tick(first_use=latest_kind.startswith("legacy_unmeasured"))
+    prepared = await prepare_small_tick(observe=True)
     assert prepared.summary is None
     assert small.metadata is not None
     _stamp_prepared_tick(small, prepared, limit=None if legacy else small_cap)
-    # Older direct and relayed schedules had trusted provenance, but no numeric raw cap in the run metadata.
-    if latest_kind in {"legacy_after_fold", "legacy_summary_only_routed"}:
+    # Uncapped and older schedules both have trusted provenance without a numeric raw cap.
+    if latest_kind == "legacy_after_fold" or "_routed" in latest_kind:
         small.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.ROUTER_HANDOFF.value
         small.metadata[AUTOMATION_ORIGIN_RUN_METADATA_KEY] = SILENT_SCHEDULE_SOURCE_KIND
     elif legacy:
@@ -2612,7 +2648,7 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         "fallback_only": "Old detail. " * 195,  # Fits the prepared route, but exceeds the fallback's window.
         "legacy_summary_only": "Old detail. " * 50,
         "legacy_summary_only_routed": "Old detail. " * 50,
-    }.get(latest_kind, "Short durable recap." if accepted else "Old detail. " * 130)
+    }.get(latest_kind, "Short durable recap." if accepted or reserve_headroom is not None else "Old detail. " * 130)
     case.xml.turns[:] = [summary_steps(summary)]
     await case.run_after_quiet(60)
 
@@ -2622,7 +2658,7 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         small_model.requests.clear()
         next_tick = await _prepare_tick(case, primary, "schedule", 2)
         await _answer_capped_tick_on_fallback(next_tick, _run("next-tick"), primary, small_model)
-    assert len(case.xml.requests) == (0 if latest_kind == "fallback_only" else 1)
+    assert len(case.xml.requests) == int(latest_kind != "fallback_only" and reserve_headroom is None)
     saved_summary = _stored(store).summary
     assert (saved_summary.text if saved_summary is not None else None) == (summary if accepted else previous_summary)
     after = await prepare_small_tick()

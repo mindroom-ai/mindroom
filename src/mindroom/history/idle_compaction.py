@@ -253,7 +253,6 @@ def _observed_replay_budgets(  # noqa: C901 - one pass across ordinary, modern s
         if not scheduled or mode not in ("configured", "limited", "disabled"):
             continue
         trigger, input_limit = decision.get("trigger_tokens"), decision.get("limit_tokens")
-        fitted_summary_only = mode == "disabled" and isinstance(reason, str) and reason != "missing_session"
         if (
             windows is not None
             and type(trigger) is int
@@ -264,30 +263,26 @@ def _observed_replay_budgets(  # noqa: C901 - one pass across ordinary, modern s
         ):
             windows[trigger, input_limit] = _replay_fit_headroom(trigger, input_limit, static)
         # LEGACY_COMPAT: Scheduled runs through v2026.12.709 did not persist their numeric raw cap.
-        # A measured consumer bounds only the mandatory summary, even when no history fit before the first fold.
+        # Uncapped and cap-unknown schedules only constrain the mandatory summary; raw history can be trimmed.
         # Coverage: tests/test_idle_compaction.py::test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget
-        elif (
-            windows is None
-            and type(input_limit) is int
-            and input_limit > 0
-            and (history or (fitted_summary_only and static <= input_limit))
-        ):
-            bound(None, input_limit - static)
-        elif (
-            windows is None
-            and reason == "missing_session"
-            and history == 0
-            and mode != "disabled"
-            and alias is not None
-            and alias in config.models
-        ):
-            current = resolve_history_preparation_inputs(
-                config=config,
-                history_settings=inputs.history_settings,
-                active_model_name=alias,
-            ).execution_plan.limit_tokens
-            if current is not None and static <= current:
-                bound(None, current - static)
+        elif windows is None and isinstance(reason, str) and reason:
+            if reason == "missing_session":
+                # Legacy positive caps can stamp a first-use plan as limited, but never as disabled.
+                input_limit = (
+                    resolve_history_preparation_inputs(
+                        config=config,
+                        history_settings=inputs.history_settings,
+                        active_model_name=alias,
+                    ).execution_plan.limit_tokens
+                    if mode != "disabled"
+                    and history == 0
+                    and not any(key in decision for key in ("request_tokens", "trigger_tokens", "limit_tokens"))
+                    and alias is not None
+                    and alias in config.models
+                    else None
+                )
+            if type(input_limit) is int and input_limit > 0:
+                bound(None, max(0, input_limit - static))
     for (cap, *_), windows in budgets.items():
         bound(cap, min(windows.values(), default=0))
     return ordinary_budget, headrooms
