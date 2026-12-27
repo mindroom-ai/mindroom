@@ -605,6 +605,9 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         peers=lambda prefix: runtime.peer_channels(job_id, runtime_paths.storage_root, prefix),
                         model_provider=lambda: child.requested_model_name,
                         resolved_model_provider=lambda: child.model_name,
+                        has_persona_override=child.persona is not None,
+                        dedicated_worker=child.dedicated_worker,
+                        has_fork=child.forked_from_subagent_id is not None,
                         status_provider=lambda: (
                             "awaiting_approval"
                             if (job := runtime.retained_job(job_id)) is not None and job.status == "awaiting_approval"

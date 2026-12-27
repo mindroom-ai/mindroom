@@ -28,7 +28,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
-from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
+from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT, SubagentPersona
 from mindroom.delegation.steering import (
     MAX_PENDING_STEERS,
     MAX_STEERING_CHARS,
@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.forking import SubagentForkCut
-    from mindroom.delegation.state import DelegationChild, DelegationExecutor, SubagentPersona
+    from mindroom.delegation.state import DelegationChild, DelegationExecutor
     from mindroom.delegation.targets import DelegationTarget
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_jobs.runtime import JobSpec, ToolJobRuntime
@@ -75,6 +75,10 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["DelegateTools"]
+
+# The steering channel keeps the child's persona-presence fact, not its persona text, so a steer policy sees the
+# same override flag the child's own dispatches carry. The placeholder only has to be non-None.
+_STEERING_PERSONA = SubagentPersona(source_kind="inline", source_name="", system_prompt="")
 
 
 def _steering_receipt(channel: SteeringChannel, outcome: object) -> str | None:
@@ -460,6 +464,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             requested_model=requested_model,
             resolved_model=resolved_model,
             subagent_id=channel.subagent_id,
+            persona=None if not channel.has_persona_override else _STEERING_PERSONA,
+            dedicated_worker=channel.dedicated_worker,
+            has_fork=channel.has_fork,
         )
         if denial is not None:
             return denial
@@ -662,9 +669,10 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             resolved_model=child.model_name,
             subagent_id=target.previous_child.subagent_id if target.previous_child is not None else None,
             session_id=target.previous_child.session_id if target.previous_child is not None else None,
-            persona=target.persona,
-            dedicated_worker=target.dedicated_worker,
-            has_fork=target.fork is not None,
+            # A follow-up keeps the child's saved persona and worker choice, so the policy sees the child's facts.
+            persona=child.persona,
+            dedicated_worker=child.dedicated_worker,
+            has_fork=child.forked_from_subagent_id is not None,
         )
         if denial is not None:
             return denial

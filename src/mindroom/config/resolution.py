@@ -354,6 +354,14 @@ def agent_model_references(config: Config, agent_name: str) -> tuple[tuple[str, 
     compaction_model = _effective_compaction_model(config, agent_name)
     if compaction_model is not None:
         references.append((f"agents.{agent_name}.compaction.model", compaction_model))
+    # The auto-flush extractor reads the agent's conversation lines, so its model must stay inside the fence when
+    # the agent's file memory enables it.
+    if (
+        config.memory.auto_flush.enabled
+        and memory_backend(config, agent_name) == "file"
+        and config.memory.auto_flush.extractor.model is not None
+    ):
+        references.append(("memory.auto_flush.extractor.model", config.memory.auto_flush.extractor.model))
     return tuple(references)
 
 

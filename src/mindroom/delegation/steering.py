@@ -181,6 +181,10 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     status_provider: Callable[[], _ChildStatus] | None = None
     model_provider: Callable[[], str | None] | None = None
     resolved_model_provider: Callable[[], str | None] | None = None
+    # The child's authoring facts, so a steer dispatch policy sees what the child it steers actually runs under.
+    has_persona_override: bool = False
+    dedicated_worker: bool = False
+    has_fork: bool = False
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
     def enqueue(
@@ -260,6 +264,9 @@ def steering_channel(
     status_provider: Callable[[], _ChildStatus] | None = None,
     model_provider: Callable[[], str | None] | None = None,
     resolved_model_provider: Callable[[], str | None] | None = None,
+    has_persona_override: bool = False,
+    dedicated_worker: bool = False,
+    has_fork: bool = False,
 ) -> Iterator[SteeringChannel]:
     """Expose the mailbox for precisely the lifetime of its managed child job."""
     key = (storage_root.resolve(), subagent_id)
@@ -277,6 +284,9 @@ def steering_channel(
         status_provider,
         model_provider,
         resolved_model_provider,
+        has_persona_override=has_persona_override,
+        dedicated_worker=dedicated_worker,
+        has_fork=has_fork,
     )
     with _registry_lock:
         _channels[key] = channel

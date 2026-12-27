@@ -15,7 +15,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.sessions import _owner
-from mindroom.delegation.state import DelegationChild
+from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.delegation.steering import SteeringNote, steering_channel
 from mindroom.durable_write import write_json_file_durable
 from mindroom.hooks.context import (
@@ -81,7 +81,14 @@ def _denying_plugin(config: Config, paths: RuntimePaths, name: str) -> Iterator[
 _PUBLISHED_REGISTRIES: list[HookRegistry] = []
 
 
-def _stored_child(paths: RuntimePaths, *, status: str = "completed") -> str:
+def _stored_child(
+    paths: RuntimePaths,
+    *,
+    status: str = "completed",
+    persona: SubagentPersona | None = None,
+    dedicated_worker: bool = False,
+    forked_from_subagent_id: str | None = None,
+) -> str:
     """Write one child session for ``leader`` and return its subagent ID."""
     subagent_id = "a" * 32
     child = DelegationChild(
@@ -100,7 +107,9 @@ def _stored_child(paths: RuntimePaths, *, status: str = "completed") -> str:
         ),
         subagent_id=subagent_id,
         agent_mode="standard",
-        persona=None,
+        persona=persona,
+        dedicated_worker=dedicated_worker,
+        forked_from_subagent_id=forked_from_subagent_id,
         status=status,
         result=None if status == "running" else "Done.",
     )
@@ -483,6 +492,47 @@ async def test_a_denied_follow_up_refuses_its_message(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_follow_up_policy_sees_the_childs_saved_authoring_facts(tmp_path: Path) -> None:
+    """A ``continue_subagent`` policy check reports the persona, worker, and fork facts of the child it continues."""
+    tools, config, paths = _tools(tmp_path)
+    persona = SubagentPersona(source_kind="inline", source_name="", system_prompt="Stay abstract.")
+    subagent_id = _stored_child(
+        paths,
+        persona=persona,
+        dedicated_worker=True,
+        forked_from_subagent_id="b" * 32,
+    )
+    seen: list[dict[str, object]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def capture_facts(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(
+            {
+                "has_persona_override": ctx.has_persona_override,
+                "dedicated_worker": ctx.dedicated_worker,
+                "has_fork": ctx.has_fork,
+            },
+        )
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [capture_facts])
+    config.plugins = [entry for entry in config.plugins if entry.path != "./plugins/policy-plugin"]
+    _PUBLISHED_REGISTRIES.append(view.hooks)
+    try:
+        with tool_runtime_context(_context_for(config, paths)):
+            result = await tools.continue_subagent(subagent_id=subagent_id, message="Focus on the rollout plan.")
+    finally:
+        _PUBLISHED_REGISTRIES.clear()
+
+    # The follow-up is refused by the capturing hook only if it denies; here it only records, so the call proceeds
+    # far enough to have passed the policy check with the child's facts. The prepare check and the child runner's
+    # restart-style recheck both see them.
+    assert "private key" not in str(result).lower()
+    assert seen
+    assert all(facts == seen[0] for facts in seen)
+    assert seen[0] == {"has_persona_override": True, "dedicated_worker": True, "has_fork": True}
+
+
+@pytest.mark.asyncio
 async def test_a_denied_steer_queues_nothing(tmp_path: Path) -> None:
     """A denied ``steer_subagent`` refuses the note and leaves the running child's mailbox empty."""
     tools, config, paths = _tools(tmp_path)
@@ -511,6 +561,61 @@ async def test_a_denied_steer_queues_nothing(tmp_path: Path) -> None:
 
     assert "That brief carries a private key." in str(result)
     assert not queued
+
+
+@pytest.mark.asyncio
+async def test_a_steer_policy_sees_the_childs_authoring_facts(tmp_path: Path) -> None:
+    """A steer dispatch policy sees the persona, worker, and fork facts of the child it steers, not defaults."""
+    tools, config, paths = _tools(tmp_path)
+    persona = SubagentPersona(source_kind="inline", source_name="", system_prompt="Stay abstract.")
+    subagent_id = _stored_child(
+        paths,
+        status="running",
+        persona=persona,
+        dedicated_worker=True,
+        forked_from_subagent_id="b" * 32,
+    )
+    seen: list[dict[str, object]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def capture_facts(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(
+            {
+                "has_persona_override": ctx.has_persona_override,
+                "dedicated_worker": ctx.dedicated_worker,
+                "has_fork": ctx.has_fork,
+            },
+        )
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [capture_facts])
+    config.plugins = [entry for entry in config.plugins if entry.path != "./plugins/policy-plugin"]
+    _PUBLISHED_REGISTRIES.append(view.hooks)
+    try:
+        context = _context_for(config, paths)
+        with (
+            tool_runtime_context(context),
+            steering_channel(
+                storage_root=paths.storage_root,
+                subagent_id=subagent_id,
+                job_id=subagent_id,
+                child_agent_name="child",
+                caller_agent_name="leader",
+                owner=context.execution_identity,
+                caller_depth=0,
+                storage_bindings={},
+                title="Report",
+                peers=lambda _prefix: (),
+                has_persona_override=True,
+                dedicated_worker=True,
+                has_fork=True,
+            ),
+        ):
+            result = await tools.steer_subagent(subagent_id=subagent_id, message="Focus on the rollout plan.")
+    finally:
+        _PUBLISHED_REGISTRIES.clear()
+
+    assert "queued" in str(result)
+    assert seen == [{"has_persona_override": True, "dedicated_worker": True, "has_fork": True}]
 
 
 @pytest.mark.asyncio
