@@ -3609,8 +3609,10 @@ async def test_scheduled_chat_navigation_validates_destination_before_spending_a
             scheduled_for_text="9:00 AM EDT",
             any_arguments_offered=False,
         )
-        assert (await _decide(manager, "approved", scheduled_scope=EXACT_ARGUMENTS)).consumed
+        # An exact-only card has no scope picker; a plain approval must arm the stored arguments only.
+        assert (await _decide(manager, "approved")).consumed
         assert await _arm(manager) == "armed"
+        assert await _binding_column(journal, "armed_scope") == EXACT_ARGUMENTS
 
         result = await _run(manager, _chat_navigation_agent(context, excluded), context=context)
 
@@ -3618,6 +3620,7 @@ async def test_scheduled_chat_navigation_validates_destination_before_spending_a
             assert isinstance(result, str)
             assert json.loads(result)["status"] == "ok"
             assert await _binding_column(journal, "outcome") == "completed"
+            assert await _binding_column(journal, "consumed_at_ns") is not None
             context.client.room_send.assert_awaited_once()
             action = sent_chat_ui_content(context)["io.mindroom.ui_action"]
             assert isinstance(action, dict)
