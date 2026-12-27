@@ -3138,6 +3138,11 @@ depends_on = []
 visibility = ["mindroom.api.client_api", "mindroom.api.main", "mindroom.api.plugin_origins"]
 
 [[modules]]
+path = "mindroom.asgi_scope"
+depends_on = []
+visibility = ["mindroom.api.plugin_routes", "mindroom.matrix.http_asgi", "mindroom.tool_system.plugins"]
+
+[[modules]]
 path = "mindroom.http_validation"
 depends_on = []
 visibility = [
@@ -8803,8 +8808,10 @@ expose = [
     "ERROR_CODES",
     "EXPIRY_GRACE_MS",
     "HELLO_TIMEOUT_MS",
+    "HTTP_CANCEL_TYPE",
     "HTTP_HELLO_REQUEST_TYPE",
     "HTTP_HELLO_RESPONSE_TYPE",
+    "HTTP_INGRESS_TYPES",
     "HTTP_PROTOCOL_VERSION",
     "HTTP_REQUEST_TYPE",
     "HTTP_RESPONSE_TYPE",
@@ -8876,6 +8883,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.http_asgi"
 depends_on = [
+    "mindroom.asgi_scope",
     "mindroom.matrix.authenticated_user",
     "mindroom.matrix.http_protocol",
 ]
@@ -11852,6 +11860,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.asgi_scope",
     "mindroom.config.resolution",
     "mindroom.command_registry",
     "mindroom.egress_broker.env",
@@ -15897,6 +15906,7 @@ path = "mindroom.api.plugin_routes"
 depends_on = [
     "mindroom.api.client_sessions",
     "mindroom.api.config_lifecycle",
+    "mindroom.asgi_scope",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
 ]

@@ -34,7 +34,7 @@ from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata
 from mindroom.matrix.history_visibility import is_valid_history_state
-from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
+from mindroom.matrix.http_protocol import HTTP_INGRESS_TYPES
 from mindroom.matrix.server_features import homeserver_supports_strict_filtered_state
 from mindroom.matrix_filtered_state import AUTHORIZATION_STATE_TYPES
 from mindroom.startup_errors import PermanentStartupError
@@ -340,7 +340,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             if (
                 durable is None
                 or not isinstance(event, nio.UnknownToDeviceEvent)
-                or event.type not in {HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE}
+                or event.type not in HTTP_INGRESS_TYPES
             ):
                 yield item
             elif (
