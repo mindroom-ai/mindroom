@@ -840,9 +840,19 @@ async def test_settings_alternate_can_select_a_later_overlapping_requirement(
     ("tool_name", "arguments", "expected"),
     [
         ("open_settings", {"section": "general"}, {"section": "general"}),
+        (
+            "open_settings",
+            {"section": "general", "mindroom_output_path": "out/result.txt", "background_after": 5},
+            {"section": "general", "mindroom_output_path": "out/result.txt", "background_after": 5},
+        ),
         ("open_settings", {"section": "general", "setting": None}, {"section": "general"}),
         ("open_settings", {}, {}),
         ("open_settings", {"setting": None}, {}),
+        (
+            "open_settings",
+            {"setting": None, "mindroom_output_path": "out/result.txt"},
+            {"mindroom_output_path": "out/result.txt"},
+        ),
         ("open_settings", {"section": "appearance"}, {"section": "general"}),
         ("open_settings", {"section": "appearance", "setting": None}, {"section": "general"}),
         ("open_settings", {"setting": "messageSpacing"}, {"setting": "messageSpacing"}),
@@ -852,6 +862,15 @@ async def test_settings_alternate_can_select_a_later_overlapping_requirement(
             "open_ui",
             {"destination": "settings/appearance", "params": {"setting": "messageSpacing"}},
             {"section": "general", "setting": "messageSpacing"},
+        ),
+        (
+            "open_ui",
+            {
+                "destination": "settings/appearance",
+                "params": {"setting": "messageSpacing"},
+                "mindroom_output_path": "out/result.txt",
+            },
+            {"section": "general", "setting": "messageSpacing", "mindroom_output_path": "out/result.txt"},
         ),
     ],
 )
@@ -946,21 +965,35 @@ async def test_explicit_wrapper_allowlist_cannot_skip_the_script_for_omitted_arg
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("arguments", [{}, {"panel": "members"}])
-async def test_panel_generic_script_uses_the_actual_wrapper_arguments_once(
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "expected"),
+    [
+        ("open_panel", {}, {}),
+        ("open_panel", {"panel": "members"}, {"panel": "members"}),
+        (
+            "open_ui",
+            {"destination": "room/panel/members", "mindroom_output_path": "out/result.txt"},
+            {"panel": "members", "mindroom_output_path": "out/result.txt"},
+        ),
+    ],
+)
+async def test_panel_generic_script_uses_the_legacy_input_once(
     tmp_path: Path,
+    tool_name: str,
     arguments: dict[str, object],
+    expected: dict[str, object],
 ) -> None:
-    """An omitted panel continues to reach a script as omitted, not as an invented default."""
+    """Keep the omitted legacy panel omitted and carry effective arguments into the new alias."""
     (tmp_path / "panel_review.py").write_text(
         "def check(tool_name, arguments, agent_name):\n"
         "    global calls\n"
         "    calls += 1\n"
         "    assert calls == 1\n"
-        f"    assert arguments == {arguments!r}\n"
+        "    assert tool_name == 'open_panel'\n"
+        f"    assert arguments == {expected!r}\n"
         "    return False\n"
         "calls = 0\n",
         encoding="utf-8",
     )
     config, paths = _config(tmp_path, {"match": "open_panel", "script": "panel_review.py"})
-    assert await _planned_asks(config, paths, "chat_ui", _paused_call("open_panel", arguments)) == [False]
+    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [False]
