@@ -2620,7 +2620,7 @@ An exhausted route stays in cooldown until the earliest relevant reported reset,
 If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
 If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
 A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
-HTTP `403`, HTTP `429` rate limits, spend-control denials, exhaustion of only an additional limit, and other unverified allowance results stop the request with `CODEX_INCLUDED_USAGE_BLOCKED` instead of triggering failover.
+HTTP `403`, HTTP `429` rate limits, spend-control denials, exhaustion of only an additional limit, and other unverified allowance results stop the request with `codex_included_usage_blocked` instead of triggering failover.
 Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
 If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.
