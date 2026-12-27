@@ -26,7 +26,7 @@ MindRoom requests localparts such as `mindroom_assistant`, or an agent's [`matri
 - `appservice` registers passwordless accounts inside an exclusive application-service namespace and gives each account its own device token for encryption and sync.
   First register an application service with the homeserver whose exclusive user namespace covers every account MindRoom manages, then supply that registration's `as_token`.
   Provide exactly one of `MATRIX_APPSERVICE_TOKEN` or `MATRIX_APPSERVICE_TOKEN_FILE`; setting either one without `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` stops startup.
-  The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](tools/matrix-and-attachments.md#matrix_user) tool uses the requester’s saved Matrix login or, if none exists, the token of a separate application service.
+  The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](tools/matrix-and-attachments.md#matrix_user) tool uses the owner's active [Encrypted rooms](tools/matrix-and-attachments.md#encrypted-rooms) device on a generated personal agent, then the requester’s saved Matrix login, and the token of a separate application service only if no login is saved.
   After switching an existing install to `appservice`, stored passwords are removed from `matrix_state.yaml` once each account logs in.
 
 ### Use an Existing Matrix Account

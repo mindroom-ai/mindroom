@@ -92,7 +92,7 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 
 ## Matrix Account
 
-If an agent you can use offers `matrix_user`, select **Connect** under **Agents & tools** and approve the device code as the same Matrix account you are using in Connections.
+If your own personal agent or a shared agent you can use offers `matrix_user`, select **Connect** under **Agents & tools** and approve the device code as the same Matrix account you are using in Connections.
 This lets the agent use your account in unencrypted rooms; it does not give it your encryption keys.
 Use **Reconnect** if the saved login stops working, or **Disconnect** to remove it and revoke the device on the homeserver.
 If remote revocation fails, remove the device in your Matrix client.

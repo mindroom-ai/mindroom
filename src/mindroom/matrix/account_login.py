@@ -482,7 +482,7 @@ class _MatrixLoginManager:
             await self._reject(paths, owner, grant)
             raise MatrixLoginReconnectError from None
         except _FAILURES:
-            msg = "Could not reach the homeserver to refresh your Matrix login; try again."
+            msg = "Could not refresh your Matrix login; try again."
             raise MatrixLoginTemporaryError(msg) from None
         return renewed
 
