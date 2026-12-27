@@ -189,11 +189,10 @@ class _Editor:
     def tool_free_models(self, primary: str) -> Iterator[str]:
         """Keep the configured order even when the primary itself cannot honor the tool-free request."""
         for name in (primary, *fallback_references(self.config.models, primary)):
-            model = self.config.models[name]
-            if model.uses_google_ai_ultra or not self.allows_model(name) or self._budget_model(name) != name:
+            if not self.allows_model(name) or self._budget_model(name) != name:
                 continue
             try:
-                if registry.supports_tool_free_requests(model, self.paths):
+                if registry.supports_tool_free_requests(self.config.models[name], self.paths):
                     yield name
             except (TypeError, ValueError) as error:
                 logger.warning("composer_model_compatibility_check_failed", model=name, error_type=type(error).__name__)

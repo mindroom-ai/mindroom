@@ -13,6 +13,7 @@ import typer
 
 from mindroom.cli.config import activate_cli_runtime, load_config_quiet
 from mindroom.llm.errors import ProviderError
+from mindroom.providers.gemini.ultra_registration import PartnerUnavailableError, require_partner
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -65,10 +66,10 @@ def _authorize(url: Callable[[str, str], str]) -> tuple[str, str]:
 
 
 def _run(action: Literal["login", "status", "logout"]) -> None:
-    from mindroom.providers.gemini.ultra_auth import OwnerLogin, require_partner  # noqa: PLC0415 - disabled by default
-
     try:
         require_partner()
+        from mindroom.providers.gemini.ultra_auth import OwnerLogin  # noqa: PLC0415 - only after registration
+
         paths = activate_cli_runtime()
         owner = OwnerLogin.open(load_config_quiet(paths), paths)
         if action == "login":
@@ -83,7 +84,7 @@ def _run(action: Literal["login", "status", "logout"]) -> None:
         else:
             owner.logout()
             typer.echo("Local sign-in removed.")
-    except ProviderError as exc:
+    except (PartnerUnavailableError, ProviderError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
     except (OSError, ValueError):

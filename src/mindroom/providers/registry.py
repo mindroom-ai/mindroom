@@ -24,7 +24,7 @@ from mindroom.config.models import (
     split_model_reference,
     unsupported_level_message,
 )
-from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.errors import AuthenticationFailed, InvalidRequest
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -36,7 +36,7 @@ from mindroom.providers.credentials import (
     resolve_api_key_reference,
 )
 from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_from_extra_kwargs, settings_keys
-from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE, GeminiSettings
+from mindroom.providers.gemini.settings import GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
@@ -81,7 +81,6 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent, TokenCounter
-    from mindroom.llm.runs import AnyRunRecord
     from mindroom.providers.pipeline.fallback import FallbackEligibility
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -95,7 +94,6 @@ __all__ = [
     "fallback_eligibility",
     "model_token_counter",
     "supports_tool_free_requests",
-    "validate_ultra_approval_resume",
 ]
 
 logger = get_logger(__name__)
@@ -136,7 +134,9 @@ def configured_model(config: Config, runtime_paths: RuntimePaths, model_name: st
 
 
 def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool:
-    """Check local configuration for routes that cannot honor ``tool_choice="none"``."""
+    """Check whether a configured route can serve tool-free composer requests."""
+    if model.uses_google_ai_ultra:
+        return False
     route = provider_route(model.provider)
     if route in OPENAI_FAMILY_PROVIDERS:
         return openai_supports_tool_free_requests(model, paths)
@@ -146,23 +146,6 @@ def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool
         cached = settings.cached_content if settings.cached_content is not None else generation.get("cached_content")
         return not (cached or generation.get("cachedContent") or settings.effective_http_extra_body())
     return True
-
-
-async def validate_ultra_approval_resume(provider: ModelProvider, paused: AnyRunRecord, *, dispatch: bool) -> None:
-    """Check route and login continuity, refreshing a due grant only before a tool dispatch."""
-    identity = provider.identity
-    if ULTRA_AUTH_MODE not in (paused.model_provider, identity.provider):
-        return
-    while isinstance(provider, WrappedProvider):
-        provider = provider.inner
-
-    from mindroom.providers.gemini.ultra import UltraProvider  # noqa: PLC0415
-
-    saved_route = (paused.model_provider, paused.model)
-    if saved_route != (identity.provider, identity.id) or not isinstance(provider, UltraProvider):
-        msg = "The Google AI Ultra route changed; start a new turn."
-        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
-    await asyncio.to_thread(provider.validate_approval_resume, paused.messages, dispatch=dispatch)
 
 
 def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
@@ -527,12 +510,8 @@ def _fallback_chain(
     """
     bound_scope = current_ai_policy_scope()
     chain: list[ChainModel] = []
-    if config.models[model_name].uses_google_ai_ultra:
-        return ()
     for reference in fallback_references(config.models, model_name) if references is None else references:
         candidate = config.models[reference]
-        if candidate.uses_google_ai_ultra:
-            continue
         # Built once per chain, on its first failover, and logged at debug since that happens per request.
         build = cache(
             partial(
@@ -583,6 +562,9 @@ def _build_single_provider(
         _codex_owner(config, runtime_paths, execution_identity) if is_user_scoped_codex_model(model_config) else None
     )
     if model_config.uses_google_ai_ultra:
+        if purpose != "chat" or fallback:
+            msg = "Google AI Ultra is only supported as a primary local chat model."
+            raise InvalidRequest(msg, provider=model_identity(model_config).provider)
         from mindroom.providers.gemini.ultra import build_provider as build_ultra_provider  # noqa: PLC0415
 
         adapter: ModelProvider = build_ultra_provider(
@@ -673,6 +655,8 @@ def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -
 
     Config load calls this before building any models, without loading provider SDKs.
     """
+    if model_config.uses_google_ai_ultra:
+        return  # ModelConfig validates this route without the Gemini SDK settings.
     provider = provider_route(model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
         allowed = openai_accepted_extra_kwargs(model_config, runtime_paths)

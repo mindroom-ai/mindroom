@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.llm.provider import ModelIdentity
 from mindroom.model_defaults import CODEX_GPT_ALIAS, CODEX_GPT_ENDPOINT
-from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE
+from mindroom.providers.gemini.ultra_registration import ULTRA_AUTH_MODE
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ def configured_model_prices(
     """Yield configured prices by upstream identity, in stable alias order, without doing billing work."""
     for alias in sorted(models):
         model = models[alias]
-        if model.pricing is not None and not model.uses_google_ai_ultra:
+        if model.pricing is not None:
             yield model_identity(model), model.provider, model.pricing
 
 

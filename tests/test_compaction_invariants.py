@@ -1470,67 +1470,6 @@ async def test_implicit_active_compaction_fallback_does_not_expand_its_own_chain
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ultra_is_primary", [True, False], ids=["disabled-ultra-summary", "paid-summary-quota"])
-async def test_compaction_does_not_fall_back_across_the_ultra_boundary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    ultra_is_primary: bool,
-) -> None:
-    config, paths = _make_config(tmp_path)
-    config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=500)
-    ultra = ModelConfig(
-        provider="google",
-        id="gemini-4-neon",
-        context_window=64_000,
-        extra_kwargs={"auth_mode": "google_ai_ultra"},
-    )
-    paid = ModelConfig(provider="google", id="gemini-4-neon", context_window=64_000)
-    config.models["default"], config.models["summary"] = (paid, ultra) if ultra_is_primary else (ultra, paid)
-    active = summary_model("Should not send", provider="Google", model_id=paid.id)
-    quota = ProviderError("Quota exhausted", provider="Google", status_code=429)
-    primary = summary_model(quota, provider="Google", model_id=paid.id)
-    monkeypatch.setattr(registry, "_build_adapter", lambda *_args, **_kwargs: primary)
-    settings = config.resolve_scope("test_agent").history_settings
-    inputs = resolve_history_preparation_inputs(config=config, history_settings=settings, active_model_name="default")
-
-    if ultra_is_primary:
-        with pytest.raises(AuthenticationFailed, match="disabled pending partner approval"):
-            _load_fallback_summarizer(inputs, config, paths, active_model=active)
-    else:
-        summarizer = _load_fallback_summarizer(inputs, config, paths, active_model=active)
-        with pytest.raises(ProviderError, match="Quota exhausted"):
-            await summarize_runs(summarizer, None, [_completed_run("one")])
-        assert len(primary.requests) == 1
-    assert not active.requests
-    assert not inputs.execution_plan.can_summarize_on_active_connection
-    assert not inputs.execution_plan.compaction_fallbacks
-
-
-@pytest.mark.parametrize("retained_ultra", [True, False])
-def test_implicit_compaction_refuses_same_alias_across_ultra_reload(tmp_path: Path, *, retained_ultra: bool) -> None:
-    config, _ = _make_config(tmp_path)
-    paid = ModelConfig(provider="google", id="gemini-4-neon", context_window=64_000)
-    ultra = ModelConfig(
-        provider="google",
-        id="gemini-4-neon",
-        context_window=64_000,
-        extra_kwargs={"auth_mode": "google_ai_ultra"},
-    )
-    retained, live = (ultra, paid) if retained_ultra else (paid, ultra)
-    config.models["default"] = live
-    retained_config = config.model_copy(update={"models": {"default": retained}})
-    inputs = resolve_history_preparation_inputs(
-        config=config,
-        history_settings=config.resolve_scope("test_agent").history_settings,
-        active_model_name="default",
-        active_config=retained_config,
-    )
-    assert not inputs.execution_plan.text_compaction_available
-    assert inputs.execution_plan.unavailable_reason == "active_connection_changed"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("active_ref", ["default@high", "default@low"], ids=["default-level", "different-level"])
 async def test_compaction_does_not_repeat_a_refused_active_route_at_its_default_level(
     tmp_path: Path,

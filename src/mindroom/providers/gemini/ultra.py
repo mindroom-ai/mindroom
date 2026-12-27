@@ -21,12 +21,12 @@ from mindroom.llm.errors import (
     incomplete_stream_error,
 )
 from mindroom.llm.message_meta import ModelProvenance
-from mindroom.llm.messages import is_own_model_message, media_items, stored_tool_call, system_text, tool_result_view
+from mindroom.llm.messages import media_items, stored_tool_call, system_text, tool_result_view
 from mindroom.llm.provider import Capabilities, ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
-from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE
-from mindroom.providers.gemini.ultra_auth import OwnerLogin, request_owner, require_partner
+from mindroom.providers.gemini.ultra_auth import OwnerLogin, request_owner
+from mindroom.providers.gemini.ultra_registration import ULTRA_AUTH_MODE, require_partner
 from mindroom.providers.identity import model_identity
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import plain_request_parts, route_request_tokens
@@ -55,15 +55,6 @@ def _text(value: object) -> str:
 
 def _text_step(text: str, kind: str) -> dict[str, Any]:
     return {"type": kind, "content": [{"type": "text", "text": text}]}
-
-
-def _check_approval_generation(messages: Sequence[Message], generation: str | None) -> str:
-    answer = next((message for message in reversed(messages) if is_own_model_message(message)), None)
-    replay = _object((answer.provider_data or {}).get(ULTRA_AUTH_MODE)) if answer is not None else {}
-    if generation is None or replay.get("generation") != generation:
-        msg = "The Google AI Ultra login changed or expired; start a new turn."
-        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
-    return generation
 
 
 def _input(messages: Sequence[Message], identity: ModelIdentity, generation: str) -> list[dict[str, Any]]:
@@ -105,13 +96,21 @@ def _input(messages: Sequence[Message], identity: ModelIdentity, generation: str
     return steps
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        msg = "Duplicate JSON key in Google AI Ultra response."
+        raise ValueError(msg)
+    return data
+
+
 async def _frames(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
     data: list[str] = []
     async for line in response.aiter_lines():
         if line.startswith("data:"):
             data.append(line[5:].removeprefix(" "))
         elif not line and data:
-            yield _object(json.loads("\n".join(data)))
+            yield _object(json.loads("\n".join(data), object_pairs_hook=_unique_object))
             data.clear()
 
 
@@ -167,7 +166,7 @@ class _Step:
     kind: str
     call_id: str = ""
     name: str = ""
-    arguments: dict[str, Any] = field(default_factory=dict)
+    arguments: dict[str, Any] | None = None
     fragments: list[str] = field(default_factory=list)
     text: str = ""
     thought: str = ""
@@ -179,7 +178,12 @@ class _Step:
         kind = _text(data.get("type"))
         if kind not in {"model_output", "thought", "function_call"} or data.get("error"):
             raise _rejection(None)
-        step = cls(kind, _text(data.get("id")), _text(data.get("name")), _object(data.get("arguments")))
+        step = cls(kind, _text(data.get("id")), _text(data.get("name")))
+        if kind == "function_call" and "arguments" in data:
+            args = data["arguments"]
+            if not isinstance(args, dict):
+                raise _rejection(None)
+            step.arguments = args
         if kind == "thought":
             step.signature = _text(data.get("signature"))
         if kind == "model_output" and isinstance(parts := data.get("content"), list):
@@ -203,7 +207,9 @@ class _Step:
             self.signature = _text(data.get("signature"))
             return StreamProgress(produced_work=True)
         if self.kind == "function_call" and kind == "arguments_delta":
-            args = _text(data.get("arguments"))
+            args = data.get("arguments")
+            if self.arguments or not isinstance(args, str):
+                raise _rejection(None)
             self.fragments.append(args)
             return StreamProgress(produced_work=True, tool_args=args, tool_call_key=self.call_id)
         raise _rejection(None)
@@ -214,7 +220,9 @@ class _Step:
             return _text_step(self.text, self.kind) if self.text else None
         if self.kind == "thought":
             return {"type": self.kind, "signature": self.signature} if self.signature else None
-        args = json.loads("".join(self.fragments)) if self.fragments else self.arguments
+        args = (
+            json.loads("".join(self.fragments), object_pairs_hook=_unique_object) if self.fragments else self.arguments
+        )
         if not self.call_id or not self.name or not isinstance(args, dict):
             raise _rejection(None)
         return {"type": self.kind, "id": self.call_id, "name": self.name, "arguments": args}
@@ -238,6 +246,7 @@ def _step_event(steps: dict[int, _Step], kind: str, frame: dict[str, Any]) -> St
 def _finish(
     steps: dict[int, _Step],
     status: object,
+    *,
     tools: frozenset[str],
     identity: ModelIdentity,
     generation: str,
@@ -251,7 +260,9 @@ def _finish(
     functions = [item for item in wire if item["type"] == "function_call"]
     if (status == "requires_action" and not functions) or any(item["name"] not in tools for item in functions):
         raise _rejection(None)
-    calls = [stored_tool_call(item["id"], item["name"], json.dumps(item["arguments"])) for item in functions]
+    calls = [
+        stored_tool_call(item["id"], item["name"], json.dumps(item["arguments"], allow_nan=False)) for item in functions
+    ]
     if len({call["id"] for call in calls}) != len(calls):
         raise _rejection(None)
     for call in calls:
@@ -287,7 +298,15 @@ async def _events(
             usage = partial
             yield UsageReported(usage, final=False)
         if ended is not None:
-            for event in _finish(steps, ended.get("status"), tools, identity, generation, usage, timer):
+            for event in _finish(
+                steps,
+                ended.get("status"),
+                tools=tools,
+                identity=identity,
+                generation=generation,
+                usage=usage,
+                timer=timer,
+            ):
                 yield event
             return
         if kind in ("step.start", "step.delta", "step.stop"):
@@ -308,7 +327,7 @@ class UltraProvider:
     execution_identity: ToolExecutionIdentity = field(repr=False)
     login: OwnerLogin = field(repr=False)
     generation: str = field(repr=False)
-    capabilities: ClassVar[Capabilities] = Capabilities(prompt_cache=None, structured_output="native")
+    capabilities: ClassVar[Capabilities] = Capabilities(prompt_cache=None)
     native_history_route: ClassVar[None] = None
 
     @property
@@ -334,15 +353,6 @@ class UltraProvider:
         """Estimate the portable text and tool context without credential access."""
         return route_request_tokens(self.token_counter, request, start, plain_request_parts, media_messages=())
 
-    def validate_approval_resume(self, messages: Sequence[Message], *, dispatch: bool) -> None:
-        """Use the paused answer's saved replay generation to authorize the resume, not just the next request."""
-        _authorize(self.model_name, self.config, self.paths, self.execution_identity)
-        current = self.login.generation()
-        _check_approval_generation(messages, current if current == self.generation else None)
-        if dispatch:
-            self.login.validate_generation(self.generation)
-            _authorize(self.model_name, self.config, self.paths, self.execution_identity)
-
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream text, thought summaries and completed function calls without server-side state."""
         _authorize(self.model_name, self.config, self.paths, self.execution_identity)
@@ -366,22 +376,21 @@ class UltraProvider:
                 }
                 for tool in tools
             ]
-        if request.output_schema is not None and not request.overrides.plain_text:
-            body.update(
-                response_mime_type="application/json",
-                response_format=request.output_schema.model_json_schema(),
-            )
-        if request.overrides.temperature is not None:
-            body["generation_config"] = {"temperature": request.overrides.temperature}
+        await asyncio.to_thread(self.login.validate_inference, self.generation)
         await request.on_send(body)
         _authorize(self.model_name, self.config, self.paths, self.execution_identity)
-        headers = await asyncio.to_thread(self.login.headers, self.generation, _ENDPOINT)
+        authorization = await asyncio.to_thread(self.login.inference_authorization, self.generation, _ENDPOINT)
         _authorize(self.model_name, self.config, self.paths, self.execution_identity)
+        # The provider pipeline owns the stream idle deadline, including the first event.
+        timeout = httpx.Timeout(30, read=None)
         try:
             async with (
-                httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=30) as client,
-                client.stream("POST", _ENDPOINT, json=body, headers=headers) as response,
+                httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout) as client,
+                client.stream("POST", _ENDPOINT, json=body, headers=authorization.headers) as response,
             ):
+                if response.status_code == 401:
+                    await asyncio.to_thread(self.login.invalidate_if_current, authorization)
+                    raise _rejection(None, 401)
                 if not response.is_success:
                     await response.aread()
                     try:
@@ -395,7 +404,7 @@ class UltraProvider:
                 async with aclosing(events):
                     async for event in events:
                         yield event
-        except (httpx.HTTPError, ValueError, TypeError):
+        except (httpx.HTTPError, RecursionError, TypeError, ValueError):
             msg = "Google AI Ultra returned an invalid or interrupted stream."
             raise ProviderUnavailable(msg, provider=ULTRA_AUTH_MODE) from None
 
@@ -403,6 +412,9 @@ class UltraProvider:
         """Reject media and cache-only requests instead of dispatching with parts silently removed."""
         if any(any(media_items(message)) for message in request.messages) or request.live_vision is not None:
             msg = "Google AI Ultra does not support media."
+            raise InvalidRequest(msg, provider=ULTRA_AUTH_MODE)
+        if request.output_schema is not None:
+            msg = "Google AI Ultra does not support structured output."
             raise InvalidRequest(msg, provider=ULTRA_AUTH_MODE)
         if request.overrides.warm_cache_only:
             msg = "Google AI Ultra does not support prompt caching."
@@ -454,24 +466,4 @@ def build_provider(
     )
 
 
-def validate_live_approval_resume(
-    messages: Sequence[Message],
-    config: Config,
-    paths: RuntimePaths,
-    *,
-    name: str | None,
-    model_id: str | None,
-    execution_identity: ToolExecutionIdentity,
-) -> None:
-    """Recheck an in-place wait against the route and replay generation of its checkpointed Bash batch."""
-    model = config.models.get(name) if name is not None else None
-    if name is None or model is None or not model.uses_google_ai_ultra or model.id != model_id:
-        msg = "The Google AI Ultra route changed; start a new turn."
-        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
-    _authorize(name, config, paths, execution_identity)
-    login = OwnerLogin.open(config, paths)
-    login.validate_generation(_check_approval_generation(messages, login.generation()))
-    _authorize(name, config, paths, execution_identity)
-
-
-__all__ = ["UltraProvider", "build_provider", "validate_live_approval_resume"]
+__all__ = ["build_provider"]

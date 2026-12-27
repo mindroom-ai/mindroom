@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 from mindroom.agent_loop.tools import tool_result_message
 from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -114,31 +113,6 @@ class BatchCheckpoint:
         # Mark before saving: a sibling may finish while the snapshot is being written.
         self._batch_of(parent_call_id, "Provider Bash call has no captured real batch").approval_persisted = True
         await self.persist(parent_call_id, refresh=True)
-
-    async def validate_approval_resume(self, parent_call_id: str) -> None:
-        """Recheck an Ultra batch after an in-place wait and before a confirmed tool is dispatched."""
-        record = self.catalog.record
-        if record is None or record.model_provider != ULTRA_AUTH_MODE:
-            return
-        runtime = self.catalog.runtime_context
-        assert runtime is not None, "in-place approvals require a Matrix runtime"
-        messages = (
-            record.messages
-            if parent_call_id == self._saved_parent
-            else self._batch_of(parent_call_id, "Approved call has no captured Bash batch").messages
-        )
-        from mindroom.providers.gemini.ultra import validate_live_approval_resume  # noqa: PLC0415
-
-        with self.catalog.tool_scope():
-            await asyncio.to_thread(
-                validate_live_approval_resume,
-                messages,
-                runtime.config,
-                runtime.runtime_paths,
-                name=self.catalog.run.model_name,
-                model_id=record.model,
-                execution_identity=runtime.execution_identity,
-            )
 
     async def persist(self, call_id: str, *, refresh: bool = False) -> None:
         """Save the batch of ``call_id`` once, or again with ``refresh``; storage failures propagate unchanged."""

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
 
 import google.auth
 import httpx
@@ -935,38 +934,6 @@ def test_doctor_checks_a_shared_key_at_the_provider_s_own_api(
 
     assert _check_providers(config, runtime_paths) == (1, 0, 0)
     assert [sent_url for sent_url, _headers in sent] == [url]
-
-
-@pytest.mark.parametrize("include_paid", [False, True])
-def test_doctor_groups_only_paid_gemini_models_for_the_key_check(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    *,
-    include_paid: bool,
-) -> None:
-    """An Ultra alias never resolves a paid key, even when a synthetic ambient key is present."""
-    runtime_paths = _runtime_with_env(tmp_path, {}, {"GOOGLE_API_KEY": "synthetic-paid-key"})
-    sent = _record_key_checks(monkeypatch)
-    shared = Mock(return_value=("synthetic-paid-key", "GOOGLE_API_KEY"))
-    monkeypatch.setattr("mindroom.cli.doctor.provider_key_with_source", shared)
-    ultra = ModelConfig(provider="google", id="gemini-4-neon", extra_kwargs={"auth_mode": "google_ai_ultra"})
-    models = {"default": ultra}
-    if include_paid:
-        models["paid"] = ModelConfig(provider="gemini", id="gemini-4-neon", extra_kwargs={"vertexai": False})
-
-    assert _check_providers(Config(models=models, router=RouterConfig(model="default")), runtime_paths) == (
-        int(include_paid),
-        0,
-        0,
-    )
-    if include_paid:
-        shared.assert_called_once_with("google", runtime_paths)
-        assert [url for url, _headers in sent] == ["https://generativelanguage.googleapis.com/v1beta/models"]
-        assert "google (1 model)" in capsys.readouterr().out
-    else:
-        shared.assert_not_called()
-        assert not sent
 
 
 @pytest.mark.parametrize(

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import jwt
 import pytest
+from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from mindroom.cli import google_ai_ultra
@@ -27,7 +28,14 @@ from mindroom.cli.main import app
 from mindroom.config.main import Config
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable, RateLimited
+from mindroom.llm.errors import (
+    STREAM_STALLED,
+    AuthenticationFailed,
+    InvalidRequest,
+    ProviderError,
+    ProviderUnavailable,
+    RateLimited,
+)
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, TextDelta, ToolCallReady, ToolSpec, complete
@@ -38,7 +46,7 @@ from mindroom.tool_system.runtime_context import live_config_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator
     from pathlib import Path
 
     from click.testing import Result
@@ -112,8 +120,9 @@ _TEXT_TURN = [*_step(0, "model_output", {"type": "text", "text": "The widget is 
 class _Sse(httpx.AsyncByteStream):
     """Split JSON, multibyte text and SSE boundary lines into actual HTTP chunks."""
 
-    def __init__(self, frames: list[dict[str, Any]]) -> None:
+    def __init__(self, frames: list[dict[str, Any]], *, stall: bool = False) -> None:
         self.frames = frames
+        self.stall = stall
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -122,6 +131,8 @@ class _Sse(httpx.AsyncByteStream):
             frame = ("data: {\r\ndata: " + json.dumps(event, ensure_ascii=False)[1:] + "\r\n\r\n").encode()
             for index in range(0, len(frame), 3):
                 yield frame[index : index + 3]
+        if self.stall:
+            await asyncio.Future()
 
     async def aclose(self) -> None:
         self.closed = True
@@ -137,6 +148,9 @@ class _Journey:
     opened: list[_Sse] = field(default_factory=list)
     response_frames: list[dict[str, Any]] = field(default_factory=lambda: _TEXT_TURN)
     response_error: tuple[int, str] | None = None
+    before_reply: Callable[[], None] | None = None
+    read_timeout: float | None = None
+    stall: bool = False
     challenge: str = ""
     device: dict[str, Any] | None = None
     token_number: int = 0
@@ -216,16 +230,19 @@ class _Journey:
         assert body["model"] == "gemini-4-neon"
         assert "previous_interaction_id" not in body
         self.bodies.append(body)
+        self.read_timeout = request.extensions["timeout"]["read"]
+        if self.before_reply is not None:
+            self.before_reply()
         if self.response_error:
             status, code = self.response_error
             return httpx.Response(status, json={"error": {"code": code, "message": _PLACEHOLDER}})
-        stream = _Sse(self.response_frames)
+        stream = _Sse(self.response_frames, stall=self.stall)
         self.opened.append(stream)
         return httpx.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
 
 
 @pytest.fixture
-def journey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Journey:
+def journey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _synthetic_partner: None) -> _Journey:
     """Set up a local config, transport and browser replacement without accessing any ambient credentials."""
     config = Config.model_validate(
         {
@@ -253,7 +270,6 @@ def journey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Journey:
         },
     )
     state = _Journey(config, paths)
-    monkeypatch.setattr(ultra_auth, "_PARTNER_CLIENT", ultra_auth.PartnerClient("synthetic-client.invalid"))
     monkeypatch.setattr(ultra_auth, "time", SimpleNamespace(time=lambda: state.now))
     monkeypatch.setattr(google_ai_ultra, "activate_cli_runtime", lambda: paths)
     monkeypatch.setattr(google_ai_ultra, "load_config_quiet", lambda _paths: config)
@@ -271,7 +287,7 @@ def offline(journey: _Journey, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Jou
         assert not follow_redirects
         return sync_client(transport=httpx.MockTransport(journey.exchange), timeout=timeout, trust_env=trust_env)
 
-    def async_(*, trust_env: bool, follow_redirects: bool, timeout: int) -> httpx.AsyncClient:
+    def async_(*, trust_env: bool, follow_redirects: bool, timeout: int | httpx.Timeout) -> httpx.AsyncClient:
         assert not trust_env
         assert not follow_redirects
         return async_client(transport=httpx.MockTransport(journey.inference), timeout=timeout, trust_env=trust_env)
@@ -409,9 +425,14 @@ async def test_retained_provider_denies_reload_and_media(offline: _Journey) -> N
     config = offline.config.model_copy(update={"administrators": ["@other:localhost"]})
     with live_config_context(lambda: config), pytest.raises(AuthenticationFailed):
         await complete(provider, _REQUEST)
+    paid = offline.config.model_copy(update={"models": {"default": offline.config.models["paid"]}})
+    with live_config_context(lambda: paid), pytest.raises(AuthenticationFailed, match="route or its owner changed"):
+        await complete(provider, _REQUEST)
     message = replace(_USER, images=[Image(url="https://never-fetch.invalid/image.jpg")])
     with pytest.raises(InvalidRequest, match="does not support media"):
         await complete(provider, replace(_REQUEST, messages=[message]))
+    with pytest.raises(InvalidRequest, match="does not support structured output"):
+        await complete(provider, replace(_REQUEST, output_schema=BaseModel))
     assert not offline.bodies
 
 
@@ -442,6 +463,8 @@ async def test_safe_upstream_errors(
     assert type(error.value) is expected
     assert _PLACEHOLDER not in str(error.value)
     assert len(offline.bodies) == 1
+    expected_local_status = "Not signed in." if status == 401 else "Signed in locally."
+    assert offline.cli("status").output.strip() == expected_local_status
 
 
 @pytest.mark.asyncio
@@ -490,3 +513,118 @@ async def test_error_frame_does_not_complete_or_leak(offline: _Journey) -> None:
         await complete(provider, _REQUEST)
     assert _PLACEHOLDER not in str(error.value)
     assert offline.opened[-1].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_change", ["none", "login", "refresh"])
+async def test_401_invalidates_only_the_rejected_grant(offline: _Journey, concurrent_change: str) -> None:
+    offline.login()
+    provider = build_model_provider(offline.config, offline.paths, execution_identity=_IDENTITY)
+    login = ultra_auth.OwnerLogin.open(offline.config, offline.paths)
+    generation = login.generation()
+    assert generation is not None
+
+    def rotate() -> None:
+        offline.now += 100
+        login.inference_authorization(generation, "https://example.invalid")
+
+    offline.before_reply = {"none": None, "login": offline.login, "refresh": rotate}[concurrent_change]
+    offline.response_error = (401, "")
+    with pytest.raises(AuthenticationFailed, match="reconnect locally"):
+        await complete(provider, _REQUEST)
+    if concurrent_change == "none":
+        assert login.generation() is None
+        with pytest.raises(AuthenticationFailed, match="Reconnect"):
+            await complete(provider, _REQUEST)
+        assert len(offline.bodies) == 1
+    else:
+        assert login.generation() is not None
+        assert (login.generation() == generation) is (concurrent_change == "refresh")
+        offline.before_reply = None
+        offline.response_error = None
+        refreshed = build_model_provider(offline.config, offline.paths, execution_identity=_IDENTITY)
+        assert (await complete(refreshed, _REQUEST)).content == "The widget is green."
+
+
+@pytest.mark.asyncio
+async def test_validates_login_before_on_send_and_again_after(offline: _Journey) -> None:
+    offline.login()
+    provider = build_model_provider(offline.config, offline.paths, execution_identity=_IDENTITY)
+    attempted: list[str] = []
+
+    async def on_send(_body: object) -> None:
+        attempted.append("attempted")
+        assert offline.cli("logout").exit_code == 0
+
+    request = replace(_REQUEST, on_send=on_send)
+    with pytest.raises(AuthenticationFailed, match="Reconnect"):
+        await complete(provider, request)
+    assert attempted == ["attempted"]
+    with pytest.raises(AuthenticationFailed, match="Reconnect"):
+        await complete(provider, request)
+    assert attempted == ["attempted"]
+    assert not offline.bodies
+
+
+@pytest.mark.asyncio
+async def test_stream_leaves_reads_to_the_pipeline_guard(offline: _Journey) -> None:
+    offline.login()
+    provider = build_model_provider(offline.config, offline.paths, execution_identity=_IDENTITY)
+    assert (await complete(provider, _REQUEST)).content == "The widget is green."
+    assert offline.read_timeout is None
+
+    offline.config.models["default"] = offline.config.models["default"].model_copy(
+        update={"stream_idle_timeout_seconds": 1},
+    )
+    provider = build_model_provider(offline.config, offline.paths, execution_identity=_IDENTITY)
+    offline.response_frames = _TEXT_TURN[:-1]
+    offline.stall = True
+    with pytest.raises(ProviderUnavailable) as error:
+        await complete(provider, replace(_REQUEST, overrides=RequestOverrides()))
+    assert error.value.code == STREAM_STALLED
+    assert len(offline.bodies) == 2  # No retry after emitting text.
+    assert offline.opened[-1].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "fragments"),
+    [
+        (None, []),
+        ([], []),
+        ("{}", []),
+        ({}, ["{}", None]),
+        ({}, ["{}", {}]),
+        ({}, ["[]"]),
+        ({}, ['{"bad":NaN}']),
+        ({}, ['{"duplicate":1,"duplicate":2}']),
+        ({"first": 1}, ['{"second":2}']),
+    ],
+)
+async def test_malformed_tool_arguments_never_become_ready(
+    offline: _Journey,
+    arguments: object,
+    fragments: list[object],
+) -> None:
+    offline.login()
+    provider = build_model_provider(offline.config, offline.paths, execution_identity=_IDENTITY)
+    offline.response_frames = [
+        *_step(0, "function_call", id="valid", name=_TOOL.name, arguments={}),
+        *_step(
+            1,
+            "function_call",
+            *({"type": "arguments_delta", "arguments": part} for part in fragments),
+            id="invalid",
+            name=_TOOL.name,
+            arguments=arguments,
+        ),
+        _finished("requires_action"),
+    ]
+
+    async def drain() -> None:
+        async with aclosing(provider.stream(_REQUEST)) as stream:
+            async for event in stream:
+                assert not isinstance(event, ToolCallReady)
+
+    with pytest.raises(ProviderError):
+        await drain()

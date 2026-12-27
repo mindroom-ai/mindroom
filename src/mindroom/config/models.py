@@ -59,7 +59,7 @@ from mindroom.credentials.policy import credential_service_policy
 from mindroom.credentials.service_names import validate_service_name
 from mindroom.matrix_identifiers import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL, uses_official_codex_endpoint
-from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE, ULTRA_MODELS
+from mindroom.providers.gemini.ultra_registration import ULTRA_AUTH_MODE, ULTRA_MODELS, require_partner
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
@@ -1367,9 +1367,6 @@ class ModelConfig(BaseModel):
     def _validate_google_ai_ultra(self) -> Self:
         extra = self.extra_kwargs or {}
         if extra.get("auth_mode") != ULTRA_AUTH_MODE:
-            if "auth_mode" in extra and provider_route(self.provider) == "google":
-                msg = "Gemini extra_kwargs.auth_mode only accepts google_ai_ultra"
-                raise ValueError(msg)
             return self
         if not self.uses_google_ai_ultra or self.id not in ULTRA_MODELS:
             msg = "Google AI Ultra requires provider google (or gemini) and an allowlisted model id"
@@ -1379,6 +1376,7 @@ class ModelConfig(BaseModel):
         ):
             msg = "Google AI Ultra accepts no API key, host, pricing, reasoning levels, or other extra_kwargs"
             raise ValueError(msg)
+        require_partner()
         return self
 
     def configured_destination(self) -> tuple[object, ...]:

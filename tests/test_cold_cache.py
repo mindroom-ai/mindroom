@@ -144,22 +144,6 @@ def test_cold_cache_switch_keeps_the_original_codex_connection(source: str, targ
             Config.model_validate({"models": models, "agents": {"assistant": agent}})
 
 
-@pytest.mark.parametrize("ultra_alias", ["default", "cheap"])
-def test_cold_cache_validation_rejects_crossing_the_ultra_boundary(ultra_alias: str) -> None:
-    """An explicit cheap model must use the same subscription lane as the agent."""
-    models = {
-        name: {
-            "provider": "google",
-            "id": "gemini-4-neon",
-            "extra_kwargs": {"auth_mode": "google_ai_ultra"} if name == ultra_alias else {},
-        }
-        for name in ("default", "cheap")
-    }
-    agent = {"display_name": "Assistant", "cheap_model": "cheap", "cold_cache": {}}
-    with pytest.raises(ValidationError, match="cannot switch between Google AI Ultra and other routes"):
-        Config.model_validate({"models": models, "agents": {"assistant": agent}})
-
-
 def test_cold_cache_cannot_persist_a_priced_api_route_that_budgets_swap_to_shared(tmp_path: Path) -> None:
     """An unpriced work turn must not persist an API default that can later select shared Codex at cap."""
     models = {

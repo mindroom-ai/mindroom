@@ -27,7 +27,6 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.matrix_content_keys import is_silent_schedule_no_report_response, without_no_report_lines
 from mindroom.owner_run_options import restore_owner_run, resume_owner_run
-from mindroom.providers.registry import validate_ultra_approval_resume
 from mindroom.response_turn import CompletedApprovalRun, paused_attempt_from_response
 from mindroom.run_storage import scope_run_storage
 from mindroom.teams.attempt import TeamAttempt
@@ -204,7 +203,7 @@ def settle_team_no_report(
     return None
 
 
-async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord, approved_ids: set[str]) -> None:
+async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord) -> None:
     """Build the members whose paused runs a saved approval's resume continues, before it checks its decisions.
 
     The resume checks each member's decisions against the member's tools before anything runs; every other member
@@ -215,11 +214,6 @@ async def _build_paused_members(team: TeamSpec, paused: TeamRunRecord, approved_
         if member is not None:
             build = await member.ensure_built()
             record.check_thread_worker_key(build.spec.thread_worker_key)
-            await validate_ultra_approval_resume(
-                build.spec.model,
-                record,
-                dispatch=any(req.tool_execution.tool_call_id in approved_ids for req in record.requirements),
-            )
 
 
 def hydrate_team_member_runs(
@@ -380,16 +374,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
                 owner_tool_offers=owner_effects.owner_tool_offers,
             ),
         )
-        approved_ids = {call.tool_call_id for call in approval_calls if call.approved}
-        await validate_ultra_approval_resume(
-            built.spec.leader.model,
-            persisted,
-            dispatch=any(
-                req.member_run_id is None and req.tool_execution.tool_call_id in approved_ids
-                for req in persisted.requirements
-            ),
-        )
-        await _build_paused_members(built.spec, persisted, approved_ids)
+        await _build_paused_members(built.spec, persisted)
         plan = configured_replay_plan(
             history_settings=built.history_settings,
             estimated_tokens=0,

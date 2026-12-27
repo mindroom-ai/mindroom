@@ -119,9 +119,11 @@ def authored_gemini_vertexai(model_config: ModelConfig) -> bool | None:
 
 def authored_gemini_upload_endpoint(model: ModelConfig) -> tuple[bool | None, object] | None:
     """Return (authored Vertex mode, client URL) for a separate Gemini Developer API upload destination."""
-    if provider_route(model.provider) != "google" or model.uses_google_ai_ultra:
-        return None
-    if (vertex := authored_gemini_vertexai(model)) is True:
+    if (
+        provider_route(model.provider) != "google"
+        or model.uses_google_ai_ultra
+        or (vertex := authored_gemini_vertexai(model)) is True
+    ):
         return None
     settings = model.extra_kwargs or {}
     request, client = _gemini_request_url(settings), _gemini_client_url(settings.get("client_params"))
@@ -232,9 +234,11 @@ def model_uses_probe_origin(
     runtime_paths: RuntimePaths | None = None,
 ) -> bool:
     """Match a probe's origin even when a compatible model uses a different base path."""
-    if model.uses_google_ai_ultra or (target := PROVIDER_KEY_CHECKS.get(target_route)) is None:
-        return False
-    if _probe_client_params(model) is None:
+    if (
+        model.uses_google_ai_ultra
+        or (target := PROVIDER_KEY_CHECKS.get(target_route)) is None
+        or _probe_client_params(model) is None
+    ):
         return False
     default = target.base_url if provider_route(model.provider) == target_route else None
     endpoint = _effective_model_endpoint(model, runtime_paths, default)

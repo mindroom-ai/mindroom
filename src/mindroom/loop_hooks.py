@@ -211,14 +211,7 @@ def agent_loop_hooks(
         async def plan_inline(state: LoopState, batch: ToolBatch) -> ToolBatch:
             if plugin_plan is not None:
                 batch = await plugin_plan(state, batch)
-            batch = await resolve(agent_name, state, batch)
-            if any(call.execution.human_approved for call in batch.planned):
-                await provider_registry.validate_ultra_approval_resume(
-                    build.spec.model,
-                    replace(state.record, messages=state.messages),
-                    dispatch=True,
-                )
-            return batch
+            return await resolve(agent_name, state, batch)
 
         hooks = replace(hooks, plan_tool_batch=plan_inline)
     memory_copy = turn.memory_copy

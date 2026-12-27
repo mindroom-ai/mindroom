@@ -7,7 +7,7 @@ import hashlib
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 import httpx
@@ -22,7 +22,7 @@ from mindroom.credentials.manager import CredentialsUnreadableError, encrypted_p
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.origins import is_loopback_host, normalized_origin
-from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE
+from mindroom.providers.gemini.ultra_registration import ULTRA_AUTH_MODE, require_partner
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.tool_system.worker_routing import runtime_tenant_id
@@ -34,30 +34,13 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
+    from mindroom.providers.gemini.ultra_registration import PartnerClient
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _SERVICE = "google_ai_ultra_oauth"
 _SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - public endpoint
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-
-
-@dataclass(frozen=True, slots=True)
-class PartnerClient:
-    """A MindRoom registration, available only to synthetic fixtures in this draft."""
-
-    client_id: str = field(repr=False)
-
-
-_PARTNER_CLIENT: Final[PartnerClient | None] = None
-
-
-def require_partner() -> PartnerClient:
-    """Fail before opening a browser, reading credentials, or sending any HTTP request."""
-    if _PARTNER_CLIENT is None:
-        msg = "Google AI Ultra is disabled pending partner approval."
-        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
-    return _PARTNER_CLIENT
 
 
 def _local_owner(config: Config, paths: RuntimePaths) -> str:
@@ -129,6 +112,14 @@ class _Grant(BaseModel):
             msg = "Invalid saved device key"
             raise TypeError(msg)
         return key
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceAuthorization:
+    """Request headers paired with the exact grant snapshot that produced them."""
+
+    headers: dict[str, str] = field(repr=False)
+    grant: _Grant = field(repr=False)
 
 
 def _sign_in_required(*, provider_code: str | None = None) -> AuthenticationFailed:
@@ -287,17 +278,26 @@ class OwnerLogin:
         with advisory_file_lock(self.lock):
             self.store.delete_credentials(_SERVICE)
 
-    def validate_generation(self, generation: str) -> None:
-        """Verify and refresh a pinned grant before an approved tool can run."""
+    def validate_inference(self, generation: str) -> None:
+        """Verify and, if due, refresh the pinned grant before reporting a send attempt."""
         self._active_grant(generation)
 
-    def headers(self, generation: str, endpoint: str) -> dict[str, str]:
-        """Refresh under the owner lock, never switching a turn to a replacement login."""
+    def inference_authorization(self, generation: str, endpoint: str) -> InferenceAuthorization:
+        """Build proof for the pinned login after any awaited send observer."""
         grant, key = self._active_grant(generation)
-        return {
-            "Authorization": f"DPoP {grant.access_token}",
-            "DPoP": _proof(key, endpoint, access=grant.access_token),
-        }
+        return InferenceAuthorization(
+            headers={
+                "Authorization": f"DPoP {grant.access_token}",
+                "DPoP": _proof(key, endpoint, access=grant.access_token),
+            },
+            grant=grant,
+        )
+
+    def invalidate_if_current(self, rejected: InferenceAuthorization) -> None:
+        """Do not delete a login replaced or refreshed while its previous request was in flight."""
+        with advisory_file_lock(self.lock):
+            if self._read() == rejected.grant:
+                self.store.delete_credentials(_SERVICE)
 
     def _active_grant(self, generation: str) -> tuple[_Grant, ec.EllipticCurvePrivateKey]:
         with advisory_file_lock(self.lock):
@@ -326,4 +326,4 @@ class OwnerLogin:
             return grant, key
 
 
-__all__ = ["OwnerLogin", "PartnerClient", "request_owner", "require_partner"]
+__all__ = ["OwnerLogin", "request_owner"]
