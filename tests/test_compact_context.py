@@ -1245,7 +1245,7 @@ async def test_compact_context_with_delegation_compacts_before_next_request(
         monkeypatch,
         {"default": coder_model, "helper": helper_model, "summary": summary_model()},
     )
-    summary_mock = AsyncMock(return_value="delegated mid-turn summary")
+    summary_mock = AsyncMock(return_value="## Goal\ndelegated mid-turn summary")
     runtime_context = _member_runtime_context(config, runtime_paths, agent_name="coder")
     turn_ctx = replace(
         make_turn_context(
@@ -1281,7 +1281,7 @@ async def test_compact_context_with_delegation_compacts_before_next_request(
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "delegated mid-turn summary"
+    assert persisted.summary.text == "## Goal\ndelegated mid-turn summary"
     assert not has_queued_force_compaction(storage, "session-1")
 
     with tool_runtime_context(runtime_context):

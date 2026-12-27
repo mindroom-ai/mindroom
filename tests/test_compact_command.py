@@ -1847,13 +1847,13 @@ async def test_active_runs_contact_room_fold_skips_publication(
     puts, _ = _record_active_runs(target)
     install_model_providers(
         monkeypatch,
-        {"default": summary_model("contact summary", model_id="test-model", provider="openai")},
+        {"default": summary_model("## Goal\ncontact summary", model_id="test-model", provider="openai")},
     )
     await _dispatch_message(target, room, command)
     update_contacts(paths, lambda book: book.contacts.append(record))
     await asyncio.wait_for(await _start_fold(target), 30)
     await _wait_active_runs_workers(target)
-    assert _summaries(config, paths, "code") == ["contact summary"]
+    assert _summaries(config, paths, "code") == ["## Goal\ncontact summary"]
     assert puts == []
     assert target.client is not None
     target.client.room_put_state.assert_not_awaited()
