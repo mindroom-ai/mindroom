@@ -192,7 +192,7 @@ from mindroom.plugin_worker_services import (
     ensure_worker_service,
     stop_worker_service,
 )
-from mindroom.providers.pipeline.wrapped import ModelStage, ModelStageContext, RequestProjection
+from mindroom.providers.pipeline.wrapped import ModelStage, RequestProjection
 from mindroom.providers.registry import build_model_provider
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url, fetch_public_url_sync
 from mindroom.redaction import redact_sensitive_text
@@ -379,7 +379,6 @@ __all__ = [
     "ModelScope",
     "ModelSelectionSource",
     "ModelStage",
-    "ModelStageContext",
     "ModelStageError",
     "OAuthAccessVerificationContext",
     "OAuthAccessVerificationResult",

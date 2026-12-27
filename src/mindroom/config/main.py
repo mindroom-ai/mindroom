@@ -368,6 +368,7 @@ class Config(BaseModel):
     # use mindroom.config.runtime.load_config or validate_config_with_runtime.
     # Config carries API keys, so rendered validation errors must never echo input values.
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    _headless_model_stage: object = PrivateAttr(default=None)
     _source_files: frozenset[Path] = PrivateAttr(default=frozenset())
     _source_fingerprint: str | None = PrivateAttr(default=None)
     _uses_includes: bool = PrivateAttr(default=False)

@@ -11853,6 +11853,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.tool_system.plugins"
 depends_on = [
+    "mindroom.tool_system.plugin_identity",
     "mindroom.file_watcher",
     "mindroom.config.resolution",
     "mindroom.command_registry",
@@ -12886,6 +12887,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.knowledge.refresh_worker"
 depends_on = [
+    "mindroom.tool_system.plugins",
     "mindroom.config.knowledge",
     "mindroom.config.runtime",
     "mindroom.constants",
@@ -15304,7 +15306,6 @@ visibility = ["mindroom.providers.anthropic.prompt_cache", "mindroom.providers.c
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
-    "mindroom.tool_system.plugin_identity",
     "mindroom.tool_system.plugins",
     "mindroom.requester_identity",
     "mindroom.providers.identity",

@@ -1393,11 +1393,15 @@ async def test_a_claude_code_that_does_not_say_which_tools_it_connected_is_a_ret
     seconds: float,
 ) -> None:
     monkeypatch.setattr(session_module, "_READY_SECONDS", seconds)
+    cli = fake_cli(tmp_path, {**status, "turns": [text_turn("never")]})
+    sends = []
 
-    error = await _failure(tmp_path, {**status, "turns": [text_turn("never")]}, asked=False)
+    async def observe(body: dict[str, Any]) -> None:
+        sends.append(body)
 
-    assert isinstance(error, ProviderUnavailable)
-    assert "did not start" in str(error)
+    with pytest.raises(ProviderUnavailable, match="did not start"):
+        await complete(cli.provider(), ModelRequest(messages=[user("Look up a.")], tools=[LOOKUP], on_send=observe))
+    assert not sends
 
 
 async def test_a_process_that_starts_over_holds_the_slot_of_the_one_it_replaces_all_along(

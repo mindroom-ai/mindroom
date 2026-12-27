@@ -24,7 +24,7 @@ from pydantic.alias_generators import to_camel
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
-from mindroom.llm.errors import InvalidRequest, ModelStageError, ProviderError, ToolFreeRequestUnsupported
+from mindroom.llm.errors import InvalidRequest, ProviderError, ToolFreeRequestUnsupported
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
@@ -246,12 +246,12 @@ class GeminiProvider:
                 raise
             raise missing_api_key_error(PROVIDER_ENV_KEYS["google"], provider=provider) from error
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
-        upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
+        upload = partial(uploaded_file_uri, client, provider=provider, check=request.check_dispatch)
         try:
             config = self._request_config(request, system_text(request.messages) or None)
             contents = await format_contents(
                 request.messages,
-                MediaRoute(provider, upload),
+                MediaRoute(provider, None if client.vertexai else upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
@@ -266,7 +266,7 @@ class GeminiProvider:
                 async for chunk in responses:
                     for event in timer.chunk(read_chunk(reply, chunk)):
                         yield event
-        except (ModelStageError, ProviderError):
+        except ProviderError:
             # Media and chunk failures arrive normalized.
             raise
         except Exception as error:

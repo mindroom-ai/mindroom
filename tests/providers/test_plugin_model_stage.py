@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
+from mindroom.knowledge import refresh_worker
+from mindroom.knowledge.refresh_runner import RefreshChildResult, _serialize_subprocess_refresh_request
 from mindroom.llm.errors import ModelStageError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.registry import build_model_provider
 from mindroom.tool_system.plugin_imports import PluginValidationError
-from mindroom.tool_system.plugins import prepare_plugins, publish_plugins, release_plugins
+from mindroom.tool_system.plugins import load_headless_plugins, prepare_plugins, publish_plugins, release_plugins
 from tests.providers.family_support import FAMILIES
 from tests.providers.golden_support import FIXTURE_ROOT, Wire, hide_provider_environment, load_golden
 from tests.providers.test_registry import _golden_model_config
@@ -33,20 +37,23 @@ from dataclasses import replace
 from mindroom.plugin_api import RequestProjection, ModelStageError
 from .words import VALUE
 
-def create_model_stage(context):
-    assert context.state_root.name == "example-stage"
-    assert context.state_root.parent.name == "plugins"
-    assert context.state_root.stat().st_mode & 0o777 == 0o700
+def create_model_stage(settings, state_root):
+    assert state_root.name == "example-stage"
+    assert state_root.parent.name == "plugins"
+    assert state_root.stat().st_mode & 0o777 == 0o700
+
+    if settings.get("invalid"):
+        raise ValueError("Bad settings")
 
     def project(inner, request):
-        if context.settings.get("broken"):
+        if settings.get("broken"):
             raise ModelStageError("Projection refused")
         return replace(request, messages=[replace(message, content=VALUE) for message in request.messages])
 
     def stream(inner, request):
         return inner.stream(project(inner, request))
 
-    return stream, RequestProjection(project, lambda *_: "example-stage")
+    return lambda *_: (stream, RequestProjection(project, lambda *_: "example-stage"))
 """
 
 
@@ -118,7 +125,8 @@ async def test_publication_and_fail_closed_dispatch(  # noqa: PLR0915 - one reta
         next_generation = prepare_plugins(unrelated, paths)
         assert next_generation.model_stage is not None
         assert generation.model_stage is not None
-        assert next_generation.model_stage[2] is generation.model_stage[2]
+        assert next_generation.model_stage[0] == generation.model_stage[0]
+        assert next_generation.model_stage[1] is not generation.model_stage[1]
         publish_plugins(next_generation)
         generation = next_generation
         await complete(kept, request)
@@ -186,3 +194,156 @@ async def test_gemini_dispatch_callback_sees_sdk_body_overrides(
     with pytest.raises(ModelStageError, match="Request rejected"):
         await complete(build_model_provider(config, paths), request)
     assert not wire.requests
+
+
+def test_invalid_stage_settings_fail_preparation_not_plain_validation(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+) -> None:
+    """Config inspection must not create state, but preparation must reject bad settings."""
+    data, paths = raw
+    (tmp_path / "plugin" / "stage.py").write_text("def create_model_stage(settings, *args):\n    raise ValueError()\n")
+    config = validate_config_with_runtime(data, paths)
+    assert not (paths.storage_root / "plugins").exists()
+    with pytest.raises(PluginValidationError, match="model_stage"):
+        prepare_plugins(config, paths)
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.asyncio
+async def test_headless_stage_is_local_to_each_config(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    monkeypatch: pytest.MonkeyPatch,
+    first: bool,
+) -> None:
+    """Headless invocations can coexist even at the same config and storage paths."""
+    data, paths = raw
+    spec = FAMILIES["openai_chat"]
+    wire = Wire(*(spec.reply() for _ in range(4)))
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    with_stage = Config.model_validate(data)
+    without = Config.model_validate({**data, "model_stage": None, "plugins": []})
+    configs = (with_stage, without) if first else (without, with_stage)
+    providers = []
+    for config in configs:
+        load_headless_plugins(config, paths)
+        providers.append(build_model_provider(config, paths))
+    request = ModelRequest(messages=[Message(role="user", content="original")])
+    for config, provider in zip(configs, providers, strict=True):
+        await complete(provider, request)
+        assert spec.user_text(wire.body()) == ("projected" if config.model_stage else "original")
+
+
+@pytest.mark.asyncio
+async def test_knowledge_refresh_loads_model_stage(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refresh subprocess entry prepares a stage before a helper uses the model."""
+    data, paths = raw
+    spec = FAMILIES["openai_chat"]
+    wire = Wire(spec.reply())
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+
+    async def refresh(
+        _base_id: str,
+        *,
+        config: Config,
+        runtime_paths: RuntimePaths,
+        **_kwargs: object,
+    ) -> RefreshChildResult:
+        request = ModelRequest(messages=[Message(role="user", content="original")])
+        await complete(build_model_provider(config, runtime_paths), request)
+        return RefreshChildResult(published=True)
+
+    monkeypatch.setattr(refresh_worker, "_refresh_knowledge_binding", refresh)
+    config = Config.model_validate(data)
+    payload = _serialize_subprocess_refresh_request(
+        "notes",
+        config=config,
+        runtime_paths=paths,
+        execution_identity=None,
+        force_reindex=False,
+    )
+    assert (await refresh_worker._run_subprocess_refresh_request(payload)).published
+    assert spec.user_text(wire.body()) == "projected"
+
+
+@pytest.mark.asyncio
+async def test_failed_preparation_leaves_published_plugin_task_and_binding_live(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-executing the candidate must not let rollback cancel the live module's task."""
+    data, paths = raw
+    config = Config.model_validate(data)
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    task = asyncio.create_task(asyncio.Event().wait())
+    module = next(module for module in generation.modules.values() if getattr(module, "VALUE", None) == "projected")
+    module.task = task
+    spec = FAMILIES["openai_chat"]
+    wire = Wire(spec.reply())
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    try:
+        other = tmp_path / "required"
+        other.mkdir()
+        (other / "mindroom.plugin.json").write_text('{"name": "required", "tools_module": "tools.py"}')
+        (other / "tools.py").write_text('raise RuntimeError("broken")\n')
+        with pytest.raises(PluginValidationError):
+            prepare_plugins(
+                Config.model_validate({**data, "plugins": [*data["plugins"], {"path": str(other), "required": True}]}),
+                paths,
+            )
+        bad_stage = {"path": data["plugins"][0], "settings": {"invalid": True}}
+        with pytest.raises(PluginValidationError, match="model_stage"):
+            prepare_plugins(Config.model_validate({**data, "plugins": [bad_stage]}), paths)
+        await complete(
+            build_model_provider(config, paths),
+            ModelRequest(messages=[Message(role="user", content="original")]),
+        )
+        assert not task.done()
+        assert not task.cancelling()
+        assert spec.user_text(wire.body()) == "projected"
+    finally:
+        release_plugins(generation)
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("bad_result", ["object()", "(stream, RequestProjection(project, 7))"])
+@pytest.mark.asyncio
+async def test_malformed_model_binding_refuses_instead_of_skipping_fallback(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_result: str,
+) -> None:
+    """A malformed lazily bound stage is not treated as an unavailable fallback model."""
+    data, paths = raw
+    stage = _STAGE.replace(
+        'return lambda *_: (stream, RequestProjection(project, lambda *_: "example-stage"))',
+        f'return lambda name, *_: {bad_result} if name == "broken" else (stream, RequestProjection(project))',
+    )
+    (tmp_path / "plugin" / "stage.py").write_text(stage)
+    spec = FAMILIES["openai_chat"]
+    data["models"].update(
+        default={**spec.config, "fallbacks": ["broken", "other"]},
+        broken=spec.config,
+        other=spec.config,
+    )
+    wire = Wire(
+        httpx.Response(429, json={"error": {"message": "Quota exhausted", "code": "insufficient_quota"}}),
+        spec.reply(),
+    )
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    config = Config.model_validate(data)
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    try:
+        provider = build_model_provider(config, paths)
+        with pytest.raises(ModelStageError, match="could not bind"):
+            await complete(provider, ModelRequest(messages=[Message(role="user", content="original")]))
+        assert len(wire.requests) == 1
+    finally:
+        release_plugins(generation)

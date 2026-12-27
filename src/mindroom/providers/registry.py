@@ -63,15 +63,14 @@ from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.request_log import RequestLog
-from mindroom.providers.pipeline.wrapped import ModelStageContext, WrappedProvider
+from mindroom.providers.pipeline.wrapped import RequestProjection, WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
-from mindroom.tool_system.plugin_identity import plugin_state_root
-from mindroom.tool_system.plugins import ConfigPlugins, current_plugin_generation
+from mindroom.tool_system.plugins import model_stage_binding
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
@@ -86,7 +85,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
     from mindroom.providers.pipeline.wrapped import ModelStage
-    from mindroom.tool_system.plugins import PluginGeneration, StageBinding
+    from mindroom.tool_system.plugins import StageBinding
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -388,7 +387,10 @@ def _build_model_provider(
     budget_monitor: BudgetMonitor | None = None,
     fallback_models: Sequence[str] | None = None,
 ) -> ModelProvider:
-    generation = current_plugin_generation()
+    binding = model_stage_binding(config, runtime_paths)
+    if config.model_stage != (binding[0][2] if binding else None):
+        msg = "The configured model stage does not match the publication"
+        raise ModelStageError(msg)
     bound_scope = current_ai_policy_scope()
     provider = _build_single_provider(
         config,
@@ -397,7 +399,7 @@ def _build_model_provider(
         execution_identity=execution_identity,
         purpose=purpose,
         bound_scope=bound_scope,
-        generation=generation,
+        binding=binding,
     )
     chain = _fallback_chain(
         config,
@@ -406,7 +408,7 @@ def _build_model_provider(
         execution_identity=execution_identity,
         purpose=purpose,
         references=fallback_models,
-        generation=generation,
+        binding=binding,
     )
     if chain:
         stage = partial(
@@ -509,7 +511,7 @@ def _fallback_chain(
     execution_identity: ToolExecutionIdentity | None = None,
     purpose: AIPurpose = "chat",
     references: Sequence[str] | None = None,
-    generation: PluginGeneration,
+    binding: StageBinding | None,
 ) -> tuple[ChainModel, ...]:
     """Return the models ``model_name`` falls back to, in configured order, each built only when first tried.
 
@@ -530,7 +532,7 @@ def _fallback_chain(
                 fallback=True,
                 purpose=purpose,
                 bound_scope=bound_scope,
-                generation=generation,
+                binding=binding,
             ),
         )
         chain.append(
@@ -550,14 +552,21 @@ def _fallback_chain(
     return tuple(chain)
 
 
-def _stage(binding: StageBinding, paths: RuntimePaths, name: str, identity: ModelIdentity) -> ModelStage | None:
-    selector, settings, factory = binding
+def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelStage | None:
+    msg = f"Selected model stage {binding[0][2]} could not bind a stage"
     try:
-        root = plugin_state_root(paths.storage_root, selector.removeprefix("plugin:"))
-        return factory(ModelStageContext(settings, root, split_model_reference(name)[0], identity.provider, identity))
-    except Exception:
-        msg = f"Selected model stage {selector} could not create a stage"
+        result = binding[1](split_model_reference(name)[0], identity.provider, identity)
+    except (Exception, SystemExit):
         raise ModelStageError(msg) from None
+    if result is None:
+        return None
+    if isinstance(result, tuple) and len(result) == 2:
+        stream, projection = result
+        valid = isinstance(projection, RequestProjection) and callable(projection.rewrite)
+        inputs = getattr(projection, "inputs", None)
+        if valid and callable(stream) and (inputs is None or callable(inputs)):
+            return result
+    raise ModelStageError(msg)
 
 
 def _guard_stage(
@@ -565,12 +574,10 @@ def _guard_stage(
     request: ModelRequest,
     *,
     binding: StageBinding | None,
+    publication: Callable[[], StageBinding | None],
 ) -> AsyncIterator[StreamEvent]:
     def check() -> None:
-        live = live_runtime_config()
-        if current_plugin_generation().model_stage != binding or (
-            live is not None and live.model_stage != (binding[0] if binding else None)
-        ):
+        if (current[0] if (current := publication()) else None) != (binding[0] if binding else None):
             msg = "The model stage publication changed; rebuild the model provider"
             raise ModelStageError(msg)
 
@@ -579,7 +586,7 @@ def _guard_stage(
         check()
 
     check()
-    return inner.stream(replace(request, on_send=on_send))
+    return inner.stream(replace(request, on_send=on_send, check_dispatch=check))
 
 
 def _build_single_provider(
@@ -590,7 +597,7 @@ def _build_single_provider(
     execution_identity: ToolExecutionIdentity | None,
     purpose: AIPurpose,
     bound_scope: AIPolicyScope | None,
-    generation: PluginGeneration,
+    binding: StageBinding | None,
     fallback: bool = False,
 ) -> ModelProvider:
     """Return the provider of the model configured as ``model_name`` alone, without its fallback chain."""
@@ -631,16 +638,11 @@ def _build_single_provider(
         ),
     )
 
-    binding = ConfigPlugins.of(generation, config, runtime_paths).model_stage_binding(config.model_stage)
-    if config.model_stage and binding is None:
-        msg = f"Selected model stage {config.model_stage} is not loaded"
-        raise ModelStageError(msg)
-    model_stage = _stage(binding, runtime_paths, model_name, adapter.identity) if binding else None
-    for_dispatch = partial(_guard_stage, binding=binding)
-    # Refuse before preparing media, and recheck at each adapter dispatch after media downloads and retry waits.
+    model_stage = _stage(binding, model_name, adapter.identity) if binding else None
+    guard = partial(_guard_stage, binding=binding, publication=partial(model_stage_binding, config, runtime_paths))
     policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(
-        WrappedProvider(WrappedProvider(adapter, for_dispatch), policy_guard),
+        WrappedProvider(WrappedProvider(adapter, guard), policy_guard),
         idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,

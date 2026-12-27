@@ -105,9 +105,10 @@ The default is `null` (no stage).
 The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
 A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
 
-The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(context)`.
-The `ModelStageContext` contains plugin settings, the runtime state root, the configured model name, the provider, and the model identity.
-Return `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
+The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
+Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
+The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
 A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values.
 The projection must apply the same deterministic request rewrite for sizing and identity, without performing network I/O; use `inputs` when state affects that rewrite.
 The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
