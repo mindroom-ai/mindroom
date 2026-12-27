@@ -17,6 +17,7 @@ from mindroom.config.model_policy import (
     transitive_fallback_refusal,
 )
 from mindroom.config.models import ModelConfig
+from mindroom.config.resolution import agent_model_references
 from mindroom.thread_models import resolve_thread_model_override, set_thread_model_override
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
@@ -92,6 +93,72 @@ def test_reference_outside_fence_is_refused(overrides: dict[str, object]) -> Non
                 },
             },
         )
+
+
+def test_auto_flush_extractor_outside_fence_is_refused() -> None:
+    """The auto-flush extractor reads an agent's conversation lines, so its model must stay inside that agent's fence."""
+    with pytest.raises(ValidationError, match="allowed_models"):
+        Config.model_validate(
+            {
+                "models": _models(),
+                "agents": {
+                    "coder": {
+                        "display_name": "C",
+                        "role": "R",
+                        "model": _LOCAL,
+                        "allowed_models": [_LOCAL],
+                    },
+                },
+                "memory": {
+                    "backend": "file",
+                    "auto_flush": {"enabled": True, "extractor": {"model": _CLOUD}},
+                },
+            },
+        )
+
+
+def test_auto_flush_extractor_inside_fence_is_accepted() -> None:
+    """An extractor model the agent's fence allows passes validation and joins its reference enumeration."""
+    config = Config.model_validate(
+        {
+            "models": _models(),
+            "agents": {
+                "coder": {
+                    "display_name": "C",
+                    "role": "R",
+                    "model": _LOCAL,
+                    "allowed_models": [_LOCAL],
+                },
+            },
+            "memory": {
+                "backend": "file",
+                "auto_flush": {"enabled": True, "extractor": {"model": _LOCAL}},
+            },
+        },
+    )
+    references = dict(agent_model_references(config, "coder"))
+    assert references["memory.auto_flush.extractor.model"] == _LOCAL
+
+
+def test_disabled_auto_flush_extractor_is_not_fenced() -> None:
+    """A disabled auto-flush worker never reads the agent's lines, so its extractor model is not fenced."""
+    Config.model_validate(
+        {
+            "models": _models(),
+            "agents": {
+                "coder": {
+                    "display_name": "C",
+                    "role": "R",
+                    "model": _LOCAL,
+                    "allowed_models": [_LOCAL],
+                },
+            },
+            "memory": {
+                "backend": "file",
+                "auto_flush": {"enabled": False, "extractor": {"model": _CLOUD}},
+            },
+        },
+    )
 
 
 def test_inherited_cold_cache_cheap_model_outside_fence_is_refused() -> None:
