@@ -1024,7 +1024,7 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
     run = _completed_run("run-1")
     primary = summary_model()
     fallback = summary_model(model_id="fallback-model-id")
-    recovered_summary = "recovered summary"
+    recovered_summary = "## Goal\nrecovered summary"
     generate_summary = AsyncMock(
         side_effect=[ModelSafeguardRefusal(provider="fake", usage=MessageMetrics()), recovered_summary],
     )
@@ -1041,6 +1041,7 @@ async def test_summary_chunk_switches_to_fallback_once_with_unchanged_prompt_and
             primary,
             4_000,
             fallback=SummaryModel(fallback, "fallback-model", 4_000),
+            prompt=COMPACTION_SUMMARY_PROMPT,
             timeout_seconds=420.0,
         )
         chunk_state = ChunkState(summarizer.model, summarizer.fallbacks)

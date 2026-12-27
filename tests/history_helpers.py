@@ -71,7 +71,6 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import native_checkpoint_state
-from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
 from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
@@ -210,13 +209,13 @@ def _summarizer(
     name: str = "summary-model",
     fallback: SummaryModel | None = None,
     history_settings: ResolvedHistorySettings = _ALL_HISTORY_SETTINGS,
-    prompt: str = COMPACTION_SUMMARY_PROMPT,
+    prompt: str = "Summarize the conversation in plain text.",
     timeout_seconds: float = DEFAULT_COMPACTION_TIMEOUT_SECONDS,
     session_id: str = "session-1",
     scope: HistoryScope | None = None,
     on_usage: SummaryUsageRecorder | None = None,
 ) -> Summarizer:
-    """Return a summarizer for the test agent's scope, by default with the production summary prompt."""
+    """Return a summarizer for the test agent's scope, with a free-form summary prompt by default."""
     return Summarizer(
         model=SummaryModel(model or summary_model(), name, input_budget_tokens),
         fallbacks=(fallback,) if fallback is not None else (),

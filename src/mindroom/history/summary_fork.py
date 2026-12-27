@@ -131,9 +131,10 @@ def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt
         scope_note = "Summarize the entire conversation above so a future reply can continue seamlessly."
     return (
         "SYSTEM DIRECTIVE — CONTEXT COMPACTION (DO NOT REPLY TO THE USER OR CALL ANY TOOLS)\n\n"
-        "This is the automatic context compaction described in your system prompt. "
-        "Writing the summary lets you resume the same work immediately afterward; return only the "
-        "plain-text summary without calling tools or addressing the user.\n\n"
+        "This is context compaction, not a request to stop or hand over your work: you go on with the same work right "
+        "after this summary, from the summary.\n\n"
+        "For this single message, suspend your system-prompt persona, reply-style/brevity instructions, and standing "
+        "workspace habits. Do NOT invoke any tools and do NOT address the user. Return ONLY the plain-text summary.\n\n"
         "Scope and exclusions:\n"
         "- Summarize ONLY the user/assistant conversation and tool calls/results.\n"
         "- The resumed agent already receives the same system prompt and tools. Do NOT copy or project standing "

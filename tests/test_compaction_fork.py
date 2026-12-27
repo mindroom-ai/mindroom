@@ -284,7 +284,7 @@ def _summarizer(
     fb = SummaryModel(fallback, "fallback", 50_000) if fallback else None
     return Summarizer(
         SummaryModel(primary, "primary", 50_000),
-        COMPACTION_SUMMARY_PROMPT,
+        "Summarize the conversation in plain text.",
         timeout_s,
         _ALL_HISTORY_SETTINGS,
         sid,
@@ -1639,22 +1639,27 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("xml_succeeds", [True, False], ids=["xml-summary", "xml-refusal"])
+@pytest.mark.parametrize(
+    "heading",
+    ["## Goal", "## Goal:", "# Goal", "## Ziel", None],
+    ids=["summary", "colon", "h1", "localized", "refusal"],
+)
 async def test_mid_turn_fork_refusal_is_not_stored(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    xml_succeeds: bool,
+    heading: str | None,
 ) -> None:
     env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
     env[0].prompts.pop("COMPACTION_SUMMARY_PROMPT", None)
     refusal = "I will not write a summary. My work is still in progress."
-    xml_summary = "## Goal\nFinish the work."
+    xml_succeeds = heading is not None
+    xml_summary = f"{heading}\nFinish the work." if xml_succeeds else refusal
     model = ScriptedModel(
         [
             calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20)),
             answer(refusal),
-            answer(xml_summary if xml_succeeds else refusal),
+            answer(xml_summary),
             answer("All finished", metrics=usage(400, 10)),
         ],
     )
