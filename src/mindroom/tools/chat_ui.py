@@ -42,12 +42,19 @@ def _settings_sections(resolved: ValidatedDestination, *, supplied: str | None =
     return sections if preferred is None else (preferred, *(section for section in sections if section != preferred))
 
 
+def _settings_arguments(resolved: ValidatedDestination, section: str | None) -> dict[str, object]:
+    """Project validated focus without adding an omitted section or a null setting."""
+    arguments: dict[str, object] = {"section": section} if section is not None else {}
+    if (setting := resolved.params.get("setting")) is not None:
+        arguments["setting"] = setting
+    return arguments
+
+
 def _judge_open_ui_as_settings(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
     resolved = _resolve_call(arguments.get("destination"), arguments.get("params"))
     if resolved is None:
         return None
-    setting = {"setting": resolved.params["setting"]} if "setting" in resolved.params else {}
-    return [{"section": section, **setting} for section in _settings_sections(resolved)]
+    return [_settings_arguments(resolved, section) for section in _settings_sections(resolved)]
 
 
 def _judge_open_ui_as_panel(arguments: Mapping[str, object]) -> list[Mapping[str, object]] | None:
@@ -69,10 +76,10 @@ def _judge_settings_aliases(arguments: Mapping[str, object]) -> list[Mapping[str
     if resolved is None:
         return None
     sections = _settings_sections(resolved, supplied=section)
-    # Keep legacy inputs unchanged, including omission; new spellings use the established wire section.
-    spellings: list[Mapping[str, object]] = [{**arguments, "section": equivalent} for equivalent in sections]
+    # Keep the legacy omission; new spellings use the established wire section.
+    spellings: list[Mapping[str, object]] = [_settings_arguments(resolved, equivalent) for equivalent in sections]
     if "section" not in arguments:
-        return [arguments, *(spelling for spelling in spellings if spelling != arguments)]
+        spellings.insert(0, _settings_arguments(resolved, None))
     return spellings
 
 

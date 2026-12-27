@@ -840,8 +840,12 @@ async def test_settings_alternate_can_select_a_later_overlapping_requirement(
     ("tool_name", "arguments", "expected"),
     [
         ("open_settings", {"section": "general"}, {"section": "general"}),
+        ("open_settings", {"section": "general", "setting": None}, {"section": "general"}),
         ("open_settings", {}, {}),
+        ("open_settings", {"setting": None}, {}),
         ("open_settings", {"section": "appearance"}, {"section": "general"}),
+        ("open_settings", {"section": "appearance", "setting": None}, {"section": "general"}),
+        ("open_settings", {"setting": "messageSpacing"}, {"setting": "messageSpacing"}),
         ("open_ui", {"destination": "settings/appearance"}, {"section": "general"}),
         ("open_ui", {"destination": "settings"}, {"section": "general"}),
         (
