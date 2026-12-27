@@ -94,6 +94,7 @@ _PHOTO = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
 _SCAN = Image(id="att_scan", content=b"PNG scan", mime_type="image/png")
 _REPORT = File(id="att_report", content=b"%PDF-1.4 report", filename="report.pdf", mime_type="application/pdf")
 _CLIP = Audio(id="att_clip", content=b"RIFF clip", format="wav", mime_type="audio/wav")
+_LLAMA_CPP_NO_VIDEO = "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
 
 # Recorded rejections, each the ``error`` object of a 400 response.
 _CHAT_MARKDOWN_FILE = {
@@ -442,6 +443,47 @@ async def test_openrouter_404_video_rejection_preserves_other_media_and_learns_g
     assert prompt_text(second) == f"{_PROMPT}\n\n{_NOTE}"
     assert [part["type"] for part in user_parts(second)] == ["text", "image_url", "input_audio", "file"]
     assert not sends(second, b"mp4 video")
+
+
+@pytest.mark.asyncio
+async def test_llama_cpp_mmproj_500_omits_only_video_and_remembers_it(tmp_path: Path) -> None:
+    """llama.cpp reports unsupported video as 500; retry and later turns keep the image without resending video."""
+    spec = replace(FAMILIES["openai_chat"], config={"provider": "llama_cpp", "id": "no-video-mmproj"})
+    error = {"code": 500, "message": _LLAMA_CPP_NO_VIDEO, "type": "server_error"}
+    wire = Wire(httpx.Response(500, json={"error": error}), spec.reply())
+    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+    message = Message(role="user", content=_PROMPT, images=[_PHOTO], videos=[Video(content=b"mp4 video")])
+    request = ModelRequest(messages=[message])
+
+    await complete(provider, request)
+
+    assert len(wire.requests) == 2
+    assert [part["type"] for part in user_parts(wire.body(0))] == ["text", "image_url", "video_url"]
+    retry = wire.body(1)
+    assert prompt_text(retry) == f"{_PROMPT}\n\n{_NOTE}"
+    assert [part["type"] for part in user_parts(retry)] == ["text", "image_url"]
+    assert sends(retry, b"PNG photo")
+
+    await complete(provider, request)
+
+    assert len(wire.requests) == 3
+    assert wire.body(2)["messages"] == retry["messages"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "message"),
+    [("LlamaCpp", "Video encoder failed unexpectedly"), ("OpenAI", _LLAMA_CPP_NO_VIDEO)],
+)
+def test_other_video_500s_are_still_transient(provider: str, message: str) -> None:
+    """Neither a generic llama.cpp crash nor another backend's wording opts out of transient retry."""
+    request = httpx2.Request("POST", "https://api.openai.test/v1/chat/completions")
+    body = {"code": 500, "message": message, "type": "server_error"}
+    error = openai.InternalServerError(message, response=httpx2.Response(500, request=request), body=body)
+
+    failure = openai_provider_error(error, provider=provider)
+
+    assert isinstance(failure, ProviderUnavailable)
+    assert failure.retryable
 
 
 @pytest.mark.asyncio
