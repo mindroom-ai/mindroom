@@ -77,6 +77,8 @@ User-facing behavior is in [Context Window](../configuration/history.md#context-
   After a failed fork, backup summary models go before the original one, because its route just failed.
   A failure ends the compaction instead when policy forbids another request, when no route is left that could succeed, or when a retry would repeat work a hosted tool already started.
   Idle compaction never falls back, because it exists to use the cache while it is warm.
+- With the built-in summary prompt, neither the fork nor the XML request can store a response missing the required `## Goal` heading.
+  This rejects plain-text refusals. An authored prompt can use a different format.
 - The XML request turns off the provider's own retries, because the summary retry policy owns them, and the prompt cache, because a one-off summary never reuses its prefix.
 - On the Claude routes, the XML request leaves out the authored `thinking` setting, and on GitHub Copilot the `reasoning_effort`, because thinking spends the output budget the summary needs.
   A Claude effort level is still sent.

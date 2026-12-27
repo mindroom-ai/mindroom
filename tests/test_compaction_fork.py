@@ -1492,14 +1492,17 @@ async def _run_mid_turn(
     sid: str,
     *,
     scoped: bool,
-    xml_calls: SummaryCalls,
+    xml_calls: SummaryCalls | None = None,
     tools: list[Any] | None = None,
     media: MediaInputs | None = None,
 ) -> RunRecord:
     config, paths, store = env
     storage = store if scoped else None
-    mp.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
-    _install_default(mp, model)
+    if xml_calls is None:
+        install_model_providers(mp, {"default": model})
+    else:
+        mp.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
+        _install_default(mp, model)
     session = (storage.load_session(sid) if storage else None) or new_scope_session(
         session_id=sid,
         scope=TEST_AGENT_SCOPE,
@@ -1633,6 +1636,62 @@ async def test_mid_turn_scoped_and_run_local_fork_compaction(tmp_path: Path, mon
         is_compaction_summary(m) and "Run-local forked summary" in str(m.content)
         for m in local_model.requests[2].messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("xml_succeeds", [True, False], ids=["xml-summary", "xml-refusal"])
+async def test_mid_turn_fork_refusal_is_not_stored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    xml_succeeds: bool,
+) -> None:
+    env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
+    env[0].prompts.pop("COMPACTION_SUMMARY_PROMPT", None)
+    refusal = "I will not write a summary. My work is still in progress."
+    xml_summary = "## Goal\nFinish the work."
+    model = ScriptedModel(
+        [
+            calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20)),
+            answer(refusal),
+            answer(xml_summary if xml_succeeds else refusal),
+            answer("All finished", metrics=usage(400, 10)),
+        ],
+    )
+
+    record = await _run_mid_turn(monkeypatch, env, model, "sess-refusal", scoped=True)
+
+    _, fork, xml, resumed = model.requests
+    assert "CONTEXT COMPACTION" in fork.messages[-1].get_content_string()
+    assert "<new_conversation>" in xml.messages[-1].get_content_string()
+    assert not xml.tools
+    assert record.content == "All finished"
+    rows = summary_rows_of(env[2], TEST_AGENT_SCOPE.key, "sess-refusal")
+    assert [row.summary for row in rows] == ([xml_summary] if xml_succeeds else [])
+    assert any(is_compaction_summary(m) for m in resumed.messages) is xml_succeeds
+    assert any(m.tool_call_id == "c1" for m in resumed.messages) is not xml_succeeds
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_fork_accepts_an_authored_summary_format(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _fork_config(tmp_path, reserve_tokens=500, replay_window_tokens=2_500)
+    env[0].prompts["COMPACTION_SUMMARY_PROMPT"] = "Summarize in one sentence without headings."
+    summary = "The probe ran, and the work can continue."
+    model = ScriptedModel(
+        [
+            calls(tool_call("_probe_tool", "c1"), metrics=usage(1_800, 20)),
+            answer(summary),
+            answer("All finished", metrics=usage(400, 10)),
+        ],
+    )
+
+    record = await _run_mid_turn(monkeypatch, env, model, "sess-authored", scoped=True)
+
+    assert record.content == "All finished"
+    assert [row.summary for row in summary_rows_of(env[2], TEST_AGENT_SCOPE.key, "sess-authored")] == [summary]
 
 
 @pytest.mark.asyncio

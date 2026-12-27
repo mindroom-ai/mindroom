@@ -118,6 +118,7 @@ class Summarizer:
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
+    uses_default_prompt: bool = False
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -320,6 +321,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
+        uses_default_prompt="COMPACTION_SUMMARY_PROMPT" not in config.prompts,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -341,7 +343,12 @@ async def _validate_summary(
     max_summary_tokens: int | None,
     model: ModelProvider | None,
     validate_final_summary: Callable[[str], None] | None,
+    *,
+    uses_default_prompt: bool,
 ) -> None:
+    if uses_default_prompt and not any(line.rstrip() == "## Goal" for line in summary.splitlines()):
+        msg = "The compaction response is missing the required ## Goal heading."
+        raise CompactionSummaryIncompleteError(msg)
     await _check_summary_budget(summary, max_summary_tokens, model)
     if validate_final_summary is not None:
         await asyncio.to_thread(validate_final_summary, summary)
@@ -452,7 +459,13 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
             reject_tool_calls=True,
             committed_work=committed_work,
         )
-        await _validate_summary(summary, max_summary_tokens, model, validate_final_summary)
+        await _validate_summary(
+            summary,
+            max_summary_tokens,
+            model,
+            validate_final_summary,
+            uses_default_prompt=summarizer.uses_default_prompt,
+        )
     except Exception as exc:
         if committed_work.is_set():
             raise
@@ -619,6 +632,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
                     max_summary_tokens if check_replay_fit else None,
                     model,
                     validate_final_summary if folded_count == len(runs) else None,
+                    uses_default_prompt=summarizer.uses_default_prompt,
                 )
             except Exception as exc:
                 if committed_work.is_set():
