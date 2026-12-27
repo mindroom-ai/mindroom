@@ -891,9 +891,11 @@ def prepared_replay_measurement(metadata: Mapping[str, object]) -> tuple[int, in
     match metadata.get(AI_RUN_METADATA_KEY):
         case {
             "prepared_context": {"tokens": int(total)},
-            "compaction": {"replay_plan": {"estimated_tokens": int(history)}} as decision,
-        } if type(total) is type(history) is int and 0 <= history <= total:
-            return total - history, history, decision
+            "compaction": dict() as decision,
+        } if type(total) is int:
+            match decision.get("replay_plan"):
+                case {"estimated_tokens": int(history)} if type(history) is int and 0 <= history <= total:
+                    return total - history, history, decision
     return None
 
 

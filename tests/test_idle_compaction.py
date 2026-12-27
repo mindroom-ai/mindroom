@@ -1914,19 +1914,24 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("omitted", [False, True], ids=["whole-prefix", "omitted-prefix"])
+@pytest.mark.parametrize("prefix", ["whole-prefix", "omitted-prefix", "tight-sibling"])
 async def test_capped_idle_uses_warm_prefix_evidence_without_delaying_cold(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    omitted: bool,
+    prefix: str,
 ) -> None:
-    """A positive cap permits a proven whole-prefix warm fold, but cannot delay cold work on a truncated prefix."""
+    """An opt-in warm fold needs a whole prefix and cannot replace it with a recap that another task cannot replay."""
     case = idle_compaction_env
+    omitted = prefix == "omitted-prefix"
+    tight_sibling = prefix == "tight-sibling"
     case.compaction.threshold_tokens = 5_000
     case.idle.allow_cold = True
     case.xml.turns[:] = [summary_steps("Short durable recap.")]
-    store = case.seed(frame=not omitted, older_runs=4 if omitted else 0, text="Scheduled check" if omitted else _LARGE)
+    store = case.seed(
+        frame=not omitted,
+        older_runs=4 if omitted else int(tight_sibling),
+        text="Scheduled check" if omitted else _LARGE,
+    )
     if omitted:
         # The latest answer saw only one short run, not the three other runs the fold would replace.
         session = _stored(store)
@@ -1941,6 +1946,26 @@ async def test_capped_idle_uses_warm_prefix_evidence_without_delaying_cold(
         stamp_request_identity(reply, case.model, request)
         assert store.save_interrupted_record(session, latest) == "written"
         remember_fork_frame(warm_frame_key(store.path, HistoryScope("agent", "agent"), _SESSION), request)
+    if tight_sibling:
+        case.config.models["small"] = ModelConfig(provider="synthetic", id="small-model", context_window=2_100)
+        case.model.turns[:] = [summary_steps("Long warm recap. " * 60)]
+        assert store.patch_run_metadata(
+            _SESSION,
+            "older-0",
+            {
+                SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY: 2,
+                SCHEDULED_TASK_ID_RUN_METADATA_KEY: "tight-sibling",
+                PREPARED_HISTORY_MODEL_RUN_METADATA_KEY: "small",
+                AI_RUN_METADATA_KEY: {
+                    "prepared_context": {"tokens": 1_120},
+                    "compaction": {
+                        "trigger_tokens": 1_000,
+                        "limit_tokens": 1_600,
+                        "replay_plan": {"mode": "limited", "estimated_tokens": 20},
+                    },
+                },
+            },
+        )
     assert store.patch_run_metadata(
         _SESSION,
         "warm",
@@ -1963,7 +1988,10 @@ async def test_capped_idle_uses_warm_prefix_evidence_without_delaying_cold(
     case.now += 1
     await case.due()
 
-    assert _stored(store).summary is not None
+    stored = _stored(store)
+    assert (stored.summary is not None) is not tight_sibling
+    if tight_sibling:
+        assert [run.run_id for run in stored.runs] == ["older-0", "warm"]
     assert len(case.xml.requests) == int(omitted)
     assert len(case.model.requests) == int(not omitted)
     if not omitted:
@@ -2697,19 +2725,31 @@ async def test_cold_idle_fits_summary_and_retained_tail_beside_ordinary_static_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fitted", [False, True], ids=["first-use", "fitted"])
 async def test_cold_idle_keeps_ordinary_prompt_headroom_across_folds(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    fitted: bool,
 ) -> None:
     """An ordinary measurement still bounds the next fold after capped-only ticks replace its raw run."""
     case = idle_compaction_env
     store = _seed_cold(case, monkeypatch, older_runs=1)
     case.model.token_counter = TokenCounter(estimate=utf8_byte_bound)
     prompt = "x" * 10_850
-    prepared = await _prepare_tick(case, case.model, "default", None, prompt=prompt, first_use=True)
+    case.compaction.enabled = (
+        False  # Measure what the ordinary replay fitter can actually send without text compaction.
+    )
+    prepared = await _prepare_tick(case, case.model, "default", None, prompt=prompt, first_use=not fitted)
+    case.compaction.enabled = True
+    replay = prepared.prepared_history.replay_plan
+    assert replay is not None
+    assert (replay.mode in {"limited", "disabled"}) is fitted
     session = _stored(store)
     ordinary = session.runs[0]
     ordinary.model_name = "default"
+    assert ordinary.metadata is not None
+    ordinary.metadata[TURN_INTENT_RUN_METADATA_KEY] = TurnIntent.USER_MESSAGE.value
     _stamp_prepared_tick(ordinary, prepared)
     assert store.save_interrupted_record(session, ordinary) == "written"
 
@@ -2736,11 +2776,16 @@ async def test_cold_idle_keeps_ordinary_prompt_headroom_across_folds(
     assert after.summary is not None
     assert after.summary.row_id == first.summary.row_id
 
+    case.compaction.enabled = False  # The unchanged hard limit must fit without foreground rescue.
     repeat = await _prepare_tick(case, case.model, "default", None, prompt=prompt)
+    decision = repeat.prepared_history.compaction_decision
+    assert decision is not None
+    assert decision.limit_tokens == 11_500
     assert repeat.summary is not None
     assert repeat.summary.text == first.summary.text
     assert repeat.prepared_history.prepared_context_tokens is not None
     assert repeat.prepared_history.prepared_context_tokens <= 11_500
+    assert len(case.xml.requests) == 2
 
 
 @pytest.mark.asyncio

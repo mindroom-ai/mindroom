@@ -201,7 +201,7 @@ def _replay_fit_target(trigger: int, limit: int, static_tokens: int) -> int:
     return min(trigger, limit) if static_tokens < trigger else limit
 
 
-def _cold_replay_budgets(  # noqa: C901 - one pass across ordinary, modern scheduled and legacy measurements
+def _observed_replay_budgets(  # noqa: C901 - one pass across ordinary, modern scheduled and legacy measurements
     storage: ConversationStore,
     session: ConversationSession,
     inputs: HistoryPreparationInputs,
@@ -238,12 +238,17 @@ def _cold_replay_budgets(  # noqa: C901 - one pass across ordinary, modern sched
         static, history, decision = measurement
         replay = decision.get("replay_plan")
         mode = replay.get("mode") if isinstance(replay, dict) else None
+        intent = metadata.get(TURN_INTENT_RUN_METADATA_KEY)
         scheduled = (
             windows is not None
-            or metadata.get(TURN_INTENT_RUN_METADATA_KEY) == TurnIntent.SCHEDULED_FIRE
+            or intent == TurnIntent.SCHEDULED_FIRE
             or metadata.get(AUTOMATION_ORIGIN_RUN_METADATA_KEY) in (SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
         )
-        if not scheduled and alias == plan.active_model_name and mode not in ("limited", "disabled"):
+        ordinary = mode not in ("limited", "disabled") or intent in (
+            TurnIntent.USER_MESSAGE,
+            TurnIntent.MANAGED_MESSAGE,
+        )
+        if not scheduled and alias == plan.active_model_name and ordinary:
             ordinary_budget = max(0, limit - static)
         if not scheduled or mode not in ("configured", "limited", "disabled"):
             continue
@@ -296,6 +301,12 @@ def _scheduled_summary_headroom(
 
 def _scheduled_summary_bound(summary: str) -> int:
     return _wire_text_bound(compaction_summary_message(summary, run_local=False).content)
+
+
+def _validate_scheduled_summary(chunk: SummaryChunk, headroom: int | None) -> None:
+    if headroom is not None and _scheduled_summary_bound(chunk.summary) > headroom:
+        msg = "The summary and post-chunk tail may exceed a capped schedule's replay budget."
+        raise SummaryBudgetExceededError(msg)
 
 
 def _idle_timing(
@@ -644,6 +655,14 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
                     cache_age_s=cache_age_s,
                 )
         else:
+            idle = inputs.history_settings.compaction_config.idle
+            ordinary_budget, schedules = (
+                await asyncio.to_thread(_observed_replay_budgets, storage, session, inputs, config)
+                if idle is not None and idle.allow_cold and plan.limit_tokens is not None
+                else (cap, {})
+            )
+            # The warm text fork folds the whole proven prefix, leaving no raw tail to charge.
+            headroom = min(schedules.values(), default=cap)
             outcome = await compact_text(
                 summarizer=Summarizer(
                     model=SummaryModel(model, plan.active_model_name, fork.input_limit_tokens),
@@ -658,9 +677,10 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
                 ),
                 threshold_tokens=idle_threshold,
                 available_history_budget=history_budget,
-                max_summary_tokens=cap,
+                max_summary_tokens=min(cap, ordinary_budget, headroom),
                 before_tokens=before,
                 fork=fork,
+                validate_chunk=partial(_validate_scheduled_summary, headroom=headroom) if schedules else None,
             )
         return outcome if outcome is not None or terminal_warm else "warm_miss"
 
@@ -679,7 +699,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
         )
     ):
         return None
-    history_budget, budgets = await asyncio.to_thread(_cold_replay_budgets, storage, session, inputs, config)
+    history_budget, budgets = await asyncio.to_thread(_observed_replay_budgets, storage, session, inputs, config)
     static_tokens = limit - history_budget
 
     def estimate_replay(projected: ConversationSession, visible: Sequence[AnyRunRecord]) -> int:
@@ -698,18 +718,8 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
     if before <= trigger:
         return None
 
-    def skip_cold(reason: str) -> None:
-        logger.info(
-            "Idle compaction skipped",
-            kind="idle",
-            reason=reason,
-            scope=owner_scope(session).key,
-            session_id=session.session_id,
-            threshold_tokens=trigger,
-        )
-
     scheduled_limit = max((cap for cap in budgets if cap is not None), default=0)
-    target = _replay_fit_target(trigger, limit, static_tokens)
+    summary_and_tail_budget = _replay_fit_target(trigger, limit, static_tokens) - static_tokens
 
     def choose_suffix() -> tuple[int, int] | None:
         wide = len(_cold_retained_runs(reversed(runs), scheduled_limit))
@@ -717,8 +727,8 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
             if keep >= len(runs):
                 continue
             retained = replace(session, runs=runs[-keep:], summary=None)
-            cap = min(target - static_tokens - estimate(session=retained), limit // 2)
-            headroom = _scheduled_summary_headroom(retained, inputs.history_settings, budgets)
+            cap = min(summary_and_tail_budget - estimate(session=retained), limit // 2)
+            headroom = _scheduled_summary_headroom(retained, inputs.history_settings, budgets) if budgets else None
             if headroom is not None:
                 if headroom <= _scheduled_summary_bound(""):
                     continue
@@ -729,7 +739,14 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
 
     chosen = await asyncio.to_thread(choose_suffix)
     if chosen is None:
-        skip_cold("no_foldable_prefix" if len(runs) < 2 else "insufficient_headroom")
+        logger.info(
+            "Idle compaction skipped",
+            kind="idle",
+            reason="no_foldable_prefix" if len(runs) < 2 else "insufficient_headroom",
+            scope=owner_scope(session).key,
+            session_id=session.session_id,
+            threshold_tokens=trigger,
+        )
         return None
     keep_recent_runs, cap = chosen
 
@@ -752,9 +769,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting
         # Keep the backlog scan bounded for oversized scopes; the extra message prevents a false leading stem.
         retained = _cold_retained_runs(remaining, scheduled_limit + 1)
         headroom = _scheduled_summary_headroom(replace(session, runs=retained), inputs.history_settings, budgets)
-        if headroom is not None and _scheduled_summary_bound(chunk.summary) > headroom:
-            msg = "The summary and post-chunk tail may exceed a capped schedule's replay budget."
-            raise SummaryBudgetExceededError(msg)
+        _validate_scheduled_summary(chunk, headroom)
 
     async def scrub_redactions() -> bool:
         return redactions is not None and bool(await remove_history_of_redacted_events(storage, session, redactions))
