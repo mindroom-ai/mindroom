@@ -197,7 +197,7 @@ class TlsInterceptor:
             return False
         rules, route = routed
         headers = upstream_request_headers(list(request.headers), host=host_header or tunnel.authority)
-        websocket = _is_websocket_upgrade(list(request.headers))
+        websocket = not tunnel.claims.public_only and _is_websocket_upgrade(list(request.headers))
         if websocket:
             if client.close_after_response:
                 # Conflicting lengths mean the connection closes after this response, so it never becomes a splice.

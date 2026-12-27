@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 
 from mindroom.history.types import HistoryScope
@@ -330,6 +330,13 @@ class DelegationChild:
     def has_job_cost(self, adapter: Mapping[str, object]) -> bool:
         """A vetoed job has no cost unless it carries spend from an earlier attempt."""
         return adapter.get(DELEGATION_VETOED_KEY) is not True or self.cost_usd is not None or self.cost_unknown
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize a child for retained sessions and background jobs."""
+        return {
+            **asdict(self),
+            "worker_sandbox": None if self.worker_sandbox is None else self.worker_sandbox.to_stored_dict(),
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DelegationChild:

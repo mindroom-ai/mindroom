@@ -66,6 +66,7 @@ class LocalSandboxPolicy:
     saved_output_dir: Path | None = None
     deny_paths: tuple[Path, ...] = ()
     broker_env: Mapping[str, str] | None = None
+    directory_sandbox: Path | None = None  # Caller's workspace, for the hidden-tree exception and private HOME.
 
 
 @dataclass(frozen=True)
@@ -177,11 +178,12 @@ def local_sandbox_launch_settings(
     mode: LocalSandboxMode,
     network: LocalSandboxNetwork,
     workspace: Path | None,
-    workdir_root: Path | None,
-    shared_roots: Iterable[SharedDirectoryRoot],
-    broker_env: Mapping[str, str] | None,
-    extra_env_passthrough: str | None,
-    shell_path_prepend: str | None,
+    workdir_root: Path | None = None,
+    shared_roots: Iterable[SharedDirectoryRoot] = (),
+    broker_env: Mapping[str, str] | None = None,
+    extra_env_passthrough: str | None = None,
+    shell_path_prepend: str | None = None,
+    directory_sandbox: Path | None = None,
 ) -> tuple[LocalSandboxPolicy, dict[str, str]]:
     """Build sandbox settings from runtime paths and the tool call's trusted grants."""
     if workspace is None:
@@ -208,6 +210,7 @@ def local_sandbox_launch_settings(
         saved_output_dir=saved_output_dir,
         deny_paths=deny,
         broker_env=broker_env if network != "off" else None,
+        directory_sandbox=directory_sandbox,
     )
     hidden = _canonical_paths(_reopenable_roots(policy))
     session_root = runtime_env_path(paths, SESSION_STORAGE_PATH_ENV)
@@ -262,15 +265,70 @@ def _granted_mounts(
         if root in (policy.workspace, policy.workdir_root) and path != root:
             msg = "An authorized local shell sandbox root changed after toolkit construction."
             raise LocalSandboxError(msg)
+        caller = policy.directory_sandbox
+        allowed_leaf = (
+            caller is not None
+            and path.is_relative_to(caller)
+            and not any(p.startswith(".") for p in path.relative_to(caller).parts)
+            and path != caller
+        )
         if (
             not path.is_dir()
             or any(_path_is_within(p, path) for p in protected)
             or any(_path_is_within(path, blocked) for blocked in sensitive)
+            or (caller is not None and not allowed_leaf and any(path.is_relative_to(p) for p in hidden))
         ):
             msg = f"Unsafe local shell sandbox root: {root}"
             raise LocalSandboxError(msg)
         mounts[path] = mounts.get(path, True) and write
     return mounts
+
+
+def _linked_git_common(git: Path) -> Path | None:
+    with suppress(OSError, ValueError, RuntimeError):
+        prefix, _, dest = git.read_text().strip().partition(":")
+        if prefix == "gitdir":
+            target = (git.parent / dest.strip()).resolve(strict=True)
+            back = target / "gitdir"
+            common = target.parent.parent
+            if (
+                target.parent.name == "worktrees"
+                and not back.is_symlink()
+                and back.is_file()
+                and (target / back.read_text().strip()).resolve(strict=True) == git
+                and not git.is_relative_to(common)
+            ):
+                return common
+    return None
+
+
+def _directory_git_binds(policy: LocalSandboxPolicy, stage: Path) -> dict[Path, Path]:
+    git = policy.workspace / ".git"
+    if git.is_symlink():
+        msg = "Local sandbox refuses a symlink at .git."
+        raise LocalSandboxError(msg)
+    binds = {git: git} if git.is_file() or git.is_dir() else {}
+    roots = [git] if git.is_dir() else []
+    if git.is_file() and (common := _linked_git_common(git)) is not None:
+        with suppress(LocalSandboxError):
+            _granted_mounts(
+                replace(policy, shared_roots=((common, False),)),
+                _canonical_paths(_reopenable_roots(policy)),
+                _sensitive_paths(policy),
+            )
+            binds[common] = common
+            roots = [common, *((common / "worktrees").iterdir())]
+    empty_file, empty_dir = stage / "empty-git-file", stage / "empty-git-dir"
+    empty_file.touch()
+    empty_dir.mkdir()
+    for root in roots:
+        for path in (root / name for name in ("config", "config.worktree", "modules")):
+            if root.is_symlink() or path.is_symlink():
+                msg = "Local sandbox refuses symlinked Git configuration."
+                raise LocalSandboxError(msg)
+            if path.is_file() or path.is_dir():
+                binds[path] = empty_dir if path.is_dir() else empty_file
+    return binds
 
 
 def _mounts(
@@ -292,6 +350,8 @@ def _mounts(
                 mounts[saved] = False
     # Keep the runtime interpreter available for the Linux broker relay.
     prefixes = (sys.prefix, sys.base_prefix)
+    if policy.directory_sandbox is not None:
+        prefixes += (str(policy.host_home / ".local/share/uv/python"),)
     for root in map(Path, prefixes):
         path = root.resolve()
         if (
@@ -371,7 +431,8 @@ def prepare_local_sandbox(
                 raise LocalSandboxError(msg)  # noqa: TRY301 - ExitStack cleans the overlapping stage.
             temp = stage / "tmp"
             env = dict(env)
-            env.update(sandbox_home_environment(policy.workspace if policy.mode == "workspace_write" else temp))
+            private_home = policy.directory_sandbox is not None or policy.mode == "read_only"
+            env.update(sandbox_home_environment(temp if private_home else policy.workspace))
             env.update(
                 MINDROOM_AGENT_WORKSPACE=str(policy.workspace),
                 TMPDIR=str(temp),
@@ -403,6 +464,7 @@ def prepare_local_sandbox(
                     broker_socket=broker_socket,
                     interpreter=str(Path(sys.executable).resolve()),
                     loader_env=loader_env,
+                    extra_binds=_directory_git_binds(policy, stage) if policy.directory_sandbox is not None else None,
                 )
             else:
                 temp.mkdir(mode=0o700)

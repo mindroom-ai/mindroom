@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
 __all__ = ["broker_relay", "command", "probe"]
 
@@ -181,6 +181,7 @@ def command(
     broker_socket: Path | None,
     interpreter: str,
     loader_env: dict[str, str] | None = None,
+    extra_binds: Mapping[Path, Path] | None = None,
 ) -> list[str]:
     """Mask host trees before mounting only the authorized leaves, then mask nested secrets."""
     args = _base(launcher[0], unshare_user=launcher[1], network=network == "full")
@@ -202,6 +203,8 @@ def command(
     empty.mkdir()
     for path in _mask_targets(deny, tuple(path for path, _ in mounts)):
         args.extend(_bind(empty if path.is_dir() else Path("/dev/null"), target=path))
+    for target, source in (extra_binds or {}).items():
+        args.extend(_bind(source, target=target))
     for cert in certs:
         args.extend(_bind(cert))
     if broker_socket is not None:

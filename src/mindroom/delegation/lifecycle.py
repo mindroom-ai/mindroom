@@ -71,7 +71,7 @@ from mindroom.delegation.storage import (
     read_child_predecessor_calls,
     read_child_record,
 )
-from mindroom.delegation.workers import child_placement
+from mindroom.delegation.workers import child_placement, validate_sandbox_child
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
@@ -1362,6 +1362,13 @@ def reauthorize_child(
     )
     if not isinstance(authorized, str) and not delegation_storage_matches(authorized, child.storage_bindings):
         return SUBAGENT_STORAGE_CHANGED
+    if (
+        not isinstance(authorized, str)
+        and child.worker_sandbox is not None
+        and child.worker_sandbox.network is not None
+        and (refusal := validate_sandbox_child(child, authorized, runtime_paths)) is not None
+    ):
+        return refusal
     return authorized
 
 

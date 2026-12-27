@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import MagicMock
 
@@ -11,15 +15,17 @@ import pytest
 
 from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
 from mindroom.delegation.state import DelegationChild, DelegationExecutor
 from mindroom.delegation.targets import resolve_fresh_target
 from mindroom.delegation.workers import child_placement, dedicated_worker_refusal
+from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement, placement_for_session
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
@@ -30,7 +36,10 @@ from tests.delegation_helpers import (
     default_delegation_executor,
     direct_failure_text,
     inline_delegation_config,
+    offered_tools,
     respond,
+    subagent_id_from_result,
+    system_prompts,
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -38,7 +47,6 @@ from tests.scripted_agent_helpers import registered_toolkit
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -499,3 +507,108 @@ async def test_an_inline_child_calls_its_tools_placed_in_its_own_worker(
     assert (child.dedicated_worker, child.worker_resource_profile) == (True, "large")
     assert PlacementProbeTools.seen == [DedicatedWorkerPlacement(child.subagent_id, "large")]
     assert placement_for_session(child.session_id) is None
+
+
+def _local_config(paths: RuntimePaths) -> Config:
+    config = _config(paths, allowed=False)
+    config.agents["leader"].tools = ["shell", "filesystem", "delegate"]
+    config.agents["leader"].file_access = "unrestricted"
+    config.agents["leader"].worker_tools = []
+    config.defaults.allow_shell_without_worker = True
+    return config
+
+
+@pytest.mark.parametrize("backend", ["docker", "kubernetes"])
+def test_local_directory_sandbox_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    """A Docker primary with a local shell offers directory options, never a Kubernetes worker's network flag."""
+    monkeypatch.setattr("mindroom.delegation.workers.sys.platform", "linux")
+    monkeypatch.setattr("mindroom.delegation.workers.shutil.which", lambda _: "/bin/bwrap")
+    paths = _paths(tmp_path, {"MINDROOM_WORKER_BACKEND": backend})
+    fn = toolkit_offers(_tools(_local_config(paths), paths), "run_subagent")
+    options = {"mount_dir", "mount_read_only", "network", "dedicated_worker", "sandbox", "resource_profile"}
+    assert options & fn.parameters["properties"].keys() == (
+        {"mount_dir", "mount_read_only", "network"} if backend == "docker" else set()
+    )
+    assert ("network" in fn.strict_boolean_arguments) is (backend == "docker")
+    if backend == "kubernetes":
+        sandbox = WorkerSandboxConfig("project", True)
+        assert sandbox.to_stored_dict() == {"mount_dir": "project", "mount_read_only": True}
+        assert WorkerSandboxConfig.from_stored_dict(sandbox.to_stored_dict()) == sandbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_local_directory_subagent_continues_from_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the actual child response, shell-only tool surface, and persisted mount through the delegate API."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    paths = _paths(
+        tmp_path / "runtime",
+        {
+            **_DOCKER,
+            "PATH": os.defpath + ":" + str(Path(shutil.which("bash") or "/bin/bash").parent),
+            "PARENT_SECRET": "synthetic",
+        },
+    )
+    config = _local_config(paths)
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    project = workspace / "project"
+    project.mkdir(parents=True)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "write", args='test -z "${PARENT_SECRET+x}" && printf result > done')),
+            answer("First pass"),
+            calls(tool_call("run_shell_command", "read", args=["cat", "done"])),
+            answer("Follow-up pass"),
+            answer("Ordinary child"),
+            answer("Online child"),
+        ],
+    )
+    ScriptedAgents({"leader": model, "default": model}).install(monkeypatch)
+    with tool_runtime_context(_delegate_runtime_context(config, paths, execution_identity=_identity())):
+        tools = _tools(config, paths)
+        result = await tools.run_subagent(
+            "Write a file",
+            title="Write a file",
+            mount_dir="project",
+            network=False,
+            minimal=True,
+            system_prompt="Keep it short.",
+        )
+        subagent_id = subagent_id_from_result(result)
+        assert (project / "done").read_text() == "result"
+        stored = json.loads((subagent_sessions_dir(paths) / f"{subagent_id}.json").read_text())["child"]
+        assert stored["worker_sandbox"] == {"mount_dir": str(project), "mount_read_only": False, "network": False}
+        assert not stored["dedicated_worker"]
+        assert stored["agent_mode"] == "standard"
+        assert stored["worker_resource_profile"] is None
+        tools = _tools(config, paths)
+        follow_up = await tools.continue_subagent(subagent_id, "Read it")
+        assert subagent_id_from_result(follow_up) == subagent_id
+        fork = await tools.run_subagent("Fork it", fork_of=subagent_id)
+        assert "Cannot fork a local directory sandbox" in direct_failure_text(fork)
+        ordinary = subagent_id_from_result(await tools.run_subagent("Ordinary child"))
+        fork = await tools.run_subagent("Fork it", fork_of=ordinary, mount_dir="project")
+        assert "Cannot fork into a local directory sandbox" in direct_failure_text(fork)
+        online = subagent_id_from_result(await tools.run_subagent("Online child", mount_dir="project"))
+        stored = json.loads((subagent_sessions_dir(paths) / f"{online}.json").read_text())["child"]
+        assert stored["worker_sandbox"]["network"] is True
+        config.agents["leader"].file_access = "workspace"
+        refused = await tools.continue_subagent(subagent_id, "No longer eligible")
+        assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
+        refused = await tools.run_subagent("No longer eligible", mount_dir="missing-dir", network=False)
+        assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
+        config.agents["leader"].file_access = "unrestricted"
+        missing = await tools.run_subagent("No mount", mount_read_only=False)
+        assert "require mount_dir" in direct_failure_text(missing)
+        project.rename(tmp_path / "moved")
+        assert "local directory sandbox" in direct_failure_text(await tools.continue_subagent(subagent_id, "Again"))
+    assert offered_tools(model)[:4] == [["run_shell_command"]] * 4
+    assert offered_tools(model)[-1] == ["run_shell_command"]
+    assert "Keep it short." in system_prompts(model)[0]
+    assert "Internet is disabled" in system_prompts(model)[0]
+    assert "Public HTTP/HTTPS only" in system_prompts(model)[-1]

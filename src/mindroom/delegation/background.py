@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -39,7 +39,7 @@ logger = get_logger(__name__)
 
 def child_snapshot(child: DelegationChild) -> dict[str, Any]:
     """Keep execution identity in metadata; the job outcome owns retained result text."""
-    return asdict(replace(child, result=None))
+    return replace(child, result=None).to_dict()
 
 
 def delegation_child(job: BackgroundJob) -> DelegationChild:

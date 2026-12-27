@@ -210,6 +210,17 @@ If a sandbox root is refused because it contains a configured credential file, m
 When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
 Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
+### Local directory-sandboxed subagents
+
+On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
+Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
+The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
+Git metadata is read-only and Git configuration is hidden, so the child can inspect changes but should leave commits to the parent; SSH Git is unsupported.
+By default the child can reach public HTTP/HTTPS through the running egress broker without Agent Keys, so anything in the mounted directory can be sent out.
+Use `network=false` to disable internet access or when the broker is unavailable.
+Give the child only the files it needs and review its changes before executing them on the host.
+Follow-ups reuse the mount and recheck the caller's permissions; forks and workflows cannot use this mode.
+
 ### Workers vs. Local OS Sandbox
 
 | Choose | When to use it | What it isolates |

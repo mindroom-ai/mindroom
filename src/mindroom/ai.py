@@ -1539,6 +1539,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         validate_fork_policy(child, authorized)
         return authorized
 
+    local_sandbox = child.worker_sandbox is not None and child.worker_sandbox.network is not None
     child_config = authorize() if paused is None else config
     if isinstance(child_config, str):
         return child_config
@@ -1610,8 +1611,8 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
             requested_model_name=requested_model_name,
         )
         requested_model_name = None
-        if paused is not None:
-            # A model switch is a new attempt and must still be authorized on the live route.
+        if paused is not None or local_sandbox:
+            # A new sandbox attempt or a model switch after approval must still be authorized on the live route.
             live = authorize()
             if isinstance(live, str):
                 raise RuntimeError(live)

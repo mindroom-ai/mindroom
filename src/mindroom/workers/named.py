@@ -557,11 +557,7 @@ def serialize_sandbox_config(sandbox: WorkerSandboxConfig | None) -> str | None:
     """Serialize one optional ``WorkerSandboxConfig`` to canonical JSON for durable lock storage."""
     if sandbox is None:
         return None
-    return json.dumps(
-        {"mount_dir": sandbox.mount_dir, "mount_read_only": sandbox.mount_read_only},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    return json.dumps(sandbox.to_stored_dict(), sort_keys=True, separators=(",", ":"))
 
 
 def deserialize_sandbox_config(raw: str | None) -> WorkerSandboxConfig | None:
@@ -573,7 +569,7 @@ def deserialize_sandbox_config(raw: str | None) -> WorkerSandboxConfig | None:
     except (TypeError, ValueError) as exc:
         msg = f"Persisted worker sandbox specification is invalid: {exc}"
         raise NamedWorkerError(msg) from exc
-    if stored is None:
+    if stored is None or stored.network is not None:
         msg = "Persisted worker sandbox specification is corrupted."
         raise NamedWorkerError(msg)
     parsed, _ = parse_named_worker_sandbox(True, stored.mount_dir, stored.mount_read_only, runtime_paths=None)

@@ -49,6 +49,7 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.code_mode import code_mode_callable
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.local_subagent_shell import LocalSubagentShell
 from mindroom.custom_tools.subagent_parent import SubagentParentTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.custom_tools.workflow_peers import WorkflowPeerTools
@@ -67,6 +68,7 @@ from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_fa
 from mindroom.failure_text import failure_text
 from mindroom.goal_mode import REFUSED_GOAL_START_TOOL_OFFER, START_GOAL_TOOL_OFFER
 from mindroom.hooks.context import HookBindings
+from mindroom.hooks.registry import HookRegistry
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
     DeferredTools,
@@ -2246,8 +2248,35 @@ def _create_sandbox_agent(
     if provider is None:
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     persona_prompt = persona.system_prompt if persona is not None else None
-    narrowed_tools = persona.tools if persona is not None else tool_names
     agent = config.resolve_agent(agent_name)
+    if worker_sandbox.network is not None:
+        toolkit = LocalSubagentShell(runtime_paths, worker_sandbox, agent_runtime)
+        internet = "Public HTTP/HTTPS only via the broker." if worker_sandbox.network else "Internet is disabled."
+        return AgentBuild(
+            spec=AgentSpec(
+                id=agent_name,
+                name=agent_config.display_name,
+                model=provider,
+                system_messages=(),
+                toolkits=(adapt_toolkit(toolkit, key="shell"),),
+                max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+                max_model_calls_per_turn=agent.max_model_calls_per_turn,
+            ),
+            model_name=model.model_name,
+            prompt=PromptSpec(
+                persona=persona_prompt,
+                role=f"{worker_sandbox.workspace_description()} Shell only; other host projects are not visible. "
+                f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}",
+                instructions=(),
+            ),
+            request_template=ModelRequest(messages=()),
+            history_settings=agent.history_settings,
+            surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
+            tool_policy=(),
+            tool_jobs=None,
+            tool_hook_registry=HookRegistry.empty(),
+        )
+    narrowed_tools = persona.tools if persona is not None else tool_names
     agent_tools = AgentTools(config=config, facts=agent.tools, tools=plugins.tools)
     tool_function_filter, disabled_tool_names = persona_tool_policy(
         narrowed_tools,

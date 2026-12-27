@@ -217,7 +217,7 @@ class EgressBroker:
         rules = await self._relay.read_rules(client, entry)
         if rules is None:
             return
-        if rules.intercepts(host, port):
+        if rules.intercepts(host, port) or (claims.public_only and rules.unmatched_hosts != "deny"):
             await self._interceptor.intercept(client, token, claims, host, port)
             return
         if rules.unmatched_hosts == "deny":

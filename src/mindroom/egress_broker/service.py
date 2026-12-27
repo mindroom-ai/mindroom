@@ -73,6 +73,7 @@ if TYPE_CHECKING:
 __all__ = [
     "active_audit_log",
     "active_ca_pem",
+    "execution_env_for_local_child",
     "execution_env_for_primary_shell",
     "execution_env_for_worker",
     "manage_url",
@@ -271,6 +272,8 @@ class _LastGoodConfig:
             return EgressRules.from_config(EgressBrokerConfig())
         operator = config.egress_broker
         effective = effective_config(operator, self._credentials_manager, claims.to_worker_target())
+        if claims.public_only:
+            operator, effective = _public_rules(operator), _public_rules(effective)
         return EgressRules(operator=operator, effective=effective)
 
     def scope_info(self, claims: WorkerClaims) -> ScopeInfo:
@@ -287,6 +290,19 @@ class _LastGoodConfig:
             managers=managers,
             personal_page=self._personal_page,
         )
+
+
+def _public_rules(config: EgressBrokerConfig) -> EgressBrokerConfig:
+    return config.model_copy(
+        update={
+            "private_networks": [],
+            "services": {
+                name: service.model_copy(update={"restrict_only": True})
+                for name, service in config.services.items()
+                if service.restrict_only or service.restrict_to_rules
+            },
+        },
+    )
 
 
 def _routed_key(
@@ -665,6 +681,24 @@ def execution_env_for_primary_shell(
         values={**values, **runtime.primary_ca_env},
         git_config=broker_git_config(env["HTTPS_PROXY"]),
     )
+
+
+def execution_env_for_local_child(target: ResolvedWorkerTarget) -> dict[str, str]:
+    """Issue a public-only proxy environment without consulting credential or placeholder stores."""
+    runtime = _active.runtime
+    claims = WorkerClaims.from_worker_target(_signable_target(target))
+    if runtime is None or claims is None:
+        msg = "Local sandbox internet needs a running egress broker and requester identity; use network=false."
+        raise ValueError(msg)
+    env = broker_execution_env(
+        broker_url=runtime.primary_url,
+        token=runtime.signer.mint(replace(claims, public_only=True)),
+        ca_pem="",
+        placeholder_env={},
+        extra_no_proxy_hosts=(),
+    )
+    env.pop(BROKER_CA_PEM_ENV)
+    return {**env, **runtime.primary_ca_env}
 
 
 def _execution_env(

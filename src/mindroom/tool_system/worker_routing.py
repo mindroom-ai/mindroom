@@ -288,6 +288,9 @@ def dump_worker_target(target: ResolvedWorkerTarget) -> dict[str, object]:
         if isinstance(placement, ThreadWorkerPlacement)
         else (asdict(placement) if placement is not None else None)
     )
+    if isinstance(placement, DedicatedWorkerPlacement) and placement.sandbox is not None:
+        assert stored_placement is not None
+        stored_placement["sandbox"] = placement.sandbox.to_stored_dict()
     return {
         "version": _STORED_TARGET_VERSION,
         "worker_scope": target.worker_scope,
@@ -380,10 +383,10 @@ _STORED_PLACEMENT_KEYS = _LEGACY_STORED_PLACEMENT_KEYS | {"sandbox"}
 
 def _is_stored_sandbox(sandbox: object) -> bool:
     try:
-        WorkerSandboxConfig.from_stored_dict(sandbox)
+        spec = WorkerSandboxConfig.from_stored_dict(sandbox)
     except ValueError:
         return False
-    return True
+    return spec is None or spec.network is None
 
 
 def _is_stored_placement(placement: object) -> bool:

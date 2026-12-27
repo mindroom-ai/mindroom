@@ -13295,6 +13295,17 @@ If a sandbox root is refused because it contains a configured credential file, m
 When an exact command genuinely needs host access, `run_unsandboxed_shell_command` asks for separate approval with a justification, even during an auto-approve window.
 Review any executable inputs from a writable workspace, such as `.git/hooks`, before approving host execution.
 
+### Local directory-sandboxed subagents
+
+On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: unrestricted` and an allowed, non-approval-gated local shell with `local_sandbox: off` can delegate to a shell-only copy using `run_subagent(task="…", title="…", mount_dir="~/repos/worktrees/project")`.
+Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
+The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
+Git metadata is read-only and Git configuration is hidden, so the child can inspect changes but should leave commits to the parent; SSH Git is unsupported.
+By default the child can reach public HTTP/HTTPS through the running egress broker without Agent Keys, so anything in the mounted directory can be sent out.
+Use `network=false` to disable internet access or when the broker is unavailable.
+Give the child only the files it needs and review its changes before executing them on the host.
+Follow-ups reuse the mount and recheck the caller's permissions; forks and workflows cannot use this mode.
+
 ### Workers vs. Local OS Sandbox
 
 | Choose | When to use it | What it isolates |
@@ -21204,6 +21215,10 @@ Repository metadata outside the sandbox's readable paths, such as an external gi
 On macOS, detached process groups can outlive the command without a kernel PID namespace, but remain subject to Seatbelt.
 Only an exact, explicitly approved foreground call may use the local shell's unsandboxed escalation; timed grants, auto-approve windows, background jobs, scripts, and scheduled calls cannot use it.
 An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
+
+A [directory-sandboxed subagent](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) on Linux shares the host kernel and gets only a confined shell, not the parent's tools or broker credentials.
+Its Git metadata is read-only, commits are left to the parent, and SSH Git is unsupported.
+Anything granted in the mount can be sent out while internet access is on, and the parent should review child-written files before running them.
 
 An agent whose code-execution tools run in a worker must not reach more through its primary-process tools than its worker can.
 Tools such as `browser`, `attachments`, `matrix_message`, `gmail`, and `google_drive` run in the primary process by default even then, so they follow the agent's [`file_access`](#file-access) setting, which by default keeps them inside the agent workspace.
