@@ -93,9 +93,10 @@ class _RoomHistory:
             },
         }
 
-    async def read(self, thread_id: str = "room") -> dict[str, Any]:
+    async def read(self, thread_id: str = "room", *, limit: int = 5) -> dict[str, Any]:
         with tool_runtime_context(self.context):
-            return json.loads(await MatrixMessageTools().matrix_message(action="read", thread_id=thread_id, limit=5))
+            response = await MatrixMessageTools().matrix_message(action="read", thread_id=thread_id, limit=limit)
+            return json.loads(response)
 
 
 @pytest_asyncio.fixture
@@ -125,10 +126,12 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         event_filter = json.loads(query.get("filter", ["{}"])[0])
         types = event_filter.get("types")
         # Apply the emitted wire filter before nio parses or decrypts any event.
-        chunk = [event for event in state.wire if types is None or event["type"] in types]
-        chunk = chunk[: int(query["limit"][0])]
+        events = [event for event in state.wire if types is None or event["type"] in types]
+        start = int(query.get("from", ["0"])[0])
+        end = start + int(query["limit"][0])
+        chunk = events[start:end]
         state.delivered.append([event["event_id"] for event in chunk])
-        return _HttpResponse({"start": "start", "chunk": chunk})
+        return _HttpResponse({"start": str(start), "chunk": chunk, **({"end": str(end)} if end < len(events) else {})})
 
     monkeypatch.setattr(nio.AsyncClient, "send", transport)
     MatrixMessageTools._recent_actions.clear()
@@ -148,6 +151,33 @@ def _plaintext() -> dict[str, Any]:
         "origin_server_ts": 1,
         "content": {"msgtype": "m.text", "body": "older plaintext"},
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True], ids=["card", "edit"])
+async def test_plaintext_room_read_backfills_approval_notices(history: _RoomHistory, edit: bool) -> None:
+    """A marked approval notice or edit must not spend the sole visible-history slot."""
+    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
+    history.wire = [wire_event("$card", card, event_type="m.room.message", ts=2), _plaintext()]
+    if edit:
+        replacement = wire_event(
+            "$edit",
+            {
+                "msgtype": "m.notice",
+                "body": "* Approved",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$card"},
+                "m.new_content": {**card, "body": "Approved"},
+            },
+            event_type="m.room.message",
+            ts=3,
+        )
+        history.wire.insert(0, replacement)
+
+    payload = await history.read(limit=1)
+
+    assert payload["status"] == "ok"
+    assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
+    assert history.delivered == [[event["event_id"]] for event in history.wire]
 
 
 @pytest.mark.asyncio

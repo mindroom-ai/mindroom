@@ -44,7 +44,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.sidecar_content import sidecar_mxc_url
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY, is_tool_approval_notice
 from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -68,6 +68,7 @@ logger = get_logger(__name__)
 
 _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal agent responses."
 _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
+_MAX_ROOM_READ_PAGES = 10
 
 
 def _add_media_fields(payload: dict[str, object], message: ResolvedVisibleMessage) -> None:
@@ -640,21 +641,39 @@ class MatrixMessageOperations:
                 history_window=history_window,
             )
 
-        # Include encrypted wire events so the owned client can decrypt them
-        # before visible-message projection and edit folding.
-        response = await context.client.room_messages(
-            room_id,
-            limit=read_limit,
-            direction=nio.MessageDirection.back,
-            message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
-        )
-        if not isinstance(response, nio.RoomMessagesResponse):
-            return self._result(
-                "error",
-                action="read",
-                room_id=room_id,
-                response=str(response),
+        # The server cannot filter out marked approval notices, including ones
+        # the owned client decrypts. Backfill only if the first page lost slots
+        # to approval notices, preserving the usual one-page read otherwise.
+        newest_first = []
+        start = None
+        for _ in range(_MAX_ROOM_READ_PAGES):
+            response = await context.client.room_messages(
+                room_id,
+                start=start,
+                limit=read_limit - len(newest_first),
+                direction=nio.MessageDirection.back,
+                message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
             )
+            if not isinstance(response, nio.RoomMessagesResponse):
+                return self._result("error", action="read", room_id=room_id, response=str(response))
+            page = [
+                event
+                for event in response.chunk
+                if not (
+                    event.source.get("type") == "m.room.message"
+                    and isinstance(content := event.source.get("content"), dict)
+                    and is_tool_approval_notice(content)
+                )
+            ]
+            newest_first.extend(page)
+            if (
+                len(newest_first) >= read_limit
+                or (start is None and len(page) == len(response.chunk))
+                or not response.end
+                or response.end == start
+            ):
+                break
+            start = response.end
 
         # Edits are folded onto the messages they revise, the same thing the
         # thread read gets for free: it reads the projection, which holds one
@@ -663,7 +682,7 @@ class MatrixMessageOperations:
         # handed all three reads one corrected sentence as three near-identical
         # ones. Ordered by the original's timestamp, because an edit corrects a
         # message rather than moving it to the end of the room.
-        timeline = list(reversed(response.chunk))
+        timeline = list(reversed(newest_first))
         trusted_sender_ids = trusted_visible_sender_ids(context.config, context.runtime_paths)
         resolved = await resolve_latest_visible_messages(
             [event for event in timeline if is_visible_room_message(event)],
