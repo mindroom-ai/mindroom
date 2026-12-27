@@ -350,7 +350,7 @@ class MatrixHttpReceiver:
     ) -> None:
         if not self._answers_hello(request):
             return
-        room = await read_joined_room(self.client, request.room_id)
+        room = await read_joined_room(self.client, request.room_id, plain=True)
         self._check_sender(event, pin)
         if room is None or not {pin.user_id, self.client.user_id}.issubset(room.users):
             return

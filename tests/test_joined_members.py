@@ -11,13 +11,26 @@ import pytest
 from nio.durable import open_durable_sync
 
 from mindroom.matrix import joined_members
-from mindroom.matrix.joined_members import read_joined_members
+from mindroom.matrix.joined_members import read_joined_members, read_plain_joined_members
 from tests.access_schema_support import joined_members_response
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 ROOM = "!room:example.org"
+
+
+@pytest.mark.asyncio
+async def test_plain_member_read_requires_a_durable_session() -> None:
+    """A logged-in client without a durable session cannot fetch a plain roster."""
+    client = nio.AsyncClient("https://example.org", "@bot:example.org", device_id="DEVICE")
+    client.restore_login("@bot:example.org", "DEVICE", "test-token")
+    with (
+        patch.object(client, "send", new_callable=AsyncMock) as send,
+        pytest.raises(nio.LocalProtocolError, match="require a durable sync session"),
+    ):
+        await read_plain_joined_members(client, ROOM)
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
