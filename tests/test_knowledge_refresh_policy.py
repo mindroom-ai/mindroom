@@ -744,7 +744,7 @@ async def test_queued_refresh_rechecks_the_published_model_stage(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["matching", "selector", "settings", "unstaged"])
+@pytest.mark.parametrize("change", ["matching", "selector", "settings", "settings-type", "unstaged"])
 async def test_refresh_newly_saved_base_checks_model_stage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -754,7 +754,7 @@ async def test_refresh_newly_saved_base_checks_model_stage(
     saved = _config(tmp_path)
     saved.model_stage = "plugin:example-stage" if change != "unstaged" else None
     saved.plugins = [
-        PluginEntryConfig(path="example-stage", settings={"marker": "old"}),
+        PluginEntryConfig(path="example-stage", settings={"marker": 1}),
         PluginEntryConfig(path="other-stage"),
     ]
     if change == "unstaged":
@@ -764,6 +764,8 @@ async def test_refresh_newly_saved_base_checks_model_stage(
     published.agents = {}
     if change == "selector":
         published.model_stage = "plugin:other-stage"
+    elif change == "settings-type":
+        published.plugins[0].settings["marker"] = True
     elif change in {"settings", "unstaged"}:
         published.plugins[0].settings["marker"] = "new"
     scheduler = KnowledgeRefreshScheduler(config_provider=lambda: published)
@@ -772,7 +774,7 @@ async def test_refresh_newly_saved_base_checks_model_stage(
     monkeypatch.setattr(refresh_runner_module, "refresh_knowledge_binding_in_subprocess", refresh)
     paths = test_runtime_paths(tmp_path)
 
-    if change in {"selector", "settings"}:
+    if change in {"selector", "settings", "settings-type"}:
         with pytest.raises(ValueError, match="Knowledge base 'docs' is not configured"):
             await scheduler.refresh_now("docs", config=saved, runtime_paths=paths)
         refresh.assert_not_called()

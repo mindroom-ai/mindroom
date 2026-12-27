@@ -412,7 +412,10 @@ class KnowledgeRefreshScheduler:
                 msg = "Knowledge refresh configuration changed; retry after reload."
                 raise ValueError(msg)
             raise _refresh_policy_changed(base_id)
-        stage_changed = staged and (saved.model_stage != live.model_stage or saved.plugins != live.plugins)
+        stage_changed = staged and (
+            saved.model_stage != live.model_stage
+            or [entry.reload_state() for entry in saved.plugins] != [entry.reload_state() for entry in live.plugins]
+        )
         if agent_live is not None:
             live = agent_live
         elif (overlay := saved.runtime_knowledge_base_overlay(base_id)) is not None:
