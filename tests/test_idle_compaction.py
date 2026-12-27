@@ -144,6 +144,7 @@ from tests.runtime_fixture_helpers import (
     make_relation_lookup,
     test_runtime_paths,
 )
+from tests.scripted_agent_helpers import raising
 from tests.support.config_reload import make_config_reload_lifecycle
 from tests.support.sessions import seed_session
 from tests.support.turn_mocks import install_model_providers, make_turn_context, make_visible_message
@@ -1041,9 +1042,7 @@ async def test_pending_idle_compaction_reaches_only_a_visible_reply_with_the_sam
 ) -> None:
     """A fresh prep attaches the stored compaction only while its summary or checkpoint is current."""
     case, store, model, route = warm_idle
-    case.note()
-    case.now += 204
-    await case.due()
+    await case.run_after_quiet(204)
     session = _stored(store)
     pending = read_scope_state(session).pending_idle_compaction
     assert pending is not None
@@ -1230,9 +1229,7 @@ async def test_resolved_threads_and_tag_errors_fail_closed(idle_compaction_env: 
             nio.RoomGetStateEventError("Unavailable", status_code="M_UNKNOWN"),
             read_tag.return_value,
         ]
-    case.note()
-    case.now += 204
-    await case.due()
+    await case.run_after_quiet(204)
     assert not case.model.requests
     assert _stored(store).summary is None
     read_tag.assert_awaited_once()
@@ -1686,9 +1683,7 @@ async def test_idle_aborts_before_write_when_stopped_or_disabled_during_before_h
         after_called.append(True)
 
     case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-recheck", [before, after])]))
-    case.note()
-    case.now += 204
-    await case.due()
+    await case.run_after_quiet(204)
 
     session = _stored(store)
     assert before_called == [True]
@@ -1868,9 +1863,7 @@ async def test_idle_redaction_scrub_removes_the_warm_turn_before_spending(idle_c
     case = idle_compaction_env
     store = case.seed()
     case.bot.redactions["$event-warm"] = None
-    case.note()
-    case.now += 204
-    await case.due()
+    await case.run_after_quiet(204)
     assert not case.model.requests
     assert not case.xml.requests
     assert not _stored(store).runs
@@ -1904,9 +1897,7 @@ async def test_idle_does_not_dispatch_for_a_different_warm_answer(
             return read_tag.return_value
 
         read_tag.side_effect = replace_answer
-    case.note()
-    case.now += 204
-    await case.due()
+    await case.run_after_quiet(204)
 
     assert not case.model.requests
     assert not case.xml.requests
@@ -2372,7 +2363,6 @@ async def test_cold_idle_uses_full_debt_without_widening_scheduled_replay(  # no
         if stamp:
             session = _stored(store)
             latest = session.runs[-1]
-            assert latest.metadata is not None
             _stamp_prepared_tick(latest, prepared)
             assert store.save_interrupted_record(session, latest) == "written"
         return [
@@ -2619,11 +2609,8 @@ async def _answer_capped_tick_on_fallback(
     primary: ScriptedModel,
     small: ScriptedModel,
 ) -> None:
-    async def reject() -> None:
-        msg = "Synthetic quota rejection"
-        raise ProviderError(msg, provider="synthetic", code=QUOTA_EXHAUSTED)
-
-    primary.turns[:] = [[Await(reject)]]
+    error = ProviderError("Synthetic quota rejection", provider="synthetic", code=QUOTA_EXHAUSTED)
+    primary.turns[:] = [[raising(error)]]
     small.turns[:] = [summary_steps("Short scheduled answer.")]
     async for event in fallback_stream(
         primary,
@@ -2657,7 +2644,6 @@ async def test_cold_idle_does_not_charge_a_schedules_static_prompt_to_the_ordina
     session = _stored(store)
     latest = session.runs[-1]
     latest.model = case.model.identity.id
-    assert latest.metadata is not None
     _stamp_prepared_tick(latest, prepared)
     assert store.save_interrupted_record(session, latest) == "written"
 
@@ -2837,7 +2823,6 @@ async def test_cold_idle_replaces_summary_instead_of_charging_for_both(
     assert decision is not None
     assert decision.reason == "trigger_unreachable"
     latest = session.runs[-1]
-    assert latest.metadata is not None
     _stamp_prepared_tick(latest, before)
     assert store.save_interrupted_record(session, latest) == "written"
 
@@ -2909,9 +2894,7 @@ async def test_idle_respects_request_and_foreground_timeouts(
     case.compaction.timeout_seconds = foreground_seconds
     request = AsyncMock(wraps=summary_call._request_compaction_turn)
     monkeypatch.setattr(summary_call, "_request_compaction_turn", request)
-    case.note()
-    case.now += 204
-    await case.due()
+    await case.run_after_quiet(204)
     assert request.await_count == 1
     assert request.await_args is not None
     assert request.await_args.kwargs["timeout_seconds"] == min(idle_seconds, foreground_seconds)
@@ -3239,11 +3222,7 @@ async def test_cold_idle_keeps_a_fitting_ordinary_replay_within_the_hard_limit_b
     # An already-over-limit pass can commit a useful reduction shorter than the first run's replay.
     summary = "Recap." if already_oversized else "Long intermediate recap. " * 100
 
-    async def stop_before_next_commit() -> None:
-        msg = "Synthetic second-chunk failure"
-        raise RuntimeError(msg)
-
-    case.xml.turns[:] = [summary_steps(summary), [Await(stop_before_next_commit)]]
+    case.xml.turns[:] = [summary_steps(summary), [raising(RuntimeError("Synthetic second-chunk failure"))]]
     await case.run_after_quiet(60)
     first_request = str(case.xml.requests[0].messages[-1].content)
     assert "Old unimportant detail" in first_request

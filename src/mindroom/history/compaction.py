@@ -302,8 +302,10 @@ async def compact_scope_history(  # noqa: C901, PLR0915 - shared chunk lifecycle
             )
         await ensure_unchanged()
 
-    def on_chunk_committed(chunk: SummaryChunk) -> None:
+    def on_chunk_committed(chunk: SummaryChunk, terminal: bool) -> None:
         nonlocal summary_row_id
+        if terminal and on_commit is not None:
+            on_commit()
         summary_row_id = session.summary.row_id if session.summary is not None else None
         if after_hook_registered:
             compacted_transcript.extend(_compaction_transcript(chunk.included_runs))
@@ -385,7 +387,6 @@ async def compact_scope_history(  # noqa: C901, PLR0915 - shared chunk lifecycle
             ),
             scope=scope,
             transcript=compacted_transcript,
-            hook_run_count=compacted_run_count,
             # A failed foreground fold must not complete its lifecycle, but an idle marker describes durable work.
             complete=None if failed and kind != "idle" else complete,
             kind=kind,
@@ -410,7 +411,6 @@ async def compact_scope_history(  # noqa: C901, PLR0915 - shared chunk lifecycle
             after_persist=after_persist,
             report=report,
             on_chunk_committed=on_chunk_committed,
-            on_commit=on_commit,
             fork=fork,
             idle=kind == "idle",
             validate_chunk=validate_chunk,
@@ -471,7 +471,6 @@ async def commit_compaction(
     reload_session: ConversationSession | None = None,
     before_commit: Callable[[], None] | None = None,
     hook_mode: CompactionMode | None = None,
-    hook_run_count: int | None = None,
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
 ) -> CompactionOutcome:
     """Emit before-hook, revalidate, commit once, drain reporting cleanly under the lock, and return the outcome."""
@@ -505,7 +504,6 @@ async def commit_compaction(
             outcome,
             scope=scope,
             transcript=transcript,
-            hook_run_count=hook_run_count,
             complete=complete,
             kind=kind,
             hook_mode=effective_hook_mode,
@@ -577,8 +575,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
     before_persist: Callable[[Sequence[AnyRunRecord]], Awaitable[None]],
     after_persist: Callable[[SummaryChunk, int, Sequence[AnyRunRecord]], Awaitable[None]],
     report: _ReportCompaction,
-    on_chunk_committed: Callable[[SummaryChunk], None] | None = None,
-    on_commit: Callable[[], None] | None = None,
+    on_chunk_committed: Callable[[SummaryChunk, bool], None] | None = None,
     fork: SummaryFork | None = None,
     idle: bool = False,
     validate_chunk: Callable[[SummaryChunk], None] | None = None,
@@ -614,10 +611,8 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901, PLR0915
         )
         if not appended:
             return False
-        if not remaining_after and on_commit is not None:
-            on_commit()
         if on_chunk_committed is not None:
-            on_chunk_committed(chunk)
+            on_chunk_committed(chunk, not remaining_after)
         last_chunk, previous_summary = chunk, replayed_summary_text(chunk.summary)
         if remaining_after:
             # Reuse the reloaded session's snapshots so later chunks summarize and prove the current stored runs.
@@ -771,7 +766,6 @@ async def compact_running_turn(
         write=partial(append_fold, session=session, basis=basis, summary=summary, fold=fold),
         on_commit=on_commit,
         hook_mode=hook_mode,
-        hook_run_count=outcome.compacted_run_count,
         complete=complete,
     )
 
@@ -781,7 +775,6 @@ async def _report_committed(
     *,
     scope: HistoryScope,
     transcript: Sequence[TranscriptLine],
-    hook_run_count: int | None,
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
     kind: CompactionKind,
     hook_mode: CompactionMode | None = None,
@@ -801,7 +794,7 @@ async def _report_committed(
         mode=outcome.mode if hook_mode is None else hook_mode,
         summary_model=outcome.summary_model,
         compacted_at=outcome.compacted_at,
-        compacted_run_count=hook_run_count,
+        compacted_run_count=None if outcome.native_checkpoint_anchor is not None else outcome.compacted_run_count,
         workspace_root=workspace_root,
         before_observer=before_observer,
     )

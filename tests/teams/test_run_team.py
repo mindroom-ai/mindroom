@@ -69,10 +69,12 @@ if TYPE_CHECKING:
 
     import httpx
 
+    from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.llm.usage import MessageMetrics
     from mindroom.shell.background_scope import ShellBackgroundScope
     from mindroom.teams.runtime import TeamRunEvent
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 pytestmark = pytest.mark.asyncio
 
@@ -1086,6 +1088,19 @@ async def test_the_leader_reads_an_ollama_member_s_answer_without_its_thinking(
     assert [body["stream"] for body in sent] == [True]
 
 
+def _detached_team_identity(runtime_paths: RuntimePaths) -> ToolExecutionIdentity:
+    return build_tool_execution_identity(
+        channel="openai_compat",
+        agent_name="team/squad",
+        requester_id=REQUESTER,
+        session_id="detached-session",
+        runtime_paths=runtime_paths,
+        room_id=None,
+        thread_id=None,
+        resolved_thread_id=None,
+    )
+
+
 @pytest.mark.parametrize("ending", ["exhausted", "closed", "failed"])
 async def test_detached_team_events_load_off_loop_and_close_under_run_context(
     tmp_path: Path,
@@ -1099,16 +1114,7 @@ async def test_detached_team_events_load_off_loop_and_close_under_run_context(
     )
     config.memory.backend = "none"
     runtime_paths = test_runtime_paths(tmp_path)
-    identity = build_tool_execution_identity(
-        channel="openai_compat",
-        agent_name="team/squad",
-        requester_id=REQUESTER,
-        session_id="detached-session",
-        runtime_paths=runtime_paths,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
+    identity = _detached_team_identity(runtime_paths)
     load_threads: list[int] = []
     load: Callable[..., ScopeSessionContext] = load_bound_scope_session
 
@@ -1182,16 +1188,7 @@ async def test_detached_team_does_not_stamp_the_leaders_prepared_alias_on_member
     )
     config.memory.backend = "none"
     paths = test_runtime_paths(tmp_path)
-    identity = build_tool_execution_identity(
-        channel="openai_compat",
-        agent_name="team/squad",
-        requester_id=REQUESTER,
-        session_id="detached-session",
-        runtime_paths=paths,
-        room_id=None,
-        thread_id=None,
-        resolved_thread_id=None,
-    )
+    identity = _detached_team_identity(paths)
     writer = scripted("writer", answer("Written."))
     writer.turns[0] = [ModelSelected(writer.identity, "writer", writer.capabilities), *writer.turns[0]]
     install_model_providers(

@@ -290,7 +290,8 @@ async def compact_native_scope(
         compacted_run_count=len(runs),
         compacted_at=iso_utc_now(),
         history_budget_tokens=plan.limit_tokens if plan.limit_tokens is not None and plan.limit_tokens > 0 else None,
-        native_checkpoint_anchor=NativeCompactionAnchor(answer.id, native.route, basis.based_on),
+        native_checkpoint_anchor=NativeCompactionAnchor(answer.id, native.route),
+        summary_row_id=basis.based_on,
     )
     transcript = (
         native_transcript(
@@ -321,7 +322,6 @@ async def compact_native_scope(
         on_commit=on_commit,
         reload_session=session,
         before_commit=before_request,
-        hook_run_count=None,
         complete=complete,
     )
     if not idle:

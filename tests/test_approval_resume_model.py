@@ -39,8 +39,9 @@ from tests.delegation_helpers import (
     resume_team,
     stored_run,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.scripted_agent_helpers import raising
 from tests.support.plugins import publish_hook_plugin
 
 if TYPE_CHECKING:
@@ -187,10 +188,6 @@ async def test_approval_resume_fallback_preserves_the_prepared_alias(
     fallback = ScriptedModel([answer("Fallback completed the report.")])
     config.models["overflow"] = ModelConfig(provider="openai", id="overflow-model")
 
-    async def reject() -> None:
-        msg = "Synthetic quota rejection after approval"
-        raise ProviderError(msg, provider="openai", code=QUOTA_EXHAUSTED)
-
     code = ScriptedModel([calls(tool_call("write_report", "call-1"))])
     leader = ScriptedModel([calls(tool_call("delegate_task_to_member", "member", member_id="code", task="Write it"))])
     primary = code if entity == "code" else leader
@@ -217,7 +214,8 @@ async def test_approval_resume_fallback_preserves_the_prepared_alias(
         assert PREPARED_HISTORY_MODEL_RUN_METADATA_KEY not in before.metadata
         approvals = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
         decisions = {call.tool_call_id: True for call in approvals}
-        primary.turns[:] = [[Await(reject)]]
+        error = ProviderError("Synthetic quota rejection after approval", provider="openai", code=QUOTA_EXHAUSTED)
+        primary.turns[:] = [[raising(error)]]
         if entity == "code":
             result = await resume(
                 approval_executor(config, paths),

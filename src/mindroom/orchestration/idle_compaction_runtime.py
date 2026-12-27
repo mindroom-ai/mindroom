@@ -338,16 +338,13 @@ class IdleCompactionService:
         )
         policy = resolve_idle_prompt_cache_policy(config, model_name)
         # A shared scope's fallback could be warm even if its requested route cannot be.
-        if (
-            not idle.allow_cold
-            and not idle_policy_eligible(policy, idle.idle_seconds)
-            and (
-                private
-                or (fallback := budget_fallback_model(config, self.budget_monitor, requested)) is None
-                or not idle_policy_eligible(resolve_idle_prompt_cache_policy(config, fallback), idle.idle_seconds)
-            )
-        ):
-            return
+        if not idle.allow_cold and not idle_policy_eligible(policy, idle.idle_seconds):
+            fallback = None if private else budget_fallback_model(config, self.budget_monitor, requested)
+            if fallback is None or not idle_policy_eligible(
+                resolve_idle_prompt_cache_policy(config, fallback),
+                idle.idle_seconds,
+            ):
+                return
         scope = HistoryScope("team" if entity in config.teams else "agent", entity)
         storage_execution_identity = (
             bot.tool_runtime_support.build_execution_identity(target=target, user_id=requester_id) if private else None

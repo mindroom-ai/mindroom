@@ -468,31 +468,6 @@ class ConfigReloadLifecycle:
         await asyncio.sleep(_REPLACEMENT_DRAIN_IDLE_POLL_SECONDS)
         return True
 
-    async def _apply_with_closed_admission(
-        self,
-        operation: Callable[[], Awaitable[None]],
-        *,
-        replaces_runtime: bool,
-    ) -> None:
-        """Apply one replacement with admission already closed, then always reopen it.
-
-        Callers must close the gate immediately before calling, with no await in
-        between, so nothing can be admitted into the window. Only an operation
-        that replaces runtime runs the replacement hook, which cancels exports.
-
-        The gate is closed but not held for the duration: applying the plan stops
-        bots, and stopping a bot drains its detached responses, so holding the
-        gate here would stall that drain until it cancelled the very responses
-        this flow exists to protect.
-        """
-        assert self.response_admission_gate.closed, "admission must be closed before applying"
-        try:
-            if replaces_runtime:
-                await self.before_runtime_replacement()
-            await operation()
-        finally:
-            self.response_admission_gate.reopen()
-
     @asynccontextmanager
     async def startup_publication_admission(self) -> AsyncIterator[asyncio.Lock]:
         """Hold response admission closed until startup publishes, and reopen it between runtime replacements.
@@ -545,7 +520,7 @@ class ConfigReloadLifecycle:
     ) -> bool:
         """Drain responses, and report whether the serialized operation was applied.
 
-        A fast apply preempts idle maintenance without waiting for active responses to drain.
+        A fast apply preempts idle maintenance without draining active responses or invoking the replacement hook.
         """
         loop = asyncio.get_running_loop()
         drain_state = _ReplacementDrainState()
@@ -568,7 +543,13 @@ class ConfigReloadLifecycle:
                     continue
                 else:
                     gate.close()
-                await self._apply_with_closed_admission(operation, replaces_runtime=wait_for_idle)
+                # Close admission without holding the gate while stopped bots drain their detached responses.
+                try:
+                    if wait_for_idle:
+                        await self.before_runtime_replacement()
+                    await operation()
+                finally:
+                    gate.reopen()
                 return True
         return False
 
