@@ -800,11 +800,15 @@ class MatrixMessageOperations:
         if isinstance(contact_verdict, MatrixMessageOperationResult):
             return contact_verdict
         window = history_window or await read_room_history_window(context, room_id)
-        target = await window.readable_event_info(event_id)
-        if target is None or target.event_type != "m.room.message":
+        target = await window.authorized_event_source(event_id) or {}
+        event_type = target.get("type")
+        target_content = target.get("content")
+        if event_type != "m.room.message" or (
+            isinstance(target_content, dict) and is_tool_approval_notice(target_content)
+        ):
             error = (
                 'Use polls(action="edit") to edit a poll.'
-                if target is not None and target.event_type in POLL_START_EVENT_TYPES
+                if event_type in POLL_START_EVENT_TYPES
                 else "Target event is unavailable."
             )
             return self._result("error", action="edit", room_id=room_id, message=error)
