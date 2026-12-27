@@ -343,9 +343,22 @@ def agent_model_references(config: Config, agent_name: str) -> tuple[tuple[str, 
     for field, review_model in (("model", learning.model), ("triage_model", learning.triage_model)):
         if review_model is not None:
             references.append((f"agents.{agent_name}.skill_learning.{field}", review_model))
-    if agent.compaction is not None and agent.compaction.model is not None:
-        references.append((f"agents.{agent_name}.compaction.model", agent.compaction.model))
+    # The effective compaction model is the agent's own when authored, else the one inherited from ``defaults``;
+    # a fence must cover whichever the summarizer will actually load, or an inherited cloud summary model could
+    # carry the agent's history outside its fence.
+    compaction_model = _effective_compaction_model(config, agent_name)
+    if compaction_model is not None:
+        references.append((f"agents.{agent_name}.compaction.model", compaction_model))
     return tuple(references)
+
+
+def _effective_compaction_model(config: Config, agent_name: str) -> str | None:
+    """Return the compaction model an agent's summaries will run: its own override, else the inherited default."""
+    agent = config.agents[agent_name]
+    if agent.compaction is not None and agent.compaction.model is not None:
+        return agent.compaction.model
+    defaults = config.defaults.compaction
+    return None if defaults is None else defaults.model
 
 
 def agent_policy(config: Config, agent_name: str) -> ResolvedAgentPolicy:

@@ -94,6 +94,48 @@ def test_reference_outside_fence_is_refused(overrides: dict[str, object]) -> Non
         )
 
 
+def test_inherited_compaction_model_outside_fence_is_refused() -> None:
+    """Refuse a compaction model inherited from ``defaults`` that the agent's fence does not allow.
+
+    An agent with no compaction override runs the summary model from ``defaults``; a fence must cover that
+    effective model too, or a cloud default would carry the agent's history outside its restriction.
+    """
+    with pytest.raises(ValidationError, match="allowed_models"):
+        Config.model_validate(
+            {
+                "models": _models(),
+                "defaults": {"compaction": {"model": _CLOUD}},
+                "agents": {
+                    "coder": {
+                        "display_name": "C",
+                        "role": "R",
+                        "model": _LOCAL,
+                        "allowed_models": [_LOCAL],
+                    },
+                },
+            },
+        )
+
+
+def test_inherited_compaction_model_inside_fence_is_allowed() -> None:
+    """Allow a compaction model inherited from ``defaults`` when the agent's fence includes it."""
+    config = Config.model_validate(
+        {
+            "models": _models(),
+            "defaults": {"compaction": {"model": "compaction_local"}},
+            "agents": {
+                "coder": {
+                    "display_name": "C",
+                    "role": "R",
+                    "model": _LOCAL,
+                    "allowed_models": [_LOCAL, "compaction_local"],
+                },
+            },
+        },
+    )
+    assert check_model_allowed(config, "coder", "compaction_local", site="test") is None
+
+
 def test_reasoning_level_inherits_base_alias() -> None:
     """A reasoning variant is allowed when its base alias is, and refused when its base is not."""
     config = _config(
