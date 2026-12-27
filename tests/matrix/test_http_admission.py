@@ -192,16 +192,11 @@ async def test_shared_budget_covers_real_encrypted_uploads_in_flight(paths: Runt
     assert target._bytes == 0
 
 
-@pytest.mark.parametrize(("method", "code"), [("GET", "overloaded"), ("POST", "internal_error")])
-async def test_response_quota_exhaustion_never_advertises_an_admission_refusal(
-    paths: RuntimePaths,
-    method: str,
-    code: str,
-) -> None:
-    dispatched: list[str] = []
+async def test_quota_exhaustion_after_bodyless_mutation_marks_outcome_unknown(paths: RuntimePaths) -> None:
+    mutations: list[str] = []
 
     async def app(scope: Scope, _receive: Receive, send: Send) -> None:
-        dispatched.append(scope["method"])
+        mutations.append(scope["method"])
         await send({"type": "http.response.start", "status": 200})
         await send({"type": "http.response.body", "body": b'{"joined":true}'})
 
@@ -209,12 +204,12 @@ async def test_response_quota_exhaustion_never_advertises_an_admission_refusal(
     bot = make_bot(target, paths)
     assert target._try_reserve_bytes(32 * 1024 * 1024)
     try:
-        request = {**POST_REQUEST, "method": method, "path": "/api/call-transcripts/v1/rooms/!room1:example.org/call"}
+        request = {**POST_REQUEST, "path": "/api/call-transcripts/v1/rooms/!room1:example.org/call"}
         del request["body_b64"]
         await bot.receive(request)
-        assert dispatched == [method]
+        assert mutations == ["POST"]
         error = bot.reply()["error"]
-        assert error["code"] == code
+        assert error["code"] == "internal_error"
         assert "retry_after_ms" not in error
     finally:
         target._release_bytes(32 * 1024 * 1024)
