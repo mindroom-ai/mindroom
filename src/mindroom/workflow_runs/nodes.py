@@ -918,7 +918,6 @@ def _verify_locked_worker(
         resource_profile=profile,
         sandbox=sandbox_config,
         sandbox_specified=sandbox_specified,
-        scope="run",
     )
 
 

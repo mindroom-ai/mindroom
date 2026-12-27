@@ -178,7 +178,6 @@ def resolve_locked_worker_options(
     resource_profile: ScriptResourceProfileName | None,
     sandbox: WorkerSandboxConfig | None,
     sandbox_specified: bool,
-    scope: str = "reply",
 ) -> LockedWorkerSpec:
     """Resolve effective ``(resource_profile, sandbox)`` against an optional locked worker spec.
 
@@ -188,16 +187,13 @@ def resolve_locked_worker_options(
     if locked is None:
         return resource_profile, sandbox
     effective_profile, effective_sandbox = locked
-    verb = "started" if scope == "reply" else "locked"
     if resource_profile not in (None, effective_profile):
         size = f"resource_profile {effective_profile}" if effective_profile else "no resource_profile"
-        msg = (
-            f"Worker '{worker_name}' was {verb} with {size} in this run; omit resource_profile, or name another worker."
-        )
+        msg = f"Worker '{worker_name}' was started with {size} in this run; omit resource_profile, or name another worker."
         raise NamedWorkerError(msg)
     if sandbox_specified and sandbox != effective_sandbox:
         msg = (
-            f"Worker '{worker_name}' was {verb} {_describe_sandbox(effective_sandbox)} in this run; "
+            f"Worker '{worker_name}' was started {_describe_sandbox(effective_sandbox)} in this run; "
             "omit sandbox options to reuse it, or name another worker."
         )
         raise NamedWorkerError(msg)
@@ -260,7 +256,6 @@ class _NamedWorkerFleet:
             resource_profile=call.resource_profile,
             sandbox=call.sandbox,
             sandbox_specified=call.sandbox_specified,
-            scope="reply",
         )
         if (
             effective_sandbox is not None

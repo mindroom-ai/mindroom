@@ -120,8 +120,8 @@ class WorkerRoute(_WireModel):
 class CallEnvironment(_WireModel):
     """How one shell call's own environment changes the worker's, beyond the values sent in ``execution_env``.
 
-    ``set_names`` are the ``execution_env`` variables the call's plugin hooks set, and ``unset_names`` the variables
-    its hooks removed; both apply over the worker's own environment and the
+    ``set_names`` are the ``execution_env`` variables the call set itself, from plugin hooks or a CLI grant, and
+    ``unset_names`` the variables its hooks removed; both apply over the worker's own environment and the
     workspace's ``.mindroom/worker-env.sh``, except where the worker's own composition changed the name (its
     protected names, HOME and its CA bundle). ``path_prepend`` holds the directories the
     call puts first on the command's ``PATH``.

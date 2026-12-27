@@ -2493,7 +2493,6 @@ def test_resolve_locked_worker_options_policy() -> None:
         resource_profile=None,
         sandbox=None,
         sandbox_specified=False,
-        scope="reply",
     ) == ("small", sb_repo)
     assert resolve_locked_worker_options(
         ("small", sb_repo),
@@ -2501,10 +2500,9 @@ def test_resolve_locked_worker_options_policy() -> None:
         resource_profile="small",
         sandbox=sb_repo,
         sandbox_specified=True,
-        scope="run",
     ) == ("small", sb_repo)
 
-    # Conflicting profile / sandbox raise NamedWorkerError with scope-appropriate wording.
+    # Conflicting profile / sandbox raise NamedWorkerError with the conflicting locked settings.
     with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this run"):
         resolve_locked_worker_options(
             ("small", sb_repo),
@@ -2512,16 +2510,6 @@ def test_resolve_locked_worker_options_policy() -> None:
             resource_profile="large",
             sandbox=None,
             sandbox_specified=False,
-            scope="reply",
-        )
-    with pytest.raises(NamedWorkerError, match="was locked with resource_profile small in this run"):
-        resolve_locked_worker_options(
-            ("small", sb_repo),
-            worker_name="box",
-            resource_profile="large",
-            sandbox=None,
-            sandbox_specified=False,
-            scope="run",
         )
     with pytest.raises(NamedWorkerError, match=r"was started in sandbox mode .* in this run"):
         resolve_locked_worker_options(
@@ -2530,16 +2518,14 @@ def test_resolve_locked_worker_options_policy() -> None:
             resource_profile=None,
             sandbox=sb_scratch,
             sandbox_specified=True,
-            scope="reply",
         )
-    with pytest.raises(NamedWorkerError, match="was locked without sandbox mode in this run"):
+    with pytest.raises(NamedWorkerError, match="was started without sandbox mode in this run"):
         resolve_locked_worker_options(
             (None, None),
             worker_name="box",
             resource_profile=None,
             sandbox=sb_scratch,
             sandbox_specified=True,
-            scope="run",
         )
 
 

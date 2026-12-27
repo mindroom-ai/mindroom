@@ -11682,7 +11682,6 @@ depends_on = [
     "mindroom.workers.runtime",
     "mindroom.tool_system.context_scope",
     "mindroom.tool_jobs.execution_authority",
-    "mindroom.terminal.session",
 ]
 
 [[modules]]
@@ -13521,6 +13520,7 @@ expose = [
     "FunctionDisableRule",
     "SetupType",
     "SupportsPrimaryCallPlacement",
+    "SupportsPrimaryShellEnvironment",
     "ToolAuthoredOverrideValidator",
     "ToolCategory",
     "ToolExecutionTarget",

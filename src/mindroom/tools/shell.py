@@ -661,6 +661,11 @@ def shell_tools() -> type[Toolkit]:  # noqa: C901 - one toolkit class with its f
             launch = TerminalLaunch(argv=tuple(argv), env=env, cwd=cwd)
             return launch, shell_call_timeout(kill_after)
 
+        def primary_shell_environment(self) -> Mapping[str, str]:
+            """Use the ordinary command launch environment as the source for scratch exports."""
+            launch, _ = self.command_launch("true", process_environ=None)
+            return launch.env
+
         def _background_log_policy(self, log_root: Path | None) -> BackgroundLogPolicy:
             if log_root is None or not _shell_log_dirs_writable(log_root):
                 temp_root = (

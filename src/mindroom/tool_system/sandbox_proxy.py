@@ -44,14 +44,13 @@ from mindroom.runtime_env_policy import (
 )
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
-from mindroom.terminal.session import SupportsTerminalLaunch
 from mindroom.timing import reply_timing_binding
 from mindroom.tool_system.context_scope import (
     current_tool_call,
     get_detached_requester_context,
     get_tool_runtime_context,
 )
-from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
+from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement, SupportsPrimaryShellEnvironment
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
 from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config, tool_placement
@@ -1366,15 +1365,14 @@ def _named_shell_env(stand_ins: WorkerStandIns, names: object) -> dict[str, str]
         msg = "pass_env must be a list of shell variable names."
         raise NamedWorkerError(msg)
     primary = stand_ins.primary_placement() if stand_ins.primary_placement is not None else None
-    if not isinstance(primary, SupportsTerminalLaunch) or not (
+    if not isinstance(primary, SupportsPrimaryShellEnvironment) or not (
         auxiliary_scratch_selected(stand_ins.runtime_paths) or scratch_workers_enabled(stand_ins.runtime_paths)
     ):
         msg = "Passing environment variables requires a trusted local shell and an empty scratch worker."
         raise NamedWorkerError(msg)
     source = current_worker_env()
     if source is None:
-        launch, _ = primary.command_launch("true", process_environ=None)
-        source = launch.env
+        source = primary.primary_shell_environment()
     for name in names:
         if name not in source:
             msg = f"Shell environment variable {name!r} is not set."
