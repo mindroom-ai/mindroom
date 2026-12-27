@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 
 import nio
@@ -18,6 +18,7 @@ from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.matrix.event_types import STABLE_POLL_START_TYPE, UNSTABLE_POLL_START_TYPE
+from mindroom.matrix.message_builder import build_matrix_edit_content
 from mindroom.matrix.polls import PollAnswer, PollStart, build_poll_edit_content, build_poll_start_content
 from mindroom.matrix_content_keys import TOOL_APPROVAL_CONTENT_KEY
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -120,6 +121,9 @@ async def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
         assert method == "GET"
         if parsed.path.endswith("/state"):
             return _HttpResponse([])
+        if "/event/" in parsed.path:
+            event_id = unquote(parsed.path.rsplit("/", 1)[-1])
+            return _HttpResponse(next(event for event in state.wire if event["event_id"] == event_id))
         assert parsed.path.endswith("/messages")
         query = parse_qs(parsed.query)
         assert query["dir"] == ["b"]
@@ -177,7 +181,59 @@ async def test_plaintext_room_read_backfills_approval_notices(history: _RoomHist
 
     assert payload["status"] == "ok"
     assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
-    assert history.delivered == [[event["event_id"]] for event in history.wire]
+    assert history.delivered == ([["$edit"], ["$card", "$plain"]] if edit else [["$card"], ["$plain"]])
+
+
+@pytest.mark.asyncio
+async def test_room_read_backfills_a_batch_of_approval_cards_and_edits(history: _RoomHistory) -> None:
+    """Five cards and their edits fit in one backfill page, even when the read requests one message."""
+    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
+    for index in reversed(range(5)):
+        card_id = f"$card-{index}"
+        history.wire.extend(
+            [
+                wire_event(
+                    f"$edit-{index}",
+                    build_matrix_edit_content(card_id, {**card, "body": "Approved"}),
+                    event_type="m.room.message",
+                    ts=3 + 2 * index,
+                ),
+                wire_event(card_id, card, event_type="m.room.message", ts=2 + 2 * index),
+            ],
+        )
+    history.wire.append(_plaintext())
+
+    payload = await history.read(limit=1)
+
+    assert payload["status"] == "ok"
+    assert [message["event_id"] for message in payload["messages"]] == ["$plain"]
+    assert history.delivered == [["$edit-4"], [event["event_id"] for event in history.wire[1:]]]
+
+
+@pytest.mark.asyncio
+async def test_room_read_trims_backfill_before_folding_edits(history: _RoomHistory) -> None:
+    """An older original outside the requested window must not change the order of edits inside it."""
+    card = {"msgtype": "m.notice", "body": "Approval required", TOOL_APPROVAL_CONTENT_KEY: True}
+    text = {"msgtype": "m.text", "body": "Corrected text"}
+    history.wire = [
+        wire_event("$card", card, event_type="m.room.message", ts=4),
+        wire_event(
+            "$edit",
+            build_matrix_edit_content("$plain", text),
+            event_type="m.room.message",
+            sender="@alice:localhost",
+            ts=3,
+        ),
+        wire_event("$other", {"msgtype": "m.text", "body": "Other text"}, event_type="m.room.message", ts=2),
+        _plaintext(),
+    ]
+
+    payload = await history.read(limit=1)
+
+    assert payload["status"] == "ok"
+    [message] = payload["messages"]
+    assert (message["event_id"], message["body"]) == ("$plain", "Corrected text")
+    assert message["thread_id_unknown"] is True
 
 
 @pytest.mark.asyncio

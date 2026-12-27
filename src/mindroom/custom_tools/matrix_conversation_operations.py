@@ -69,6 +69,7 @@ logger = get_logger(__name__)
 _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal agent responses."
 _CONTACT_TEXT_ONLY_ERROR = "Error: contact rooms accept text only"
 _MAX_ROOM_READ_PAGES = 10
+_ROOM_READ_BACKFILL_PAGE_SIZE = 50
 
 
 def _add_media_fields(payload: dict[str, object], message: ResolvedVisibleMessage) -> None:
@@ -643,14 +644,14 @@ class MatrixMessageOperations:
 
         # The server cannot filter out marked approval notices, including ones
         # the owned client decrypts. Backfill only if the first page lost slots
-        # to approval notices, preserving the usual one-page read otherwise.
+        # to approval notices. Use larger pages so small reads can skip a batch.
         newest_first = []
         start = None
         for _ in range(_MAX_ROOM_READ_PAGES):
             response = await context.client.room_messages(
                 room_id,
                 start=start,
-                limit=read_limit - len(newest_first),
+                limit=read_limit if start is None else _ROOM_READ_BACKFILL_PAGE_SIZE,
                 direction=nio.MessageDirection.back,
                 message_filter={"types": [*VISIBLE_MESSAGE_EVENT_TYPES, "m.room.encrypted"]},
             )
@@ -682,7 +683,7 @@ class MatrixMessageOperations:
         # handed all three reads one corrected sentence as three near-identical
         # ones. Ordered by the original's timestamp, because an edit corrects a
         # message rather than moving it to the end of the room.
-        timeline = list(reversed(newest_first))
+        timeline = list(reversed(newest_first[:read_limit]))
         trusted_sender_ids = trusted_visible_sender_ids(context.config, context.runtime_paths)
         resolved = await resolve_latest_visible_messages(
             [event for event in timeline if is_visible_room_message(event)],
