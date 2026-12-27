@@ -70,7 +70,6 @@ def test_generated_vertex_environment_reaches_runtime_endpoint(
         resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}),
         matrix_selection,
         "vertexai_claude",
-        storage_root=tmp_path / "state",
         replace_existing=replace_existing,
         saved_key_assignment="",
     )
@@ -106,7 +105,6 @@ def test_vertex_generated_environment_keeps_override_precedence(
         resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}),
         matrix_selection,
         "vertexai_claude",
-        storage_root=tmp_path / "state",
         replace_existing=False,
         saved_key_assignment="",
     )

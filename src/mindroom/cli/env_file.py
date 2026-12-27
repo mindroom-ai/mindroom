@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dotenv.parser import parse_stream
-from dotenv.variables import Variable, parse_variables
+
+from mindroom.constants import expand_dotenv_values
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -41,26 +42,18 @@ def env_assignments(env_path: Path, key: str, *, resolve_from: Mapping[str, str]
     except FileNotFoundError:
         return ""
     bindings = list(parse_stream(io.StringIO(content)))
-    assignment = "\n".join(binding.original.string.rstrip("\n") for binding in bindings if binding.key == key)
+    saved = [binding for binding in bindings if binding.key == key]
+    if not saved or not (saved[-1].value or "").strip():
+        return ""
+    assignment = "\n".join(binding.original.string.rstrip("\n") for binding in saved)
     if resolve_from is None or "${" not in assignment:
         return assignment
 
-    # Match dotenv's file-order precedence, but let missing references propagate through aliases.
-    scope: dict[str, str | None] = dict(resolve_from)
-    for binding in bindings:
-        if binding.key is None:
-            continue
-        scope[binding.key] = (
-            None
-            if binding.value is None
-            else "".join(
-                "\0"
-                if isinstance(part, Variable) and scope.get(part.name, part.default) is None
-                else part.resolve(scope)
-                for part in parse_variables(binding.value)
-            )
-        )
-    resolved = scope.get(key)
+    resolved = expand_dotenv_values(
+        ((binding.key, binding.value) for binding in bindings if binding.key is not None),
+        resolve_from,
+        unresolved="\0",
+    ).get(key)
     if not resolved or "\0" in resolved:
         msg = f"Could not resolve {key} in the existing env file; no files were changed."
         raise ValueError(msg)

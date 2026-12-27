@@ -280,7 +280,6 @@ def _write_env_file(
     matrix_selection: StarterMatrixSelection,
     selected_preset: _ProviderPreset,
     *,
-    storage_root: Path,
     replace_existing: bool,
     saved_key_assignment: str,
     generate_dashboard_key: bool = True,
@@ -297,7 +296,7 @@ def _write_env_file(
         content = _env_template(
             matrix_selection,
             selected_preset,
-            storage_root,
+            runtime_paths.storage_root,
             provider_api_key,
             generate_dashboard_key=generate_dashboard_key,
             credential_key_assignment=saved_key_assignment
@@ -366,20 +365,17 @@ def _write_env_file(
             "; restart MindRoom if it is already running to apply it.",
         )
         changed = True
-    if key is not None:
-        changed = (
-            _append_missing_env_defaults(
-                env_path,
-                ((CREDENTIALS_ENCRYPTION_KEY_ENV, key),),
-                title="Key for stored credentials; back it up and do not change it",
-            )
-            or changed
-        )
+    if key is not None and not _append_missing_env_defaults(
+        env_path,
+        ((CREDENTIALS_ENCRYPTION_KEY_ENV, key),),
+        title="Key for stored credentials; back it up and do not change it",
+    ):
+        upsert_env_values(env_path, {CREDENTIALS_ENCRYPTION_KEY_ENV: key})
     if provider_api_key and (env_key := preset_api_key_env(selected_preset)):
         upsert_env_values(env_path, {env_key: provider_api_key})
         print_literal("[green]Env file updated:[/green] ", f"{env_path} ({env_key})")
         changed = True
-    return changed
+    return changed or key is not None
 
 
 def _append_missing_env_defaults(
@@ -412,15 +408,15 @@ def _append_missing_env_defaults(
     return True
 
 
-def _should_replace_env_file(env_path: Path, *, force: bool, no_input: bool) -> bool:
-    """Return whether config init should create or overwrite the full env template."""
-    if not env_path.exists():
-        return True
-    if force:
-        return True
-    if no_input:
-        return False
-    return typer.confirm(f"Overwrite existing .env file ({env_path})?", default=False)
+def _replacement_key_assignment(paths: RuntimePaths, *, force: bool, no_input: bool) -> str | None:
+    """Decide whether to replace .env and capture its key before any setup work."""
+    if (
+        paths.env_path.exists()
+        and not force
+        and (no_input or not typer.confirm(f"Overwrite existing .env file ({paths.env_path})?", default=False))
+    ):
+        return None
+    return env_assignments(paths.env_path, CREDENTIALS_ENCRYPTION_KEY_ENV, resolve_from=paths.process_env)
 
 
 def _config_init_env_hint(
@@ -711,18 +707,13 @@ def _resolve_config_init_selections(
         explicit_matrix_server == "self-hosted" or (explicit_matrix_server is None and explicit_preset is None)
     )
     interactive_wizard = interactive_provider_wizard or prompt_matrix_server
-    replace_env_file = not print_config and _should_replace_env_file(
-        runtime_paths.env_path,
-        force=force,
-        no_input=no_input,
-    )
     saved_key_assignment = (
-        env_assignments(runtime_paths.env_path, CREDENTIALS_ENCRYPTION_KEY_ENV, resolve_from=runtime_paths.process_env)
-        if replace_env_file
-        else None
+        _replacement_key_assignment(runtime_paths, force=force, no_input=no_input) if interactive_wizard else None
     )
-    # When overwriting `.env`, detect/check against process env only so keys about to be wiped do not skip prompts.
-    detection_runtime = replace(runtime_paths, env_file_values={}) if replace_env_file else runtime_paths
+    # Ignore .env during detection when the file will be replaced.
+    detection_runtime = (
+        replace(runtime_paths, env_file_values={}) if saved_key_assignment is not None else runtime_paths
+    )
 
     if prompt_matrix_server:
         console.print(section("Matrix server"))
@@ -736,11 +727,18 @@ def _resolve_config_init_selections(
     else:
         matrix_selection = hosted_matrix_selection()
 
-    if not (print_config or replace_env_file or preserve_existing_matrix_env) and matrix_selection.configured:
+    if interactive_wizard and saved_key_assignment is None and matrix_selection.configured:
         ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
     if can_prompt_provider and not interactive_provider_wizard and matrix_selection.preset == "self-hosted":
         explicit_preset = prompt_provider_preset(select_fn=io.select)
+
+    if not print_config and not interactive_wizard:
+        saved_key_assignment = _replacement_key_assignment(runtime_paths, force=force, no_input=no_input)
+        if saved_key_assignment is not None:
+            detection_runtime = replace(runtime_paths, env_file_values={})
+        elif not preserve_existing_matrix_env and matrix_selection.configured:
+            ensure_kept_env_compatible(matrix_selection, runtime_paths.env_path)
 
     if interactive_provider_wizard:
         console.print(section("Model provider"))
@@ -767,7 +765,7 @@ def _resolve_config_init_selections(
         matrix=matrix_selection,
         models=selection,
         provider_api_key=provider_api_key,
-        replace_env_file=replace_env_file,
+        replace_env_file=saved_key_assignment is not None,
         saved_key_assignment=saved_key_assignment,
         detection_runtime=detection_runtime,
         interactive_wizard=interactive_wizard,
@@ -901,7 +899,6 @@ def _write_starter_setup(
         runtime_paths,
         matrix_selection,
         selected_preset,
-        storage_root=storage_root,
         replace_existing=replace_env_file,
         saved_key_assignment=saved_key_assignment,
         generate_dashboard_key=generate_dashboard_key,

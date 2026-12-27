@@ -1699,14 +1699,14 @@ class TestConfigInit:
                 )
                 assert required is expected, (tool, action)
 
-    @pytest.mark.parametrize("existing", [None, "", "not-a-valid-key"])
+    @pytest.mark.parametrize("existing", [None, "not-a-valid-key"])
     def test_init_does_not_rotate_credentials_key(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         existing: str | None,
     ) -> None:
-        """First init generates a real key, and force keeps even blank or currently invalid literal keys."""
+        """First init generates a real key, and force keeps existing keys, even invalid literal keys."""
         name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
         monkeypatch.delenv(name, raising=False)
         target = tmp_path / "config.yaml"
@@ -1811,7 +1811,14 @@ class TestConfigInit:
 
     @pytest.mark.parametrize("mode", ["create", "replace", "keep"])
     @pytest.mark.parametrize("existing_state", [False, True])
-    def test_init_credential_key_only_for_fresh_storage(self, tmp_path: Path, mode: str, existing_state: bool) -> None:
+    @pytest.mark.parametrize("blank", [False, True], ids=["missing", "blank"])
+    def test_init_credential_key_only_for_fresh_storage(
+        self,
+        tmp_path: Path,
+        mode: str,
+        existing_state: bool,
+        blank: bool,
+    ) -> None:
         """Even non-credential state can depend on the store remaining unencrypted."""
         name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
         storage = tmp_path / "storage"
@@ -1823,13 +1830,16 @@ class TestConfigInit:
         target = tmp_path / "config.yaml"
         env_file = tmp_path / ".env"
         if mode != "create":
-            env_file.write_text("OPENAI_API_KEY=sk-test\n", encoding="utf-8")
+            env_file.write_text("OPENAI_API_KEY=sk-test\n" + (f"{name}=\n" if blank else ""), encoding="utf-8")
         args = ["config", "init", "--path", str(target), "--provider", "openai", "--no-input"]
         if mode == "replace":
             args.append("--force")
         result = runner.invoke(app, args, env={"MINDROOM_STORAGE_PATH": str(storage), name: None})
         assert result.exit_code == 0, result.output
-        assert (name in dotenv_values(env_file)) is not existing_state
+        key = dotenv_values(env_file).get(name)
+        assert bool(key) is not existing_state
+        if key:
+            assert len(decode_credentials_encryption_key(key)) == 32
         output = normalize_console_output(result.output)
         assert ("existing plaintext credentials unreadable" in output) is existing_state
         if existing_state:

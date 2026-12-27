@@ -1220,7 +1220,9 @@ class TestInteractiveConfigInit:
         )
         assert res_existing_env.exit_code == 0, res_existing_env.output
         assert load_config_yaml(t_existing_env).models["default"].provider == "codex"
-        assert existing_env.read_text(encoding="utf-8") == original_env
+        suffix = existing_env.read_text(encoding="utf-8").removeprefix(original_env)
+        assert suffix.splitlines()[:-1] == ["", "# Key for stored credentials; back it up and do not change it"]
+        assert suffix.splitlines()[-1].startswith("MINDROOM_CREDENTIALS_ENCRYPTION_KEY=")
 
         t_no_input = tmp_path / "no_input" / "config.yaml"
         res_no_input = runner.invoke(
