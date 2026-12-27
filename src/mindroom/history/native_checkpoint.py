@@ -8,10 +8,10 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.history.compaction import (
-    ConversationChangedError,
     commit_compaction,
     compaction_hooks_registered,
     iso_utc_now,
+    reload_session_log,
     scope_usage_recorder,
 )
 from mindroom.history.native_compaction_hook import native_transcript
@@ -21,7 +21,7 @@ from mindroom.history.summary_call import request_native_compaction
 from mindroom.history.summary_fork import SummaryFork, compaction_fork_request, pin_warm_dispatch
 from mindroom.history.summary_message import is_scope_summary
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import CompactionOutcome, NativeCompactionAnchor, owner_scope
+from mindroom.history.types import CompactionOutcome, ConversationChangedError, NativeCompactionAnchor, owner_scope
 from mindroom.llm.errors import WarmCacheUnavailableError
 from mindroom.llm.runs import RunStatus
 from mindroom.logging_config import get_logger
@@ -33,7 +33,6 @@ from mindroom.native_compaction import (
     native_replay,
     request_replay_basis,
 )
-from mindroom.session_storage.lanes import run_session_storage_operation
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -244,11 +243,7 @@ async def compact_native_scope(
         require_unmodified_tail=True,
     )
     if basis is None:
-        await run_session_storage_operation(
-            lambda: storage,
-            lambda opened: opened.reload_log(session),
-            session_id=session.session_id,
-        )
+        await reload_session_log(storage, session)
         raise ConversationChangedError
     idle = warm_clock is not None
     request = compaction_fork_request(replace(fork.request, compact_on_demand=True), warm_only=idle)

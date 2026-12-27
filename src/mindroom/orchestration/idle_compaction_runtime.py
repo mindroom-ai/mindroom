@@ -13,7 +13,6 @@ from uuid import uuid4
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.budgets.monitor import budget_allows_model_fallback, budget_fallback_model, budget_model
-from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
@@ -31,7 +30,7 @@ from mindroom.history.session_context import load_scope_session, scope_session_s
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import SummaryBudgetExceededError
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import ConversationChangedError, HistoryScope
 from mindroom.history.warm_frames import has_fork_frame, warm_frame_key
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.logging_config import bound_log_context, get_logger
@@ -171,7 +170,8 @@ class IdleCompactionService:
             return
         for key, candidate in self._pending.copy().items():
             self._queue_recheck(key, candidate, config)
-        await self._stop_long_task(_REPLACEMENT_CANCELLATION)
+        self.preempt_for_replacement()
+        await self._join_long_task()
         if not self._stopped:
             self._loop.start()
             self._wake.set()
@@ -195,14 +195,12 @@ class IdleCompactionService:
     async def stop(self) -> None:
         """Drain idle work and stop the queue worker."""
         self.begin_shutdown()
-        await self._stop_long_task()
+        await self._join_long_task()
         await self._loop.stop()
 
-    async def _stop_long_task(self, message: str | None = None) -> None:
+    async def _join_long_task(self) -> None:
         if self._long_attempt is not None:
-            _, task = self._long_attempt
-            _cancel(task, message)
-            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.gather(self._long_attempt[1], return_exceptions=True)
 
     def _long_task_finished(self, _task: asyncio.Task[None]) -> None:
         self._long_attempt = None
@@ -410,33 +408,28 @@ class IdleCompactionService:
                 self._queue_recheck(key, candidate, current)
 
         def queue_cold() -> None:
-            if (current := self.config_provider()) is not config:
-                self._queue_recheck(key, candidate, current)
-            elif idle.allow_cold:
+            if idle.allow_cold or self.config_provider() is not config:
                 reschedule(replace(candidate, wake_at=cold_at, work="cold"))
 
         warm_threshold, warm_expires_at = None, None
         fire_at = cold_at
         if not cold:
             warm_threshold = resolve_idle_compaction_threshold(plan, idle)
-            window = (
-                idle_compaction_window(
+            window = None
+            if warm_threshold is not None and (
+                not idle.allow_cold
+                or (
+                    scheduled_limit is None
+                    and has_fork_frame(warm_frame_key(context.storage.identity_key, scope, session_id))
+                )
+            ):
+                window = idle_compaction_window(
                     session.updated_at,
                     runs,
                     policy=policy,
                     idle_seconds_override=idle.idle_seconds,
                     now=now,
                 )
-                if warm_threshold is not None
-                and (
-                    not idle.allow_cold
-                    or (
-                        scheduled_limit is None
-                        and has_fork_frame(warm_frame_key(context.storage.identity_key, scope, session_id))
-                    )
-                )
-                else None
-            )
             if window is None:
                 queue_cold()
                 return
@@ -532,7 +525,7 @@ class IdleCompactionService:
 
         async def cold_summarizer(on_usage: SummaryUsageRecorder) -> Summarizer:
             before_request()
-            summarizer = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 load_summarizer,
                 replace(plan, compaction_fallbacks=()),
                 history,
@@ -543,7 +536,6 @@ class IdleCompactionService:
                 execution_identity=tool_context.execution_identity,
                 on_usage=on_usage,
             )
-            return replace(summarizer, before_request=before_request)
 
         with entity_ai_policy_scope(config, entity):
             model = await provider_registry.abuild_model_provider(
@@ -580,6 +572,7 @@ class IdleCompactionService:
                         idle_threshold=warm_threshold,
                         cold_summarizer=cold_summarizer if cold else None,
                         before_request=before_request,
+                        redactions=redactions,
                         on_dispatch=dispatch,
                         on_commit=mark_committed,
                         clock=self.clock,

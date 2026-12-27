@@ -7,6 +7,7 @@ import json
 import time
 from dataclasses import replace
 from functools import partial
+from itertools import takewhile
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -24,13 +25,19 @@ from mindroom.history.replay import (
     prompt_visible_history,
     scope_visible_runs,
 )
+from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.runtime import history_budget_for_runs, scope_fork_from_warm_frame
-from mindroom.history.storage import read_scope_state, record_summary_usage, set_pending_idle_compaction
+from mindroom.history.storage import (
+    read_scope_state,
+    record_summary_usage,
+    remove_history_of_redacted_events,
+    set_pending_idle_compaction,
+)
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.tool_pruning import tier1_min_headroom
-from mindroom.history.types import PendingIdleCompaction, owner_scope
+from mindroom.history.types import ConversationChangedError, PendingIdleCompaction, owner_scope
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.prompt_cache import prompt_activity_window
 from mindroom.llm.provider import ModelRequest, answering_identity
@@ -52,11 +59,12 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
     from mindroom.config.main import Config
     from mindroom.config.models import IdleCompactionConfig, ModelConfig
     from mindroom.history.session_context import ScopeSessionContext
+    from mindroom.history.summarizer import SummaryChunk
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import (
@@ -149,13 +157,16 @@ def _scheduled_history_limit(metadata: Mapping[str, object]) -> int | None:
     return limit if type(limit) is int and limit >= 0 else None
 
 
-def _cold_retained_runs(runs: Sequence[AnyRunRecord], scheduled_limit: int) -> int:
+def _cold_retained_runs(newest_first: Iterable[AnyRunRecord], scheduled_limit: int) -> list[AnyRunRecord]:
     messages_needed = max(1, scheduled_limit)
-    for kept, run in enumerate(reversed(runs), 1):
+    retained = []
+    for run in newest_first:
+        retained.append(run)
         messages_needed -= sum(not message.is_turn_context for message in run.messages)
         if messages_needed <= 0:
-            return kept
-    return len(runs)
+            break
+    retained.reverse()
+    return retained
 
 
 def _wire_text_bound(value: object) -> int:
@@ -200,15 +211,18 @@ def _ordinary_route(run: AnyRunRecord, model_name: str) -> bool:
     return True
 
 
-def _scheduled_replay_bounds(
+def _scheduled_replay_budgets(  # noqa: C901 - one pass across modern windows and older measurements
     storage: ConversationStore,
     session: ConversationSession,
-    history_settings: ResolvedHistorySettings,
-) -> tuple[int, int | None]:
+) -> dict[int | None, int]:
     # A fold hides payloads from replay, not the routes that will consume the next summary.
     recorded = storage.scheduled_run_metadata(session.session_id, owner_scope(session))
     budgets: dict[tuple[int, str | None, str | None], dict[tuple[int, int], int]] = {}
-    legacy_headroom = None
+    headrooms: dict[int | None, int] = {}
+
+    def bound(cap: int | None, available: int) -> None:
+        headrooms[cap] = min(headrooms.get(cap, available), available)
+
     for answering_alias, metadata in recorded:
         cap = _scheduled_history_limit(metadata)
         if cap == 0 or (cap is None and SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY in metadata):
@@ -245,26 +259,26 @@ def _scheduled_replay_bounds(
                     # Legacy format/last release: scheduled provenance and replay diagnostics through v2026.12.709.
                     # Handling: a measured consumer bounds the mandatory summary, not the optional raw tail.
                     # Coverage: tests/test_idle_compaction.py::test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget
-                    available = input_limit - static
-                    legacy_headroom = available if legacy_headroom is None else min(legacy_headroom, available)
-    tails = {cap: _scheduled_tail_bound(session, history_settings, cap) for cap in {route[0] for route in budgets}}
-    headrooms = [
-        min(windows.values(), default=0) - tail if (tail := tails[cap]) is not None else 0
-        for (cap, *_), windows in budgets.items()
-    ]
-    if legacy_headroom is not None:
-        headrooms.append(legacy_headroom)
-    return max(tails, default=0), min(headrooms, default=None)
+                    bound(None, input_limit - static)
+    for (cap, *_), windows in budgets.items():
+        bound(cap, min(windows.values(), default=0))
+    return headrooms
+
+
+def _scheduled_summary_headroom(
+    session: ConversationSession,
+    history_settings: ResolvedHistorySettings,
+    budgets: Mapping[int | None, int],
+) -> int | None:
+    headrooms = []
+    for cap, budget in budgets.items():
+        tail = 0 if cap is None else _scheduled_tail_bound(session, history_settings, cap)
+        headrooms.append(budget - tail if tail is not None else 0)
+    return min(headrooms, default=None)
 
 
 def _scheduled_summary_bound(summary: str) -> int:
     return _wire_text_bound(compaction_summary_message(summary, run_local=False).content)
-
-
-def _check_scheduled_summary(summary: str, *, headroom: int) -> None:
-    if _scheduled_summary_bound(summary) > headroom:
-        msg = "The summary may exceed the capped schedule's replay budget."
-        raise SummaryBudgetExceededError(msg)
 
 
 def _idle_timing(
@@ -437,7 +451,7 @@ def _idle_replay_budget(
     return None
 
 
-async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared reporting for warm and cold paths
+async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0915 - shared reporting for warm and cold paths
     context: ScopeSessionContext,
     inputs: HistoryPreparationInputs,
     model: ModelProvider,
@@ -446,6 +460,7 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
     idle_threshold: int | None,
     cold_summarizer: Callable[[SummaryUsageRecorder], Awaitable[Summarizer]] | None = None,
     before_request: Callable[[], None] | None = None,
+    redactions: Callable[[tuple[str, ...]], Awaitable[Mapping[str, str | None]]] | None = None,
     on_dispatch: Callable[[], None] | None = None,
     on_commit: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.time,
@@ -486,8 +501,8 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
         checkpoint = outcome.native_checkpoint_anchor
         if checkpoint is not None:
             row_id = checkpoint.summary_row_id
-        elif (summary := session.summary) is not None and summary.row_id is not None:
-            row_id = summary.row_id
+        elif outcome.summary_row_id is not None:
+            row_id = outcome.summary_row_id
         else:
             logger.warning("Idle compaction summary row not loaded", session_id=session.session_id)
             return outcome
@@ -507,12 +522,16 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
             checkpoint_route=checkpoint.route if checkpoint is not None else None,
         )
 
-        def persist(opened: ConversationStore) -> None:
-            if pending_idle_compaction_is_current(opened, session, pending):
-                set_pending_idle_compaction(opened, session=session, pending=pending)
+        def persist(opened: ConversationStore) -> bool:
+            if not pending_idle_compaction_is_current(opened, session, pending):
+                return False
+            set_pending_idle_compaction(opened, session=session, pending=pending)
+            return True
 
         try:
-            await run_session_storage_operation(lambda: storage, persist, session_id=session.session_id)
+            current = await run_session_storage_operation(lambda: storage, persist, session_id=session.session_id)
+            if not current and idle_threshold is None:
+                return outcome
         except Exception:
             logger.exception("Could not persist idle compaction reply entry", session_id=session.session_id)
         tok = last_usage.tokens if last_usage is not None else None
@@ -662,38 +681,64 @@ async def compact_idle_scope(  # noqa: C901, PLR0911, PLR0912, PLR0915 - shared 
             threshold_tokens=trigger,
         )
 
-    scheduled_limit, headroom = await asyncio.to_thread(
-        _scheduled_replay_bounds,
-        storage,
-        session,
-        inputs.history_settings,
-    )
-    if headroom is not None and headroom <= _scheduled_summary_bound(""):
-        skip_cold("capped_replay_headroom_unproven")
-        return None
-    keep_recent_runs = _cold_retained_runs(runs, scheduled_limit)
-    if keep_recent_runs == len(runs):
-        skip_cold("no_foldable_prefix")
-        return None
-    retained = await asyncio.to_thread(
-        estimate,
-        session=replace(session, runs=list(runs[-keep_recent_runs:]), summary=None),
-    )
+    budgets = await asyncio.to_thread(_scheduled_replay_budgets, storage, session)
+    scheduled_limit = max((cap for cap in budgets if cap is not None), default=0)
     # When the static prompt alone reaches the trigger, foreground already treats it as unreachable.
     target = trigger if static_tokens < trigger else limit
-    cap = min(target - static_tokens - retained, limit // 2)
-    if headroom is not None:
-        cap = min(cap, headroom)
-    if cap <= 0:
-        skip_cold("insufficient_headroom")
+
+    def choose_suffix() -> tuple[int, int] | None:
+        wide = len(_cold_retained_runs(reversed(runs), scheduled_limit))
+        for keep in dict.fromkeys((wide, 1)):
+            if keep >= len(runs):
+                continue
+            retained = replace(session, runs=runs[-keep:], summary=None)
+            cap = min(target - static_tokens - estimate(session=retained), limit // 2)
+            headroom = _scheduled_summary_headroom(retained, inputs.history_settings, budgets)
+            if headroom is not None:
+                if headroom <= _scheduled_summary_bound(""):
+                    continue
+                cap = min(cap, headroom)
+            if cap > 0:
+                return keep, cap
         return None
 
+    chosen = await asyncio.to_thread(choose_suffix)
+    if chosen is None:
+        skip_cold("no_foldable_prefix" if len(runs) < 2 else "insufficient_headroom")
+        return None
+    keep_recent_runs, cap = chosen
+
+    scope = owner_scope(session)
+
+    def validate_chunk(chunk: SummaryChunk) -> None:
+        # Read only the newest runs past the proposed fold, not the full remaining backlog.
+        folded_through = chunk.included_runs[-1].run_id
+        remaining = takewhile(lambda run: run.run_id != folded_through, reversed(session.runs))
+        # One extra conversation message keeps a truncated window from importing the leading replay stem.
+        retained = _cold_retained_runs((run for run in remaining if replays_in_scope(run, scope)), scheduled_limit + 1)
+        headroom = _scheduled_summary_headroom(replace(session, runs=retained), inputs.history_settings, budgets)
+        if headroom is not None and _scheduled_summary_bound(chunk.summary) > headroom:
+            msg = "The summary and post-chunk tail may exceed a capped schedule's replay budget."
+            raise SummaryBudgetExceededError(msg)
+
+    async def scrub() -> None:
+        if redactions is not None and await remove_history_of_redacted_events(storage, session, redactions):
+            raise ConversationChangedError
+
+    async def cold_send(_body: Mapping[str, object]) -> None:
+        await scrub()
+        if on_dispatch is not None:
+            on_dispatch()
+        elif before_request is not None:
+            before_request()
+
     return await compact_text(
-        summarizer=replace(await cold_summarizer(on_usage), on_dispatch=on_dispatch),
+        summarizer=replace(await cold_summarizer(on_usage), before_request=before_request, on_send=cold_send),
         threshold_tokens=trigger,
         available_history_budget=history_budget,
         max_summary_tokens=cap,
         before_tokens=before,
         keep_recent_runs=keep_recent_runs,
-        validate_summary=partial(_check_scheduled_summary, headroom=headroom) if headroom is not None else None,
+        validate_chunk=validate_chunk if budgets else None,
+        before_store=scrub,
     )

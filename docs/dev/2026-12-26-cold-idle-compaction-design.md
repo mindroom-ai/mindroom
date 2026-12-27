@@ -13,7 +13,8 @@ See [Idle compaction](../configuration/history.md#idle-compaction) for configura
 - An answering fallback also consumes the saved summary but cannot borrow the prepared route's sizing; skip the fold if there is no usable sizing for the fallback at that cap.
 - A capped schedule's prompt does not set the ordinary route's budget even if both aliases point at the same upstream model.
 - Budget the replacement summary beside the current capped tail and the measured static prompt, without also charging for the summary and tail from the measured request.
-- Keep the largest required raw suffix and skip publication if the recorded consumers do not leave enough provable headroom.
+- Prefer the largest capped raw suffix when it fits, but retain only the newest run if necessary; a raw message limit is a maximum, not a guaranteed minimum.
+- Do not publish a chunk unless its summary fits beside the raw tail that remains after that chunk.
 - This is a guard for observed replay shapes, not a prediction of future schedule prompts or configuration changes.
 - Charge the stored answer's requester and use the currently authorized conversation route and configured summary route, using no alternate route after a failed warm request.
 - Fresh summaries do not warm the reply prefix; the next ordinary reply can incur a cache miss where it starts using the summary.

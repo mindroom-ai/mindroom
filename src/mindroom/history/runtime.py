@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
-    ConversationChangedError,
     compact_scope_history,
     scope_usage_recorder,
 )
@@ -71,6 +70,7 @@ from mindroom.history.types import (
     CompactionLifecycleStatus,
     CompactionMode,
     CompactionReplyOutcome,
+    ConversationChangedError,
     HistoryPreparationInputs,
     HistoryScope,
     HistoryScopeState,

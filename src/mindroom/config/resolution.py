@@ -130,14 +130,8 @@ def _merge_idle_compaction(
     if "enabled" in idle.model_fields_set:
         merged["enabled"] = idle.enabled is True
     else:
-        merged["enabled"] = (
-            (defaults_idle is not None and defaults_idle.enabled)
-            or authored.get("allow_cold") is True
-            or any(
-                authored.get(field) is not None
-                for field in ("idle_seconds", "threshold_tokens", "threshold_percent", "timeout_seconds")
-            )
-        )
+        # Only positive tuning values opt in, not null clears or allow_cold: false.
+        merged["enabled"] = (defaults_idle is not None and defaults_idle.enabled) or any(authored.values())
     return merged
 
 

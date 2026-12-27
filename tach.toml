@@ -1139,7 +1139,7 @@ expose = [
 
 [[interfaces]]
 from = ["mindroom.ai_run_metadata"]
-visibility = ["mindroom.ai", "mindroom.reply_ai_run_progress"]
+visibility = ["mindroom.ai", "mindroom.reply_ai_run_progress", "mindroom.run_storage"]
 expose = ["prepared_context_tokens_from_metadata"]
 
 [[modules]]
@@ -1638,6 +1638,7 @@ depends_on = ["mindroom.llm"]
 visibility = [
     "mindroom.session_storage.summary_rows",
     "mindroom.session_storage.schema",
+    "mindroom.history.idle_compaction",
     "mindroom.history.replay",
     "mindroom.history.storage",
     "mindroom.skill_learning.transcript",
@@ -1908,7 +1909,7 @@ visibility = ["mindroom.loop_hooks"]
 
 [[modules]]
 path = "mindroom.run_storage"
-depends_on = ["mindroom.llm", "mindroom.run_metadata_keys", "mindroom.session_storage.store"]
+depends_on = ["mindroom.ai_run_metadata", "mindroom.llm", "mindroom.run_metadata_keys", "mindroom.session_storage.store"]
 visibility = [
     "mindroom._headless_team",
     "mindroom.ai",
@@ -5982,6 +5983,7 @@ depends_on = [
     "mindroom.run_metadata_keys",
     "mindroom.history.compaction",
     "mindroom.history.replay",
+    "mindroom.history.run_visibility",
     "mindroom.history.runtime",
     "mindroom.history.storage",
     "mindroom.history.summary_call",
@@ -6128,7 +6130,6 @@ depends_on = [
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.native_compaction",
-    "mindroom.session_storage.lanes",
 ]
 visibility = ["mindroom.history.idle_compaction", "mindroom.history.runtime"]
 
@@ -6649,7 +6650,6 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.background_tasks",
     "mindroom.budgets.monitor",
-    "mindroom.history.compaction",
     "mindroom.history.idle_compaction",
     "mindroom.history.policy",
     "mindroom.history.replay",

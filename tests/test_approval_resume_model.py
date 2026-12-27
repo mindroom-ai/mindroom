@@ -9,6 +9,7 @@ execution under a tool context that names no model.
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,7 +18,11 @@ from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
 from mindroom.hooks.decorators import hook
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError
+from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
+from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
+from mindroom.run_metadata_keys import AI_RUN_METADATA_KEY, PREPARED_HISTORY_MODEL_RUN_METADATA_KEY
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.access_schema_support import with_responder_access
@@ -32,8 +37,9 @@ from tests.delegation_helpers import (
     respond_team,
     resume,
     resume_team,
+    stored_run,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.support.plugins import publish_hook_plugin
 
@@ -165,6 +171,73 @@ async def test_a_team_approval_resume_carries_the_team_s_model_on_its_calls(
 
     assert isinstance(result, CompletedApprovalRun)
     assert seen_models == [("writer", "lead")]
+
+
+@pytest.mark.parametrize("entity", ["code", "squad"])
+async def test_approval_resume_fallback_preserves_the_prepared_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entity: str,
+) -> None:
+    """A resumed fallback answers the saved request but didn't prepare or measure its replay."""
+    config = _config(tmp_path)
+    paths = _runtime_paths(tmp_path)
+    identity = ToolExecutionIdentity("matrix", entity, REQUESTER, ROOM, THREAD, THREAD, "session")
+    prepared = "writer" if entity == "code" else "lead"
+    fallback = ScriptedModel([answer("Fallback completed the report.")])
+    config.models["overflow"] = ModelConfig(provider="openai", id="overflow-model")
+
+    async def reject() -> None:
+        msg = "Synthetic quota rejection after approval"
+        raise ProviderError(msg, provider="openai", code=QUOTA_EXHAUSTED)
+
+    code = ScriptedModel([calls(tool_call("write_report", "call-1"))])
+    leader = ScriptedModel([calls(tool_call("delegate_task_to_member", "member", member_id="code", task="Write it"))])
+    primary = code if entity == "code" else leader
+    wrapped = WrappedProvider(
+        primary,
+        partial(
+            fallback_stream,
+            model_name=prepared,
+            chain=[ChainModel("overflow", 64_000, lambda: fallback, entity)],
+            cooldown_key=f"approval-prepared-{entity}",
+        ),
+    )
+    ScriptedAgents({"code": wrapped if entity == "code" else code}, team=wrapped).install(monkeypatch)
+    options = {"config": config, "runtime_paths": paths, "identity": identity}
+
+    with registered_report_tool():
+        start = respond if entity == "code" else respond_team
+        paused = await start(entity, "Write the report", **options)
+        assert isinstance(paused, PausedAttempt)
+        before = stored_run(entity, paused.run_id, **options)
+        assert before.model_name == prepared
+        assert before.metadata is not None
+        assert AI_RUN_METADATA_KEY in before.metadata
+        assert PREPARED_HISTORY_MODEL_RUN_METADATA_KEY not in before.metadata
+        approvals = approval_calls_for(paused, default_agent="code", toolkit_names={"write_report": "report"})
+        decisions = {call.tool_call_id: True for call in approvals}
+        primary.turns[:] = [[Await(reject)]]
+        if entity == "code":
+            result = await resume(
+                approval_executor(config, paths),
+                paused,
+                approvals,
+                agent_name=entity,
+                **options,
+                decisions=decisions,
+            )
+        else:
+            code.turns[:] = [answer("The member wrote the report.")]
+            result = await resume_team(entity, paused, approvals, **options, decisions=decisions)
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert len(fallback.requests) == 1
+    after = stored_run(entity, paused.run_id, **options)
+    assert after.model_name == "overflow"
+    assert after.metadata is not None
+    assert after.metadata[AI_RUN_METADATA_KEY] == before.metadata[AI_RUN_METADATA_KEY]
+    assert after.metadata[PREPARED_HISTORY_MODEL_RUN_METADATA_KEY] == prepared
 
 
 async def test_resume_rewrites_original_messages_and_keeps_the_continuation_count(

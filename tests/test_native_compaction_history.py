@@ -22,7 +22,6 @@ from mindroom.config.agent import TeamConfig
 from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, ModelConfig
 from mindroom.config.resolution import entity_model_name
 from mindroom.history import native_checkpoint
-from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import compact_idle_scope
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native import (
@@ -49,6 +48,7 @@ from mindroom.history.types import (
     CompactionLifecycleFailure,
     CompactionLifecycleStart,
     CompactionOutcome,
+    ConversationChangedError,
     HistoryScope,
     ScopeSummary,
     with_force_compaction,

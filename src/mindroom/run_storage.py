@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from mindroom.ai_run_metadata import prepared_context_tokens_from_metadata
 from mindroom.llm.events import RunFinished
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.run_metadata_keys import PREPARED_HISTORY_MODEL_RUN_METADATA_KEY
@@ -124,9 +125,18 @@ def without_terminal_record(kind: type[RunRecord | TeamRunRecord], name: str) ->
     return RuntimeError(f"{entity} run {name!r} ended without its terminal record")
 
 
+def resumed_prepared_history_model(record: AnyRunRecord) -> str | None:
+    """Recover the route whose replay was measured before an approval pause."""
+    prepared = (record.metadata or {}).get(PREPARED_HISTORY_MODEL_RUN_METADATA_KEY)
+    if isinstance(prepared, str) and prepared:
+        return prepared
+    # A pause without a separate prepared route measured the route it paused on.
+    return (record.model_name or None) if prepared_context_tokens_from_metadata(record.metadata) is not None else None
+
+
 def persist_into[R: AnyRunRecord](
     terminal: TerminalRecord[R] | None,
-    storage: RunStorage | None,
+    storage: RunStorage,
     *,
     on_saved: Callable[[AnyRunRecord], Awaitable[None]] | None = None,
 ) -> Persist[AnyRunRecord]:
@@ -144,27 +154,22 @@ def persist_into[R: AnyRunRecord](
             usage_kind=storage.usage_kind,
             on_saved=on_saved,
         )
-        if storage is not None and storage.store is not None
+        if storage.store is not None
         else None
     )
 
     async def persist(record: AnyRunRecord) -> None:
         if (
-            storage is not None
-            and (prepared := storage.prepared_history_model) is not None
+            (prepared := storage.prepared_history_model) is not None
             and record.model_name != prepared
-            and (terminal is None or isinstance(record, terminal.kind))
+            and record.parent_run_id is None
         ):
             record.metadata = {**(record.metadata or {}), PREPARED_HISTORY_MODEL_RUN_METADATA_KEY: prepared}
-        if (
-            storage is not None
-            and storage.before_persist is not None
-            and (pending := storage.before_persist(record)) is not None
-        ):
+        if storage.before_persist is not None and (pending := storage.before_persist(record)) is not None:
             await pending
         if terminal is not None:
             terminal.keep(record)
-        if storage is not None and storage.telemetry is not None:
+        if storage.telemetry is not None:
             storage.telemetry.observe(record)
         if store_persist is not None:
             await store_persist(record)
@@ -177,6 +182,7 @@ __all__ = [
     "TerminalRecord",
     "bind_turn_session",
     "persist_into",
+    "resumed_prepared_history_model",
     "scope_run_storage",
     "without_terminal_record",
 ]
