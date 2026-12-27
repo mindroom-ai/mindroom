@@ -55,14 +55,13 @@ from mindroom.providers.openai.schema import strict_response_schema
 from mindroom.providers.openai.settings import CODEX_REJECTED_FIELDS
 from mindroom.providers.openai.tool_ids import reformat_tool_call_ids
 from mindroom.providers.openai.tool_search import request_params_with_deferred_tool_search
-from mindroom.providers.tool_policy import disable_tool_selection, disables_tools
+from mindroom.providers.tool_policy import disable_tool_selection
 from mindroom.providers.wire_options import merge_headers
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindroom.llm.errors import ProviderError
-    from mindroom.llm.media import Video
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, StreamEvent, ToolSpec
     from mindroom.providers.openai.settings import ResponsesSettings
@@ -76,7 +75,6 @@ __all__ = [
     "conversation_digest",
     "is_heartbeat_event",
     "replays_encrypted_state",
-    "request_has_hosted_video",
     "request_replay",
     "request_store",
     "responses_request_kwargs",
@@ -107,33 +105,15 @@ class ResponsesWire:
     default_instructions: str
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
-    hosted_video: bool = False
-
-
-def request_has_hosted_video(wire: ResponsesWire, request: ModelRequest) -> bool:
-    """Whether the typed input needs temporary hosted video references."""
-    return (
-        wire.hosted_video
-        and not disables_tools(request.tool_choice)
-        and not request.compact_on_demand
-        and any(message.videos for message in request.messages if message.role in {"user", "system"})
-    )
+    inline_audio: bool = False
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
     """Return the request's storage setting; native compaction replays self-contained history, never stored."""
-    if (
-        request.native_compaction is not None
-        or request.live_vision is not None
-        or request_has_hosted_video(wire, request)
-    ):
-        return False
-    return wire.store
+    return False if request.native_compaction is not None or request.live_vision is not None else wire.store
 
 
 # --- Input ----------------------------------------------------------------------------------------------------
-
-type _VideoInput = Literal["hosted", "inline", "omit"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -154,8 +134,6 @@ class ResponsesReplay:
     encrypted_owner: str | None = None
     # Maps the in-memory wire parts to canonical File IDs without embedding those IDs in the request body.
     inline_file_ids: dict[int, str] | None = field(default=None, compare=False, repr=False)
-    # Only dispatch tracks these parts for temporary upload; neither a path nor a provider ID goes in the log.
-    video_uploads: list[tuple[dict[str, Any], Video]] | None = field(default=None, compare=False, repr=False)
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -299,50 +277,14 @@ def request_replay(
     )
 
 
-def _prompt_media(
-    message: Message,
-    provider: str,
-    replay: ResponsesReplay,
-    *,
-    video_input: _VideoInput,
-) -> list[dict[str, Any]]:
-    media = [
-        part for image in message.images or () if (part := responses_image_part(image, provider=provider)) is not None
-    ]
-    media.extend(
-        part for audio in message.audio or () if (part := responses_audio_part(audio, provider=provider)) is not None
-    )
-    if video_input == "omit" and message.videos:
-        media.append(
-            {
-                "type": "input_text",
-                "text": "[Video not inspected; hosted video reading is disabled.]",
-            },
-        )
-    for video in message.videos or ():
-        if video_input == "hosted":
-            part = {"type": "input_video_reference", "execution": "server"}
-            media.append(part)
-            if replay.video_uploads is not None:
-                replay.video_uploads.append((part, video))
-        elif video_input == "inline" and (part := responses_video_part(video, provider=provider)) is not None:
-            media.append(part)
-    for file in message.files or ():
-        if (part := responses_file_part(file, provider=provider)) is not None:
-            media.append(part)
-            if replay.inline_file_ids is not None and "file_data" in part:
-                replay.inline_file_ids[id(part)] = file.id
-    return media
-
-
 def _prompt_item(
     message: Message,
     provider: str,
-    replay: ResponsesReplay,
+    inline_file_ids: dict[int, str] | None,
     *,
-    video_input: _VideoInput,
+    inline_audio: bool,
 ) -> dict[str, Any]:
-    """Return a system or user message and append its media in canonical order."""
+    """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
     if isinstance(content := message.content, list):
         # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
@@ -352,20 +294,28 @@ def _prompt_item(
         ]
     elif content is not None:
         item["content"] = content
-    media = _prompt_media(message, provider, replay, video_input=video_input)
-    if media or message.files or (message.images and isinstance(message.content, str)):
+    audio = message.audio if inline_audio else None
+    audio_parts = [part for clip in audio or () if (part := responses_audio_part(clip, provider=provider)) is not None]
+    images = message.images if isinstance(content, str) or audio_parts else None
+    media = [
+        *(part for image in images or () if (part := responses_image_part(image, provider=provider)) is not None),
+        *audio_parts,
+        *(
+            part
+            for video in message.videos or ()
+            if (part := responses_video_part(video, provider=provider)) is not None
+        ),
+    ]
+    if images or media or message.files:
         content = item.get("content")
-        # An image-only message needs no synthetic text, unlike the older file and video shapes.
-        if not isinstance(content, list):
-            content = (
-                [{"type": "input_text", "text": content or ""}]
-                if content is not None or message.files or message.videos
-                else []
-            )
-        item["content"] = [
-            *content,
-            *media,
-        ]
+        parts: list[Any] = [*content] if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]
+        parts.extend(media)
+        for file in message.files or ():
+            if (part := responses_file_part(file, provider=provider)) is not None:
+                parts.append(part)
+                if inline_file_ids is not None and "file_data" in part:
+                    inline_file_ids[id(part)] = file.id
+        item["content"] = parts
     return item
 
 
@@ -386,7 +336,7 @@ def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> l
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
-def _input_items(replay: ResponsesReplay, provider: str, *, video_input: _VideoInput) -> list[Any]:
+def _input_items(replay: ResponsesReplay, provider: str, *, inline_audio: bool) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
     Another provider's calls carry ids outside the Responses rule, so every message converts after the ids are
@@ -397,7 +347,7 @@ def _input_items(replay: ResponsesReplay, provider: str, *, video_input: _VideoI
     items: list[Any] = []
     for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from):
         if message.role in {"user", "system"}:
-            items.append(_prompt_item(message, provider, replay, video_input=video_input))
+            items.append(_prompt_item(message, provider, replay.inline_file_ids, inline_audio=inline_audio))
         elif message.role == "tool":
             result = tool_result_view(message)
             if result.call_id:
@@ -440,13 +390,13 @@ def _responses_input(
     cache_system_prompt: bool,
     explicit_breakpoint: bool,
     provider: str,
-    video_input: _VideoInput = "inline",
+    inline_audio: bool = False,
 ) -> list[Any]:
     """Return the ``input`` items for one request.
 
     ``provider`` names the adapter in the error for an attachment file that cannot be read.
     """
-    formatted = _input_items(replay, provider, video_input=video_input)
+    formatted = _input_items(replay, provider, inline_audio=inline_audio)
     if cache_system_prompt and explicit_breakpoint:
         formatted = _with_system_prefix_breakpoint(formatted)
     return formatted
@@ -491,22 +441,6 @@ def _with_encrypted_reasoning(params: dict[str, Any]) -> None:
     if _ENCRYPTED_REASONING not in include:
         include.append(_ENCRYPTED_REASONING)
     params["include"] = include
-
-
-def _add_hosted_video_tool(params: dict[str, Any]) -> None:
-    """Keep the effective tool list and prevent storing a response with expiring references."""
-    extra_body = dict(params.get("extra_body") or {})
-    tools: list[dict[str, Any]] = list(extra_body.pop("tools", params.get("tools")) or ())
-    if not any(
-        isinstance(tool, dict) and tool.get("type") == "video_read" and tool.get("execution") == "server"
-        for tool in tools
-    ):
-        tools.append({"type": "video_read", "execution": "server"})
-    extra_body.pop("store", None)
-    params.update(tools=tools, store=False, extra_body=extra_body)
-    # Authors may override include in extra_body; it still needs the stateless reasoning field.
-    if "include" in extra_body:
-        _with_encrypted_reasoning(extra_body)
 
 
 def _codex_params(
@@ -623,11 +557,10 @@ def responses_request_kwargs(
     # ``store`` in request_params already became the route's storage setting.
     params.update({key: value for key, value in (settings.request_params or {}).items() if key != "store"})
     _add_replay_policy(params, request)
-    params = request_params_with_deferred_tool_search(params, request.deferred_tools.names)
-    hosted_video = request_has_hosted_video(wire, request)
-    if hosted_video:
-        _add_hosted_video_tool(params)
-    params = disable_tool_selection(params, request.tool_choice)
+    params = disable_tool_selection(
+        request_params_with_deferred_tool_search(params, request.deferred_tools.names),
+        request.tool_choice,
+    )
     if wire.route == "codex":
         _codex_params(params, settings, wire, codex_home=codex_home)
     if request.overrides.plain_text:
@@ -639,7 +572,7 @@ def responses_request_kwargs(
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
         provider=provider,
-        video_input="hosted" if hosted_video else "omit" if wire.hosted_video else "inline",
+        inline_audio=wire.inline_audio,
     )
     if request.compact_on_demand:
         formatted_input.append({"type": "compaction_trigger"})
@@ -752,7 +685,6 @@ class ResponsesStream:
     native_compaction: NativeCompactionReplay | None
     conversation_digest: str
     sent_messages: Sequence[Message] = field(default=(), kw_only=True)
-    hosted_video: bool = False
     encrypted_replay_reset: str | None = None
     encrypted_owner: str | None = None
     compact_on_demand: bool = False
@@ -886,16 +818,7 @@ class ResponsesStream:
         selected = (
             [item for item in final_output if isinstance(item, Mapping)] if isinstance(final_output, list) else []
         )
-        raw_items = selected or [self._items[index] for index in sorted(self._items)]
-        if self.hosted_video:
-            # Hosted reads can contain temporary IDs and raw samples. Their reasoning and checkpoints cannot replay
-            # without the original read results, so keep the canonical answer and function calls instead.
-            raw_items = [
-                item
-                for item in raw_items
-                if item.get("type") in {"message", "function_call", "tool_search_call", "tool_search_output"}
-            ]
-        items = [_replay_item(item) for item in raw_items]
+        items = [_replay_item(item) for item in selected or [self._items[index] for index in sorted(self._items)]]
         # A checkpoint is native-compaction state, which only a completed response records.
         output = [item for item in items if item.get("type") != "compaction"]
         if parts.status != "completed":

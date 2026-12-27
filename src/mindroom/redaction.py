@@ -705,9 +705,6 @@ def _redacted_capability_path(host: str, path: str) -> str | None:
         return f"/{REDACTED}"
     if host == "graph.microsoft.com" and "/shares/" in path:
         return _GRAPH_SHARE_ID_PATTERN.sub(f"/shares/{REDACTED}", path)
-    # The HTTP client logs DELETE URLs for temporary hosted video uploads.
-    if host == "api.openai.com" and path.startswith("/v1/files/"):
-        return f"/v1/files/{REDACTED}"
     return None
 
 

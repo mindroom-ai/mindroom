@@ -470,19 +470,31 @@ async def test_get_attachment_view_rejects_unusable_images(tmp_path: Path, case:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["audio", "video"])
+@pytest.mark.parametrize(
+    ("kind", "filename", "mime_type", "wire_mime"),
+    [
+        pytest.param("audio", "sound.mp3", None, "audio/mpeg", id="audio"),
+        pytest.param("audio", "sound.m4a", "application/octet-stream", "audio/mp4", id="audio-generic"),
+        pytest.param("video", "clip.mp4", None, "video/mp4", id="video"),
+    ],
+)
 @pytest.mark.parametrize("rejected", [False, True])
 async def test_native_attachment_has_same_id_and_bytes_after_model_delivery(
     tmp_path: Path,
     kind: Literal["audio", "video"],
+    filename: str,
+    mime_type: str | None,
+    wire_mime: str,
     rejected: bool,
 ) -> None:
     """Native delivery and provider rejection both leave the original retained bytes accessible by ID."""
-    sample = tmp_path / ("sound.wav" if kind == "audio" else "clip.mp4")
-    original = b"RIFF-test-audio" if kind == "audio" else b"test-video"
+    sample = tmp_path / filename
+    original = b"original media bytes"
     sample.write_bytes(original)
-    record = register_local_attachment(tmp_path, sample, kind=kind, attachment_id="att_sample")
+    record = register_local_attachment(tmp_path, sample, kind=kind, attachment_id="att_sample", mime_type=mime_type)
     assert record is not None
+    assert record.mime_type == mime_type
+    assert record.local_path.suffix == ".bin"
     audio, images, files, videos = attachment_records_to_media([record])
     message = Message(
         role="user",
@@ -505,7 +517,7 @@ async def test_native_attachment_has_same_id_and_bytes_after_model_delivery(
         ModelRequest(messages=[message]),
     )
 
-    assert sends(wire.body(0), original)
+    assert f"data:{wire_mime};base64,{base64.b64encode(original).decode()}" in json.dumps(wire.body(0))
     assert record.attachment_id in json.dumps(wire.body(0))
     assert len(wire.requests) == (2 if rejected else 1)
     if rejected:

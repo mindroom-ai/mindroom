@@ -747,16 +747,9 @@ def _build_responses(
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
     fixed_model_id = sent_model_id or ""
-    official_openai = route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT
-    inline_audio = fixed_model_id == "gpt-6.3-astra" and (official_openai or endpoint == CODEX_BASE_URL)
-    hosted_video = (
-        inline_audio
-        and official_openai
-        # The Files API is not eligible for Zero Data Retention.
-        and store is not False
-        and "zdr" not in model_config.tags
-        and settings.effective_body_field("tool_choice") != "none"
-        and not settings.has_body_overrides(("input", "previous_response_id", "conversation", "background"))
+    inline_audio = fixed_model_id == "gpt-6.3-astra" and (
+        (route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT)
+        or (route_key == "codex" and endpoint == CODEX_BASE_URL)
     )
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
@@ -778,9 +771,8 @@ def _build_responses(
     )
     capabilities = Capabilities(
         structured_output="native",
-        omitted_media=frozenset(
-            kind for kind, enabled in (("audio", inline_audio), ("video", openrouter or hosted_video)) if not enabled
-        ),
+        # Official hosted video cannot share a request with client-side function tools.
+        omitted_media=frozenset({"audio"} if openrouter else {"video"} if inline_audio else {"audio", "video"}),
         media_protocol="responses",
         url_media=frozenset({"file", "image"}),
         live_screen=supports_live_image(identity, settings),
@@ -797,7 +789,7 @@ def _build_responses(
         explicit_breakpoint=wire_route == "openai" and _supports_explicit_breakpoint(fixed_model_id, endpoint),
         default_instructions=settings.default_instructions or runtime.codex_default_instructions,
         reset_scope=reset_scope,
-        hosted_video=hosted_video,
+        inline_audio=inline_audio,
     )
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)

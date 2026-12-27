@@ -133,15 +133,6 @@ def test_redact_sensitive_text_redacts_sharepoint_tempauth_download_urls() -> No
     )
 
 
-def test_redact_sensitive_text_hides_openai_file_ids_in_http_logs() -> None:
-    """HTTP logs report the cleanup status without retaining the temporary hosted file ID."""
-    line = 'HTTP Request: DELETE https://api.openai.com/v1/files/file-example "HTTP/1.1 200 OK"'
-
-    assert redact_sensitive_text(line) == (
-        f'HTTP Request: DELETE https://api.openai.com/v1/files/{REDACTED} "HTTP/1.1 200 OK"'
-    )
-
-
 def test_redact_sensitive_text_redacts_personal_onedrive_download_paths_in_header_dumps() -> None:
     """A personal OneDrive download URL carries its credential in the path, also in httpcore's header logs."""
     line = (

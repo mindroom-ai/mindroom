@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING
 
-from mindroom.llm.media import Audio, File, Image, Video
+from mindroom.llm.media import Audio, File, Image, Video, named_audio_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.timing import emit_elapsed_timing
 
@@ -33,11 +33,15 @@ def attachment_records_to_media(
         if not record.local_path.is_file():
             continue
         if record.kind == "audio":
+            mime_type = record.mime_type
+            if mime_type in {None, "application/octet-stream"}:
+                # Retention may store the bytes in a .bin even when the sender's filename names an audio format.
+                mime_type = named_audio_mime_type(record.filename or "") or mime_type
             audio.append(
                 Audio(
                     id=record.attachment_id,
                     filepath=str(record.local_path),
-                    mime_type=record.mime_type,
+                    mime_type=mime_type,
                 ),
             )
         elif record.kind == "image":
