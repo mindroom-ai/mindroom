@@ -16,7 +16,7 @@ import nio
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.custom_tools.ui_destinations import search_ui_destinations, validate_ui_destination
+from mindroom.custom_tools.ui_destinations import search_ui_destinations, ui_settings_sections, validate_ui_destination
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
@@ -216,9 +216,13 @@ class ChatUITools(Toolkit):
         super().__init__(name="chat_ui", tools=tools)
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Allow redirecting canvas state reads while keeping UI actions lean."""
+        """Offer the catalog's Settings sections and allow redirecting canvas state reads."""
         if function.name == "read_canvas_state":
             return replace(function, offer_output_path=True)
+        if function.name == "open_settings":
+            properties = function.parameters["properties"]
+            properties = {**properties, "section": {**properties["section"], "enum": ui_settings_sections()}}
+            return replace(function, parameters={**function.parameters, "properties": properties})
         return function
 
     @property

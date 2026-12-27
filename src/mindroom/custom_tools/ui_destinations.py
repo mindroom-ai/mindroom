@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ValidatedDestination",
     "search_ui_destinations",
+    "ui_settings_sections",
     "validate_ui_destination",
 ]
 
@@ -306,6 +307,17 @@ def _load_catalog() -> _Catalog:
     """Load the wheel's checked-in static data once, with no access to a client or network."""
     resource = files("mindroom.custom_tools").joinpath(_CATALOG_FILE)
     return _parse_catalog(resource.read_text(encoding="utf-8"))
+
+
+def ui_settings_sections() -> list[str]:
+    """List open_settings section values, including aliases but not focused tiles."""
+    return sorted(
+        destination.removeprefix("settings/")
+        for entry in _load_catalog().destinations
+        if entry.auto_openable and not entry.fixed_params
+        for destination in (entry.id, *entry.aliases)
+        if destination.startswith("settings/")
+    )
 
 
 def _active_settings_target(catalog: _Catalog, params: Mapping[str, str]) -> str:

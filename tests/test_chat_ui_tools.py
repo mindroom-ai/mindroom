@@ -28,6 +28,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_access import validate_tool_arguments
 from mindroom.tool_system.toolkits import toolkit_function_names
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from tests.agent_tool_helpers import toolkit_offers
@@ -380,8 +381,10 @@ async def test_open_settings_emits_each_supported_section(tmp_path: Path, sectio
     """Every documented settings destination must survive into the wire payload unchanged."""
     context = _context(tmp_path)
 
+    function = toolkit_offers(ChatUITools(), "open_settings")
+    validate_tool_arguments(function, {"section": section})
     with tool_runtime_context(context):
-        result = json.loads(await ChatUITools().open_settings(section=section))
+        result = json.loads(await function.entrypoint(section=section))
 
     content = _sent_content(context)
     assert content["io.mindroom.ui_action"] == {
@@ -395,6 +398,22 @@ async def test_open_settings_emits_each_supported_section(tmp_path: Path, sectio
     }
     assert result["status"] == "ok"
     assert result["event_id"] == "$ui-action"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"setting": None},
+        {"section": "appearance", "setting": "theme"},
+        {"section": "connections", "setting": "connectedAccounts"},
+        {"section": "server-accounts"},
+    ],
+    ids=["default", "null-setting", "canonical-focus", "alias-focus", "new-section"],
+)
+def test_open_settings_schema_keeps_supported_catalog_calls(arguments: dict[str, object]) -> None:
+    """The scheduler's argument schema accepts default, focused, aliased and canonical Settings calls."""
+    validate_tool_arguments(toolkit_offers(ChatUITools(), "open_settings"), arguments)
 
 
 @pytest.mark.asyncio

@@ -2926,7 +2926,35 @@
           "type": "object",
           "properties": {
             "section": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "about",
+                "account",
+                "appearance",
+                "apple-watch",
+                "archived-rooms",
+                "chats",
+                "computers",
+                "connections",
+                "developer",
+                "developer-tools",
+                "devices",
+                "emojis-stickers",
+                "general",
+                "language",
+                "local-mindroom",
+                "mac",
+                "mindroom",
+                "mindroom.local-mindroom",
+                "notifications",
+                "plugins",
+                "privacy",
+                "server-accounts",
+                "shell",
+                "sidebar",
+                "storage",
+                "thisMac"
+              ]
             },
             "setting": {
               "type": "string"

@@ -3438,10 +3438,26 @@ async def test_cancelled_task_runs_nothing_and_offers_no_other_way(
 
 
 @pytest.mark.asyncio
-async def test_misspelled_argument_is_refused_when_scheduling() -> None:
-    """An argument the tool does not take is refused up front instead of failing after the approval is spent."""
-    context = _tool_context(_gated_config())
+@pytest.mark.parametrize(
+    ("tool_name", "arguments_json"),
+    [
+        ("post_slack_message", '{"channel": "U1", "txet": "typo"}'),
+        ("open_settings", '{"section": "notifcations"}'),
+    ],
+    ids=["argument-name", "settings-section"],
+)
+async def test_misspelled_argument_is_refused_when_scheduling(tool_name: str, arguments_json: str) -> None:
+    """An invalid argument is refused up front, before posting an approval card."""
+    context = _tool_context(_gated_config(tool_name))
     request = AsyncMock(return_value=True)
+    agent = (
+        _live_agent()
+        if tool_name == "post_slack_message"
+        else _live_agent(
+            toolkit=ChatUITools(),
+            toolkit_name="chat_ui",
+        )
+    )
 
     with (
         scheduled_call_approvals(request_scheduled_call_approval=request),
@@ -3449,9 +3465,48 @@ async def test_misspelled_argument_is_refused_when_scheduling() -> None:
         _responders(context.config, "general"),
         pytest.raises(SchedulingError, match="current parameters"),
     ):
-        await _schedule_from_tool(arguments_json='{"channel": "U1", "txet": "typo"}')
+        await agent.call(
+            "schedule_tool_call",
+            tool_name=tool_name,
+            arguments_json=arguments_json,
+            execute_at="2030-01-02T09:00:00-05:00",
+            description="Misspelled argument",
+        )
 
     request.assert_not_awaited()
+    context.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invalid_stored_settings_section_does_not_spend_scheduled_approval(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """A previously stored invalid section is refused by the live tool's schema before claiming its approval."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    binding = replace(
+        _binding(),
+        toolkit_name="chat_ui",
+        tool_name="open_settings",
+        arguments_json=canonical_arguments({"section": "notifcations"}),
+    )
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=False,
+        )
+        assert (await _decide(manager, "approved", scheduled_scope=EXACT_ARGUMENTS)).consumed
+        assert await _arm(manager) == "armed"
+
+        result = await _run(manager, _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui"))
+
+        assert "current parameters" in _failed_answer(result)
+        assert await _binding_column(journal, "consumed_at_ns") is None
+    finally:
+        await manager.shutdown()
 
 
 @pytest.mark.asyncio
