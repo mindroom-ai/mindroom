@@ -21,7 +21,7 @@ from mindroom.llm.errors import (
     incomplete_stream_error,
 )
 from mindroom.llm.message_meta import ModelProvenance
-from mindroom.llm.messages import media_items, stored_tool_call, system_text, tool_result_view
+from mindroom.llm.messages import is_own_model_message, media_items, stored_tool_call, system_text, tool_result_view
 from mindroom.llm.provider import Capabilities, ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, UsageReported
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.assistant_turn import TurnTimer, finished_turn
@@ -324,6 +324,15 @@ class UltraProvider:
     def request_tokens(self, request: ModelRequest, *, start: int = 0) -> int:
         """Estimate the portable text and tool context without credential access."""
         return route_request_tokens(self.token_counter, request, start, plain_request_parts, media_messages=())
+
+    def validate_approval_resume(self, messages: Sequence[Message]) -> None:
+        """Use the paused answer's saved replay generation to authorize the resume, not just the next request."""
+        _authorize(self.model_name, self.config, self.paths, self.execution_identity)
+        answer = next((message for message in reversed(messages) if is_own_model_message(message)), None)
+        replay = _object((answer.provider_data or {}).get(ULTRA_AUTH_MODE)) if answer is not None else {}
+        if replay.get("generation") != self.generation or self.login.generation() != self.generation:
+            msg = "The Google AI Ultra login changed or expired; start a new turn."
+            raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream text, thought summaries and completed function calls without server-side state."""

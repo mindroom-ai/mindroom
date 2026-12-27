@@ -225,8 +225,11 @@ class OwnerLogin:
         raise _sign_in_required()
 
     def generation(self) -> str | None:
-        """Read the current login's generation without needing its tokens on the caller's stack."""
-        return grant.generation if (grant := self._read()) is not None else None
+        """Read the unexpired login's generation without exposing its tokens to the caller."""
+        grant = self._read()
+        if grant is None or (grant.refresh_until is not None and grant.refresh_until <= time.time()):
+            return None
+        return grant.generation
 
     def status(self) -> str:
         """Report local status without making or exposing a token request."""

@@ -36,7 +36,7 @@ from mindroom.providers.credentials import (
     resolve_api_key_reference,
 )
 from mindroom.providers.extra_kwargs import reject_unsupported_extra_kwargs, settings_from_extra_kwargs, settings_keys
-from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.gemini.settings import ULTRA_AUTH_MODE, GeminiSettings
 from mindroom.providers.github_copilot.settings import GitHubCopilotSettings
 from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.providers.pipeline.fallback import FallbackEligibility
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -94,6 +95,7 @@ __all__ = [
     "fallback_eligibility",
     "model_token_counter",
     "supports_tool_free_requests",
+    "validate_ultra_approval_resume",
 ]
 
 logger = get_logger(__name__)
@@ -144,6 +146,23 @@ def supports_tool_free_requests(model: ModelConfig, paths: RuntimePaths) -> bool
         cached = settings.cached_content if settings.cached_content is not None else generation.get("cached_content")
         return not (cached or generation.get("cachedContent") or settings.effective_http_extra_body())
     return True
+
+
+async def validate_ultra_approval_resume(provider: ModelProvider, paused: AnyRunRecord) -> None:
+    """Reject an approval resume that crosses into or out of Ultra, or changes its model or login."""
+    identity = provider.identity
+    if ULTRA_AUTH_MODE not in (paused.model_provider, identity.provider):
+        return
+    while isinstance(provider, WrappedProvider):
+        provider = provider.inner
+
+    from mindroom.providers.gemini.ultra import UltraProvider  # noqa: PLC0415
+
+    saved_route = (paused.model_provider, paused.model)
+    if saved_route != (identity.provider, identity.id) or not isinstance(provider, UltraProvider):
+        msg = "The Google AI Ultra route changed; start a new turn."
+        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
+    await asyncio.to_thread(provider.validate_approval_resume, paused.messages)
 
 
 def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family

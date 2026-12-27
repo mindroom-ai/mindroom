@@ -1485,6 +1485,21 @@ async def test_openrouter_request_params_authorization_and_x_api_key_overrides(
     assert by_id["openrouter:custom"].model_keys == ("or_conflict", "or_unreadable_xkey")
 
 
+def test_google_ai_ultra_is_not_a_paid_gemini_account(tmp_path: Path) -> None:
+    """Even for the same upstream model ID, only the paid alias and usage key belong to the paid account."""
+    config = Config(
+        models={
+            "ultra": ModelConfig(provider="gemini", id="gemini-4-neon", extra_kwargs={"auth_mode": "google_ai_ultra"}),
+            "paid": ModelConfig(provider="google", id="gemini-4-neon"),
+        },
+    )
+    [account] = discover_accounts(config, test_runtime_paths(tmp_path))
+    assert account.id == "google:default"
+    assert account.probe_kind == "payg"
+    assert account.model_keys == ("paid",)
+    assert account.usage_keys == {("Google", "gemini-4-neon")}
+
+
 @pytest.mark.asyncio
 async def test_payg_models_group_by_provider_route_without_leaking_secrets(
     tmp_path: Path,

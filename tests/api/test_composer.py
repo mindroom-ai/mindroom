@@ -265,6 +265,22 @@ async def test_status_checks_models_and_local_credentials_without_building(
     api.build.assert_not_called()
 
 
+@pytest.mark.parametrize("choice", [None, "ultra"])
+async def test_composer_does_not_offer_google_ai_ultra(api: _Api, choice: str | None) -> None:
+    """The disabled route cannot edit drafts, even when a different, usable alias is configured."""
+    ultra = {"provider": "google", "id": "gemini-4-neon", "extra_kwargs": {"auth_mode": "google_ai_ultra"}}
+    api.publish(
+        models={"default": _PRIMARY, "other": _PRIMARY, choice or "default": ultra},
+        defaults={"composer_edit_model": choice},
+    )
+    status = await api.request("GET")
+    assert status.status_code == 200
+    assert (status.json()["enabled"], status.json()["model"]) == (False, None)
+    response = await api.request("POST")
+    assert response.status_code == 503
+    api.build.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("provider", "variable"),
     [("anthropic", "ANTHROPIC_AUTH_TOKEN"), ("google", "GEMINI_API_KEY")],

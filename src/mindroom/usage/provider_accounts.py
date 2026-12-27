@@ -236,7 +236,7 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
 
     for model_key in sorted(config.models):
         mc = config.models[model_key]
-        if is_user_scoped_codex_model(mc):
+        if mc.uses_google_ai_ultra or is_user_scoped_codex_model(mc):
             continue
         route, identity, extra = provider_route(mc.provider), model_identity(mc), mc.extra_kwargs or {}
         if route == "codex":

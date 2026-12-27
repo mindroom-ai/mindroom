@@ -1422,6 +1422,7 @@ async def _prepare_paused_agent_run(
     ) -> AsyncIterator[RunEvent]:
         if paused.before_resume is not None:
             await paused.before_resume(build)
+        await provider_registry.validate_ultra_approval_resume(inputs.spec.model, record)
         validate_approval_tool_owners(
             tool_owners_by_agent(build),
             tuple(call for call in paused.calls if call.approved),
