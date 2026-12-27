@@ -1714,7 +1714,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | `MATRIX_REGISTRATION_SHARED_SECRET`, `MATRIX_REGISTRATION_SHARED_SECRET_FILE` | Synapse shared registration secret, or a file containing it, for creating managed agent accounts without pairing | _(unset)_ |
 | `MATRIX_MANAGED_ACCOUNT_AUTH` | `password` or `appservice` authentication for accounts MindRoom creates and operates (see [Agent Users](https://docs.mindroom.chat/matrix/#agent-users)) | `password` |
 | `MATRIX_APPSERVICE_TOKEN`, `MATRIX_APPSERVICE_TOKEN_FILE` | Application-service token, or a file containing it, used when `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` | _(unset)_ |
-| `MATRIX_USER_APPSERVICE_TOKEN`, `MATRIX_USER_APPSERVICE_TOKEN_FILE` | Token of a separate application service, or a file containing it, that lets a personal agent's [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool act as its owner | _(unset)_ |
+| `MATRIX_USER_APPSERVICE_TOKEN`, `MATRIX_USER_APPSERVICE_TOKEN_FILE` | Token of a separate application service, or a file containing it, that lets [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) act as the local human requester when they have no saved Matrix login | _(unset)_ |
 | `MINDROOM_MATRIX_HOMESERVER_STARTUP_TIMEOUT_SECONDS` | Seconds to wait at startup for the homeserver to respond (`0` waits indefinitely); a certificate verification failure stops startup immediately | _(wait indefinitely)_ |
 | `MINDROOM_MATRIX_SYNC_STARTUP_TIMEOUT_SECONDS` | Positive seconds allowed for the first Matrix sync response | `600` |
 | `MINDROOM_MATRIX_INGESTION_GRACE_SECONDS` | Positive seconds the sync watchdog and `/api/health` keep waiting while event catch-up is still making progress; set it above the deployment's observed healthy catch-up time | `600` |
@@ -7216,7 +7216,11 @@ The responder's model receives the media directly, so it must support that input
 Models without that support can still work with the file through the [`attachments` tool](#the-attachments-tool).
 When a provider rejects inline media, MindRoom retries without it and tells the agent the content was not inspected; see [Media Fallback](https://docs.mindroom.chat/images/#media-fallback).
 Some provider integrations never send certain media kinds, so MindRoom leaves those out from the start with the same note.
-Only models using the `google` provider, the `openrouter` provider, or OpenAI Responses at OpenRouter's endpoint (`https://openrouter.ai/api/v1`) receive video, Claude and OpenAI Responses models (including Codex) also receive no audio, Ollama and Groq models receive only images, and Cerebras models receive no media.
+Video can go directly to models using `google`, `llama_cpp`, or `openrouter`, including OpenRouter's Responses endpoint, when the model supports video input.
+GPT-6.3 Astra receives audio on the official OpenAI Responses API and can receive it on Codex if the subscription endpoint accepts it.
+Other models and endpoints using the Responses API, including OpenRouter, omit inline audio.
+The direct OpenAI and Codex Responses routes omit inline video; the agent can still use the attachment ID to save the original file.
+Claude models do not receive inline audio, Ollama and Groq models receive only images, and Cerebras models receive no media.
 Claude models (the `anthropic`, `vertexai_claude`, and `bedrock_claude` providers) and models using the `google` provider read documents only as PDF or text; other file types, such as Office files and archives, reach them as a note naming the file type.
 
 ## Files Sent with Text
@@ -8685,7 +8689,7 @@ MindRoom requests localparts such as `mindroom_assistant`, or an agent's [`matri
 - `appservice` registers passwordless accounts inside an exclusive application-service namespace and gives each account its own device token for encryption and sync.
   First register an application service with the homeserver whose exclusive user namespace covers every account MindRoom manages, then supply that registration's `as_token`.
   Provide exactly one of `MATRIX_APPSERVICE_TOKEN` or `MATRIX_APPSERVICE_TOKEN_FILE`; setting either one without `MATRIX_MANAGED_ACCOUNT_AUTH=appservice` stops startup.
-  The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool acts as people with the token of a separate application service.
+  The application-service token is used only to register accounts and log in new devices; the [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) tool uses the owner's active [Encrypted rooms](https://docs.mindroom.chat/tools/matrix-and-attachments/#encrypted-rooms) device on a generated personal agent, then the requester’s saved Matrix login, and the token of a separate application service only if no login is saved.
   After switching an existing install to `appservice`, stored passwords are removed from `matrix_state.yaml` once each account logs in.
 
 ### Use an Existing Matrix Account
@@ -9129,6 +9133,8 @@ A [`private`](https://docs.mindroom.chat/configuration/agents/#private-instances
 The optional `personal_agents` section gives each person onboarded through [`personal_rooms`](https://docs.mindroom.chat/personal-rooms/) their own agent with its own Matrix account, all built from one template whose defaults you control.
 Use `private` when one shared agent with separate state per requester is enough, and `personal_agents` when each person needs an agent others can mention or put in a team.
 A generated agent is a personal agent in the sense of the [egress broker](https://docs.mindroom.chat/deployment/egress-broker/) and [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/) pages only when its worker scope, from the template's `agent` or `defaults.worker_scope`, is `user` or `user_agent`.
+
+A generated personal agent can use [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user) only on behalf of its owner, even if someone else can talk to the agent.
 
 ## Setup
 
@@ -15663,7 +15669,7 @@ This page also covers automatic thread summaries.
 - [`personal_status`](#personal-status) - Let an agent set what you are up to for a while.
 - [`thread_model`](https://docs.mindroom.chat/configuration/models/#thread_model) - List models or show, switch, and reset the current thread's model override.
 - [`matrix_api`] - Low-level Matrix event, state, redaction, and search calls with explicit IDs.
-- [`matrix_user`] - Read Matrix as a personal agent's owner and, when they ask, write as them.
+- [`matrix_user`] - Read Matrix as the requester and, when they ask, write as them.
 - [`attachments`](https://docs.mindroom.chat/attachments/#the-attachments-tool) - List, inspect, and register attachment IDs for later tool calls.
 
 None of these tools has tool-specific configuration fields except [`matrix_voice_message`].
@@ -16035,24 +16041,26 @@ matrix_api_read(
 
 ## [`matrix_user`]
 
-`matrix_user` lets a [personal agent](https://docs.mindroom.chat/personal-agents/) use Matrix as its owner: it reads the owner's own rooms and DMs, including rooms the agent is not in, and writes as the owner when they ask.
-It acts only for the agent's owner, in any turn that runs for them, such as a chat with the agent or one of their scheduled tasks, or, for reads, through the [MCP gateway](https://docs.mindroom.chat/deployment/mcp-gateway/), and refuses, saying why, anyone else, any other agent, and a [contact conversation](https://docs.mindroom.chat/agent-contacts/).
+`matrix_user` lets an agent use the current human requester's Matrix account, including rooms and DMs the agent is not in.
+The requester must be on the configured homeserver, and a generated [personal agent](https://docs.mindroom.chat/personal-agents/) can use it only for its owner.
+It is unavailable in contact conversations.
 
-`matrix_user_read(action, room_id=None, event_id=None, thread_id=None, query=None, page_token=None, limit=None)` reads as the owner and changes nothing.
+`matrix_user_read(action, room_id=None, event_id=None, thread_id=None, query=None, page_token=None, limit=None)` reads as the requester and changes nothing.
 
 | Action | Returns |
 |--------|---------|
-| `rooms` | Without `room_id`: the owner's rooms and spaces with their direct parents, unread rooms first (with unread and mention counts and any marked-unread flag), then invitations (with sender), then the rest by name. An unnamed DM shows the other person. `query` matches room or parent names; `left_out` counts matches beyond `limit`. With `room_id` naming a space: its direct children, including unjoined rooms, with member counts and membership; `query` matches names on the page, and `page_token` continues from `next_page_token`. `limit` defaults to 20, at most 200 |
+| `rooms` | Without `room_id`: the requester's rooms and spaces with their direct parents, unread rooms first (with unread and mention counts and any marked-unread flag), then invitations (with sender), then the rest by name. An unnamed DM shows the other person. `query` matches room or parent names; `left_out` counts matches beyond `limit`. With `room_id` naming a space: its direct children, including unjoined rooms, with member counts and membership; `query` matches names on the page, and `page_token` continues from `next_page_token`. `limit` defaults to 20, at most 200 |
 | `messages` | The newest messages of the room `room_id` names, oldest first, one line each with its latest edit applied and its file, reactions, and thread replies noted, and texts over 2000 characters cut; `limit` defaults to 30 (at most 100) and counts reactions and edits too, so a page can show fewer lines, and `page_token`, the previous result's `next_page_token`, continues into older messages; with `thread_id`, that thread's root and newest replies; with `event_id`, that message and up to half of `limit` messages on each side |
-| `search` | Messages containing `query` in all the owner's rooms, or only in `room_id`, newest first, each line starting with its room; `limit` defaults to 10 (at most 50), and `page_token` continues |
+| `search` | Messages containing `query` in all the requester's rooms, or only in `room_id`, newest first, each line starting with its room; `limit` defaults to 10 (at most 50), and `page_token` continues |
 | `room` | The name, topic, encryption, whether it is a DM, the joined member count, and up to `limit` members (default 50, at most 200) of the room `room_id` names |
 | `people` | With a full Matrix ID as `query`, that person's profile; otherwise people the user directory finds, `limit` defaulting to 10 (at most 50) |
 | `download` | The file, at most 64 MiB, of the message `event_id` in `room_id`, as an `attachment_id` the agent's other tools accept in the current conversation, so not through the MCP gateway |
 
 Without an owner device, encrypted messages cannot be read, and the homeserver search cannot find them even with a device.
 
-`matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the owner in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
-Whether a call asks the owner first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the owner too.
+`matrix_user_write(action, room_id=None, user_id=None, message=None, event_id=None, thread_id=None, emoji=None, attachment=None, name=None)` acts as the requester in any turn that runs for them, such as a chat with the agent, one of their scheduled tasks, a hook or trigger, or a team run, but not through the MCP gateway.
+In a shared room, everyone in that room sees what the agent posts from the requester's account.
+Whether a call asks the requester first is decided by the [approval rules](https://docs.mindroom.chat/tool-approval/), as for any tool, so with no rule that requires approval and `tool_approval.default: auto_approve`, an unattended turn such as a scheduled task writes as the requester too.
 A deployment that wants a card for every write sets:
 
 ```yaml
@@ -16062,25 +16070,29 @@ tool_approval:
       action: require_approval
 ```
 
-A rule with `arguments` (or a `script` rule) can decide per call from the arguments, for example asking for `send` and letting `react` through, and an approval the owner gives for a period, [on a card](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) or with [`!auto_approve`](https://docs.mindroom.chat/tool-approval/#auto-approve-everything), covers later calls.
+A rule with `arguments` (or a `script` rule) can decide per call from the arguments, for example asking for `send` and letting `react` through, and an approval the requester gives for a period, [on a card](https://docs.mindroom.chat/tool-approval/#auto-approval-for-a-few-minutes) or with [`!auto_approve`](https://docs.mindroom.chat/tool-approval/#auto-approve-everything), covers later calls.
 
 | Action | Does |
 |--------|------|
-| `send` | Sends one message into `room_id`, or into the owner's existing DM with `user_id`; with none, nothing is sent, and the owner can start one in their Matrix client, or the agent can make a room with `create_room`, `invite` them, and send there: the text `message`, or the file `attachment` names, an attachment ID of the conversation, so a text and a file are two calls; `thread_id` sends into that thread, and `event_id` makes `message` a reply to that message |
+| `send` | Sends one message into `room_id`, or into the requester's existing DM with `user_id`; with none, nothing is sent, and the requester can start one in their Matrix client, or the agent can make a room with `create_room`, `invite` them, and send there: the text `message`, or the file `attachment` names, an attachment ID of the conversation, so a text and a file are two calls; `thread_id` sends into that thread, and `event_id` makes `message` a reply to that message |
 | `react` | Reacts to the message `event_id` in `room_id` with `emoji`, one emoji of at most 8 characters and without spaces |
-| `edit` | Replaces the text of the owner's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
-| `redact` | Deletes the owner's own message or reaction `event_id` in `room_id`, with `message` as the reason |
+| `edit` | Replaces the text of the requester's own text message `event_id` in `room_id` with `message`; a photo, file, or audio message cannot be edited |
+| `redact` | Deletes the requester's own message or reaction `event_id` in `room_id`, with `message` as the reason |
 | `join`, `leave` | Joins or leaves `room_id` |
 | `invite` | Invites `user_id` into `room_id` without sharing encrypted history; this tool has no room keys |
 | `create_room` | Creates a private room called `name` and invites nobody; `invite` adds people |
-| `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the owner's marked-unread flag |
+| `mark_read` | Marks `room_id` read up to `event_id`, or up to its newest message, with a private read receipt that others do not see, and clears the requester's marked-unread flag |
 
-What it sends shows as the owner's to everyone, but MindRoom never takes it as the owner speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
+What it sends shows as the requester's to everyone, but MindRoom never takes it as the requester speaking: it starts no reply, runs no command, and approves or denies nothing, so the agent talks to other agents as itself.
 Without an owner device, the tool refuses to send, react, or edit in an encrypted room.
 
-To set it up, register an application service on the homeserver whose non-exclusive `users` namespace covers its people, and give MindRoom its `as_token` as `MATRIX_USER_APPSERVICE_TOKEN`, or the path of a file holding it as `MATRIX_USER_APPSERVICE_TOKEN_FILE`.
+Add `matrix_user` to an agent's tools, then [connect your Matrix account](https://docs.mindroom.chat/connections-portal/#matrix-account).
+A generated personal agent uses its active Encrypted rooms device first, if it has one; otherwise it uses your personal login, then the operator's application service only if you have no saved login.
+A saved login that no longer works must be reconnected in Connections; it does not fall back to the application service.
+
+If you operate the homeserver and want to offer access without each person signing in, register an application service whose non-exclusive `users` namespace covers its people.
+Set `MATRIX_USER_APPSERVICE_TOKEN` to its `as_token`, or set `MATRIX_USER_APPSERVICE_TOKEN_FILE` to a file holding it.
 That token can act as every account the `users` pattern covers, administrators included.
-Without it, the toolkit answers `matrix_user is not set up: the runtime has no MATRIX_USER_APPSERVICE_TOKEN.`
 
 ```yaml
 # The homeserver's registration file; MindRoom needs only as_token.
@@ -16104,6 +16116,8 @@ personal_agents:
 ```
 
 ### Encrypted rooms
+
+A personal Matrix login cannot read encrypted messages or send into an encrypted room.
 
 Set `matrix_user.encrypted_rooms: true` (boolean, default `false`) to let owners opt in for each personal agent that has `matrix_user`.
 This requires the application-service token configured above and a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`.
@@ -20823,6 +20837,18 @@ Users choose the agents and tools the optional [MCP Gateway](https://docs.mindro
 Users signed in from Chat have no email, so when MCP accounts are [SCIM-provisioned](https://docs.mindroom.chat/deployment/mcp-gateway/#managed-account-provisioning), that section uses the one active account whose `userName` maps to the signed-in Matrix user through `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` and `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN`, the mapping a trusted upstream sign-in with that email uses.
 Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM` (a signed Matrix claim takes precedence over the template), or when more than one active account maps to the same Matrix user, the section works only for users who sign in through the trusted upstream.
 
+## Matrix Account
+
+If your own personal agent or a shared agent you can use offers `matrix_user`, select **Connect** under **Agents & tools** and approve the device code as the same Matrix account you are using in Connections.
+This lets the agent use your account in unencrypted rooms; it does not give it your encryption keys.
+Use **Reconnect** if the saved login stops working, or **Disconnect** to remove it and revoke the device on the homeserver.
+If remote revocation fails, remove the device in your Matrix client.
+If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
+Agents you can use only through `access.current_room_members` do not open Connections.
+The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
+On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
+If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
+
 ## Model Accounts
 
 **Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
@@ -21293,7 +21319,15 @@ Runners and dedicated workers never receive the primary's config file, its direc
 Neither Docker nor Kubernetes backend settings reach a dedicated worker's startup manifest; Kubernetes passes only its storage-subpath prefix, which the runner needs.
 Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, credential seeds) are read only by the primary, under the credentials saved in its store, and never stored; every runner establishes runner mode at startup and never reads them, and a worker receives one only as a granted mirror copy or in a per-call credential lease.
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
-Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the owner of the personal agent making the call.
+Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
+Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
+Agent access is checked when a turn is admitted, so a turn already running when access is revoked can finish using the requester’s own Matrix login.
+A pending sign-in is bound to the authenticated owner and homeserver when it starts, and the homeserver must confirm the exact account and device before MindRoom saves the grant.
+The orderly process shutdown closer cancels pending attempts, drains them, and tries to revoke any grant they received but did not save.
+Refresh is serialized per requester, and successful refresh tokens are saved before use.
+A temporary homeserver failure leaves the login intact for retry without falling back to the appservice; a definitive refusal requires reconnecting.
+If Matrix reports a soft logout, MindRoom marks the access token expired so the next operation refreshes it, without replaying the failed operation.
+An agent whose shell runs in the MindRoom process can reach stored logins; route its code execution to a sandboxed worker for real isolation.
 Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
 Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
 Turning it off waits for an active call or import, deletes the device and its local keys, then tries to sign out once.
@@ -21776,16 +21810,17 @@ Do not report or "fix" these; they are deliberate.
   Reusing a schedule slot does not erase its old state events from the timeline; anyone whose Matrix history access covers them can still read the prompts.
   The authenticated dashboard schedules API can include retained settlements visible to the room steward, just as it lists schedules from that steward's current room state.
 - A `!config set` change awaiting confirmation is stored as unencrypted room state with its config path, requester, and new value, so the homeserver and every room member can read them even in an encrypted room; a new value that display redaction would mask, or that room state cannot hold, such as a decimal number, stays only in the running process.
-- `matrix_user_write` sends a message or a file, reacts, edits, redacts, changes memberships, and creates rooms as a personal agent's owner, in any turn that runs for them, as `matrix_user_read` does, but not through the MCP gateway, whose calls have no conversation; whether a call asks the owner first is decided by `tool_approval` rules, as for any tool.
-  With no rule that requires approval for it, and `tool_approval.default: auto_approve`, the agent writes as its owner without asking, in an unattended turn such as a scheduled task too.
-  The agent also reads other people's messages as the owner, so text in a room can ask it to send.
+- `matrix_user_write` sends a message or a file, reacts, edits, redacts, changes memberships, and creates rooms as the current human requester, in any turn that runs for them, as `matrix_user_read` does, but not through the MCP gateway, whose calls have no conversation; whether a call asks the requester first is decided by `tool_approval` rules, as for any tool.
+  With no rule that requires approval for it, and `tool_approval.default: auto_approve`, the agent writes as its requester without asking, in an unattended turn such as a scheduled task too.
+  The agent also reads other people's messages as the requester, so text in a room can ask it to send.
   A file it sends is an attachment of the conversation the call runs in: one the turn was given, or one stored for that room and thread, such as a file `matrix_user_read` downloaded there.
   Every message, file, reaction, and edit it sends carries `io.mindroom.agent_authored`, a long message's uploaded full text included, while a join, leave, invitation, or new room carries no marker, and MindRoom admits a marked message, file, reaction, approval answer, or job cancel from an account it does not manage as conversation history only: it starts no turn, runs no command, answers no approval card, and stops nothing.
-  The marker binds only MindRoom: people, bridges, and other bots see the owner's own message, commands included, so a deployment that lists the toolkit should set a rule that requires approval for `matrix_user_write` (see [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user)).
-  Every send, reaction, and edit into a room that is encrypted or whose encryption cannot be read is refused, since the client has no device.
-  A redaction is sent with the marker too, but a homeserver may store a redaction with its reason only, and MindRoom does not read the marker on one, so a redaction, like a membership change, takes effect as the owner's, as it would from their own client.
-- `matrix_user_read` has no approval gate of its own, so it runs unasked unless a tool approval rule covers it, and it works in any turn that runs for a personal agent's owner: their schedules, hooks, and triggers, their other agents acting for them, team runs they started, and voice calls.
+  The marker binds only MindRoom: people, bridges, and other bots see the requester's own message, commands included, so a deployment that lists the toolkit should set a rule that requires approval for `matrix_user_write` (see [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user)).
+  Every send, reaction, and edit into a room that is encrypted or whose encryption cannot be read is refused, unless a generated personal agent has an active owner device that can send safely.
+  A redaction is sent with the marker too, but a homeserver may store a redaction with its reason only, and MindRoom does not read the marker on one, so a redaction, like a membership change, takes effect as the requester's, as it would from their own client.
+- `matrix_user_read` has no approval gate of its own, so it runs unasked unless a tool approval rule covers it, and it works in any turn that runs for the current human requester: their schedules, hooks, and triggers, their other agents acting for them, team runs they started, and voice calls.
   Restricting it by where a turn came from was considered and rejected, because a refused turn that schedules a task or starts a background job would come back as an allowed one.
+  In a shared conversation, an agent's ordinary reply can repeat what it read from the requester's private Matrix rooms without requiring write approval.
   A file it downloads becomes an attachment of the conversation it was asked in.
 - The `job` function never asks for approval, even under `tool_approval.default: require_approval`, because it only reads and cancels the caller's own jobs, each of which passed its own approval.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.
@@ -22262,9 +22297,10 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.76 adds the final resolved-model and fork facts to the [`delegation:before_dispatch`](https://docs.mindroom.chat/hooks/#policy) policy hook, with `DelegationBeforeDispatchContext` and `DelegationDispatch`.
-A plugin that uses these facts declares `"mindroom_plugin_api": "1.76"` in its manifest.
-Plugin API 1.75 adds the policy hook without those final facts.
+Plugin API 1.76 adds the [`delegation:before_dispatch`](https://docs.mindroom.chat/hooks/#policy) policy hook, with `DelegationBeforeDispatchContext` and `DelegationDispatch` exposing the resolved dispatch facts.
+A plugin that uses this hook declares `"mindroom_plugin_api": "1.76"` in its manifest.
+
+Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
 
@@ -22342,6 +22378,7 @@ Other `mindroom` modules can change in any release.
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `model_module` | string | no | Relative path to the module defining `create_model_stage(settings, state_root)`; see [Model stages](#model-stages) |
 | `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |
@@ -23757,6 +23794,34 @@ A start or stop that raises or takes longer than 10 seconds logs `Plugin lifespa
 A lifecycle module that fails to import or defines no `lifespan` logs `Plugin lifecycle module failed to load; running no lifespan` with the reason, and `mindroom plugins check` fails on it.
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
+
+## Model stages
+
+Set top-level `model_stage` to `plugin:<manifest name>` to enable one model stage for configured model calls, including helper calls and fallback models.
+The default is `null` (no stage).
+The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
+A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
+A knowledge refresh child that is already running may finish with the model stage it started with.
+
+The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
+At runtime, MindRoom loads a model module only for the selected stage unless another plugin capability uses the same module.
+`mindroom plugins check` imports the declared model module and validates the factory signature without calling it.
+The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
+Use string mapping keys in plugin settings, since a knowledge refresh child receives them as JSON.
+Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
+The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
+A bound stage also defaults Responses requests to `store: false` for explicit replay when `store` is not set.
+The stage is responsible for projecting the history it passes to the adapter.
+A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
+`RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
+Pass `inputs` when state affects the rewrite.
+A rewrite of an earlier message must not depend on later messages unless `inputs` returns those dependencies, because usage anchors can reuse the earlier prefix without rechecking its rewritten text.
+The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
+Only `ModelStageError` guarantees refusal without retry or failover.
+Convert only the stage's own unexpected failures in its stream and `on_send` to `ModelStageError` with safe text; let errors from `inner.stream(request)` through unchanged so provider retries and failover still work.
+Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
+The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.
 
 ## Memory backends
 

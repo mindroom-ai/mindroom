@@ -246,12 +246,12 @@ class GeminiProvider:
                 raise
             raise missing_api_key_error(PROVIDER_ENV_KEYS["google"], provider=provider) from error
         # The client, which ``client_params`` can switch to Vertex AI, names the route; Vertex AI has no Files API.
-        upload = None if client.vertexai else partial(uploaded_file_uri, client, provider=provider)
+        upload = partial(uploaded_file_uri, client, provider=provider, check=request.check_dispatch)
         try:
             config = self._request_config(request, system_text(request.messages) or None)
             contents = await format_contents(
                 request.messages,
-                MediaRoute(provider, upload),
+                MediaRoute(provider, None if client.vertexai else upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
                 fallback_model=request.fallback_model,
@@ -259,7 +259,8 @@ class GeminiProvider:
             routing = self._dispatch_routing(config, warm_only=request.overrides.warm_cache_only)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
-            await request.on_send(_sent_body(call))
+            overrides = self.settings.effective_http_extra_body()
+            await request.on_send(_sent_body(call) | ({"extra_body": overrides} if overrides else {}))
             chunks = await client.aio.models.generate_content_stream(**call)
             async with aclosing(cast("AsyncGenerator[GenerateContentResponse]", chunks)) as responses:
                 async for chunk in responses:

@@ -40,7 +40,12 @@ from mindroom.providers.openai.adapter_common import stream_int
 from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
 from mindroom.providers.openai.errors import body_retry_after, rejected_download_media
-from mindroom.providers.openai.media import responses_file_part, responses_image_part, responses_video_part
+from mindroom.providers.openai.media import (
+    responses_audio_part,
+    responses_file_part,
+    responses_image_part,
+    responses_video_part,
+)
 from mindroom.providers.openai.response_replay import (
     RESPONSE_OUTPUT_KEY,
     assistant_replay_items,
@@ -271,41 +276,45 @@ def request_replay(
     )
 
 
-def _prompt_item(message: Message, provider: str, inline_file_ids: dict[int, str] | None) -> dict[str, Any]:
-    """Return a system or user message as a Responses input message with its images, videos, and files."""
+def _prompt_item(
+    message: Message,
+    provider: str,
+    inline_file_ids: dict[int, str] | None,
+) -> dict[str, Any]:
+    """Return a system or user message as a Responses input message with its inline media."""
     item: dict[str, Any] = {"role": "developer" if message.role == "system" else "user"}
-    if isinstance(content := message.content, list):
+    content = message.content
+    # The media pipeline has already omitted the kinds the route does not support.
+    media = [
+        *(
+            part
+            for image in message.images or ()
+            if (part := responses_image_part(image, provider=provider)) is not None
+        ),
+        *(part for clip in message.audio or () if (part := responses_audio_part(clip, provider=provider)) is not None),
+        *(
+            part
+            for video in message.videos or ()
+            if (part := responses_video_part(video, provider=provider)) is not None
+        ),
+    ]
+    for file in message.files or ():
+        if (part := responses_file_part(file, provider=provider)) is not None:
+            media.append(part)
+            if inline_file_ids is not None and "file_data" in part:
+                inline_file_ids[id(part)] = file.id
+    if isinstance(content, list):
         # Media fallback appends a plain text block; Responses needs input_text for prompt blocks.
-        item["content"] = [
+        parts = [
             {**part, "type": "input_text"} if isinstance(part, dict) and part.get("type") == "text" else part
             for part in content
         ]
+        parts.extend(media)
+        item["content"] = parts
+    elif media or message.files or (message.images and isinstance(content, str)):
+        item["content"] = [{"type": "input_text", "text": content or ""}, *media]
     elif content is not None:
         item["content"] = content
-    if message.images and isinstance(message.content, str):
-        item["content"] = [
-            {"type": "input_text", "text": message.content},
-            *(part for image in message.images if (part := responses_image_part(image, provider=provider)) is not None),
-        ]
-    if video_parts := [
-        part for video in message.videos or () if (part := responses_video_part(video, provider=provider)) is not None
-    ]:
-        content = item.get("content")
-        # A copy, so the stored message's own content list never takes the video parts.
-        item["content"] = [
-            *(content if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]),
-            *video_parts,
-        ]
-    if message.files:
-        content = item.get("content")
-        # A copy, so the stored message's own content list never takes the file parts.
-        parts: list[Any] = [*content] if isinstance(content, list) else [{"type": "input_text", "text": content or ""}]
-        for file in message.files:
-            if (part := responses_file_part(file, provider=provider)) is not None:
-                parts.append(part)
-                if inline_file_ids is not None and "file_data" in part:
-                    inline_file_ids[id(part)] = file.id
-        item["content"] = parts
     return item
 
 

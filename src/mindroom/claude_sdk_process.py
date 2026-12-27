@@ -13,7 +13,7 @@ from claude_agent_sdk import ClaudeSDKClient, CLIConnectionError
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from claude_agent_sdk import ClaudeAgentOptions, Message
 
@@ -38,6 +38,7 @@ class ClaudeProcess:
         options: ClaudeAgentOptions,
         *,
         messages: asyncio.Queue[Message | Exception] | None = None,
+        check_dispatch: Callable[[], None] | None = None,
     ) -> ClaudeProcess:
         """Connect on a dedicated task, so the SDK's live readers don't retain the opening turn's context."""
         client = ClaudeSDKClient(options=options)
@@ -47,6 +48,8 @@ class ClaudeProcess:
 
         async def own() -> None:
             try:
+                if check_dispatch is not None:
+                    check_dispatch()
                 await client.connect()
             except Exception as exc:
                 # The SDK has already disconnected; the caller raises the failure.

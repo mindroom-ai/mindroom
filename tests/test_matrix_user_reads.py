@@ -503,7 +503,7 @@ async def test_an_oversized_room_list_says_what_to_do(client: nio.AsyncClient, h
         await read_rooms(client, query=None, limit=None)
 
     assert str(error.value) == (
-        'This account has too many rooms to list at once. Ask your owner for the room\'s ID and use action "room".'
+        'This account has too many rooms to list at once. Ask the requester for the room\'s ID and use action "room".'
     )
 
 

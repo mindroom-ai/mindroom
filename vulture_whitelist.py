@@ -64,7 +64,6 @@ dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
 owned_agents  # Pydantic API response field for Desktop agent discovery (src/mindroom/api/desktop_ownership.py)
 _.verification_url  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
-_.user_code  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
 host_fallback_connected  # Shared model account JSON response field (src/mindroom/api/shared_model_accounts.py)
 host_fallback_plan_type  # Shared model account JSON response field (src/mindroom/api/shared_model_accounts.py)
 configured_rules  # JSON response field consumed by the connections portal (src/mindroom/api/connections_contacts.py)

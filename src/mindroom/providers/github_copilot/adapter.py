@@ -198,6 +198,7 @@ class GitHubCopilotProvider:
                     if request.overrides.omit_thinking_setting
                     else self.settings.reasoning_effort,
                     replaces=session,
+                    check_dispatch=request.check_dispatch,
                 )
                 await request.on_send(
                     {

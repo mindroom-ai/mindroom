@@ -224,9 +224,10 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-Plugin API 1.76 adds the final resolved-model and fork facts to the [`delegation:before_dispatch`](hooks.md#policy) policy hook, with `DelegationBeforeDispatchContext` and `DelegationDispatch`.
-A plugin that uses these facts declares `"mindroom_plugin_api": "1.76"` in its manifest.
-Plugin API 1.75 adds the policy hook without those final facts.
+Plugin API 1.76 adds the [`delegation:before_dispatch`](hooks.md#policy) policy hook, with `DelegationBeforeDispatchContext` and `DelegationDispatch` exposing the resolved dispatch facts.
+A plugin that uses this hook declares `"mindroom_plugin_api": "1.76"` in its manifest.
+
+Plugin API 1.75 adds [model stages](#model-stages), including the `model_module` manifest field and the types and helpers for rewriting requests and streaming events.
 
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
 
@@ -304,6 +305,7 @@ Other `mindroom` modules can change in any release.
 | `mindroom_plugin_api` | string | no | Plugin API version the plugin needs, as `"MAJOR.MINOR"`; see [Plugin API versions](#plugin-api-versions) |
 | `tools_module` | string | no | Relative path to the module with `@register_tool_with_metadata` factories |
 | `oauth_module` | string | no | Relative path to the module defining `register_oauth_providers(settings, runtime_paths)` |
+| `model_module` | string | no | Relative path to the module defining `create_model_stage(settings, state_root)`; see [Model stages](#model-stages) |
 | `memory_module` | string | no | Relative path to the module defining async `create_memory_backend(settings, runtime_paths)`; see [Memory backends](#memory-backends) |
 | `hooks_module` | string | no | Relative path to the module with `@hook` functions and `@automation` checks; when omitted, `tools_module` is scanned for them |
 | `routes_module` | string | no | Relative path to the module defining `router`, a FastAPI `APIRouter` served under `/api/plugins/<name>/`; see [HTTP routes](#http-routes) |
@@ -1719,6 +1721,34 @@ A start or stop that raises or takes longer than 10 seconds logs `Plugin lifespa
 A lifecycle module that fails to import or defines no `lifespan` logs `Plugin lifecycle module failed to load; running no lifespan` with the reason, and `mindroom plugins check` fails on it.
 Either failure costs the plugin only its lifespan, and its tools, hooks, and routes keep working, except that a lifecycle module that fails to import also fails a module that imports it: MindRoom then skips the plugin when that is its tools or hooks module, and serves no routes when it is its routes module.
 A plugin with a lifecycle module states `"mindroom_plugin_api": "1.8"` in its manifest, so an older MindRoom skips it with a clear reason.
+
+## Model stages
+
+Set top-level `model_stage` to `plugin:<manifest name>` to enable one model stage for configured model calls, including helper calls and fallback models.
+The default is `null` (no stage).
+The selected plugin must be enabled and loadable; configuration validation, startup, and reload refuse a missing or broken selection.
+A model call in a process that has not loaded the selected plugin also fails instead of bypassing it.
+A knowledge refresh child that is already running may finish with the model stage it started with.
+
+The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
+At runtime, MindRoom loads a model module only for the selected stage unless another plugin capability uses the same module.
+`mindroom plugins check` imports the declared model module and validates the factory signature without calling it.
+The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
+Use string mapping keys in plugin settings, since a knowledge refresh child receives them as JSON.
+Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
+The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
+A bound stage also defaults Responses requests to `store: false` for explicit replay when `store` is not set.
+The stage is responsible for projecting the history it passes to the adapter.
+A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
+`RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
+Pass `inputs` when state affects the rewrite.
+A rewrite of an earlier message must not depend on later messages unless `inputs` returns those dependencies, because usage anchors can reuse the earlier prefix without rechecking its rewritten text.
+The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
+Only `ModelStageError` guarantees refusal without retry or failover.
+Convert only the stage's own unexpected failures in its stream and `on_send` to `ModelStageError` with safe text; let errors from `inner.stream(request)` through unchanged so provider retries and failover still work.
+Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
+The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.
 
 ## Memory backends
 

@@ -162,6 +162,7 @@ class ConfigUpdatePlan:
     reconcile_rooms: frozenset[str] = frozenset()
     live_updated: frozenset[str] = frozenset()
     plugin_changes: tuple[str, ...] = ()
+    model_stage_changed: bool = False
     mindroom_user_changed: bool = False
     room_access_changed: bool = False
     matrix_space_changed: bool = False
@@ -181,9 +182,8 @@ class ConfigUpdatePlan:
         A plan that touches no entity and no reply-authorization input only
         replaces config that responses read live, so it can publish while they run.
         """
-        return self.reply_authorization_changed or bool(
-            self.restart or self.start or self.remove or self.stop or self.reconcile_rooms,
-        )
+        entities = self.restart or self.start or self.remove or self.stop or self.reconcile_rooms
+        return self.reply_authorization_changed or self.model_stage_changed or bool(entities)
 
 
 def configured_entity_names(config: Config) -> list[str]:
@@ -547,6 +547,7 @@ def build_config_update_plan(
         ),
         live_updated=frozenset((_entities_with_live_changes(current_config, new_config) & existing_entities) - restart),
         plugin_changes=plugin_changes,
+        model_stage_changed=current_config.model_stage != new_config.model_stage,
         mindroom_user_changed=current_config.mindroom_user != new_config.mindroom_user,
         room_access_changed=current_config.room_defaults != new_config.room_defaults
         or current_config.rooms != new_config.rooms,

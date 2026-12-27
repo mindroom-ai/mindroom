@@ -68,11 +68,12 @@ _IMAGE_FORMAT_ERROR_MARKERS = (
 
 @dataclass(frozen=True, slots=True)
 class MediaRoute:
-    """Process-local key identifying one provider, model id, and endpoint for learned media rules."""
+    """Process-local key identifying the destination and protocol for learned media rules."""
 
     provider: str
     model_id: str
     endpoint: str | None
+    protocol: str | None
 
 
 # Learned WebP limits live for the process only; a provider may add support at any time.
@@ -82,7 +83,7 @@ LEARNED_WEBP_UNSUPPORTED: set[MediaRoute] = set()
 def media_route(inner: ModelProvider) -> MediaRoute:
     """Return the process-local route key for ``inner``."""
     identity = inner.identity
-    return MediaRoute(provider=identity.provider.lower(), model_id=identity.id, endpoint=identity.endpoint)
+    return MediaRoute(identity.provider.lower(), identity.id, identity.endpoint, inner.capabilities.media_protocol)
 
 
 def local_image_ids(messages: Sequence[Message]) -> frozenset[str]:
