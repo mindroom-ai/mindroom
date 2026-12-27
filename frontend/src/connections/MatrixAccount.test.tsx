@@ -38,7 +38,7 @@ it("does not offer an entry for a 404", async () => {
   expect(screen.queryByRole("group")).toBeNull();
 });
 
-it("shows a device code, polls the same account, and disconnects on confirmation", async () => {
+it.each(["poll", "cancel"])("uses the right mutation paths after sign-in (%s)", async (finish) => {
   vi.useFakeTimers();
   setSignedInUser(user);
   const pending: MatrixAccountStatus = {
@@ -80,7 +80,17 @@ it("shows a device code, polls the same account, and disconnects on confirmation
     await act(() => vi.advanceTimersByTimeAsync(2500));
     expect(screen.getByText("BCDFG-HJKLM")).toBeVisible();
   }
-  await act(() => vi.advanceTimersByTimeAsync(2500));
+  if (finish === "cancel") {
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    });
+    expect(fetch.mock.calls[4]).toEqual([
+      `${path}/pending`,
+      expect.objectContaining({ method: "DELETE" }),
+    ]);
+  } else {
+    await act(() => vi.advanceTimersByTimeAsync(2500));
+  }
   expect(screen.getByText(user)).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Matrix account" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
@@ -90,7 +100,10 @@ it("shows a device code, polls the same account, and disconnects on confirmation
       within(confirm).getByRole("button", { name: "Disconnect" }),
     );
   });
-  expect(fetch.mock.calls[5][1]).toMatchObject({ method: "DELETE" });
+  expect(fetch.mock.calls[5]).toEqual([
+    path,
+    expect.objectContaining({ method: "DELETE" }),
+  ]);
   expect(
     screen.getByText("Disconnected locally, but revocation failed."),
   ).toBeTruthy();

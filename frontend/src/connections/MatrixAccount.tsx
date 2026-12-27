@@ -113,14 +113,14 @@ export function MatrixAccount({
           ? "poll"
           : false,
   );
-  async function mutate(method: "POST" | "DELETE") {
+  async function mutate(method: "POST" | "DELETE", target = path) {
     const { signal } = replaceDeviceLoginRequest(request);
     setBusy(true);
     setStatusError(undefined);
     setMutationError(undefined);
     try {
       const next = await send<MatrixAccountStatus>(
-        path,
+        target,
         signal,
         method,
         {},
@@ -216,7 +216,7 @@ export function MatrixAccount({
               }
               text={text.deviceCode}
               disabled={busy}
-              onCancel={() => void mutate("DELETE")}
+              onCancel={() => void mutate("DELETE", `${path}/pending`)}
             />
           )}
           {account && !pending && (account.available || hasLogin) && (

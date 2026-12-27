@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
 
 _PATH = "/api/connections/matrix-account"
+_PENDING = f"{_PATH}/pending"
 _ORIGIN = "https://portal.example.test"
 _ALICE = "@alice:example.test"
 _BOB = "@bob:example.test"
@@ -455,8 +456,12 @@ async def test_gate_cancel_and_saved_entry(portal: tuple[httpx.AsyncClient, Runt
     ).status_code == 403
     assert (await client.post(_PATH, headers=_identity(_ALICE), json={"user_id": _BOB})).status_code == 422
     await _login(client, wait=False)
-    assert (await client.delete(_PATH, headers=_identity(_ALICE))).json()["state"] == "disconnected"
+    assert (
+        await client.delete(_PENDING, headers=_identity(_ALICE, origin="https://outside.example.test"))
+    ).status_code == 403
+    assert (await client.delete(_PENDING, headers=_identity(_ALICE))).json()["state"] == "disconnected"
     await _login(client)
+    assert (await client.delete(_PENDING, headers=_identity(_ALICE))).json()["state"] == "connected"
     _publish(paths, toolkit=False)
     assert (await client.get(_PATH, headers=_identity(_BOB))).status_code == 404
     assert (await _get(client))["state"] == "connected"
@@ -627,6 +632,7 @@ async def test_no_agent_owner_keeps_main_connections_policy(
         ("GET", _PATH, None),
         ("POST", _PATH, {}),
         ("DELETE", _PATH, None),
+        ("DELETE", _PENDING, None),
     ):
         response = await client.request(method, path, headers=bearer, json=body)
         assert response.status_code == 403, (path, response.text)
@@ -745,16 +751,21 @@ async def test_waiting_disconnect_deletes_after_reload(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("committed", [True, False], ids=["after-commit", "before-commit"])
+@pytest.mark.parametrize(
+    ("committed", "cancel"),
+    [(True, True), (False, True), (False, False)],
+    ids=["cancel-after-commit", "cancel-pending", "disconnect-pending"],
+)
 async def test_delete_during_reconnect(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
     homeserver: _Homeserver,
     committed: bool,
+    cancel: bool,
 ) -> None:
     client, paths = portal
     await _login(client)
     homeserver.login_tokens = ("replacement-access", "replacement-refresh")
-    homeserver.release_revoke = asyncio.Event()
+    homeserver.release_revoke = asyncio.Event() if committed else None
     if not committed:
         homeserver.poll_error = "authorization_pending"
     await _login(client, wait=False)
@@ -766,17 +777,17 @@ async def test_delete_during_reconnect(
             status = await _get(client)
             assert status["state"] == ("connected" if committed else "pending")
             assert (status["challenge"] is None) is committed
-            delete = asyncio.create_task(client.delete(_PATH, headers=_identity(_ALICE)))
-            await login.cancelled.wait()
+            response = await client.request("DELETE", _PENDING if cancel else _PATH, headers=_identity(_ALICE), json={})
+            assert response.status_code == 200, response.text
+            assert response.json()["state"] == ("connected" if cancel else "disconnected")
+            assert login.cancelled.is_set() is not committed
     finally:
-        homeserver.release_revoke.set()
-    response = await delete
-    assert response.status_code == 200, response.text
-    assert response.json()["state"] == ("disconnected" if committed else "connected")
-    assert await account_login.MATRIX_LOGINS.has_login(paths, _ALICE) is not committed
-    assert homeserver.revocations == (
-        ["old-refresh", "old-access", "replacement-refresh", "replacement-access"] if committed else []
-    )
+        if homeserver.release_revoke is not None:
+            homeserver.release_revoke.set()
+    async with asyncio.timeout(5):
+        await asyncio.shield(login.task)
+    assert await account_login.MATRIX_LOGINS.has_login(paths, _ALICE) is cancel
+    assert homeserver.revocations == (["old-refresh", "old-access"] if committed or not cancel else [])
 
 
 @pytest.mark.asyncio

@@ -373,24 +373,32 @@ class _MatrixLoginManager:
             if not login.saved and not await account_oauth.revoke(client, grant):
                 self._note(owner, "The unused Matrix login could not be revoked. Remove it from your Matrix devices.")
 
-    async def _cancel(self, owner: _Owner) -> bool:
+    async def _cancel(self, owner: _Owner) -> None:
         login = self._active.get(owner)
         if login is None or login.task.done():
-            return False
+            return
         # Wake the poller or drain an accepted token response; do not abandon a grant it may need to revoke.
-        login.cancelled.set()
+        if not login.saved:
+            login.cancelled.set()
         await drain_tasks((login.task,))
-        return not login.saved
+
+    async def cancel_pending(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
+        """Cancel only an uncommitted sign-in, leaving any saved grant alone."""
+        owner = _owner(paths, user_id)
+        async with self._actions.setdefault(owner, asyncio.Lock()):
+            if (login := self._active.get(owner)) is not None and not login.saved:
+                await self._cancel(owner)
+        return await self.snapshot(paths, user_id)
 
     async def disconnect(self, paths: RuntimePaths, user_id: str) -> MatrixAccountStatus:
-        """Cancel an attempt or wait for tool calls, delete locally, then revoke remotely."""
+        """Cancel any attempt, wait for tool calls, delete locally, then revoke remotely."""
         owner = _owner(paths, user_id)
         async with self._actions.setdefault(owner, asyncio.Lock()):
             self._recent.pop(owner, None)
-            if not await self._cancel(owner):
-                async with self._uses.setdefault(owner, asyncio.Lock()):
-                    if owner.exists():
-                        await run_coroutine_until_complete(self._disconnect(paths, owner))
+            await self._cancel(owner)
+            async with self._uses.setdefault(owner, asyncio.Lock()):
+                if owner.exists():
+                    await run_coroutine_until_complete(self._disconnect(paths, owner))
         return await self.snapshot(paths, user_id)
 
     async def _disconnect(self, paths: RuntimePaths, owner: _Owner) -> None:

@@ -13,7 +13,7 @@ from mindroom.matrix.account_login import MATRIX_LOGINS, MatrixAccountStatus
 from mindroom.matrix_identifiers import split_matrix_user_id
 from mindroom.requester_identity import canonical_human_requester_id, runtime_matrix_domain
 
-__all__ = ["connect", "disconnect", "matrix_account", "router"]
+__all__ = ["cancel_pending", "connect", "disconnect", "matrix_account", "router"]
 
 router = APIRouter(prefix="/api/connections/matrix-account", tags=["connections"])
 
@@ -68,9 +68,20 @@ async def connect(request: Request, owner: _CurrentOwner, _body: EmptyMutation) 
     return await MATRIX_LOGINS.start_login(owner.runtime_paths, owner.owner.authenticated_user_id)
 
 
+@router.delete("/pending")
+async def cancel_pending(
+    request: Request,
+    owner: _CurrentOwner,
+    _body: EmptyMutation | None = None,
+) -> MatrixAccountStatus:
+    """Cancel this person's pending login without touching any saved grant."""
+    require_connections_api_mutation(request)
+    return await MATRIX_LOGINS.cancel_pending(owner.runtime_paths, owner.owner.authenticated_user_id)
+
+
 @router.delete("")
 async def disconnect(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> MatrixAccountStatus:
-    """Cancel this person's pending login, or disconnect their saved grant."""
+    """Cancel any pending login and disconnect this person's saved grant."""
     require_connections_api_mutation(request)
     try:
         return await MATRIX_LOGINS.disconnect(owner.runtime_paths, owner.owner.authenticated_user_id)
