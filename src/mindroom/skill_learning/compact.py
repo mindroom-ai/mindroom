@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, with_agent_ai_policy_scope
 from mindroom.atomic_file import atomic_write_file_at
+from mindroom.config.model_policy import check_model_allowed
 from mindroom.constants import DEFAULT_COMPACTION_TIMEOUT_SECONDS, REDACTION_LOOKAHEAD_CHARS
 from mindroom.helper_usage import record_system_usage
 from mindroom.llm.errors import ProviderError
@@ -662,6 +663,8 @@ async def compact_skills(
     if (model := config.models.get(alias)) is None:
         msg = f"Unknown model alias {alias!r}."
         raise ValueError(msg)
+    if denial := check_model_allowed(config, agent_name, alias, site="skill compaction"):
+        raise ValueError(str(denial))
     # Unlike resolve_agent_runtime, this does not reconcile knowledge links during a preview.
     storage = resolve_agent_storage(agent_name, config, runtime_paths, execution_identity=identity)
     workspace = storage.workspace(config, runtime_paths).root
