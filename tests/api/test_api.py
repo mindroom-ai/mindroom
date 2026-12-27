@@ -4,13 +4,14 @@ import asyncio
 import copy
 import importlib
 import json
+import os
 import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -54,6 +55,7 @@ from mindroom.custom_tools.homeassistant import HomeAssistantTools
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.event_journal.opening import _record_opened_event_journal
+from mindroom.file_locks import advisory_file_lock
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import mark_matrix_sync_loop_started, mark_matrix_sync_success, reset_matrix_sync_health
@@ -463,6 +465,71 @@ def test_ensure_frontend_dist_dir_builds_repo_checkout(
         (["/usr/bin/bun", "install", "--frozen-lockfile"], frontend_source_dir),
         (["/usr/bin/bun", "run", "build"], frontend_source_dir),
     ]
+
+
+def test_ensure_frontend_dist_dir_reuses_build_after_waiting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A runtime waiting for a shared checkout build reuses its assets instead of building again."""
+    (tmp_path / "package.json").write_text("{}")
+    dist = tmp_path / "dist"
+    lock_path = tmp_path / ".vite" / "build.lock"
+    waiting = threading.Event()
+
+    @contextmanager
+    def _signal_lock_attempt(path: Path) -> Iterator[None]:
+        assert path == lock_path
+        waiting.set()
+        with advisory_file_lock(path):
+            yield
+
+    monkeypatch.setattr(frontend_assets, "_PACKAGE_FRONTEND_DIR", tmp_path / "package-assets")
+    monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", tmp_path)
+    monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", dist)
+    monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/bun")
+    monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.4.3")
+
+    with (
+        patch.object(frontend_assets, "advisory_file_lock", _signal_lock_attempt, create=True),
+        patch.object(subprocess, "run") as run,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        with advisory_file_lock(lock_path):
+            result = executor.submit(frontend_assets.ensure_frontend_dist_dir, _runtime_paths(tmp_path))
+            assert waiting.wait(timeout=5), "Runtime did not try to acquire the build lock"
+            dist.mkdir()
+
+        assert result.result(timeout=5) == dist
+        run.assert_not_called()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="The frontend build script uses a POSIX shell")
+def test_frontend_build_publishes_only_after_both_bundles(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Run the package build script without Bun and fail only the Connections build."""
+    package_json = Path(__file__).resolve().parents[2] / "frontend" / "package.json"
+    build = json.loads(package_json.read_text())["scripts"]["build"]
+    (tmp_path / "connections").mkdir()
+    (tmp_path / "tsc").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "vite").write_text(
+        "#!/bin/sh\n"
+        "shift\nout=dist\n"
+        'if [ "$1" = --config ]; then\n'
+        '  [ "$FAIL_CONNECTIONS" != 1 ] || exit 17\n'
+        "  cd connections || exit 1\n  out=../dist/connections\n  shift 2\n"
+        "fi\n"
+        '[ "$1" != --outDir ] || out=$2\n'
+        'mkdir -p "$out" && touch "$out/index.html"\n',
+    )
+    (tmp_path / "tsc").chmod(0o755)
+    (tmp_path / "vite").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("FAIL_CONNECTIONS", "1")
+    assert subprocess.run(["sh", "-c", build], cwd=tmp_path, check=False, timeout=10).returncode == 17
+    assert not (tmp_path / "dist").exists()
+
+    monkeypatch.delenv("FAIL_CONNECTIONS")
+    subprocess.run(["sh", "-c", build], cwd=tmp_path, check=True, timeout=10)
+    assert (tmp_path / "dist" / "index.html").is_file()
+    assert (tmp_path / "dist" / "connections" / "index.html").is_file()
 
 
 def test_ensure_frontend_dist_dir_names_the_bun_version_the_lockfile_needs(

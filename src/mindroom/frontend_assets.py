@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mindroom.constants import runtime_env_path
+from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -64,9 +65,13 @@ def _build_repo_frontend_dist(runtime_paths: RuntimePaths) -> Path | None:
         return None
 
     _require_supported_bun(bun)
-    print(f"Dashboard assets missing; building frontend in {_REPO_FRONTEND_SOURCE_DIR}")
-    subprocess.run([bun, "install", "--frozen-lockfile"], check=True, cwd=_REPO_FRONTEND_SOURCE_DIR)
-    subprocess.run([bun, "run", "build"], check=True, cwd=_REPO_FRONTEND_SOURCE_DIR)
+    with advisory_file_lock(_REPO_FRONTEND_SOURCE_DIR / ".vite" / "build.lock"):
+        if existing := _resolve_frontend_dist_dir(runtime_paths):
+            return existing
+
+        print(f"Dashboard assets missing; building frontend in {_REPO_FRONTEND_SOURCE_DIR}")
+        subprocess.run([bun, "install", "--frozen-lockfile"], check=True, cwd=_REPO_FRONTEND_SOURCE_DIR)
+        subprocess.run([bun, "run", "build"], check=True, cwd=_REPO_FRONTEND_SOURCE_DIR)
     return _resolve_frontend_dist_dir(runtime_paths)
 
 
