@@ -52,6 +52,7 @@ __all__ = [
     "is_retryable_upload_error",
     "is_video_message_event",
     "matrix_profile_avatar_uri",
+    "media_filename",
     "media_mime_type",
     "media_payload_exceeds_limit",
     "media_size_exceeds_limit",
@@ -445,6 +446,16 @@ async def upload_media_bytes(
 def _event_id_for_log(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
     event_id = event.event_id
     return event_id if isinstance(event_id, str) else None
+
+
+def media_filename(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
+    """Prefer the explicit Matrix media filename over the event body, which may be a caption."""
+    source = event.source
+    content = source.get("content") if isinstance(source, dict) else None
+    filename = content.get("filename") if isinstance(content, dict) else None
+    if isinstance(filename, str) and filename:
+        return filename
+    return event.body if isinstance(event.body, str) and event.body else None
 
 
 def media_mime_type(event: nio.RoomMessageMedia | nio.RoomEncryptedMedia) -> str | None:
