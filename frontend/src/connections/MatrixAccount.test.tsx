@@ -41,21 +41,20 @@ it("does not offer an entry for a 404", async () => {
 it("shows a device code, polls the same account, and disconnects on confirmation", async () => {
   vi.useFakeTimers();
   setSignedInUser(user);
-  const fetch = vi
-    .fn()
-    .mockResolvedValueOnce(Response.json(disconnected))
-    .mockResolvedValueOnce(
-      Response.json({
-        ...disconnected,
-        state: "pending",
-        challenge: {
-          user_code: "BCDFG-HJKLM",
-          verification_uri: "https://matrix.example.test/verify",
-          verification_uri_complete: null,
-          expires_at: "2028-04-03T12:40:00Z",
-        },
-      }),
-    )
+  const pending: MatrixAccountStatus = {
+    ...disconnected,
+    state: "pending",
+    challenge: {
+      user_code: "BCDFG-HJKLM",
+      verification_uri: "https://matrix.example.test/verify",
+      verification_uri_complete: null,
+      expires_at: "2028-04-03T12:40:00Z",
+    },
+  };
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json(disconnected));
+  for (let i = 0; i < 3; i++)
+    fetch.mockResolvedValueOnce(Response.json(pending));
+  fetch
     .mockResolvedValueOnce(
       Response.json({ ...disconnected, state: "connected", user_id: user }),
     )
@@ -77,9 +76,11 @@ it("shows a device code, polls the same account, and disconnects on confirmation
     "2028-04-03T12:40:00.000Z",
   );
   expect(fetch.mock.calls[1][1]).toMatchObject({ method: "POST", body: "{}" });
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(3000);
-  });
+  for (let i = 0; i < 2; i++) {
+    await act(() => vi.advanceTimersByTimeAsync(2500));
+    expect(screen.getByText("BCDFG-HJKLM")).toBeVisible();
+  }
+  await act(() => vi.advanceTimersByTimeAsync(2500));
   expect(screen.getByText(user)).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Matrix account" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
@@ -89,7 +90,7 @@ it("shows a device code, polls the same account, and disconnects on confirmation
       within(confirm).getByRole("button", { name: "Disconnect" }),
     );
   });
-  expect(fetch.mock.calls[3][1]).toMatchObject({ method: "DELETE" });
+  expect(fetch.mock.calls[5][1]).toMatchObject({ method: "DELETE" });
   expect(
     screen.getByText("Disconnected locally, but revocation failed."),
   ).toBeTruthy();

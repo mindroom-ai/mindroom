@@ -3,13 +3,12 @@ import { useEffect, type RefObject } from "react";
 /** Schedule a status read without overlapping reads; the caller can request another while pending. */
 export function useDeviceLoginStatus(
   requestRef: RefObject<AbortController | null>,
-  readStatus: (signal: AbortSignal) => Promise<boolean | void>,
+  readStatus: (signal: AbortSignal) => Promise<boolean>,
   mode: "now" | "poll" | false,
 ) {
   useEffect(() => {
     if (!mode) return;
-    const controller = new AbortController();
-    requestRef.current = controller;
+    const controller = replaceDeviceLoginRequest(requestRef);
     const { signal } = controller;
     let poll: number | undefined;
     async function read() {
@@ -26,4 +25,14 @@ export function useDeviceLoginStatus(
       controller.abort();
     };
   }, [mode, readStatus, requestRef]);
+}
+
+/** Replace any status read or mutation owned by this row. */
+export function replaceDeviceLoginRequest(
+  request: RefObject<AbortController | null>,
+) {
+  request.current?.abort();
+  const controller = new AbortController();
+  request.current = controller;
+  return controller;
 }

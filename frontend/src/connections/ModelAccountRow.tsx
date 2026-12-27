@@ -6,7 +6,10 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionIcon } from "./ConnectionIcon";
 import { ConnectionUsage } from "./ConnectionUsage";
 import { DeviceCode } from "./DeviceCode";
-import { useDeviceLoginStatus } from "./useDeviceLoginStatus";
+import {
+  replaceDeviceLoginRequest,
+  useDeviceLoginStatus,
+} from "./useDeviceLoginStatus";
 import { errorText, HttpStatusError, type requestConnection } from "./request";
 import { StatusLabel } from "./ToolRow";
 import type {
@@ -81,10 +84,7 @@ export function ModelAccountRow({
 
   async function run(action: Action) {
     stopAllowanceCheck();
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    const { signal } = controller;
+    const { signal } = replaceDeviceLoginRequest(request);
     setError(null);
     setBusy(action);
     try {
@@ -182,8 +182,9 @@ export function ModelAccountRow({
   ]);
 
   const retryStatus = error?.retryStatus ?? false;
+  const pendingId = pending?.login_id;
   const readStatus = useCallback(
-    async (signal: AbortSignal) => {
+    async (signal: AbortSignal): Promise<boolean> => {
       async function fetchStatus() {
         if (!shared && refresh === "manual") {
           try {
@@ -208,11 +209,13 @@ export function ModelAccountRow({
       }
       try {
         const next = await fetchStatus();
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
         updateAccount(connection, () => next ?? null);
         const settledLogin =
-          !refresh && next?.challenge?.status !== "pending" ? pending : null;
+          !refresh && next?.challenge?.status !== "pending"
+            ? pendingId
+            : undefined;
         // A manual refresh can see a different login with identical status.
         if (!shared && (refresh === "manual" || settledLogin)) {
           onInvalidateUsage();
@@ -222,8 +225,9 @@ export function ModelAccountRow({
             next?.connected &&
             (!next.challenge || next.challenge.status === "completed")
           )
-            setCompletedLogin(settledLogin.login_id);
+            setCompletedLogin(settledLogin);
         }
+        return next?.challenge?.status === "pending";
       } catch (cause) {
         if (!signal.aborted)
           setError({
@@ -233,13 +237,14 @@ export function ModelAccountRow({
       } finally {
         if (!signal.aborted) setRefresh(false);
       }
+      return false;
     },
     [
       codexPath,
       connection,
       onInvalidateUsage,
       path,
-      pending,
+      pendingId,
       refresh,
       send,
       shared,

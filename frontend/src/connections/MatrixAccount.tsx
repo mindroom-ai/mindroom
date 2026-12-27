@@ -8,7 +8,10 @@ import { useConnectionsHost } from "./connectionsHost";
 import { DeviceCode, type DeviceCodeText } from "./DeviceCode";
 import { safeExternalLink } from "./externalLink";
 import { errorText, HttpStatusError } from "./request";
-import { useDeviceLoginStatus } from "./useDeviceLoginStatus";
+import {
+  replaceDeviceLoginRequest,
+  useDeviceLoginStatus,
+} from "./useDeviceLoginStatus";
 
 export type MatrixAccountStatus = {
   available: boolean;
@@ -79,22 +82,23 @@ export function MatrixAccount({
     account?.state === "connected" || account?.state === "reconnect";
 
   const readStatus = useCallback(
-    async (signal: AbortSignal) => {
+    async (signal: AbortSignal): Promise<boolean> => {
       try {
         const next = await send<MatrixAccountStatus>(path, signal);
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         setAccount(next);
         setStatusError(undefined);
         return next.state === "pending";
       } catch (cause) {
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         if (cause instanceof HttpStatusError && cause.status === 404) {
           setAccount(null);
           setStatusError(undefined);
-          return;
+          return false;
         }
         setStatusError(errorText(cause, text.checkFailed));
       }
+      return false;
     },
     [send, text.checkFailed],
   );
@@ -112,10 +116,7 @@ export function MatrixAccount({
   useEffect(() => () => request.current?.abort(), []);
 
   async function mutate(method: "POST" | "DELETE") {
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    const { signal } = controller;
+    const { signal } = replaceDeviceLoginRequest(request);
     setBusy(true);
     setStatusError(undefined);
     setMutationError(undefined);
