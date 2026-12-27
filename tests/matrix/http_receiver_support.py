@@ -71,7 +71,9 @@ class ReceiverBot:
 
     def reply(self, kind: str = HTTP_RESPONSE_TYPE) -> dict:
         """Return the latest encrypted reply and check that it targets the pinned device."""
-        message = self.client.encrypted_to_device.await_args.args[0]
+        sent = self.client.encrypted_to_device.await_args
+        assert sent.kwargs == {"recipient_ed25519": "DEVICE", "volatile": True}
+        message = sent.args[0]
         assert message.recipient == self.sender
         assert message.recipient_device == "DEVICE"
         assert message.type == kind

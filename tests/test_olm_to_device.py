@@ -285,7 +285,9 @@ async def olm_transport(
 @pytest.mark.asyncio
 async def test_first_contact_public_transport_delivers_authenticated_custom_event() -> None:
     async with olm_transport() as (client, peer, requests, _):
-        await _sender(client, pin_for(peer))(content={"secret": "value"})
+        with patch.object(client, "encrypted_to_device", wraps=client.encrypted_to_device) as encrypted_send:
+            await _sender(client, pin_for(peer))(content={"secret": "value"})
+        assert encrypted_send.await_args.kwargs == {"recipient_ed25519": pin_for(peer).ed25519}
         assert [item["path"].rsplit("/", 2)[-2:] for item in requests[:2]] == [["keys", "query"], ["keys", "claim"]]
         (put,) = wire_puts(requests)
         assert set(put["body"]["messages"]) == {RECIPIENT}
@@ -295,6 +297,35 @@ async def test_first_contact_public_transport_delivers_authenticated_custom_even
         assert decrypted.source["content"] == {"secret": "value"}
         assert decrypted.authenticated_sender.device_id == "CLOUD"
         assert not client.olm.device_store[RECIPIENT]["DESKTOP"].verified
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [{"authorize": lambda: True}, {"delivery_key": "journal-id"}])
+async def test_volatile_transport_rejects_scoped_delivery(scope: dict) -> None:
+    client = AsyncMock(spec=nio.AsyncClient)
+    send = _sender(client, PinnedMatrixDevice(RECIPIENT, "DESKTOP", "ed25519"))
+    with pytest.raises(OlmToDeviceError, match="cannot be combined with authorize or delivery_key"):
+        await send(content={}, volatile=True, **scope)
+    client.encrypted_to_device.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_volatile_custom_header_send_stops_on_connection_close(tmp_path: Path) -> None:
+    async with olm_transport(durable_path=tmp_path / "crypto") as (client, peer, requests, _):
+        client.config = replace(client.config, custom_headers={"X-Test": "guard"})
+        send = _sender(client, pin_for(peer))
+        await send(content={})  # Establish the pinned device and session.
+        requests.clear()
+
+        async def disconnect(req: ClientRequest, _conn: Connection) -> ClientResponse:
+            assert req.headers["X-Test"] == "guard"
+            await client.close()
+            raise ServerDisconnectedError
+
+        with patch.object(ClientRequest, "send", disconnect), pytest.raises(OlmToDeviceError, match="closed"):
+            await send(content={}, volatile=True)
+        assert not requests
+        assert client.client_session is None
 
 
 @pytest.mark.asyncio

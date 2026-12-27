@@ -7,16 +7,17 @@ import asyncio
 import base64
 from functools import partial
 from itertools import count
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import nio
 import pytest
 
-from mindroom.matrix import http_receiver
+from mindroom.matrix import http_receiver, olm_to_device
 from mindroom.matrix.http_protocol import HTTP_CANCEL_TYPE, MAX_MXC_BODY_BYTES
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.media import decrypt_media_bytes
-from tests.matrix.http_receiver_support import EPOCH, make_bot, mxc_request, unexpected_asgi
+from tests.matrix.http_receiver_support import EPOCH, USER_ID, make_bot, mxc_request, unexpected_asgi
 from tests.matrix.http_wire_fixtures import GET_REQUEST, MXC_BODY, POST_REQUEST
 
 if TYPE_CHECKING:
@@ -82,6 +83,35 @@ async def test_two_bots_share_admission_and_drain_cancels_stragglers(
     bots[1].client.encrypted_to_device.reset_mock()
     await bots[1].receive(GET_REQUEST)
     bots[1].client.encrypted_to_device.assert_not_awaited()
+
+
+@pytest.mark.parametrize("window", [80.0, 400.0])
+async def test_window_refusal_waits_for_oldest_live_stamp(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    window: float,
+) -> None:
+    monkeypatch.setattr(olm_to_device, "time", SimpleNamespace(monotonic=lambda: 500.0))
+    target = MatrixHttpTarget(unexpected_asgi, EPOCH)
+    target.request_admission.window_seconds = window
+    target.request_admission.max_user_requests = 2
+    target.request_admission.rates[USER_ID] = [499.0 - window, 424.25, 499.0]
+    bot = make_bot(target, paths)
+    waits = []
+    for request_id in ("first", "second"):
+        assert bot.schedule({**GET_REQUEST, "request_id": request_id}) is None
+        await asyncio.sleep(0)
+        error = bot.reply()["error"]
+        assert error["code"] == "rate_limited"
+        wait = error["retry_after_ms"]
+        assert type(wait) is int
+        waits.append(wait)
+    if window == 80:
+        assert all(4250 <= wait < 4500 for wait in waits)
+        assert waits[0] != waits[1]
+    else:
+        assert waits == [300_000, 300_000]
+    await target.drain()
 
 
 async def test_cancelling_the_drain_joins_handlers_before_propagating(paths: RuntimePaths) -> None:

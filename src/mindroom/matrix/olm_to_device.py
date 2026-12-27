@@ -88,8 +88,12 @@ async def send_encrypted_to_device(
     content: Mapping[str, object],
     authorize: Callable[[], bool] | None = None,
     delivery_key: str | None = None,
+    volatile: bool = False,
 ) -> None:
     """Let NIO own pinned encryption and retries, optionally gated by live policy."""
+    if volatile and (authorize is not None or delivery_key is not None):
+        msg = "volatile=True cannot be combined with authorize or delivery_key."
+        raise OlmToDeviceError(msg)
     message = nio.ToDeviceMessage(event_type, target.user_id, target.device_id, dict(content))
     scope: AbstractContextManager[str | None] = nullcontext(None)
     if authorize is not None:
@@ -106,9 +110,12 @@ async def send_encrypted_to_device(
             digest = sha256(canonical.encode()).hexdigest()[:32]
         scope = client.scoped_to_device_send(authorize, delivery_digest=digest)
     try:
-        with scope as tx_id:
-            transaction = {} if tx_id is None else {"tx_id": tx_id}
-            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **transaction)
+        if volatile:
+            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, volatile=True)
+        else:
+            with scope as tx_id:
+                transaction = {} if tx_id is None else {"tx_id": tx_id}
+                response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **transaction)
     except MatrixToDeviceSendAbortedError as exc:
         msg = "Live authorization changed before encrypted Matrix delivery."
         raise OlmToDeviceSendAbortedError(msg) from exc
@@ -243,6 +250,11 @@ class ToDeviceAdmission[Request: Hashable]:
         self.rates.move_to_end(user_id)
         self.active[key] = (now + self.window_seconds, target)
         return None
+
+    def user_window_wait_seconds(self, user_id: str) -> float:
+        """After a window refusal, return the time until a slot opens for the user."""
+        oldest_live = self.rates[user_id][-self.max_user_requests]
+        return max(0.0, oldest_live - (time.monotonic() - self.window_seconds))
 
     def _duplicate_reason(self, key: tuple[str, str, Request], target: PinnedMatrixDevice, now: float) -> str | None:
         if key in self.active:

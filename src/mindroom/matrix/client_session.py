@@ -636,6 +636,10 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 if scope is None or not scope.authorize():
                     await self.retire_pending_encrypted_to_device(scoped_tx_id)
                     raise MatrixToDeviceSendAbortedError
+            # A retry can reach aiohttp's cleared connector before nio's header trace runs.
+            if session.closed:
+                msg = "HTTP session closed during request"
+                raise nio.LocalProtocolError(msg)
             return await send(req)
 
         while True:
