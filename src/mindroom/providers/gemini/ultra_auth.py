@@ -115,7 +115,7 @@ class _Grant(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class InferenceAuthorization:
+class _InferenceAuthorization:
     """Request headers paired with the exact grant snapshot that produced them."""
 
     headers: dict[str, str] = field(repr=False)
@@ -282,10 +282,10 @@ class OwnerLogin:
         """Verify and, if due, refresh the pinned grant before reporting a send attempt."""
         self._active_grant(generation)
 
-    def inference_authorization(self, generation: str, endpoint: str) -> InferenceAuthorization:
+    def inference_authorization(self, generation: str, endpoint: str) -> _InferenceAuthorization:
         """Build proof for the pinned login after any awaited send observer."""
         grant, key = self._active_grant(generation)
-        return InferenceAuthorization(
+        return _InferenceAuthorization(
             headers={
                 "Authorization": f"DPoP {grant.access_token}",
                 "DPoP": _proof(key, endpoint, access=grant.access_token),
@@ -293,7 +293,7 @@ class OwnerLogin:
             grant=grant,
         )
 
-    def invalidate_if_current(self, rejected: InferenceAuthorization) -> None:
+    def invalidate_if_current(self, rejected: _InferenceAuthorization) -> None:
         """Do not delete a login replaced or refreshed while its previous request was in flight."""
         with advisory_file_lock(self.lock):
             if self._read() == rejected.grant:

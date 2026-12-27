@@ -36,3 +36,6 @@ def require_partner() -> PartnerClient:
         msg = "Google AI Ultra is disabled pending partner approval."
         raise PartnerUnavailableError(msg)
     return _PARTNER_CLIENT
+
+
+__all__ = ["PartnerClient", "PartnerUnavailableError", "ULTRA_AUTH_MODE", "ULTRA_MODELS", "require_partner"]

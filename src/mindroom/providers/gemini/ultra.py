@@ -317,7 +317,7 @@ async def _events(
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class UltraProvider:
+class _UltraProvider:
     """Request the subscriber endpoint, pinning credential and replay to one sign-in generation."""
 
     identity: ModelIdentity
@@ -447,7 +447,7 @@ def build_provider(
     paths: RuntimePaths,
     *,
     execution_identity: ToolExecutionIdentity | None,
-) -> UltraProvider:
+) -> _UltraProvider:
     """Build the adapter only after approval, local ownership and a saved login are established."""
     _authorize(model_name, config, paths, execution_identity)
     assert execution_identity is not None
@@ -455,7 +455,7 @@ def build_provider(
     if not (generation := login.generation()):
         msg = "Reconnect with `mindroom google-ai-ultra login`."
         raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
-    return UltraProvider(
+    return _UltraProvider(
         identity=model_identity(model, endpoint=_ENDPOINT),
         model_name=model_name,
         config=config,
