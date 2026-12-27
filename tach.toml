@@ -15409,6 +15409,7 @@ path = "mindroom.providers.gemini.ultra_auth"
 depends_on = [
     "mindroom.constants",
     "mindroom.credentials.manager",
+    "mindroom.credentials.policy",
     "mindroom.file_locks",
     "mindroom.llm",
     "mindroom.origins",

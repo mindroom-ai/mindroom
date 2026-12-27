@@ -15,7 +15,7 @@ from mindroom.cli.main import app
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.credentials.policy import credential_service_policy
+from mindroom.credentials.policy import GOOGLE_AI_ULTRA_OAUTH_SERVICE, credential_service_policy
 from mindroom.providers import credentials, key_checks
 from mindroom.providers.identity import model_identity
 from mindroom.providers.registry import check_extra_kwargs, supports_tool_free_requests
@@ -121,8 +121,8 @@ def test_subscription_and_paid_credential_discovery_stay_separate(
     assert not key_checks.model_uses_probe_endpoint(model, runtime_paths=paths)
     assert not key_checks.model_uses_probe_origin(model, "google", runtime_paths=paths)
     assert key_checks.authored_gemini_upload_endpoint(model) is None
-    assert not credential_service_policy("google_ai_ultra_oauth", "user").grantable
-    assert not credential_service_policy("google_ai_ultra_oauth", "user").leasable
+    assert not credential_service_policy(GOOGLE_AI_ULTRA_OAUTH_SERVICE, "user").grantable
+    assert not credential_service_policy(GOOGLE_AI_ULTRA_OAUTH_SERVICE, "user").leasable
     lookup = Mock(side_effect=AssertionError("Unexpected paid credential lookup"))
     monkeypatch.setattr("mindroom.cli.doctor.provider_key_with_source", lookup)
     assert _check_providers(config, paths) == (0, 0, 0)

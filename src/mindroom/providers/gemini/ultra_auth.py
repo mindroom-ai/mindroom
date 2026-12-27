@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, FiniteFloat, StrictStr, ValidationError
 
 from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, encrypted_primary_requester_store
+from mindroom.credentials.policy import GOOGLE_AI_ULTRA_OAUTH_SERVICE
 from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.origins import is_loopback_host, normalized_origin
@@ -37,7 +38,6 @@ if TYPE_CHECKING:
     from mindroom.providers.gemini.ultra_registration import PartnerClient
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-_SERVICE = "google_ai_ultra_oauth"
 _SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - public endpoint
 _AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -206,11 +206,11 @@ class OwnerLogin:
     @property
     def lock(self) -> Path:
         """Path that serializes replacing, refreshing and removing the grant."""
-        return self.store.get_credentials_path(_SERVICE).with_suffix(".lock")
+        return self.store.get_credentials_path(GOOGLE_AI_ULTRA_OAUTH_SERVICE).with_suffix(".lock")
 
     def _read(self) -> _Grant | None:
         try:
-            raw = self.store.read_saved_credentials(_SERVICE)
+            raw = self.store.read_saved_credentials(GOOGLE_AI_ULTRA_OAUTH_SERVICE)
             if raw is None:
                 return None
             grant = _Grant.model_validate(raw)
@@ -271,12 +271,12 @@ class OwnerLogin:
                 serialization.NoEncryption(),
             ).decode()
             grant = _Grant(owner=self.owner, generation=secrets.token_urlsafe(), device_key=secret, **fields)
-            self.store.save_credentials(_SERVICE, grant.model_dump(), replace_unreadable=True)
+            self.store.save_credentials(GOOGLE_AI_ULTRA_OAUTH_SERVICE, grant.model_dump(), replace_unreadable=True)
 
     def logout(self) -> None:
         """Forget the owner grant and its device key, without contacting Google."""
         with advisory_file_lock(self.lock):
-            self.store.delete_credentials(_SERVICE)
+            self.store.delete_credentials(GOOGLE_AI_ULTRA_OAUTH_SERVICE)
 
     def validate_inference(self, generation: str) -> None:
         """Verify and, if due, refresh the pinned grant before reporting a send attempt."""
@@ -297,7 +297,7 @@ class OwnerLogin:
         """Do not delete a login replaced or refreshed while its previous request was in flight."""
         with advisory_file_lock(self.lock):
             if self._read() == rejected.grant:
-                self.store.delete_credentials(_SERVICE)
+                self.store.delete_credentials(GOOGLE_AI_ULTRA_OAUTH_SERVICE)
 
     def _active_grant(self, generation: str) -> tuple[_Grant, ec.EllipticCurvePrivateKey]:
         with advisory_file_lock(self.lock):
@@ -319,10 +319,10 @@ class OwnerLogin:
                     payload = _token_request(self.client, key, form)
                 except AuthenticationFailed as exc:
                     if exc.provider_code == "invalid_grant":
-                        self.store.delete_credentials(_SERVICE)
+                        self.store.delete_credentials(GOOGLE_AI_ULTRA_OAUTH_SERVICE)
                     raise
                 grant = grant.model_copy(update=_token_fields(payload, grant))
-                self.store.save_credentials(_SERVICE, grant.model_dump())
+                self.store.save_credentials(GOOGLE_AI_ULTRA_OAUTH_SERVICE, grant.model_dump())
             return grant, key
 
 

@@ -28,6 +28,7 @@ from mindroom.cli.main import app
 from mindroom.config.main import Config
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.credentials.policy import GOOGLE_AI_ULTRA_OAUTH_SERVICE
 from mindroom.llm.errors import (
     STREAM_STALLED,
     AuthenticationFailed,
@@ -328,7 +329,7 @@ async def test_login_refresh_and_stateless_tool_replay(offline: _Journey) -> Non
     offline.login()
     assert offline.cli("status").output == "Signed in locally.\n"
     login = ultra_auth.OwnerLogin.open(config, paths)
-    payload = login.store.get_credentials_path(ultra_auth._SERVICE).read_bytes()
+    payload = login.store.get_credentials_path(GOOGLE_AI_ULTRA_OAUTH_SERVICE).read_bytes()
     assert b"PRIVATE KEY" not in payload
     assert _PLACEHOLDER.encode() not in payload
     assert credentials.model_api_key(config.models["default"], paths) is None
