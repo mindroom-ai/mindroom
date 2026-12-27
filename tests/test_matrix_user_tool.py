@@ -670,7 +670,7 @@ async def test_the_write_function_takes_no_user_to_act_as(
     ]
     assert json.loads(result) == error_result(
         arguments["action"],
-        "user_id is whom to message or invite, never your owner.",
+        "user_id is whom to message or invite, never the requester.",
     )
     assert homeserver.requests == []
 

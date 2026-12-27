@@ -80,13 +80,13 @@ _NOTHING_TO_SEND = "send needs message or attachment."
 _ONE_EVENT = "send takes message or attachment, not both: send the text and the file as two calls."
 _REPLY_NEEDS_TEXT = "A reply (event_id) needs message."
 _NOT_A_USER_ID = "user_id is a full Matrix ID such as @bob:example.com."
-_NOT_THE_OWNER = "user_id is whom to message or invite, never your owner."
+_NOT_THE_REQUESTER = "user_id is whom to message or invite, never the requester."
 # A homeserver answers ok for a new room whose invitation failed, so create_room invites nobody and invite, whose
 # refusal the homeserver states, does it.
 _CREATE_INVITES_NOBODY = "create_room invites nobody: make the room first, then invite each person with invite."
 _ENCRYPTION_UNKNOWN = "Nothing was sent: whether the room is encrypted could not be read"
 _ROOM_UNCONFIRMED = (
-    "The homeserver did not confirm the room. It may have been made: list your owner's rooms before making it again."
+    "The homeserver did not confirm the room. It may have been made: list the requester's rooms before making it again."
 )
 _UNCONFIRMED = "The homeserver did not confirm the message. It may have been sent: read the room before sending again."
 # The send failures that prove nothing was sent: each is known before the event is requested, or, for one too large,
@@ -252,7 +252,7 @@ async def _write(  # noqa: PLR0911 - one return per action
     written: _Written,
 ) -> dict[str, object]:
     if write.user_id == actor.person_user_id:
-        raise MatrixRequestError(_NOT_THE_OWNER)
+        raise MatrixRequestError(_NOT_THE_REQUESTER)
     file = None if write.attachment is None else _turn_file(turn, write.attachment)
     limited = check_rate_limit(
         lock=_RATE_LIMIT_LOCK,
@@ -311,7 +311,7 @@ def _turn_file(turn: ToolRuntimeContext, attachment_id: str) -> AttachmentRecord
         record = _conversation_file(turn, attachment_id) or record
     if isinstance(record, str) and attachment_id.strip() in turn.runtime_media_attachments:
         # The resolver's text for a file held only in memory says it can be sent, as other tools can send one.
-        record = f"Attachment {attachment_id} has no stored file and cannot be sent as your owner."
+        record = f"Attachment {attachment_id} has no stored file and cannot be sent as the requester."
     if isinstance(record, str):
         raise MatrixRequestError(record)
     return record
@@ -569,7 +569,7 @@ async def _target(
         return event_id
     sender, event_type = event.get("sender"), event.get("type")
     if sender != person:
-        msg = f"Only your owner's own events can be changed, and {event_id} was sent by {sender}."
+        msg = f"Only the requester's own events can be changed, and {event_id} was sent by {sender}."
         raise MatrixRequestError(msg)
     if "state_key" in event:
         msg = f"Only messages and reactions can be changed this way, and {event_id} is room state of type {event_type}."
