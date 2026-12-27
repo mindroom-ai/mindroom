@@ -100,6 +100,8 @@ If an agent you can use offers `matrix_user`, select **Connect** under **Agents 
 This lets the agent use your account in unencrypted rooms; it does not give it your encryption keys.
 Use **Reconnect** if the saved login stops working, or **Disconnect** to remove it and revoke the device on the homeserver.
 If remote revocation fails, remove the device in your Matrix client.
+If you have no visible agent in Connections, end the login by removing the MindRoom device in your Matrix client.
+Agents you can use only through `access.current_room_members` do not open Connections.
 The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and the homeserver must support OAuth device login and allow MindRoom's native client registration.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
 If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
