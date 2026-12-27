@@ -29,6 +29,7 @@ from mindroom.tool_system.plugins import load_headless_plugins, prepare_plugins,
 from tests.history_helpers import _completed_run
 from tests.providers.family_support import FAMILIES
 from tests.providers.golden_support import FIXTURE_ROOT, Wire, hide_provider_environment, load_golden
+from tests.providers.openai_family_support import write_cli_logins
 from tests.providers.test_registry import _golden_model_config
 from tests.test_native_compaction_history import _inputs
 
@@ -51,6 +52,10 @@ def create_model_stage(settings, state_root):
 
     if settings.get("invalid"):
         raise ValueError("Bad settings")
+    if settings.get("wrong-signature"):
+        return lambda name: None
+    if settings.get("uninspectable"):
+        return iter
 
     def project(inner, request):
         if settings.get("broken"):
@@ -254,6 +259,79 @@ def test_bound_stage_uses_only_portable_history(raw: tuple[dict[str, Any], Runti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "store"),
+    [("openai", None), ("openai", True), ("openai", False), ("codex", None), ("openrouter", None)],
+)
+async def test_bound_responses_stage_defaults_to_unstored_replay(
+    raw: tuple[dict[str, Any], RuntimePaths],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    store: bool | None,
+) -> None:
+    """Binding changes only the open storage default, even when the stage builds a new request."""
+    data, paths = raw
+    spec = FAMILIES["openai_responses"]
+    model = {**spec.config, "provider": route, "extra_kwargs": {} if store is None else {"store": store}}
+    if route == "codex":
+        del model["api"]
+        model["extra_kwargs"]["codex_home"] = write_cli_logins(tmp_path)["<codex_home>"]
+    elif route == "openrouter":
+        model["id"] = "openai/gpt-6-astra"
+    data["models"] = {"default": model, "unstaged": model}
+    (tmp_path / "plugin" / "stage.py").write_text("""\
+from mindroom.plugin_api import ModelRequest, RequestProjection
+
+def create_model_stage(settings, state_root):
+    def rewrite(inner, request):
+        return ModelRequest(messages=request.messages)
+
+    def stream(inner, request):
+        return inner.stream(rewrite(inner, request))
+
+    return lambda name, *_: None if name == 'unstaged' else (stream, RequestProjection(rewrite))
+""")
+    wire = Wire(lambda _: spec.reply())
+    monkeypatch.setattr(MODEL_HTTP_CLIENT, "send", wire.client.send)
+    config = Config.model_validate(data)
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    try:
+        first = ModelRequest(messages=[Message(role="user", content="First")])
+        bound = build_model_provider(config, paths)
+        excluded = build_model_provider(config, paths, "unstaged")
+        for provider, stored in [(bound, store is True), (excluded, route == "openai" and store is not False)]:
+            turn = await complete(provider, first)
+            assert wire.body()["store"] is stored
+            metadata = turn.message.provider_data or {}
+            assert metadata["mindroom_response_stored"] is stored
+            assert ("mindroom_conversation_sha256" in metadata) is stored
+            followup = ModelRequest(messages=[*first.messages, turn.message, Message(role="user", content="Next")])
+            await complete(provider, followup)
+            body = wire.body()
+            assert body["store"] is stored
+            if stored:
+                assert body["previous_response_id"] == "resp_1"
+                assert len(body["input"]) == 1
+            else:
+                assert "previous_response_id" not in body
+                assert "reasoning.encrypted_content" in body["include"]
+                assert len(body["input"]) == 3
+        defaults_changed = route == "openai" and store is None
+        assert (bound.context_key(first) != excluded.context_key(first)) is defaults_changed
+        if defaults_changed:
+            # Only the excluded model's continuation counts reasoning held on the server.
+            metrics = turn.message.metrics
+            counts = replace(metrics.tokens, reasoning_tokens=100)
+            answer = replace(turn.message, metrics=replace(metrics, tokens=counts))
+            sizing = replace(followup, messages=[first.messages[0], answer, followup.messages[-1]])
+            assert excluded.request_tokens(sizing) - bound.request_tokens(sizing) == 100
+    finally:
+        release_plugins(generation)
+
+
+@pytest.mark.asyncio
 async def test_publication_and_fail_closed_dispatch(  # noqa: PLR0915 - one retained-provider lifecycle.
     raw: tuple[dict[str, Any], RuntimePaths],
     monkeypatch: pytest.MonkeyPatch,
@@ -426,10 +504,12 @@ async def test_knowledge_refresh_loads_model_stage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["invalid", "wrong-signature", "uninspectable"])
 async def test_failed_preparation_leaves_published_plugin_task_and_binding_live(
     raw: tuple[dict[str, Any], RuntimePaths],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
     """Re-executing the candidate must not let rollback cancel the live module's task."""
     data, paths = raw
@@ -452,7 +532,7 @@ async def test_failed_preparation_leaves_published_plugin_task_and_binding_live(
                 Config.model_validate({**data, "plugins": [*data["plugins"], {"path": str(other), "required": True}]}),
                 paths,
             )
-        bad_stage = {"path": data["plugins"][0], "settings": {"invalid": True}}
+        bad_stage = {"path": data["plugins"][0], "settings": {failure: True}}
         with pytest.raises(PluginValidationError, match="model_stage"):
             prepare_plugins(Config.model_validate({**data, "plugins": [bad_stage]}), paths)
         await complete(
@@ -467,13 +547,21 @@ async def test_failed_preparation_leaves_published_plugin_task_and_binding_live(
         await asyncio.gather(task, return_exceptions=True)
 
 
-@pytest.mark.parametrize("bad_result", ["object()", "(stream, RequestProjection(project, 7))"])
+@pytest.mark.parametrize(
+    ("bad_result", "error"),
+    [
+        ("object()", "could not bind"),
+        ("(stream, RequestProjection(project, 7))", "could not bind"),
+        ("(stream, RequestProjection(lambda *_: object()))", "could not project"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_malformed_model_binding_refuses_instead_of_skipping_fallback(
     raw: tuple[dict[str, Any], RuntimePaths],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bad_result: str,
+    error: str,
 ) -> None:
     """A malformed lazily bound stage is not treated as an unavailable fallback model."""
     data, paths = raw
@@ -485,7 +573,7 @@ async def test_malformed_model_binding_refuses_instead_of_skipping_fallback(
     spec = FAMILIES["openai_chat"]
     data["models"].update(
         default={**spec.config, "fallbacks": ["broken", "other"]},
-        broken=spec.config,
+        broken={**spec.config, "context_window": 100_000},
         other=spec.config,
     )
     wire = Wire(
@@ -498,7 +586,7 @@ async def test_malformed_model_binding_refuses_instead_of_skipping_fallback(
     publish_plugins(generation)
     try:
         provider = build_model_provider(config, paths)
-        with pytest.raises(ModelStageError, match="could not bind"):
+        with pytest.raises(ModelStageError, match=error):
             await complete(provider, ModelRequest(messages=[Message(role="user", content="original")]))
         assert len(wire.requests) == 1
     finally:

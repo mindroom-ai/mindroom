@@ -695,11 +695,17 @@ def prepare_plugins(config: Config, runtime_paths: RuntimePaths) -> PluginGenera
 
 
 @contextmanager
-def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[PluginGeneration]:
+def staged_plugins(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    check_model_modules: bool = False,
+) -> Iterator[PluginGeneration]:
     """Load ``config``'s plugins fresh, as ``prepare_plugins`` does, with their modules importable during the block.
 
     The installed modules return when the block ends, so code the block runs, such as a plugin callback's lazy relative
     import, finds the staged modules; another thread's import meanwhile can see them too.
+    A compatibility check imports every declared model module without preparing a binder.
     """
     with _PLUGIN_LOCK:
         installed_modules = _canonical_plugin_modules()
@@ -708,7 +714,8 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
         try:
             _install_canonical_modules({}, {})
             plugin_imports.PLUGIN_CACHE.clear()
-            plugins, skipped, _, binding = _load_plugins(config, runtime_paths, previous=None, mode="primary")
+            mode = "check" if check_model_modules else "primary"
+            plugins, skipped, _, binding = _load_plugins(config, runtime_paths, previous=None, mode=mode)
             generation = replace(_installed_generation(plugins, skipped, primary_owned=True), model_stage=binding)
             _log_loaded_plugins(generation)
             yield generation
@@ -1109,6 +1116,7 @@ def _prepare_model_stage(config: Config, paths: RuntimePaths, generation: Plugin
             try:
                 bind = factory(deepcopy(settings), plugin_state_root(paths.storage_root, loaded.name))
                 if callable(bind) and not inspect.iscoroutinefunction(bind):
+                    inspect.signature(bind).bind(None, None, None)
                     inputs = plugin.entry_config.hook_inputs_key() or settings
                     key = (paths.config_path, paths.storage_root, selector, loaded.root, inputs, loaded.source)
                     return key, bind
@@ -1123,7 +1131,7 @@ def _load_plugins(
     runtime_paths: RuntimePaths,
     *,
     previous: PluginGeneration | None,
-    mode: Literal["primary", "headless", "worker"],
+    mode: Literal["primary", "headless", "worker", "check"],
 ) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType], StageBinding | None]:
     """Load ``config``'s enabled plugins through the canonical module cache, skipping each one that fails.
 
@@ -1140,15 +1148,15 @@ def _load_plugins(
             config,
             runtime_paths,
             previous=previous,
-            primary_modules=mode == "primary",
-            memory_modules=mode != "worker",
+            mode=mode,
         )
         _compile_commands(plugins.values())
         binding = None
         if mode != "worker":
             raise_if_required_plugin_skipped(config, skipped)
             validate_memory_plugins(config, {p.name for p in plugins.values() if p.memory_factory is not None})
-            binding = _prepare_model_stage(config, runtime_paths, PluginGeneration(plugins))
+            if mode != "check":
+                binding = _prepare_model_stage(config, runtime_paths, PluginGeneration(plugins))
     except BaseException:
         installed = {id(module) for module in installed_modules.values()}
         _cancel_module_tasks(module for module in _canonical_plugin_modules().values() if id(module) not in installed)
@@ -1163,9 +1171,10 @@ def _load_each_plugin(
     runtime_paths: RuntimePaths,
     *,
     previous: PluginGeneration | None,
-    primary_modules: bool,
-    memory_modules: bool,
+    mode: Literal["primary", "headless", "worker", "check"],
 ) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
+    primary_modules = mode in {"primary", "check"}
+    memory_modules = mode != "worker"
     retained = (
         {root: plugin for root, plugin in previous.plugins.items() if plugin.primary_modules}
         if not primary_modules and previous is not None and previous.primary_owned
@@ -1179,7 +1188,7 @@ def _load_each_plugin(
     plugins = {root: retained[root] for root in retained_roots}
     replaced: dict[str, ModuleType] = {}
     for base, plugin_entry in plugin_bases:
-        needs_model = memory_modules and config.model_stage == f"plugin:{base.name}"
+        needs_model = mode == "check" or (memory_modules and config.model_stage == f"plugin:{base.name}")
         collected = base if needs_model else replace(base, model_module_path=None)
         loaded = previous.plugins.get(collected.root) if previous is not None else None
         if (

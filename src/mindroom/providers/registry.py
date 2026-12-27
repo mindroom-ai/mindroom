@@ -26,6 +26,7 @@ from mindroom.config.models import (
     unsupported_level_message,
 )
 from mindroom.llm.errors import AuthenticationFailed, ModelStageError, ProviderError
+from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.settings import ACCEPTED_KEYS as CLAUDE_ACCEPTED_KEYS
 from mindroom.providers.anthropic.settings import ENDPOINT_VARIABLES as CLAUDE_ENDPOINT_VARIABLES
@@ -59,6 +60,7 @@ from mindroom.providers.openai.codex_auth import (
     user_codex_usage_scope,
     uses_dashboard_shared_codex,
 )
+from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -82,7 +84,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelRequest, StreamEvent, TokenCounter
+    from mindroom.llm.provider import ModelIdentity, ModelProvider, StreamEvent, TokenCounter
     from mindroom.providers.pipeline.fallback import FallbackEligibility
     from mindroom.providers.pipeline.wrapped import ModelStage
     from mindroom.tool_system.plugins import StageBinding
@@ -576,8 +578,17 @@ def _stage(binding: StageBinding, name: str, identity: ModelIdentity) -> ModelSt
                     detail = f"Selected model stage {binding[0][2]} could not project the request"
                     raise ModelStageError(detail) from None
 
+            def rewrite(inner: ModelProvider, request: ModelRequest) -> ModelRequest:
+                projected = project(projection.rewrite, inner, request)
+                if not isinstance(projected, ModelRequest):
+                    detail = (
+                        f"Selected model stage {binding[0][2]} could not project the request: expected ModelRequest"
+                    )
+                    raise ModelStageError(detail)
+                return projected
+
             checked_inputs = partial(project, inputs) if inputs is not None else None
-            return stream, RequestProjection(partial(project, projection.rewrite), checked_inputs)
+            return stream, RequestProjection(rewrite, checked_inputs)
     raise ModelStageError(msg)
 
 
@@ -630,6 +641,11 @@ def _build_single_provider(
         execution_identity=execution_identity,
         codex_requester_id=codex_owner,
     )
+    model_stage = _stage(binding, model_name, adapter.identity) if binding else None
+    if model_stage is not None and isinstance(adapter, ResponsesAdapter):
+        settings = adapter.settings
+        if settings.effective_body_field("store", settings.store) is None:
+            adapter = replace(adapter, wire=replace(adapter.wire, unstored_stage_default=True))
     # A reference ``configured_model`` left in place has no value, so it must not be sent as the key.
     if variable := api_key_env_reference(model_config):
         adapter = WrappedProvider(adapter, partial(_unset_key_stage, variable=variable))
@@ -652,7 +668,6 @@ def _build_single_provider(
         ),
     )
 
-    model_stage = _stage(binding, model_name, adapter.identity) if binding else None
     guard = _guard_stage(config, runtime_paths, binding)
     policy_guard = _policy_guard_stage(config, model_name, purpose, bound_scope)
     provider = wrap_provider(

@@ -107,17 +107,21 @@ A model call in a process that has not loaded the selected plugin also fails ins
 A knowledge refresh child that is already running may finish with the model stage it started with.
 
 The manifest declares `"mindroom_plugin_api": "1.75"` and a `model_module` with a synchronous `create_model_stage(settings, state_root)`.
-MindRoom only loads a model module for the selected stage; a module used for another plugin capability still loads for that capability.
+At runtime, MindRoom loads a model module only for the selected stage unless another plugin capability uses the same module.
+`mindroom plugins check` imports the declared model module and validates the factory signature without calling it.
 The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
+Use string mapping keys in plugin settings, since a knowledge refresh child receives them as JSON.
 Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
 The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
 A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
+A bound stage also defaults Responses requests to `store: false` for explicit replay, without changing an authored storage setting.
 The stage is responsible for projecting the history it passes to the adapter.
 A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values from `inner.stream(request)` with any stage-specific changes.
 `RequestProjection(rewrite, inputs=None)` applies the same deterministic request rewrite for sizing and identity without performing network I/O.
 Pass `inputs` when state affects the rewrite.
+A rewrite of an earlier message must not depend on later messages unless `inputs` returns those dependencies, because usage anchors can reuse the earlier prefix without rechecking its rewritten text.
 The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.
 Only `ModelStageError` guarantees refusal without retry or failover.
-In the stage's stream and `on_send`, catch all other exceptions and raise `ModelStageError` with safe text; otherwise the error may be treated as a provider failure or its text may appear in the conversation.
+Convert only the stage's own unexpected failures in its stream and `on_send` to `ModelStageError` with safe text; let errors from `inner.stream(request)` through unchanged so provider retries and failover still work.
 Import these types and the `Message`, `TextDelta`, `ReasoningDelta`, `ReasoningReset`, `StreamProgress`, `ToolCallReady`, and `TurnCompleted` values from `mindroom.plugin_api`.
 The same module exports `arguments_object(value)` to parse tool arguments, `is_text_mime_type(mime_type)` to recognize text attachments, and `file_text(data)` to decode text file bytes.

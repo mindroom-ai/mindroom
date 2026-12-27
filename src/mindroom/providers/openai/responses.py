@@ -395,6 +395,7 @@ class ResponsesAdapter:
         encrypted_owner = self._planned_encrypted_owner()
         if (
             not request.portable_replay
+            and not self.wire.unstored_stage_default
             and self.settings.has_body_overrides(("previous_response_id",))
             and (
                 self.settings.effective_body_field("previous_response_id")
