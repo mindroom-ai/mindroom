@@ -117,8 +117,11 @@ test("all declarations reachable from the package entry are shipped", () => {
     for (const { fileName } of ts.preProcessFile(source, true).importedFiles) {
       if (fileName.startsWith("."))
         visit(join(dirname(path), `${fileName.replace(/\.js$/, "")}.d.ts`));
-      else if (fileName.startsWith("@/"))
-        visit(`dist/types/${fileName.slice(2)}.d.ts`);
+      else
+        assert.ok(
+          !fileName.startsWith("@/"),
+          `Host-only alias in ${path}: ${fileName}`,
+        );
     }
   }
   visit(normalize(manifest.exports["."].types));

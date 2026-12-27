@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -113,8 +113,6 @@ export function MatrixAccount({
           ? "poll"
           : false,
   );
-  useEffect(() => () => request.current?.abort(), []);
-
   async function mutate(method: "POST" | "DELETE") {
     const { signal } = replaceDeviceLoginRequest(request);
     setBusy(true);

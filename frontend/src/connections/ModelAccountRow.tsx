@@ -129,8 +129,6 @@ export function ModelAccountRow({
     }
   }
 
-  useEffect(() => () => request.current?.abort(), []);
-
   // Pending sign-in suppresses an entry check, but clearing it on Cancel must not trigger one.
   const signInPending = pending !== null;
   const pendingRef = useRef(signInPending);

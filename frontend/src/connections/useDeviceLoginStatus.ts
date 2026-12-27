@@ -6,6 +6,7 @@ export function useDeviceLoginStatus(
   readStatus: (signal: AbortSignal) => Promise<boolean>,
   mode: "now" | "poll" | false,
 ) {
+  useEffect(() => () => requestRef.current?.abort(), [requestRef]);
   useEffect(() => {
     if (!mode) return;
     const controller = replaceDeviceLoginRequest(requestRef);
