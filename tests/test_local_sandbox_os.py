@@ -831,7 +831,11 @@ async def test_directory_subagent_mount(policy: LocalSandboxPolicy, tmp_path: Pa
     result = await _run(
         child,
         """
-import os, pathlib, sys
+import os, pathlib, pwd, socket, sys
+with socket.socket() as listener:
+    listener.bind(('localhost', 0))
+    assert listener.getsockname()[0] == '127.0.0.1'
+assert pwd.getpwuid(os.getuid()).pw_name
 home = pathlib.Path.home()
 assert home != pathlib.Path.cwd() and str(home).startswith('/tmp/')
 assert all(not pathlib.Path(x).exists() for x in sys.argv[2:])

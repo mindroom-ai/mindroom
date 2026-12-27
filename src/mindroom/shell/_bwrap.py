@@ -23,14 +23,14 @@ __all__ = ["broker_relay", "command", "probe"]
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/nix/store")
 _SYSTEM_LINKS = ("/run/current-system", "/run/booted-system", "/run/opengl-driver")
 _EXEC_DIRS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32")
+_ETC_RUNTIME = ("alternatives", "group", "hosts", "ld.so.cache", "nsswitch.conf", "passwd", "ssl/certs")
 _DIRECTORY_RUNTIME = (
     *_EXEC_DIRS,
-    *("/usr" + path for path in _EXEC_DIRS),
+    *("/usr" + path for path in (*_EXEC_DIRS, "/include", "/share")),
+    *("/etc/" + name for name in _ETC_RUNTIME),
+    *("/etc/static/" + name for name in ("hosts", "nsswitch.conf", "ssl/certs")),
     "/nix/store",
     "/run/current-system",
-    "/etc/ld.so.cache",
-    "/etc/ssl/certs",
-    "/etc/static/ssl/certs",
     "/etc/pki/tls/certs",
     "/etc/pki/ca-trust/extracted",
 )
