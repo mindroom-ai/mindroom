@@ -63,7 +63,7 @@ On the first fresh sample, the audio child must wait for the parent to revalidat
 The parent returns only a generation-bound admission, not pixels, and neither a delayed admission nor another share may revive retired work.
 The agent's acknowledgement tells the publisher that a fresh sample was admitted, not that the model saw or understood it.
 The sharing-device pin survives Stop, reconnect and provider replacement even if no delegation occurred.
-On 2026-12-27 the transcript restriction was removed: speech is recorded throughout the call, but frames and stills never enter the transcript.
+Ending the transcript at the first shared frame was rejected because it lost the rest of the conversation without telling the caller, at the cost that spoken screen or camera details reach the origin room.
 
 ## Revocation and conversational context
 
