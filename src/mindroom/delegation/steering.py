@@ -58,7 +58,12 @@ def valid_steering_id(value: str) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class SteeringNote:
-    """A redacted message addressed to one live turn."""
+    """A redacted message addressed to one live turn.
+
+    ``approved_requested_model`` and ``approved_resolved_model`` record the child's model the dispatch policy saw
+    when the note was queued. A child can switch models before the note is delivered, so delivery re-asks the policy
+    when the child's current model differs from the approved pair.
+    """
 
     seq: int
     message: str
@@ -66,6 +71,8 @@ class SteeringNote:
     created_at: str
     sender_id: str = ""
     sender_title: str = ""
+    approved_requested_model: str | None = None
+    approved_resolved_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,13 +183,27 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
     def enqueue(self, message: str, *, sender: SteeringChannel | None = None) -> SteeringReceipt | _Rejection:
-        """Queue a note and return its receipt to the sender."""
+        """Queue a note and return its receipt to the sender.
+
+        The note carries the child's current model pair, which the dispatch policy approved the note for; delivery
+        re-asks the policy when the child's model has changed by then.
+        """
         agent, sender_id, title = (
             (sender.child_agent_name, sender.subagent_id, sender.title) if sender else (self.caller_agent_name, "", "")
         )
+        requested_model, resolved_model = self.requested_model_name, self.resolved_model_name
         admitted = self.enqueue_note(
             message,
-            lambda seq, text: SteeringNote(seq, text, agent, datetime.now(UTC).isoformat(), sender_id, title),
+            lambda seq, text: SteeringNote(
+                seq,
+                text,
+                agent,
+                datetime.now(UTC).isoformat(),
+                sender_id,
+                title,
+                approved_requested_model=requested_model,
+                approved_resolved_model=resolved_model,
+            ),
             sender_id,
         )
         if isinstance(admitted, str):

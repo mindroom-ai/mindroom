@@ -42,6 +42,7 @@ from mindroom.delegation.audit import (
     record_child_event,
     record_child_response,
     record_child_steering,
+    record_undelivered_child_steering,
     start_child_record,
 )
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
@@ -62,7 +63,7 @@ from mindroom.delegation.state import (
     DelegationChild,
     child_execution_identity,
 )
-from mindroom.delegation.steering import format_steering_message
+from mindroom.delegation.steering import SteeringNote, format_steering_message
 from mindroom.delegation.storage import (
     delegation_storage_config,
     delegation_storage_matches,
@@ -951,7 +952,12 @@ async def child_tool_result(
 
 
 def child_steering_before_request_hook() -> BeforeRequestHook:
-    """Append unread steering to the owning child run before sizing and checkpointing its request."""
+    """Append unread steering to the owning child run before sizing and checkpointing its request.
+
+    A note carries the child's model the dispatch policy approved it for. The child can switch models before the
+    note is delivered, so a note whose approved model pair differs from the child's current model is asked again
+    before it joins the request; a denial drops the note instead of delivering it to the new route.
+    """
 
     async def inject(state: LoopState) -> SendRequest:
         observation = _CHILD_RUN.get()
@@ -959,13 +965,80 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
             return SendRequest()
         observation.steering.released.clear()
         if notes := observation.steering.drain():
-            state.messages.append(
-                Message(role="user", content=format_steering_message(notes), meta=MessageMeta(parent_steering=True)),
-            )
-            await record_child_steering(observation.audit, notes)
+            notes = await _recheck_steering_models(observation, notes)
+            if notes:
+                state.messages.append(
+                    Message(
+                        role="user",
+                        content=format_steering_message(notes),
+                        meta=MessageMeta(parent_steering=True),
+                    ),
+                )
+                await record_child_steering(observation.audit, notes)
         return SendRequest()
 
     return inject
+
+
+async def _recheck_steering_models(
+    observation: ChildRunObservation,
+    notes: tuple[SteeringNote, ...],
+) -> tuple[SteeringNote, ...]:
+    """Drop queued notes the dispatch policy would refuse on the child's current model.
+
+    A note approved for one model must not reach a different one: when the child's requested or resolved model
+    changed since the note was queued, the policy is asked again with the current pair, and a denial audits the
+    note undelivered instead of appending it to the request.
+    """
+    child = observation.child
+    current_requested, current_resolved = child.requested_model_name, child.model_name
+    stale = [
+        note
+        for note in notes
+        if note.approved_requested_model != current_requested or note.approved_resolved_model != current_resolved
+    ]
+    if not stale:
+        return notes
+    context = observation.tool_context
+    if context is None:
+        return notes
+    config = live_delegation_config(context.config)
+    identity = child_execution_identity(child)
+    delivered: list[SteeringNote] = []
+    dropped: list[SteeringNote] = []
+    for note in notes:
+        if note not in stale:
+            delivered.append(note)
+            continue
+        denial = await check_dispatch_policy(
+            caller_name=note.caller_agent_name,
+            agent_name=child.child_agent_name,
+            task=note.message,
+            config=config,
+            runtime_paths=context.runtime_paths,
+            execution_identity=identity,
+            depth=child.depth,
+            operation="steer",
+            requested_model=current_requested,
+            resolved_model=current_resolved,
+            subagent_id=child.subagent_id,
+            session_id=child.session_id,
+            persona=child.persona,
+            dedicated_worker=child.dedicated_worker,
+            has_fork=child.forked_from_subagent_id is not None,
+        )
+        if denial is None:
+            delivered.append(note)
+        else:
+            dropped.append(note)
+    if dropped:
+        await record_undelivered_child_steering(
+            child,
+            dropped,
+            config=config,
+            runtime_paths=context.runtime_paths,
+        )
+    return tuple(delivered)
 
 
 async def remind_lead_about_jobs(state: LoopState) -> TextContinuation:
