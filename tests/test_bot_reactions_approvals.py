@@ -15,6 +15,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval.card_actions import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.approval.manager import ApprovalActionResult
+from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -74,6 +75,7 @@ from tests.support.approvals import (
     approval_transport_for_test,
     handle_card_response_for_test,
     initialize_approval_store_for_test,
+    undecryptable_target,
 )
 from tests.support.delivery import install_relation_lookup
 from tests.support.turn_deps import (
@@ -2165,6 +2167,52 @@ class TestAgentBot(AgentBotTestBase):
         else:
             warning.assert_called_once()
             assert warning.call_args.args == ("unverifiable_approval_action_ignored",)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", [EventKind.MESSAGE, EventKind.REACTION], ids=["reply", "reaction"])
+    async def test_undecryptable_approval_lookup_does_not_block_the_room_lane(
+        self,
+        mock_agent_user: AgentMatrixUser,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        kind: EventKind,
+    ) -> None:
+        """An ordinary reply or checkmark to an encrypted target still reaches its ordinary ingress path."""
+        config = self._config_for_storage(tmp_path)
+        runtime_paths = runtime_paths_for(config)
+        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
+        room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id, encrypted=True)
+        client = make_matrix_client_mock(user_id=bot.matrix_id.full_id)
+        client.rooms[room.room_id] = room
+        client.room_get_event = AsyncMock(return_value=undecryptable_target(room.room_id, "$approval"))
+        bot.client = client
+        bot.running = True
+        cards = bot._journal_store.principal("router@shared")
+        transport = ApprovalMatrixTransport(
+            bots=lambda: {bot.agent_name: bot},
+            room_poster=lambda _: bot,
+            cards=lambda: cards,
+        )
+        approval_manager.initialize_approval_store(runtime_paths, transport=transport, cards=cards, recovery=None)
+        dispatch_text = AsyncMock(return_value=TurnDispatchOutcome.INTENTIONALLY_IGNORED)
+        monkeypatch.setattr(bot._turn_ingress, "_dispatch_prepared_text_like_ingress", dispatch_text)
+        reactions = _install_reaction_recorder(bot)
+        event = _approval_reply_event() if kind is EventKind.MESSAGE else _reaction_event("✅", "$checkmark")
+        later = _message_event("$later-message")
+
+        try:
+            await admit_dispatch_event(bot._journal_dispatcher, room, event, kind, EventClass.ACTIONABLE)
+            await admit_dispatch_event(bot._journal_dispatcher, room, later, EventKind.MESSAGE, EventClass.ACTIONABLE)
+            await bot._journal_dispatcher.drain_once()
+        finally:
+            await bot._journal_dispatcher.stop()
+            await shutdown_approval_runtime()
+
+        assert await bot._journal_dispatcher.store.pending() == ()
+        text_events = [call.kwargs["prepared_event"].event_id for call in dispatch_text.await_args_list]
+        assert text_events == ([event.event_id, later.event_id] if kind is EventKind.MESSAGE else [later.event_id])
+        assert reactions == ([event.event_id] if kind is EventKind.REACTION else [])
+        client.room_get_event.assert_any_await(room.room_id, "$approval")
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("enforce_turn_authorization")

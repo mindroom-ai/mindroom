@@ -326,16 +326,21 @@ class ApprovalMatrixTransport:
     async def resolve_approval_action_delivery(self, room_id: str, card_event_id: str) -> str | None:
         """Return the generic delivery ID carried by one exact visible card that its recorded sender sent.
 
-        Every running bot in the room may read the event: the card's sender can read what another account cannot.
-        With no such bot nothing says the event is a card, so an ordinary reply goes on as text.
+        Try other joined bots when a reader lacks the Megolm key. If no reader decrypts the event,
+        a successful encrypted fetch leaves the action unclaimed unless a transient failure requires a retry.
         """
         cards, refused, failed = self.cards(), None, None
+        fetched_undecryptable = False
         # The fleet changes while a reader waits on Matrix, so the readers are named before the first read.
         joined = [bot.client for bot in self.bots().values() if bot.running and bot.client is not None]
         for client in [client for client in joined if room_id in client.rooms]:
             response = await client.room_get_event(room_id, card_event_id)
             event = response.event if isinstance(response, nio.RoomGetEventResponse) else None
-            source = None if event is None or isinstance(event, nio.MegolmEvent) else event.source
+            if isinstance(event, nio.MegolmEvent):
+                # Retrying this fetch does not recover historical keys, but another bot may already have them.
+                fetched_undecryptable = True
+                continue
+            source = None if event is None else event.source
             if not isinstance(source, dict):
                 final = isinstance(response, nio.RoomGetEventError) and response.status_code in _UNREADABLE
                 refused, failed = (response, failed) if final else (refused, response)
@@ -358,7 +363,7 @@ class ApprovalMatrixTransport:
         if failed is not None:
             msg = f"Matrix could not verify approval card {card_event_id!r}: {failed}"
             raise ToolApprovalTransportError(msg)
-        if refused is not None:
+        if refused is not None and not fetched_undecryptable:
             msg = f"Matrix cannot verify approval card {card_event_id!r}: {refused}"
             raise approval_manager.UnverifiableApprovalCardError(msg)
         return None
