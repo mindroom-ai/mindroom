@@ -603,7 +603,7 @@ def audit_ai_policy(
     allowlists = (policy.default, *policy.purposes.values()) if policy else ()
     referenced = {tag for tags in allowlists if tags != "any" for tag in tags}
     zones = (*(agent.allow_ai_tags for agent in config.agents.values()), *_user_zones(config))
-    referenced.update(tag for tags in zones if isinstance(tags, list) for tag in tags)
+    referenced.update(tag.strip() for tags in zones if isinstance(tags, list) for tag in tags)
     configured = _configured_tags(config)
     by_tag = {
         tag: [p for p in accepted if accepted[p] == "any" or tag in accepted[p]]

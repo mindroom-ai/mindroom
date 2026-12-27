@@ -1699,22 +1699,34 @@ def test_audits_each_users_zone_without_global_policy_or_agents(
     assert any(f"{zoned[0]}: models.default is blocked" in log["event"] for log in logs)
 
 
-def test_audit_warns_about_user_tags_that_narrowing_drops(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("user_tag", "unknown", "exit_code"),
+    [("lcoal", "lcoal", 1), (" lcoal ", "lcoal", 1), (" local ", None, 0)],
+    ids=["typo", "padded-typo", "padded"],
+)
+def test_audit_warns_about_user_tags_that_narrowing_drops(
+    tmp_path: Path,
+    user_tag: str,
+    unknown: str | None,
+    exit_code: int,
+) -> None:
     """A misspelled user tag under a template zone denies everything, so it is still reported as unknown."""
     source = {
         "models": {"default": {"provider": "ollama", "id": "test", "tags": ["local"]}},
         "personal_agents": {
             "pet": {
                 "agent": {"display_name": "Pet", "allow_ai_tags": ["local"]},
-                "users": {"@alice:example.org": {"allow_ai_tags": ["lcoal"]}},
+                "users": {"@alice:example.org": {"allow_ai_tags": [user_tag]}},
             },
         },
         "memory": "none",
     }
 
-    report = _strict_report(_write_config(tmp_path, source), exit_code=1)
+    report = _strict_report(_write_config(tmp_path, source), exit_code=exit_code)
 
-    assert ["warning", "ai_policy tags matching no configured destination: lcoal"] in report["findings"]
+    prefix = "ai_policy tags matching no configured destination: "
+    warnings = [message for _, message in report["findings"] if message.startswith(prefix)]
+    assert warnings == ([f"{prefix}{unknown}"] if unknown else [])
 
 
 @pytest.mark.parametrize(("collection", "name"), [("agents", "local"), ("teams", "pair")])
