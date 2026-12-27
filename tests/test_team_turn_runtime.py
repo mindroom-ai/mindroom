@@ -1085,7 +1085,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch.setattr(
         named,
         "lease_configured_primary_worker_manager",
-        lambda _paths: _static_worker_manager_lease(backend),
+        lambda _paths, **_kwargs: _static_worker_manager_lease(backend),
     )
     with idle_worker_cleanup_owner():
         with pytest.raises(ResponsePausedForApproval) as raised:

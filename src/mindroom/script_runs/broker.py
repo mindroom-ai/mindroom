@@ -27,6 +27,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.background_tasks import create_background_task, run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.cancellation import request_task_cancel
+from mindroom.config.worker_backend import auxiliary_scratch_selected
 from mindroom.failure_text import failure_text
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.script_runs.faults import hold
@@ -1001,12 +1002,22 @@ class ScriptToolBroker:
                 approval_gate=approval_gate,
                 record_activity=workflow_call is None or not workflow_call.gate_only,
             )
+
+            def reauthorize_shell() -> None:
+                durable = self.store.require_call_dispatch_allowed(run.run_id)
+                self._require_current_live_execution_authority(prepared, durable, call)
+
             # A script run is its own run: its calls share no conversation or session state.
             call_context = ToolCallContext(
                 run_id=run.run_id,
                 session_id=DETACHED_SESSION_ID,
                 user_id=run.owner_user_id,
                 call_id=call.call_id,
+                reauthorize=reauthorize_shell
+                if workflow_call is not None
+                and workflow_call.placed_shell
+                and auxiliary_scratch_selected(context.runtime_paths)
+                else None,
             )
 
             if workflow_call is None:

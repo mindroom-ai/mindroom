@@ -87,14 +87,17 @@ def aux_config() -> Config:
     return scratch_config()
 
 
-def _shell(paths: RuntimePaths, config: Config) -> Toolkit:
+def _shell(paths: RuntimePaths, config: Config, *, extra_env_passthrough: str | None = None) -> Toolkit:
     return get_tool_by_name(
         "shell",
         paths,
         tools=builtin_tool_registry(),
         runs_in_worker=False,
         runtime_config=config,
-        tool_config_overrides={"shell_path_prepend": "/local-only/bin"},
+        tool_config_overrides={
+            "shell_path_prepend": "/local-only/bin",
+            **({"extra_env_passthrough": extra_env_passthrough} if extra_env_passthrough is not None else {}),
+        },
         worker_target=resolve_worker_target("shared", "code", _identity()),
     )
 
@@ -106,7 +109,6 @@ def aux_reply(paths: RuntimePaths, config: Config) -> ToolRuntimeContext:
         _tool_context(paths, config=config),
         config_provider=lambda: config,
         _matrix_reply_available=True,
-        _interactive_reply_author=(_identity().requester_id, _identity().requester_id),
     )
 
 
