@@ -372,11 +372,7 @@ class ProviderCall:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the compact JSON shape, keeping zero timings and counters."""
-        return {
-            key: value
-            for key, value in asdict(self).items()
-            if value is not None and (value is not False or key not in {"cost_unknown", "claude_explicit_profile"})
-        }
+        return {key: value for key, value in asdict(self).items() if value is not None and value is not False}
 
     @classmethod
     def from_dict(cls, data: object, *, strict_request_tokens: bool = False) -> Self | None:

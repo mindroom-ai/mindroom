@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from mindroom.budgets.pricing import model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
 from mindroom.providers.identity import model_identity
-from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
+from mindroom.providers.names import provider_route
 from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 
 if TYPE_CHECKING:
@@ -266,7 +266,7 @@ def _account_lookups(
     for account in accounts:
         for usage_key in account.usage_keys:
             configured_providers.setdefault(usage_key, account.provider)
-            if not (has_explicit_claude and usage_key[0] == ROUTE_PROVIDERS["claude_code"]):
+            if not (has_explicit_claude and account.provider == "claude_code"):
                 owners_by_key[usage_key].add(account.id)
     # An upstream model key can be shared by current aliases or retained personal attempts.
     for model in config.models.values():
