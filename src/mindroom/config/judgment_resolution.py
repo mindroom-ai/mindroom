@@ -87,9 +87,8 @@ def cold_cache_cheap_model_issue(config: Config, agent_name: str, cheap_model_na
     target = config.models.get(cheap_model_name)
     if target is None:
         label = f"cheap_model for agent {agent_name!r}"
-        if reason := unsupported_level_message(config.models, cheap_model_name):
-            return f"{label}: {reason}"
-        return f"Unknown {label}: {cheap_model_name!r}"
+        reason = unsupported_level_message(config.models, cheap_model_name)
+        return f"{label}: {reason}" if reason else f"Unknown {label}: {cheap_model_name!r}"
     agent_model = config.get_agent(agent_name).model
     if cheap_model_name == agent_model:
         return f"cheap_model must differ from the model of agent {agent_name!r}"
