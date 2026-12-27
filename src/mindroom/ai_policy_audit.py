@@ -7,8 +7,6 @@ from itertools import combinations, product
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse
 
-from pydantic import TypeAdapter
-
 from mindroom.ai_policy import (
     allowed_tags,
     check_tags_allowed,
@@ -17,10 +15,10 @@ from mindroom.ai_policy import (
 )
 from mindroom.config import judgment_resolution as judgments
 from mindroom.config.agent import AgentConfig
-from mindroom.config.ai_policy import AI_PURPOSES, AITagAllowlist
+from mindroom.config.ai_policy import AI_PURPOSES
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.knowledge import KnowledgeRerankerConfig
-from mindroom.config.personal_agents import apply_user_overrides
+from mindroom.config.personal_agents import AI_ZONE, apply_user_overrides
 from mindroom.config.resolution import memory_backend, memory_search, team_uses_mem0
 from mindroom.embeddings.embedder_health import semantic_embedder_configured
 from mindroom.history.policy import static_compaction_fallbacks
@@ -35,7 +33,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
-    from mindroom.config.ai_policy import AIPurpose
+    from mindroom.config.ai_policy import AIPurpose, AITagAllowlist
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
     from mindroom.config.models import CompactionConfig
@@ -67,8 +65,6 @@ class _Warning(NamedTuple):
 
 
 type AIPolicyAuditReport = dict[str, Any]  # JSON, shared directly by the CLI and startup warnings.
-
-_AI_ZONE: TypeAdapter[AITagAllowlist | None] = TypeAdapter(AITagAllowlist | None)
 
 
 def _host(value: object) -> str:
@@ -581,7 +577,7 @@ def _user_zones(config: Config) -> Iterator[AITagAllowlist | None]:
     """Yield allow_ai_tags of every users override, including tags narrowing drops from the agent."""
     for template in config.personal_agents.values():
         for overrides in template.users.values():
-            yield _AI_ZONE.validate_python(overrides.get("allow_ai_tags"))
+            yield AI_ZONE.validate_python(overrides.get("allow_ai_tags"))
 
 
 def has_ai_policy(config: Config) -> bool:

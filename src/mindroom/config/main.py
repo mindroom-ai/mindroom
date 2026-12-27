@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 import yaml
 from pydantic import (
@@ -76,6 +76,7 @@ from mindroom.config.models import (
     unsupported_level_message,
 )
 from mindroom.config.personal_agents import (
+    TEXT_KEYS,
     PersonalAgentTemplateConfig,
     is_possible_unexpanded_personal_agent_name,
 )
@@ -466,7 +467,7 @@ class Config(BaseModel):
         json_schema_extra=dashboard_hint(key_placeholder="default"),
     )
     router: RouterConfig = Field(default_factory=RouterConfig, description="Router configuration")
-    personal_agents: dict[str, PersonalAgentTemplateConfig] = Field(
+    personal_agents: Annotated[dict[str, PersonalAgentTemplateConfig], TEXT_KEYS] = Field(
         default_factory=dict,
         description=(
             "Templates that give every onboarded user their own agent; "
@@ -676,7 +677,7 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def validate_personal_agent_templates(self) -> Config:
-        """Check template names and memory selectors in raw overrides even before roster expansion."""
+        """Check template names and raw overrides even before roster expansion."""
         invalid = sorted(
             key for key in self.personal_agents if not AGENT_NAME_PATTERN.fullmatch(key) or key in RESERVED_ENTITY_NAMES
         )
@@ -687,6 +688,15 @@ class Config(BaseModel):
         if reused:
             msg = f"personal_agents keys must not equal an agent or team key: {', '.join(reused)}"
             raise ValueError(msg)
+        for name, template in self.personal_agents.items():
+            for user_id, overrides in template.users.items():
+                # Agents are owned by canonical IDs, so this zone would never apply while the audit showed it.
+                if "allow_ai_tags" in overrides and (canonical := self.authorization.resolve_alias(user_id)) != user_id:
+                    msg = (
+                        f"personal_agents.{name}.users[{user_id!r}].allow_ai_tags is keyed by an "
+                        f"authorization.aliases alias; key it by {canonical}"
+                    )
+                    raise ValueError(msg)
         if self.personal_agents:
             memory_plugin_selectors(self)  # Validate raw users overrides before expansion.
         return self
