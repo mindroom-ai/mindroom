@@ -102,7 +102,8 @@ The operator must configure a valid `MINDROOM_CREDENTIALS_ENCRYPTION_KEY`, and t
 Tuwunel supports this with `well_known.client` set and either `authentication.oidc.native_auth` or an identity provider; Synapse has no built-in device login.
 If `MATRIX_HOMESERVER` is an internal address, set [`MATRIX_PUBLIC_HOMESERVER`](https://docs.mindroom.chat/configuration/#matrix) to the homeserver URL browsers can reach, for example `http://localhost:8008` for a local Compose stack.
 When the OAuth issuer uses that public origin, the browser still opens the public verification link while MindRoom sends credentials to the internal homeserver.
-An issuer on a separate origin still receives its own OAuth requests directly.
+The issuer and browser verification links must use HTTPS or loopback HTTP.
+If the issuer stays on a separate origin, it still receives its own OAuth requests directly, and changing the public URL does not require reconnecting.
 On an existing deployment, plan a migration before enabling the key: setting it makes existing plaintext credentials and the egress broker's plaintext CA key unreadable.
 If the homeserver returns HTTP 403 for registration (as `mindroom.chat` currently does), ask its administrator to allow MindRoom's loopback redirect `http://127.0.0.1/mindroom-device-login`.
 

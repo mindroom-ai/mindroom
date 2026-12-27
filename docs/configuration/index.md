@@ -254,7 +254,7 @@ Container `env_file`/`--env-file` injection sets process variables and therefore
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MATRIX_HOMESERVER` | Matrix homeserver URL; use the default URL for hosted pairing or your own URL for self-hosting | `https://mindroom.chat` |
-| `MATRIX_PUBLIC_HOMESERVER` | Browser-facing homeserver URL (HTTPS or loopback HTTP) when the runtime uses an internal address; used for [personal Matrix login](../connections-portal.md#matrix-account) and [Desktop pairing](../tools/desktop.md) | `MINDROOM_DESKTOP_MATRIX_HOMESERVER` if set, otherwise unset |
+| `MATRIX_PUBLIC_HOMESERVER` | Browser-facing homeserver URL when the runtime uses an internal address; used for [personal Matrix login](../connections-portal.md#matrix-account) and [Desktop pairing](../tools/desktop.md) | `MINDROOM_DESKTOP_MATRIX_HOMESERVER` if set, otherwise unset |
 | `MATRIX_SERVER_NAME` | Server name for federation | _(derived from homeserver)_ |
 | `MATRIX_SSL_VERIFY` | Set to `false` for a dev or self-signed homeserver; it covers `MATRIX_HOMESERVER` and its MatrixRTC voice-call requests, never the provisioning service or other homeservers (see [TLS Trust](../matrix.md#tls-trust)) | `true` |
 | `MATRIX_REGISTRATION_TOKEN` | Registration token for creating managed agent accounts on a self-hosted homeserver. MindRoom sends a token loaded from `.env` only to the `MATRIX_HOMESERVER` configured there (or its default); to use a different homeserver, export `MATRIX_REGISTRATION_TOKEN` in the process environment or update `.env`. | _(unset)_ |

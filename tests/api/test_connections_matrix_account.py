@@ -423,6 +423,19 @@ async def test_connect_refresh_restart_and_disconnect(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("desktop_url", ["http://192.168.1.23:8008", "http://[broken"], ids=["lan", "malformed"])
+async def test_desktop_url_does_not_break_direct_matrix_login(
+    portal: tuple[httpx.AsyncClient, RuntimePaths],
+    desktop_url: str,
+) -> None:
+    client, paths = portal
+    assert (await _login(client))["state"] == "connected"
+    _matrix_env(paths, MINDROOM_DESKTOP_MATRIX_HOMESERVER=desktop_url)
+    assert (await _get(client))["state"] == "connected"
+    assert (await _login(client))["state"] == "connected"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["MATRIX_PUBLIC_HOMESERVER", "MATRIX_HOMESERVER", "public-unset", "direct-home"])
 async def test_changed_matrix_route_never_uses_saved_credentials(
     portal: tuple[httpx.AsyncClient, RuntimePaths],
@@ -435,7 +448,7 @@ async def test_changed_matrix_route_never_uses_saved_credentials(
     if change != "direct-home":
         homeserver.origin = "https://matrix.example.test"
         paths = _matrix_env(paths, MATRIX_HOMESERVER=internal, MATRIX_PUBLIC_HOMESERVER=homeserver.origin)
-    await _login(client)
+    assert (await _login(client))["state"] == "connected"
     homeserver.requests.clear()
     if change in {"MATRIX_HOMESERVER", "direct-home"}:
         paths = _matrix_env(paths, MATRIX_HOMESERVER=local)
@@ -509,6 +522,9 @@ async def test_registration_refusal_and_unsafe_metadata(
     assert homeserver.device_id == ""
     homeserver.foreign_endpoint = "token"
     assert "issuer's origin" in (await _get(client))["reason"]
+    homeserver.origin = internal
+    _matrix_env(paths, MATRIX_PUBLIC_HOMESERVER=internal)
+    assert "unsafe login URL" in (await _get(client))["reason"]
 
 
 @pytest.mark.asyncio

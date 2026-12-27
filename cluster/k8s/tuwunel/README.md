@@ -163,7 +163,8 @@ tuwunel:
         native_auth: true
 ```
 
-Then set the runtime chart's `matrix.publicHomeserverUrl` to `tuwunel.clientBaseUrl`, and its credentials encryption key as that page describes.
+Set the runtime chart's `matrix.publicHomeserverUrl` to the effective `tuwunel.wellKnown.client`, which defaults to `tuwunel.clientBaseUrl`.
+Set the runtime's credentials encryption key as described in [Connections](../../../docs/connections-portal.md#matrix-account).
 
 ## Well-Known Delegation
 

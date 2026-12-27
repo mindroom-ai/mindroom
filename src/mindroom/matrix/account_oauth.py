@@ -90,8 +90,7 @@ def _endpoint(value: str, origin: str, *, internal_origin: str | None = None) ->
 
 
 def _public_origin(paths: RuntimePaths) -> str | None:
-    public_url = runtime_matrix_public_homeserver(paths)
-    return _https_origin(public_url) if public_url else None
+    return normalized_origin(runtime_matrix_public_homeserver(paths))
 
 
 def _homeserver_origin(homeserver: str, public_origin: str | None) -> str:
