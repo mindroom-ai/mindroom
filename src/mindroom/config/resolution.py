@@ -353,10 +353,15 @@ def agent_model_references(config: Config, agent_name: str) -> tuple[tuple[str, 
 
 
 def _effective_compaction_model(config: Config, agent_name: str) -> str | None:
-    """Return the compaction model an agent's summaries will run: its own override, else the inherited default."""
+    """Return the compaction model an agent's summaries will run: its own override, else the inherited default.
+
+    An authored ``compaction.model: null`` clears the inherited default, so the agent summarizes on its own active
+    model and the inherited default never runs for it. Only an omitted override inherits the default.
+    """
     agent = config.agents[agent_name]
-    if agent.compaction is not None and agent.compaction.model is not None:
-        return agent.compaction.model
+    override = agent.compaction
+    if override is not None and "model" in override.model_fields_set:
+        return override.model
     defaults = config.defaults.compaction
     return None if defaults is None else defaults.model
 

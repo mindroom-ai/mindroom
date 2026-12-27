@@ -136,6 +136,50 @@ def test_inherited_compaction_model_inside_fence_is_allowed() -> None:
     assert check_model_allowed(config, "coder", "compaction_local", site="test") is None
 
 
+def test_authored_null_compaction_model_clears_the_inherited_default() -> None:
+    """An authored ``compaction.model: null`` clears the inherited summary model instead of inheriting it.
+
+    The runtime treats an authored null as a clear and summarizes on the agent's active model, so the fence must
+    not refuse the configuration for an inherited default the agent never runs.
+    """
+    config = Config.model_validate(
+        {
+            "models": _models(),
+            "defaults": {"compaction": {"model": _CLOUD}},
+            "agents": {
+                "coder": {
+                    "display_name": "C",
+                    "role": "R",
+                    "model": _LOCAL,
+                    "allowed_models": [_LOCAL],
+                    "compaction": {"model": None},
+                },
+            },
+        },
+    )
+    assert config.resolve_agent("coder").history_settings.compaction_config.model is None
+
+
+def test_omitted_compaction_model_still_inherits_the_default() -> None:
+    """An override block that omits ``model`` inherits the default, so a fence must cover that inherited model."""
+    with pytest.raises(ValidationError, match="allowed_models"):
+        Config.model_validate(
+            {
+                "models": _models(),
+                "defaults": {"compaction": {"model": _CLOUD}},
+                "agents": {
+                    "coder": {
+                        "display_name": "C",
+                        "role": "R",
+                        "model": _LOCAL,
+                        "allowed_models": [_LOCAL],
+                        "compaction": {"enabled": True},
+                    },
+                },
+            },
+        )
+
+
 def test_reasoning_level_inherits_base_alias() -> None:
     """A reasoning variant is allowed when its base alias is, and refused when its base is not."""
     config = _config(
