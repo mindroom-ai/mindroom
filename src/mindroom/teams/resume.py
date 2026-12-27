@@ -16,11 +16,14 @@ from mindroom.approval.tool_owners import require_original_toolkit, required_app
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.resolution import entity_timezone
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
+from mindroom.execution_preparation import prepared_history_with_scheduled_limit
 from mindroom.helper_usage import helper_usage_context
+from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.session_context import load_scope_session, resolve_bound_team_scope
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
+from mindroom.history.types import PreparedHistoryState
 from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
@@ -53,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.approval.resume import ResumeDecisions
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.dispatch_source import ScheduledHistoryBudget
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.turn_recorder import TurnRecorder
@@ -272,7 +276,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
     allow_standalone_no_report: bool = False,
     live_ai_run: ReplyAiRunProgress | None = None,
     turn_recorder: TurnRecorder | None = None,
-    replay_stored_history: bool = True,
+    scheduled_history_budget: ScheduledHistoryBudget | None = None,
 ) -> CompletedApprovalRun | PausedAttempt:
     """Rebuild a team and continue its exact persisted paused run.
 
@@ -375,11 +379,19 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
             ),
         )
         await _build_paused_members(built.spec, persisted)
-        plan = configured_replay_plan(
-            history_settings=built.history_settings,
-            estimated_tokens=0,
-            add_history_to_context=replay_stored_history,
+        history = PreparedHistoryState(
+            replay_plan=configured_replay_plan(history_settings=built.history_settings, estimated_tokens=0),
+            replays_persisted_history=True,
+            native_history=None,
         )
+        prompt_id = None
+        if scheduled_history_budget is not None:
+            turn_input = stored_turn_input(persisted.messages)
+            prompt_id = turn_input.prompt.id if turn_input.prompt is not None else None
+            # A stored team's summary is run-local only when its fold had persisted replay disabled.
+            remaining = 0 if turn_input.summary else scheduled_history_budget.limit - len(turn_input.context)
+            history = prepared_history_with_scheduled_limit(history, remaining)
+        plan = history.replay_plan
         native = restore_native_history(
             built.spec.leader.model,
             persisted_run=persisted,
@@ -422,9 +434,10 @@ async def continue_paused_team_run(  # noqa: PLR0915 - one saved team approval r
                     model_name=model_name,
                     storage=storage,
                     replay_plan=plan,
-                    prompt_id=None,
+                    prompt_id=prompt_id,
                     execution_identity=execution_identity,
                     checkpoints=False,
+                    allow_tool_output_pruning=history.allow_tool_output_pruning,
                     continue_after_text=owner_effects.continue_after_text,
                     model_call_budget=budget,
                     on_login_fallback=attempt.login_fallback.note,
