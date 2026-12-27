@@ -1098,7 +1098,7 @@ def _model_server(monkeypatch: pytest.MonkeyPatch, route: str, *replies: _Reply 
 
     def respond(request: httpx2.Request) -> httpx.Response:
         body = request.content.decode()
-        reply = "the summary" if _SUMMARY_PROMPT_MARKER in body else pending.pop(0)
+        reply = "## Goal\nthe summary" if _SUMMARY_PROMPT_MARKER in body else pending.pop(0)
         return _wire_reply(route, reply if isinstance(reply, str | tuple) else reply(body), len(wire.requests))
 
     wire = Wire(respond)

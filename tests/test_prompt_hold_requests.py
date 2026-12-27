@@ -1207,7 +1207,7 @@ async def test_a_tool_loop_keeps_its_held_prompt_unless_a_fold_rewrites_what_pre
     turns = [answer("First."), over_window, answer("Done."), answer("Later.")]
     reply = _held_reply(tmp_path, monkeypatch, turns, context_window=4000)
     if folds:
-        install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+        install_model_providers(monkeypatch, {"summary": summary_model("## Goal\nSUMMARY")})
     reply.config.agents["assistant"].instructions = ["Answer in English."]
     await _respond(reply)
     reply.config.agents["assistant"].instructions = ["Answer in Dutch."]

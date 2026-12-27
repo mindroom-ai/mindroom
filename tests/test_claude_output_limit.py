@@ -192,7 +192,9 @@ def _fake_claude(monkeypatch: pytest.MonkeyPatch, responses: list[dict[str, Any]
         body = json.loads(request.content)
         bodies.append(body)
         message = (
-            _answer("The agent started writing big.py in one call.") if _is_compaction_request(body) else next(pending)
+            _answer("## Goal\nThe agent started writing big.py in one call.")
+            if _is_compaction_request(body)
+            else next(pending)
         )
         return _http_response(body, message)
 

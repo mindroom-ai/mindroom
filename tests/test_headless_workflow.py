@@ -1621,7 +1621,7 @@ async def test_minimal_subagent_workflow_preserves_lineage_and_send_headers(
             "node report",
             "helper done",
             ("compact_context", {}),
-            "summary",
+            "## Goal\nsummary",
             "done",
         ],
     )

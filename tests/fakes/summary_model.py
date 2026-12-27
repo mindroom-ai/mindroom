@@ -72,7 +72,7 @@ def summary_model(
     model_id: str = "summary-model",
     provider: str = "fake",
     token_counter: TokenCounter | None = None,
-    default: str | None = "ok",
+    default: str | None = "## Goal\nok",
 ) -> ScriptedSummaryModel:
     """Return a summary model named ``model_id``, counting with ``token_counter``, a quarter token per character if None."""
     return ScriptedSummaryModel(

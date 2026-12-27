@@ -1381,6 +1381,7 @@ async def test_live_compact_scope_now_warm_hit_and_cold_or_drifted_fallback(
         model: ScriptedModel,
         xml_calls: SummaryCalls,
         remembered: tuple[Message, ...] | None,
+        focus: str | None = None,
     ) -> bool:
         _clear_fork_frames()
         monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
@@ -1388,7 +1389,7 @@ async def test_live_compact_scope_now_warm_hit_and_cold_or_drifted_fallback(
         seed_session(storage, _session(sid, runs=[_warm_run(model, template, 4_000, run_id=f"r-{sid}")]))
         sess = storage.load_session(sid)
         assert sess is not None
-        set_force_compaction(storage, session=sess, forced=True)
+        set_force_compaction(storage, session=sess, forced=True, focus=focus)
         if remembered is not None:
             remember_fork_frame((storage.path, TEST_AGENT_SCOPE.key, sid), template, remembered)
         ctx = _scope_ctx(storage, sid, config, paths)
@@ -1406,6 +1407,16 @@ async def test_live_compact_scope_now_warm_hit_and_cold_or_drifted_fallback(
         model, xml_calls = ScriptedModel([]), SummaryCalls(summary=f"xml-{mode}")
         await compact_live(f"sess-live-{mode}", model, xml_calls, remembered)
         assert (len(xml_calls.inputs), model.requests) == (1, [])
+
+    config.prompts.pop("COMPACTION_SUMMARY_PROMPT", None)
+    refusal = "I will not write a summary."
+    active = ScriptedModel([summary_steps(refusal)])
+    xml_calls = SummaryCalls(summary=refusal)
+    await compact_live("sess-live-refusal", active, xml_calls, _SYS, focus="Keep the decision")
+    [fork] = active.requests
+    assert "<compaction_focus>\nKeep the decision\n</compaction_focus>" in fork.messages[-1].get_content_string()
+    assert len(xml_calls.inputs) == 1
+    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key, "sess-live-refusal") == []
 
 
 @pytest.mark.asyncio

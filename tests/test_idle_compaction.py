@@ -622,9 +622,16 @@ async def test_ended_unconsumed_job_blocks_idle_compaction(idle_compaction_env: 
 
 
 @pytest.mark.asyncio
-async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compaction_env: _Environment) -> None:
+@pytest.mark.parametrize("refused", [False, True], ids=["summary", "refusal"])
+async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(
+    idle_compaction_env: _Environment,
+    *,
+    refused: bool,
+) -> None:
     """An empty worker wakes on turn completion and reschedules without polling."""
     case = idle_compaction_env
+    case.config.prompts.pop("COMPACTION_SUMMARY_PROMPT", None)
+    case.model.turns[:] = [summary_steps("I will not write a summary." if refused else "## Goal\nSummarize the work.")]
     store = case.seed()
     await case.service.sync(case.config)
     try:
@@ -643,7 +650,7 @@ async def test_turn_coalesces_and_worker_sleeps_to_the_warm_deadline(idle_compac
                 await asyncio.sleep(0.01)
         (request,) = case.model.requests
         assert [message.role for message in request.messages] == ["user", "assistant", "user"]
-        assert _stored(store).summary is not None
+        assert (_stored(store).summary is None) is refused
         assert not case.xml.requests
     finally:
         await case.service.stop()

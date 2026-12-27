@@ -162,7 +162,7 @@ async def test_compaction_only_switches_profiles_with_an_authored_fallback(
         tmp_path,
         profiles={
             str(primary): {"account": {"tokenSource": "none"}},
-            str(backup): {"turns": [text_turn("Backup summary.")]},
+            str(backup): {"turns": [text_turn("## Goal\nBackup summary.")]},
         },
     )
     summary = cli.model(config_dir=str(primary)).model_copy(
@@ -204,7 +204,7 @@ async def test_compaction_only_switches_profiles_with_an_authored_fallback(
     )
     runs = [RunRecord(run_id="run", status=RunStatus.completed, messages=[user("Summarize this.")])]
     if authored:
-        assert await summarize_runs(summarizer, None, runs) == ("Backup summary.", "reply")
+        assert await summarize_runs(summarizer, None, runs) == ("## Goal\nBackup summary.", "reply")
     else:
         with pytest.raises(AuthenticationFailed, match="not signed in"):
             await summarize_runs(summarizer, None, runs)

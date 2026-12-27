@@ -840,7 +840,7 @@ class SummaryCalls:
         if self.fail:
             msg = "summary model unavailable"
             raise RuntimeError(msg)
-        return self.summary or f"SUMMARY-{len(self.inputs)}"
+        return self.summary or f"## Goal\nSUMMARY-{len(self.inputs)}"
 
 
 def blank_pdf(pages: int, *, delete: int = 0, padding_bytes: int = 0) -> bytes:
