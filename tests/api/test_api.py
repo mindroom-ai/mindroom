@@ -55,7 +55,7 @@ from mindroom.custom_tools.homeassistant import HomeAssistantTools
 from mindroom.database_runtime import clear_pinned_database_settings, pin_database_settings
 from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.event_journal.opening import _record_opened_event_journal
-from mindroom.file_locks import advisory_file_lock
+from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import mark_matrix_sync_loop_started, mark_matrix_sync_success, reset_matrix_sync_health
@@ -448,6 +448,7 @@ def test_ensure_frontend_dist_dir_builds_repo_checkout(
 
     def _fake_run(command: list[str], *, check: bool, cwd: Path) -> None:
         assert check is True
+        assert file_lock_is_held(frontend_source_dir / ".vite" / "build.lock")
         commands.append((command, cwd))
         if command[1:] == ["run", "build"]:
             frontend_dist_dir.mkdir()
@@ -489,7 +490,7 @@ def test_ensure_frontend_dist_dir_reuses_build_after_waiting(monkeypatch: pytest
     monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.4.3")
 
     with (
-        patch.object(frontend_assets, "advisory_file_lock", _signal_lock_attempt, create=True),
+        patch.object(frontend_assets, "advisory_file_lock", _signal_lock_attempt),
         patch.object(subprocess, "run") as run,
         ThreadPoolExecutor(max_workers=1) as executor,
     ):
