@@ -180,7 +180,6 @@ class _ConfigInitSelection:
     matrix: StarterMatrixSelection
     models: StarterModelSelection
     provider_api_key: str | None
-    replace_env_file: bool
     saved_key_assignment: str | None = field(repr=False)
     detection_runtime: RuntimePaths
     interactive_wizard: bool
@@ -654,7 +653,6 @@ def config_init(
             resolved.matrix,
             resolved.models.primary_preset,
             force=force,
-            replace_env_file=resolved.replace_env_file,
             saved_key_assignment=resolved.saved_key_assignment,
             keep_existing_config=keep_existing_config,
             preserve_matrix_settings=preserve_existing_matrix_env,
@@ -663,7 +661,7 @@ def config_init(
             ollama_host=((resolved.detection_runtime.env_value("OLLAMA_HOST") or "").strip() or None)
             if resolved.interactive_provider_wizard
             else None,
-            owner_runtime=replace(runtime_paths, env_file_values={}) if resolved.replace_env_file else runtime_paths,
+            owner_runtime=resolved.detection_runtime,
         )
     except ValueError as exc:
         print_literal("[red]Error:[/red] ", exc)
@@ -765,7 +763,6 @@ def _resolve_config_init_selections(
         matrix=matrix_selection,
         models=selection,
         provider_api_key=provider_api_key,
-        replace_env_file=saved_key_assignment is not None,
         saved_key_assignment=saved_key_assignment,
         detection_runtime=detection_runtime,
         interactive_wizard=interactive_wizard,
@@ -824,7 +821,6 @@ def create_first_run_config(
         matrix_selection,
         selection.primary_preset,
         force=False,
-        replace_env_file=False,
         generate_dashboard_key=False,  # `run` decides from its bind host and auth settings.
         provider_api_key=provider_api_key,
         model_selection=selection,
@@ -870,7 +866,6 @@ def _write_starter_setup(
     selected_preset: _ProviderPreset,
     *,
     force: bool,
-    replace_env_file: bool,
     saved_key_assignment: str | None = None,
     generate_dashboard_key: bool = True,
     keep_existing_config: bool = False,
@@ -884,6 +879,7 @@ def _write_starter_setup(
 
     `.env` comes first so a failed write leaves no config that would skip first-run setup next time.
     """
+    replace_env_file = saved_key_assignment is not None
     if saved_key_assignment is None:
         saved_key_assignment = env_assignments(runtime_paths.env_path, CREDENTIALS_ENCRYPTION_KEY_ENV)
     target = runtime_paths.config_path

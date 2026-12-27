@@ -1297,7 +1297,11 @@ class TestConfigInit:
             home.mkdir(parents=True)
             (home / "auth.json").write_bytes(b"invalid saved login")
 
-        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "codex", "--no-input"])
+        result = runner.invoke(
+            app,
+            ["config", "init", "--path", str(target), "--provider", "codex", "--no-input"],
+            env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": None},  # The fixture writes a plaintext auth.json.
+        )
         assert result.exit_code == 0, result.output
         output = normalize_console_output(result.output)
         recovery = "Reconnect or disconnect shared Codex in the Admin Dashboard"
