@@ -406,7 +406,7 @@ Write `origin` before each call, because the agent reads it when it joins.
 Calls write a markdown transcript as they go.
 MindRoom keeps all speech in the live, saved, and posted transcripts during and after screen or camera sharing, including after a reconnect.
 Shared frames and stills are never added to transcripts.
-Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started.
+Spoken references to the shared screen or camera appear in the transcript posted to the room or thread where the call started, where anyone who can read that room can see them.
 The file, and the copy Mem0 stores, keep the order in which speech arrived, each line stamped with the time it arrived.
 
 | Agent | Transcript location |
