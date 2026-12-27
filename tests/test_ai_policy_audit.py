@@ -24,6 +24,8 @@ from mindroom.config.calls import RealtimeCallProfile
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
+from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRosterEntry
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.credentials.manager import CredentialsManager
@@ -1858,6 +1860,62 @@ def test_strict_audits_call_responder_model_under_the_assigned_agents_zone(
     site = f"{owner}.calls.profiles.work.{field}"
     assert set(blocked) == {site}
     assert (blocked[site]["purpose"], blocked[site]["destination"]) == ("chat", "models.cloud")
+
+
+@pytest.mark.parametrize(("backend", "field"), [("live", "agent_model"), ("cascaded", "model")])
+def test_audit_projects_template_call_responder_only_for_users_who_inherit_it(
+    tmp_path: Path,
+    backend: str,
+    field: str,
+) -> None:
+    """An explicit call profile replaces the template's for one onboarded user, not the others."""
+    speech = {"model": "speech", "credentials_service": "openai"}
+    transport = {"stt": speech, "tts": speech} if backend == "cascaded" else {**speech, "voice": "cedar"}
+    source = {
+        "models": {
+            "default": {"provider": "ollama", "id": "test", "tags": ["local"]},
+            "cloud": {"provider": "openai", "id": "test", "tags": ["cloud"]},
+        },
+        "personal_agents": {
+            "pet": {
+                "agent": {"display_name": "Pet"},
+                "users": {"@alice:example.org": {"allow_ai_tags": ["local"]}, "@bob:example.org": {"role": "Help"}},
+            },
+        },
+        "calls": {
+            "enabled": True,
+            "agents": {"pet": "general", "pet_alice": "restricted"},
+            "profiles": {
+                "general": {**transport, "backend": backend, field: "cloud"},
+                "restricted": {**transport, "backend": backend, field: "default"},
+            },
+        },
+        "memory": "none",
+    }
+    roster = PersonalAgentRoster(
+        entries=[
+            PersonalAgentRosterEntry(
+                template="pet",
+                user_id=f"@{user}:example.org",
+                username=user,
+                agent_name=f"pet_{user}",
+                matrix_username=None,
+                user_display_name=user,
+                source_room_id="!lobby:example.org",
+            )
+            for user in ("alice", "bob")
+        ],
+    )
+    config = validate_config_with_runtime(source, test_runtime_paths(tmp_path), roster=roster)
+
+    rows = _primary_by_site(audit_ai_policy(config))
+
+    general = f"calls.profiles.general.{field}"
+    assert f"personal_agents.pet.users[@alice:example.org].{general}" not in rows
+    alice = rows[f"agents.pet_alice.calls.profiles.restricted.{field}"]
+    assert (alice["destination"], alice["verdict"]) == ("models.default", "ALLOW")
+    bob = rows[f"personal_agents.pet.users[@bob:example.org].{general}"]
+    assert (bob["destination"], bob["verdict"]) == ("models.cloud", "ALLOW")
 
 
 @pytest.mark.parametrize("global_policy", [None, {"default": ["local", "remote"]}])

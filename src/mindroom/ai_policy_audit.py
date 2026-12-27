@@ -521,13 +521,15 @@ def _voice_sites(config: Config) -> Iterator[_Site]:
         if profile.backend == "realtime":
             continue
         field, ref = ("model", profile.model) if profile.backend == "cascaded" else ("agent_model", profile.agent_model)
-        owners = (
-            (f"personal_agents.{agent}.agent", *(f"personal_agents.{agent}.users[{user}]" for user in template.users))
-            if (template := config.personal_agents.get(agent)) is not None
-            else (agent if agent in config.agents else None,)
+        template = config.personal_agents.get(agent)
+        primary_owner = f"personal_agents.{agent}.agent" if template else (agent if agent in config.agents else None)
+        user_owners = (
+            f"personal_agents.{agent}.users[{user}]"
+            for user in (template.users if template else ())
+            if (instance := config.personal_agent_name(agent, user)) is None or calls.agents.get(instance, name) == name
         )
         site = f"calls.profiles.{name}.{field}"
-        for owner in owners:
+        for owner in (primary_owner, *user_owners):
             yield _Site(f"{_agent_site(owner)}.{site}" if owner is not None else site, "chat", ref, owner=owner)
 
 
