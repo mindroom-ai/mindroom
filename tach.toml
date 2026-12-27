@@ -7971,6 +7971,7 @@ path = "mindroom.prompts"
 depends_on = []
 visibility = [
     "mindroom.config.main",
+    "mindroom.history.summarizer",
     "mindroom.prompt_templates",
 ]
 
