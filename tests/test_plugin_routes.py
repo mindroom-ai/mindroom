@@ -29,6 +29,7 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.http_validation import validation_error_response
+from mindroom.matrix.http_protocol import now_ms
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.plugin_check import check_plugin
 from mindroom.plugin_testing import load_plugin
@@ -689,7 +690,8 @@ def test_matrix_http_enforces_nested_plugin_body_and_form_limits(matrix_plugin_a
     assert alice.post(path, data={"text": "x" * 512}).status_code == 413
 
 
-def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:
+@pytest.mark.asyncio
+async def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: FastAPI) -> None:
     """An excluded route cannot hide an admitted method or break URL lookup for direct-only companions."""
     alice = matrix_http_client(matrix_plugin_app, matrix_identity(ALICE))
     base = "/api/plugins/demo"
@@ -701,6 +703,26 @@ def test_matrix_http_keeps_admitted_matches_and_url_lookup(matrix_plugin_app: Fa
     assert alice.get(f"{base}/stream-link").json() == "ws://testserver/api/plugins/demo/stream"
     assert alice.get(f"{base}/admin-only/", follow_redirects=False).status_code == 404
     assert alice.get(f"{base}/preferences/", follow_redirects=False).status_code == 404
+
+    paths = config_lifecycle.require_api_state(matrix_plugin_app).snapshot.runtime_paths
+    target = MatrixHttpTarget(matrix_plugin_app, EPOCH)
+    bot = make_bot(target, paths, user=ALICE)
+    with capture_logs() as logs:
+        await bot.receive(
+            {
+                **GET_REQUEST,
+                "method": "PATCH",
+                "path": f"{base}/preferences",
+                "epoch": EPOCH,
+                "expires_at_ms": now_ms() + 30_000,
+            },
+        )
+        assert bot.reply()["status"] == 405
+        await target.drain()
+
+    assert len(logs) == 1
+    [outcome] = logs[0]["outcomes"]
+    assert (outcome["stage"], outcome["reason"], outcome["route"]) == ("answered", "4xx", f"PATCH {base}/preferences")
 
 
 @pytest.mark.asyncio

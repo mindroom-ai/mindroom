@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from fastapi.routing import _get_scope_effective_route_context
 from starlette.routing import Route, compile_path
 
+from mindroom.asgi_scope import ROUTE_TEMPLATE_SCOPE_KEY
 from mindroom.matrix.authenticated_user import AUTHENTICATED_USER_SCOPE_KEY
 from mindroom.matrix.http_protocol import (
     NULL_BODY_STATUSES,
@@ -27,9 +28,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.authenticated_user import AuthenticatedMatrixUser
     from mindroom.matrix.http_protocol import HttpMatrixRequest
 
-__all__ = ["ROUTE_TEMPLATE_SCOPE_KEY", "SECRET_ANSWER_PATH", "invoke_client_api_asgi", "is_secret_answer_path"]
+__all__ = ["SECRET_ANSWER_PATH", "invoke_client_api_asgi", "is_secret_answer_path"]
 
-ROUTE_TEMPLATE_SCOPE_KEY = "mindroom.route_template"
 SECRET_ANSWER_PATH = "/api/rooms/{room_id}/secret-requests/{request_id}"  # noqa: S105 - route template
 _SECRET_ANSWER_ROUTE, _, _ = compile_path(SECRET_ANSWER_PATH)
 
