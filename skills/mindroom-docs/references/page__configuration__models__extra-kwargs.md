@@ -30,7 +30,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
 | `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
-| `claude_code` | `api_key`, `cli_path`, `effort` |
+| `claude_code` | `api_key`, `cli_path`, `config_dir`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
 | `vertexai_claude` | The `anthropic` keys without `auth_token`, plus `project_id` and `region` |
 | `bedrock_claude` | The `anthropic` keys without `auth_token` and `base_url`, plus `aws_access_key`, `aws_profile`, `aws_region`, `aws_secret_key`, and `aws_session_token` |

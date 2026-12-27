@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 __all__ = [
     "MATRIX_USER_ID",
     "REQUEST_FAILURES",
+    "MatrixEncryptedError",
     "MatrixRequestError",
     "download_file",
     "json_objects",
@@ -111,7 +112,6 @@ _TOO_MANY_ROOMS = (
     'This account has too many rooms to list at once. Ask your owner for the room\'s ID and use action "room".'
 )
 _NO_FILE = "That message has no file."
-_ENCRYPTED = "That message is encrypted. Your owner can turn on encrypted rooms if this deployment allows it."
 _NOT_FETCHED = (
     "The file could not be fetched (refused, unreachable, or larger than "
     f"{RETAINED_MEDIA_MAX_BYTES // (1024 * 1024)} MiB)."
@@ -128,6 +128,10 @@ class MatrixRequestError(Exception):
         super().__init__(message)
         self.status = status
         self.errcode = errcode
+
+
+class MatrixEncryptedError(MatrixRequestError):
+    """A message or room was inaccessible because it is encrypted."""
 
 
 class _AnswerTooLargeError(MatrixRequestError):
@@ -725,19 +729,20 @@ def _decrypt_event(client: nio.AsyncClient, room_id: str, event: dict[str, Any])
     return {**event, "type": clear.source["type"], "content": clear.source["content"]}
 
 
-def _history_lines(
+def _history_page(
     client: nio.AsyncClient,
     room_id: str,
     events: list[dict[str, Any]],
+    next_page_token: object = None,
     *,
     thread_page: bool = False,
-) -> list[str]:
-    if not isinstance(client, OwnerDeviceClient):
-        return _message_lines(events, thread_page=thread_page)
+) -> dict[str, object]:
+    """Render a page and flag any shown message that stays encrypted."""
+    no_key = isinstance(client, OwnerDeviceClient)
     clear_events = []
     for event in events:
         clear = _decrypt_event(client, room_id, event)
-        if edit := _bundled(clear, _EDIT):
+        if no_key and (edit := _bundled(clear, _EDIT)):
             unsigned = _mapping(clear.get("unsigned"))
             relations = _mapping(unsigned.get("m.relations"))
             clear = {
@@ -745,7 +750,11 @@ def _history_lines(
                 "unsigned": {**unsigned, "m.relations": {**relations, _EDIT: _decrypt_event(client, room_id, edit)}},
             }
         clear_events.append(clear)
-    return _message_lines(clear_events, thread_page=thread_page, no_key=True)
+    lines = _message_lines(clear_events, thread_page=thread_page, no_key=no_key)
+    page = _messages_page(lines, next_page_token)
+    if any(_encrypted(event) and _is_message(event) and not redacted(event) for event in clear_events):
+        page["unreadable_messages"] = True
+    return page
 
 
 def _message_lines(events: list[dict[str, Any]], *, thread_page: bool = False, no_key: bool = False) -> list[str]:
@@ -823,7 +832,7 @@ async def read_messages(
         return await _around(client, room_id, quote(event_id, safe=""), count=count)
     parameters = _page_query({"dir": "b", "limit": count, "filter": _MESSAGES_FILTER}, page_token)
     page = await matrix_json(client, "GET", f"/rooms/{room}/messages?{parameters}")
-    return _messages_page(_history_lines(client, room_id, json_objects(page, "chunk")[::-1]), page.get("end"))
+    return _history_page(client, room_id, json_objects(page, "chunk")[::-1], page.get("end"))
 
 
 async def _thread(
@@ -839,8 +848,8 @@ async def _thread(
     root = [] if page_token else [await matrix_json(client, "GET", f"/rooms/{room}/event/{thread}")]
     parameters = _page_query({"dir": "b", "limit": count}, page_token)
     replies = await matrix_json(client, "GET", f"/rooms/{room}/relations/{thread}/m.thread?{parameters}", version="v1")
-    lines = _history_lines(client, room_id, [*root, *json_objects(replies, "chunk")[::-1]], thread_page=True)
-    return _messages_page(lines, replies.get("next_batch"))
+    events = [*root, *json_objects(replies, "chunk")[::-1]]
+    return _history_page(client, room_id, events, replies.get("next_batch"), thread_page=True)
 
 
 async def _around(client: nio.AsyncClient, room_id: str, event: str, *, count: int) -> dict[str, object]:
@@ -852,7 +861,7 @@ async def _around(client: nio.AsyncClient, room_id: str, event: str, *, count: i
     # The events before come newest first.
     before = json_objects(context, "events_before")[:side][::-1]
     after = json_objects(context, "events_after")[:side]
-    return _messages_page(_history_lines(client, room_id, [*before, _mapping(context.get("event")), *after]))
+    return _history_page(client, room_id, [*before, _mapping(context.get("event")), *after])
 
 
 async def search_messages(
@@ -939,8 +948,8 @@ async def download_file(
     """
     event = await read_event(client, room_id, event_id)
     if _encrypted(event):
-        msg = "No key for this message." if isinstance(client, OwnerDeviceClient) else _ENCRYPTED
-        raise MatrixRequestError(msg)
+        msg = "No key for this message." if isinstance(client, OwnerDeviceClient) else "That message is encrypted."
+        raise MatrixEncryptedError(msg)
     content, media = _content(event), parse_matrix_media_event_source(event)
     kind = _media_kind(content)
     if kind is None or not isinstance(media, MATRIX_MEDIA_EVENT_TYPES):

@@ -2617,7 +2617,10 @@ The check does not change billing or reserve usage: a single large request or si
 If MindRoom verifies that the primary included allowance is exhausted, it can try the next alias in `fallbacks` without sending to that Codex login.
 MindRoom tries cooling routes after non-cooling routes, in configured order except for routes demoted by a safeguard refusal earlier in the turn.
 An exhausted route stays in cooldown until the earliest relevant reported reset, or for two minutes if there is no reset hint.
-An unverified allowance check, a spend-control denial, or exhaustion of only an additional limit stops the request instead of triggering failover.
+If the allowance check returns `401 Unauthorized`, MindRoom tries to refresh the managed Codex login once and checks the allowance again before sending.
+If the login needs to be reconnected or the fresh check still returns `401`, MindRoom raises `AuthenticationFailed`, which can trigger a configured fallback.
+A temporary refresh outage is handled as provider unavailability and can also trigger a configured fallback.
+HTTP `403`, HTTP `429` rate limits, spend-control denials, exhaustion of only an additional limit, and other unverified allowance results stop the request with `codex_included_usage_blocked` instead of triggering failover.
 Leave `fallbacks` empty to stop on exhaustion rather than sending the conversation to another login or provider.
 
 If upgrading from `extra_kwargs.paid_overflow`, remove that key and list any still-approved aliases in `models.<name>.fallbacks:`.
@@ -2661,7 +2664,7 @@ Use `provider: claude_code` to run Claude on your own Claude Pro, Max, Team, or 
 MindRoom runs the Claude Code CLI you signed in to, and that CLI talks to Anthropic.
 The agent keeps MindRoom's tools, memory, history, and approvals; Claude Code's own tools, skills, memory files, and your user and project settings and hooks are off.
 Managed settings an administrator installed for Claude Code on the machine, such as `/etc/claude-code/managed-settings.json`, still apply, including any hooks they define.
-Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward that one subscription's limits.
+Use it for a personal deployment that runs as the subscriber: every reply the agent gives, to anyone who may talk to it, counts toward the subscription selected by the model alias.
 No reply is billed to an API key, but that does not mean no extra charge: Claude Code follows your Claude account's extra-usage setting.
 With extra usage turned on, replies continue past the plan's included usage and Anthropic charges the account for them; turn it off in your Claude account's usage settings if you want a hard limit.
 
@@ -2716,9 +2719,43 @@ MindRoom runs at most 8 Claude Code processes at a time; while all 8 are answeri
 A reply fails with a message that names the fix in these cases:
 
 - Claude Code or the Claude Agent SDK is missing, or Claude Code is older than 2.1.328: install the required dependency or run `claude update`.
-- Claude Code is not signed in to a Pro, Max, Team, or Enterprise plan: run `claude auth login` as the user that runs MindRoom.
+- Claude Code is not signed in to a Pro, Max, Team, or Enterprise plan: sign in again as the user that runs MindRoom, using the same profile as before.
 - `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` or `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK` is set: unset it in MindRoom's environment because the SDK reads it directly.
 - The plan's usage limit is reached: the message gives the time the limit resets when Claude Code reports it.
+
+### Use more than one Claude subscription
+
+For each additional account you own and are authorized to use, [sign in with the Claude Code CLI](https://code.claude.com/docs/en/authentication#log-in-with-multiple-accounts) as the user that runs MindRoom, using the same executable and exact directory spelling that you configure below.
+
+```bash
+CLAUDE_CONFIG_DIR=/srv/claude/first claude auth login
+CLAUDE_CONFIG_DIR=/srv/claude/second claude auth login
+```
+
+Set `extra_kwargs.config_dir` to a nonblank absolute path for each model alias, or omit it to leave Claude Code's inherited sign-in behavior unchanged.
+A missing directory or signed-out profile fails rather than using the default sign-in; MindRoom does not create the directory or sign in for you.
+Select a model alias as usual, and list a backup in `fallbacks` only if you want that alias to be tried when the primary cannot answer.
+
+```yaml
+models:
+  default:
+    provider: claude_code
+    id: claude-sonnet-5-6
+    extra_kwargs:
+      config_dir: /srv/claude/first
+    fallbacks: [claude-backup]
+  claude-backup:
+    provider: claude_code
+    id: claude-sonnet-5-6
+    extra_kwargs:
+      config_dir: /srv/claude/second
+```
+
+Each profile is an operator-owned sign-in, not a private connection for the person talking to the agent.
+Each account's extra-usage setting still applies, so a request can incur extra charges on the selected account without trying a fallback.
+Usage shows each profile's subscription windows separately.
+With explicit profiles configured, seven-day Claude Code tokens and costs appear as unattributed because history does not identify the account.
+If you return to the inherited login only, totals that include recorded explicit-profile usage stay unattributed until that usage leaves the seven-day window.
 
 ## Models with GitHub Copilot
 
@@ -2935,7 +2972,7 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `openai` or `openrouter` with Responses | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `include`, `max_output_tokens`, `max_tool_calls`, `metadata`, `organization`, `parallel_tool_calls`, `prompt_cache_options`, `prompt_cache_retention`, `reasoning`, `reasoning_effort`, `reasoning_summary`, `request_params`, `service_tier`, `store`, `strict_output`, `temperature`, `timeout`, `top_p`, `truncation`, `user`, `verbosity` |
 | `codex` | The Responses keys without `max_output_tokens` and `temperature`, which the Codex endpoint rejects, plus `auth_scope`, `codex_home`, `connection`, `default_instructions`, `prompt_cache_key`, `require_included_usage`, and `session_id` |
 | `anthropic` | `api_key`, `auth_token`, `base_url`, `betas`, `cache_system_prompt`, `client_params`, `context_management`, `default_headers`, `extended_cache_time`, `max_tokens`, `output_config`, `request_params`, `stop_sequences`, `temperature`, `thinking`, `timeout`, `top_k`, `top_p` |
-| `claude_code` | `api_key`, `cli_path`, `effort` |
+| `claude_code` | `api_key`, `cli_path`, `config_dir`, `effort` |
 | `github_copilot` | `api_key`, `cli_path`, `reasoning_effort` |
 | `vertexai_claude` | The `anthropic` keys without `auth_token`, plus `project_id` and `region` |
 | `bedrock_claude` | The `anthropic` keys without `auth_token` and `base_url`, plus `aws_access_key`, `aws_profile`, `aws_region`, `aws_secret_key`, and `aws_session_token` |
@@ -4079,7 +4116,9 @@ Set `defaults.compaction: null` or `enabled: false` to turn compaction off every
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
 For compaction before or during a reply or requested manually, a failed or refused text summary can try the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
-With a dedicated summary model, the active model is tried last if it has enough context, was not already in the chain, and would not enter or leave a [named Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins) or enter or leave one.
+If either model explicitly selects a [Claude Code profile](https://docs.mindroom.chat/configuration/models/#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
+To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model’s `fallbacks`.
 Each fallback sizes the XML history for its own window.
 A successful fallback handles the remaining chunks.
 A warm-cache fork stays on its original route, so any eligible fallback uses a fresh XML summary request rather than the warm prompt.
@@ -4105,6 +4144,8 @@ Team members, workflow participants, and scheduled tasks with a `history_limit` 
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
 
 With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
+When automatic text compaction is available, the agent's system prompt explains when it can happen, including mid-turn, and tells the agent to continue the same work without ending its turn to let compaction happen.
+If the agent can use `compact_context` for its own context, the prompt also tells it that it can compact sooner.
 During multi-step turns, the meter can appear after three completed model answers or two minutes since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
@@ -4167,10 +4208,10 @@ With `idle_seconds: null`, it schedules warm compaction just before expiry on ro
 That is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic caches, such as Gemini, OpenAI, and Codex, need an explicit `idle_seconds` to try warm compaction, even with `prompt_cache_retention: "24h"`.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, warm compaction saves a native checkpoint instead of writing a text summary.
-Warm compaction does not use a summary model on a different [Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+Warm compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
 
 Set `defaults.compaction.idle.allow_cold: true` to pay for a fresh text summary when no usable warm prefix is available (boolean, default `false`).
-Cold compaction uses the scope's authorized summary model only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
+Cold compaction uses the scope's authorized summary model, including an explicitly configured route on a different connection, only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
 Idle compaction does not try alternate summary routes after a failed request or run a cold summary after a failed warm request.
 Cold and long-running warm compaction are best-effort and yield to new replies, authorized manual compaction, and runtime replacement.
 A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.
@@ -16064,6 +16105,7 @@ This requires the application-service token configured above and a valid `MINDRO
 Keep MSC4190 `device_management` **off** for this application service: enabling it prevents this device login and gives the token power to replace people's cross-signing keys.
 
 In Chat, open Connections → Agents & tools, expand your personal agent, and turn on **Encrypted rooms**.
+If encrypted rooms are off and the agent encounters an encrypted message, it tells you where to turn them on.
 Chat verifies the agent’s device and can share the room keys on this device so the agent can read older messages.
 
 To verify by hand, match the fingerprint with the device named “<agent> (acts as you)” in your Matrix client before trusting it.
@@ -22205,6 +22247,8 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
+Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
+
 Plugin API 1.73 adds [model request and answer hooks](https://docs.mindroom.chat/hooks/#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](https://docs.mindroom.chat/hooks/#gate).
 A plugin that uses any of these declares `"mindroom_plugin_api": "1.73"` in its manifest.
 

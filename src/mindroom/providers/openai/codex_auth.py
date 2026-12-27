@@ -661,7 +661,7 @@ def _refresh_codex_tokens(refresh_token: str) -> dict[str, Any]:
 
 def _refused_refresh(response: httpx.Response) -> CodexAuthError:
     status = response.status_code
-    if status in {400, 401} and (code := _rejected_refresh_code(response.text)) is not None:
+    if status in {400, 401, 403} and (code := _rejected_refresh_code(response.text)) is not None:
         message = f"Codex refresh token is no longer valid ({code}). Run `codex login` again."
         return _CodexRefreshRejectedError(message, status_code=status)
     error = _CodexRefreshRejectedError if status == 401 else CodexAuthError

@@ -21,6 +21,7 @@ from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
+from mindroom.history.context_gauge import context_meter_instructions
 from mindroom.hooks.enrichment import render_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.messages import render_transient_context
@@ -308,8 +309,9 @@ def _member_build(
             tool_middleware=(as_member, *hooks.tool_middleware),
         )
 
+    meter = context_meter_instructions(config, build.history_settings, model_name)
     return MemberBuild(
-        spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_enabled=True)),
+        spec=replace(build.spec, system_messages=prompt_for_turn(build, system_enrichment, meter_instructions=meter)),
         new_hooks=new_hooks,
         request_template=build.request_template,
         toolkit_owners=tool_owners_by_agent(build),
@@ -465,6 +467,7 @@ def build_team_spec(
         markdown_format=(
             MARKDOWN_OUTPUT_FORMAT if channel != "matrix" else matrix_markdown_output_format(has_tools=True)
         ),
+        meter_instructions=context_meter_instructions(config, team_scope.history_settings, model_name),
         tool_instructions=toolkit_instructions(leader.toolkits),
         turn_context=turn_context,
     )

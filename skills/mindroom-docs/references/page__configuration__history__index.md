@@ -83,7 +83,9 @@ Set `defaults.compaction: null` or `enabled: false` to turn compaction off every
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
 For compaction before or during a reply or requested manually, a failed or refused text summary can try the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
-With a dedicated summary model, the active model is tried last if it has enough context, was not already in the chain, and would not enter or leave a [named Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins) or enter or leave one.
+If either model explicitly selects a [Claude Code profile](https://docs.mindroom.chat/configuration/models/#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
+To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model’s `fallbacks`.
 Each fallback sizes the XML history for its own window.
 A successful fallback handles the remaining chunks.
 A warm-cache fork stays on its original route, so any eligible fallback uses a fresh XML summary request rather than the warm prompt.
@@ -109,6 +111,8 @@ Team members, workflow participants, and scheduled tasks with a `history_limit` 
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
 
 With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
+When automatic text compaction is available, the agent's system prompt explains when it can happen, including mid-turn, and tells the agent to continue the same work without ending its turn to let compaction happen.
+If the agent can use `compact_context` for its own context, the prompt also tells it that it can compact sooner.
 During multi-step turns, the meter can appear after three completed model answers or two minutes since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
@@ -171,10 +175,10 @@ With `idle_seconds: null`, it schedules warm compaction just before expiry on ro
 That is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic caches, such as Gemini, OpenAI, and Codex, need an explicit `idle_seconds` to try warm compaction, even with `prompt_cache_retention: "24h"`.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, warm compaction saves a native checkpoint instead of writing a text summary.
-Warm compaction does not use a summary model on a different [Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+Warm compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
 
 Set `defaults.compaction.idle.allow_cold: true` to pay for a fresh text summary when no usable warm prefix is available (boolean, default `false`).
-Cold compaction uses the scope's authorized summary model only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
+Cold compaction uses the scope's authorized summary model, including an explicitly configured route on a different connection, only when its accumulated stored replay passes the ordinary compaction trigger, and keeps the newest raw messages.
 Idle compaction does not try alternate summary routes after a failed request or run a cold summary after a failed warm request.
 Cold and long-running warm compaction are best-effort and yield to new replies, authorized manual compaction, and runtime replacement.
 A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.

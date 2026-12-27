@@ -243,7 +243,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
     config.models["summary"] = ModelConfig(provider="openai", id="summary-model", context_window=16_000)
     config.defaults.compaction = CompactionConfig(model="summary", reserve_tokens=0)
     entered: asyncio.Queue[asyncio.Event] = asyncio.Queue()
-    tool_result = "Raw report entry. " * 670
+    tool_result = "Raw report entry. " * 650
     older_steer = "Earlier parent criteria"
     unread_steer = ("Use the alternative procedure. " * 115).strip()
 

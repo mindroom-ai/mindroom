@@ -18,6 +18,8 @@ from tests.providers.claude_code.support import fake_cli, text_turn
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.providers.claude_code.settings import ClaudeCodeTarget
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -64,11 +66,11 @@ async def test_cancelled_invocation_drains_cli_start_before_deleting_storage(
         root: Path,
         system: str,
         provider: str,
-        cli_path: str | None,
-    ) -> tuple[Path, Path | None, Path, Path]:
+        target: ClaudeCodeTarget,
+    ) -> tuple[Path, Path | None, Path]:
         loop.call_soon_threadsafe(started.set)
         assert release.wait(5)
-        return prepare(root, system, provider, cli_path)
+        return prepare(root, system, provider, target)
 
     monkeypatch.setattr(session_module, "_prepare", held_prepare)
     turn = asyncio.create_task(run_agent("Go", model=_model(cli.path), tools=["file"]))

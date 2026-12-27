@@ -131,7 +131,7 @@ class OwnerDevices:
         if not self.owns(agent, owner) or agent not in config.agents:
             return "Only the personal agent's owner can use its Matrix device."
         if not config.matrix_user.encrypted_rooms:
-            return "Encrypted rooms for matrix_user are disabled in this deployment."
+            return "Encrypted rooms are off in this deployment: matrix_user.encrypted_rooms is not true in its config."
         if "matrix_user" not in resolve_agent(config, agent).tools.tool_names:
             return "This agent does not have matrix_user."
         return self._prerequisite_reason() if check_secrets else None
