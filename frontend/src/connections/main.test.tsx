@@ -93,6 +93,8 @@ beforeEach(() => {
       return json({ agents: [egressAgent] });
     if (path === "/api/connections") return json({ agents: [agent] });
     if (path === "/api/connections/egress/presets") return json({});
+    if (path === "/api/connections/matrix-account")
+      return new Response(null, { status: 404 });
     if (path === "/api/connections/model-accounts")
       return json({ accounts: [] });
     if (path === "/api/connections/agents/mind/state")

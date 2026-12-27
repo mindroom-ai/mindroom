@@ -139,7 +139,7 @@ def check_plugin(plugin_path: Path) -> _PluginCheckResult:
         )
 
         # The checks run while the plugin's modules stay importable, as they are once it is published.
-        with staged_plugins(config, runtime_paths) as generation:
+        with staged_plugins(config, runtime_paths, check_model_modules=True) as generation:
             try:
                 if generation.skipped:
                     _raise_plugin_error(generation.skipped[0].error)
@@ -191,6 +191,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
         base.hooks_module_path,
         base.oauth_module_path,
         base.memory_module_path,
+        base.model_module_path,
         base.routes_module_path,
         base.lifecycle_module_path,
         base.origin_module_path,

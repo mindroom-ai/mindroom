@@ -53,7 +53,7 @@ __all__ = [
 logger = get_logger(__name__)
 
 # The (major, minor) plugin API version `mindroom.plugin_api` exports; docs/plugins.md says when to bump it.
-PLUGIN_API_VERSION = (1, 74)
+PLUGIN_API_VERSION = (1, 75)
 _PLUGIN_API_PATTERN = re.compile(r"([0-9]+)\.([0-9]+)")
 PLUGIN_MANIFEST = "mindroom.plugin.json"
 # One DNS label, as a plugin origin's host takes its plugin's name and a label the plugin picks.
@@ -99,6 +99,7 @@ class _PluginManifest:
     hooks_module: str | None
     oauth_module: str | None
     memory_module: str | None
+    model_module: str | None
     routes_module: str | None
     lifecycle_module: str | None
     origin_module: str | None
@@ -119,6 +120,7 @@ class PluginBase:
     hooks_module_path: Path | None
     oauth_module_path: Path | None
     memory_module_path: Path | None
+    model_module_path: Path | None
     routes_module_path: Path | None
     lifecycle_module_path: Path | None
     origin_module_path: Path | None
@@ -410,6 +412,7 @@ def load_plugin_base(root: Path) -> PluginBase:
         hooks_module_path=hooks_module_path,
         oauth_module_path=oauth_module_path,
         memory_module_path=memory_module_path,
+        model_module_path=(root / manifest.model_module).resolve() if manifest.model_module else None,
         routes_module_path=routes_module_path,
         lifecycle_module_path=lifecycle_module_path,
         origin_module_path=origin_module_path,
@@ -495,6 +498,7 @@ def _parse_manifest(path: Path) -> _PluginManifest:
         hooks_module=hooks_module,
         oauth_module=oauth_module,
         memory_module=memory_module,
+        model_module=_manifest_module(data, "model_module", path),
         routes_module=routes_module,
         lifecycle_module=lifecycle_module,
         origin_module=origin_module,

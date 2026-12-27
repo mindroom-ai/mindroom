@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join, normalize } from "node:path";
+import ts from "typescript";
 import assert from "node:assert/strict";
 import postcss from "postcss";
 import { build } from "vite";
@@ -74,3 +77,52 @@ test("packed CSS includes the workspace rules without styling the host", async (
     assert.fail(`unexpected @${rule.name}`),
   );
 });
+
+test("all declarations reachable from the package entry are shipped", () => {
+  const manifest = JSON.parse(
+    readFileSync("connections-package/package.json", "utf8"),
+  );
+  const parsed = ts.getParsedCommandLineOfConfigFile(
+    "tsconfig.connections-library.json",
+    {},
+    {
+      ...ts.sys,
+      onUnRecoverableConfigFileDiagnostic: (error) =>
+        assert.fail(error.messageText),
+    },
+  );
+  const declarations = new Map();
+  const emit = ts
+    .createProgram(parsed.fileNames, {
+      ...parsed.options,
+      outDir: "dist/types",
+    })
+    .emit(undefined, (path, text) => declarations.set(path, text));
+  assert.equal(emit.emitSkipped, false);
+  const shipped = new Set(
+    manifest.files.flatMap((path) => {
+      const glob = /^(.*)\{(.+)\}(\.d\.ts)$/.exec(path);
+      return glob
+        ? glob[2].split(",").map((name) => glob[1] + name + glob[3])
+        : [path];
+    }),
+  );
+  const seen = new Set();
+  function visit(path) {
+    if (seen.has(path)) return;
+    seen.add(path);
+    assert.ok(shipped.has(path), `Unshipped declaration: ${path}`);
+    const source = declarations.get(path);
+    assert.ok(source, `Missing declaration: ${path}`);
+    for (const { fileName } of ts.preProcessFile(source, true).importedFiles) {
+      if (fileName.startsWith("."))
+        visit(join(dirname(path), `${fileName.replace(/\.js$/, "")}.d.ts`));
+      else
+        assert.ok(
+          !fileName.startsWith("@/"),
+          `Host-only alias in ${path}: ${fileName}`,
+        );
+    }
+  }
+  visit(normalize(manifest.exports["."].types));
+}, 30_000); // Compiles the whole library, which takes over 5 s on CI.

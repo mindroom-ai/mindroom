@@ -113,6 +113,8 @@ function installApi(
         contacts_enabled: true,
         egress_enabled: false,
       });
+    if (path === "/api/connections/matrix-account")
+      return new Response(null, { status: 404 });
     if (path === "/api/connections/model-accounts")
       return json({ accounts: [] });
     if (path === "/api/connections/mcp/selection")
@@ -669,6 +671,8 @@ it("scopes a workspace contact deep link and sends edited terms before accepting
         ),
       );
     }
+    if (path === "/api/connections/matrix-account")
+      return read(new Response(null, { status: 404 }));
     if (path === "/api/connections/model-accounts")
       return read(json({ accounts: [] }));
     if (path === "/api/connections/mcp/selection")

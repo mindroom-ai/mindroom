@@ -27,6 +27,7 @@ from mindroom.llm.errors import (
     CodexIncludedUsageExhausted,
     ContextWindowExceeded,
     ModelSafeguardRefusal,
+    ModelStageError,
     ProviderError,
     ProviderUnavailable,
     RequiredInputUnavailableError,
@@ -224,6 +225,8 @@ async def _sendable(
         if not fits and sent.optional_tail_id is not None and not sent.requires_optional_tail:
             sent = sent.without_optional_tail()
             fits = await asyncio.to_thread(_fits, provider, sent, member.context_window)
+    except ModelStageError:
+        raise
     except Exception as error:
         logger.warning(
             "model_fallback_skipped",
