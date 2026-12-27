@@ -144,7 +144,7 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
     async def child_body(turn: DelegationChild, **_kwargs: object) -> str:
         context = child_tool_runtime_context(parent, turn, config=config)
-        assert context.runtime_media_attachments == {inherited.attachment_id: inherited}
+        assert context.runtime_media_attachments == {}
         register_tool_runtime_media_attachment(context, ephemeral)
         with tool_runtime_context(context):
             toolkit = SubagentParentTools.build(enabled=True)
@@ -185,6 +185,64 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
     assert "See report" in result.handoff
     assert ids[1] in result.handoff
     assert ids[0] not in result.handoff
+
+
+@pytest.mark.asyncio
+async def test_only_a_self_copy_inherits_its_callers_turn_files(tmp_path: Path) -> None:
+    """Another agent's child keeps the conversation's files but not those its caller's turn registered."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    copy = prepare_child_turn(
+        "leader",
+        "leader",
+        "task",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    media = RuntimeEncryptedMediaAttachment(
+        "att_media",
+        "image.png",
+        "mxc://example.org/a",
+        "k",
+        "iv",
+        "h",
+        "image/png",
+        1,
+    )
+    parent = replace(
+        turn_tool_context(config, paths, owner),
+        attachment_ids=("att_conversation",),
+        runtime_attachment_ids=["att_download"],
+        runtime_media_attachments={media.attachment_id: media},
+    )
+    seen = {}
+    with tool_runtime_context(parent):
+        for turn in (child, copy):
+            await start_child_turn(
+                turn,
+                parent_run_id=None,
+                config=config,
+                runtime_paths=paths,
+                caller_execution_identity=owner,
+            )
+            async with child_run_context(turn, config=config, runtime_paths=paths):
+                context = child_tool_runtime_context(parent, turn, config=config)
+                seen[turn.child_agent_name] = (
+                    context.attachment_ids,
+                    context.runtime_attachment_ids,
+                    context.runtime_media_attachments,
+                )
+    assert seen == {
+        "code": (("att_conversation",), [], {}),
+        "leader": (("att_conversation",), ["att_download"], {media.attachment_id: media}),
+    }
 
 
 @pytest.mark.asyncio

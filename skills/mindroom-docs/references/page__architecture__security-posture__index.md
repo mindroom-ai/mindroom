@@ -153,6 +153,7 @@ The sidecar can create an unreserved root for a configured private agent under a
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
+Another agent's subagent runs under that agent's own trust zone, so it does not inherit attachments its caller's turn registered; it still sees the conversation's files.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.

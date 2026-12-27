@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.model_loop import ContinueText, EndRun, PassText, SendRequest, StopText
-from mindroom.ai_policy import team_ai_policy_scope
+from mindroom.ai_policy import subagent_ai_policy_scope
 from mindroom.ai_run_metadata import model_payload, prompt_input_tokens
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -403,12 +403,13 @@ def child_tool_runtime_context(
     assert observation is not None, "A child's tool context is built inside the child's run"
     # A model switch can rebuild the context without starting a new child turn.
     previous = observation.tool_context
+    own_copy = child.child_agent_name == child.caller_agent_name
     # A workflow self-copy keeps its caller's grant, but cannot regain team access once delegated.
-    is_workflow_self_copy = (
-        not context.is_delegated_child
-        and delegation_grant(child) == "workflow"
-        and child.child_agent_name == child.caller_agent_name
-    )
+    is_workflow_self_copy = not context.is_delegated_child and delegation_grant(child) == "workflow" and own_copy
+    # Another agent's child, which may run in a wider zone, keeps the conversation's files but not the ones its caller's
+    # turn registered, such as downloads or screenshots.
+    caller_files = context.runtime_attachment_ids if own_copy else []
+    caller_media = context.runtime_media_attachments if own_copy else {}
     observation.tool_context = replace(
         context,
         agent_name=child.child_agent_name,
@@ -429,11 +430,9 @@ def child_tool_runtime_context(
         runtime_attachment_ids=(
             previous.runtime_attachment_ids
             if previous is not None
-            else list(dict.fromkeys((*context.runtime_attachment_ids, *observation.retained_attachment_ids)))
+            else list(dict.fromkeys((*caller_files, *observation.retained_attachment_ids)))
         ),
-        runtime_media_attachments=(
-            previous.runtime_media_attachments if previous is not None else dict(context.runtime_media_attachments)
-        ),
+        runtime_media_attachments=previous.runtime_media_attachments if previous is not None else dict(caller_media),
     )
     return observation.tool_context
 
@@ -1192,7 +1191,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         async with shell_background_scope():
             with (
                 run_cost_budget_scope(budget),
-                team_ai_policy_scope(live, (child.caller_agent_name, child.child_agent_name)),
+                subagent_ai_policy_scope(live, child.caller_agent_name, child.child_agent_name),
                 dedicated_worker_placement(child.session_id, placement),
                 shell_scratch_scope(_child_shell_scratch(child, runtime_paths) if placement is None else None),
                 receiving_subagent_cost(observation.subagent_cost),
@@ -1644,7 +1643,7 @@ def prepare_child_turn(
         bindings = previous.storage_bindings
         forked_from_subagent_id, forked_at_turn = previous.forked_from_subagent_id, previous.forked_at_turn
     # Each turn checks the budget against the requested model, so a follow-up recovers once spend is under the cap.
-    with team_ai_policy_scope(live_delegation_config(config), (caller_name, agent_name)):
+    with subagent_ai_policy_scope(live_delegation_config(config), caller_name, agent_name):
         turn_model = resolve_turn_model(
             config,
             runtime_paths,

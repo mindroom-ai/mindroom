@@ -44,6 +44,7 @@ __all__ = [
     "require_tool_allowed",
     "restricted_ai_policy_scope",
     "retained_destination",
+    "subagent_ai_policy_scope",
     "team_ai_policy_scope",
     "with_agent_ai_policy_scope",
     "with_ai_policy_scope",
@@ -128,6 +129,28 @@ def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     if (agent := config.agents.get(agent_name)) is None:
         return rebind_ai_policy_scope(None)
     return _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+
+
+@contextmanager
+def _own_agent_ai_policy_scope(config: Config, agent_name: str) -> Iterator[None]:
+    token = _POLICY_SCOPE.set(None)
+    try:
+        with agent_ai_policy_scope(config, agent_name):
+            yield
+    finally:
+        _POLICY_SCOPE.reset(token)
+
+
+def subagent_ai_policy_scope(config: Config, caller_name: str, agent_name: str) -> _Scope:
+    """Bind a subagent's own zone in place of its caller's; a copy of the caller stays within the caller's scope.
+
+    Messaging the target directly would start a turn under only its zone, as no taint follows data across turns, so
+    the caller's zone is no boundary for what it hands over and keeping it would only stop delegation to a wider zone.
+    """
+    # An unknown target keeps the active scope; authorization refuses its turn before it runs.
+    if agent_name == caller_name or agent_name not in config.agents:
+        return agent_ai_policy_scope(config, agent_name)
+    return _own_agent_ai_policy_scope(config, agent_name)
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:

@@ -233,11 +233,13 @@ Two subtle call sites handled explicitly:
 ## 6. Agent Trust Zones (`AgentConfig.allow_ai_tags`)
 
 `AgentConfig.allow_ai_tags` governs where MindRoom-governed AI requests on behalf of this execution may go, evaluated against live config.
-A destination needs at least one tag in the intersection of the instance's allowlist for that purpose, the executing agent's allowlist, and any active in-process or delegation-chain restriction.
+A destination needs at least one tag in the intersection of the instance's allowlist for that purpose, the executing agent's allowlist, and any active in-process restriction.
 For a configured or ad hoc team, use the intersection of all participating members' allowlists for every member, the coordinator, mode selection, and team summaries.
-A child uses the live allowlists of its recorded caller and target, intersected with the active parent scope if nested in-process.
+A subagent of another agent uses only that agent's live allowlist, replacing the caller's and any active parent scope, because messaging the target directly starts a turn under only its zone and no taint follows data across turns, so an intersection would only block delegation to a wider zone.
+A copy of the caller (or an unknown target) keeps the active scope intersected with the caller's allowlist.
+Because only the caller-written task and messages should cross into another zone, another agent's subagent does not inherit files its caller's turn registered.
 `null` and `"any"` inherit; `[]` denies all AI destinations, even without a global `ai_policy`.
-A narrower execution scope can never widen the instance policy or an outer scope.
+A narrower execution scope can never widen the instance policy, nor an outer scope except at that subagent boundary.
 Detached workflows and scripts use their executing identity's live scope, and approval continuations use the live scope of the entity and recorded team members.
 Worker requests receive the effective intersection in their config snapshot, not a saved tag ancestry.
 

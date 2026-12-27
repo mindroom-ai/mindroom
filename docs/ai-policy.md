@@ -244,11 +244,13 @@ Set `agents.<name>.allow_ai_tags` to a list of tags to restrict calls on behalf 
 Omit it, set it to `null`, or use `"any"` to inherit; `[]` denies all governed AI calls in that zone.
 
 A destination must have a tag in the **intersection** of the instance allowlist for that purpose, the agent's zone, and any active outer restriction.
-An unrestricted rule adds no constraint; no nested scope can widen the result.
+An unrestricted rule adds no constraint; no nested scope can widen the result, except that another agent's subagent starts from its own zone.
 For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an embedder even if it carries both tags, because the allowlists have no tag in common.
 
 - **Teams:** Configured and ad hoc teams use the intersection of all participating members' zones, including for coordinator calls, team-mode selection, and summaries.
-- **Delegation and subagents:** The child runs under both the caller's and the child's zones.
+- **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, as it would if you messaged that agent directly, so an agent can delegate to one with a wider zone.
+  A copy of the caller stays in the caller's zone.
+  The subagent gets the caller's task and messages and the conversation's files, but not files the caller's turn registered, such as downloads or screenshots.
 - **Personal agents:** Set the zone on `personal_agents.<template>.agent` for every user's agent, or in `personal_agents.<template>.users.<user_id>` for one user's agent.
   A user's zone is intersected with the template's, so it can only narrow it, and `null` or `"any"` keeps the template's zone.
   Key each `users` override by the exact owner `user_id` recorded in `tracking/personal_agents.json` (normally the canonical Matrix ID, not an alias).
