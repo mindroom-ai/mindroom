@@ -417,7 +417,7 @@ def _admitted_operation(job: BackgroundJob) -> tuple[object, ...]:
     """A reattaching call matches the operation, not metadata added by the running job."""
     ignored = _JOB_POLICY_KEYS | {SOURCE_TURN_KEY}
     if job.kind == "tool":
-        ignored.update((PRE_EXECUTION_APPROVAL_KEY, DESKTOP_PAIRING_REF_KEY))
+        ignored.update((PRE_EXECUTION_APPROVAL_KEY, DESKTOP_PAIRING_REF_KEY, _INSPECTION_PREVIEW_SAFE))
     elif job.kind == "workflow":
         ignored.add(JOB_ACKNOWLEDGED_BY_KEY)
         if DETACHED_WORKFLOW_ADMISSION in job.adapter:

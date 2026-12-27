@@ -700,6 +700,45 @@ async def test_failed_non_shell_job_wait_skips_explicit_output_path(
             assert str(result.result) == error
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["retained", "cold"])
+async def test_plain_managed_shell_redelivery_returns_the_saved_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    restart: bool,
+) -> None:
+    """Preview eligibility is outcome metadata, not part of the shell call's admission identity."""
+    async with _output_agent(tmp_path, monkeypatch, tools=("shell",)) as case:
+        shell = tool_call(
+            "run_shell_command",
+            "shell-call",
+            args="printf x >> executions.txt; printf 'Example output.'",
+        )
+        first, _, _ = await case.owned_turn(calls(shell), answer("done"), run_id="shell-run")
+        assert first.tools
+        assert not first.tools[0].is_error
+        assert first.tools[0].result == "Example output."
+        (job,) = case.runtime.retained_jobs()
+        assert job.consumed
+
+        restored = None
+        try:
+            if restart:
+                await case.runtime.shutdown()
+                restored = await tool_job_runtime(tmp_path)
+                await restored.recover()
+                assert restored.retained_job(job.job_id) is None
+                register_background_runtime(case.paths, restored)
+            again, _, _ = await case.owned_turn(calls(shell), answer("done"), run_id="shell-run")
+            assert again.tools
+            assert not again.tools[0].is_error, again.tools[0].result
+            assert again.tools[0].result == first.tools[0].result
+            assert (case.workspace / "executions.txt").read_text() == "x"
+        finally:
+            if restored is not None:
+                await restored.shutdown()
+
+
 @pytest.mark.parametrize(("max_bytes", "committed"), [(None, True), (16, False)], ids=["commits", "releases"])
 async def test_failed_managed_shell_job_wait_redirect(
     tmp_path: Path,
