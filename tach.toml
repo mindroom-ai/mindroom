@@ -7326,6 +7326,7 @@ depends_on = [
     "mindroom.history.replay",
     "mindroom.history.runtime",
     "mindroom.history.session_context",
+    "mindroom.history.types",
     "mindroom.knowledge.utils",
     "mindroom.llm",
     "mindroom.loop_hooks",
