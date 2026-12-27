@@ -250,6 +250,8 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.history.run_checkpoint",
     "mindroom.llm",
+    "mindroom.providers.gemini",
+    "mindroom.providers.gemini.settings",
 ]
 visibility = [
     "mindroom.agent_cli.turn",

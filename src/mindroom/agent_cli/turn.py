@@ -54,6 +54,7 @@ from mindroom.approval.placement import freeze_worker_approval_options
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.cancellation import current_task_is_process_shutdown, request_task_cancel, task_is_process_shutdown
 from mindroom.config.tool_aliases import canonical_tool_name
+from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.resources import defer_execution_cleanup
@@ -961,6 +962,11 @@ class LiveTurnTools(TurnToolBridge):
                 msg = "CLI approval no longer identifies its exact call"
                 raise ValueError(msg)
             requirement = resolved[0]
+            if requirement.confirmation is True:
+                try:
+                    await self.checkpoint.validate_approval_resume(parent)
+                except AuthenticationFailed as exc:
+                    raise _StaleAttemptError(str(exc)) from None
 
     async def _approved(
         self,

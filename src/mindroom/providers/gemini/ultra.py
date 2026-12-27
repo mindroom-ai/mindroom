@@ -57,6 +57,14 @@ def _text_step(text: str, kind: str) -> dict[str, Any]:
     return {"type": kind, "content": [{"type": "text", "text": text}]}
 
 
+def _check_approval_generation(messages: Sequence[Message], generation: str | None) -> None:
+    answer = next((message for message in reversed(messages) if is_own_model_message(message)), None)
+    replay = _object((answer.provider_data or {}).get(ULTRA_AUTH_MODE)) if answer is not None else {}
+    if generation is None or replay.get("generation") != generation:
+        msg = "The Google AI Ultra login changed or expired; start a new turn."
+        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
+
+
 def _input(messages: Sequence[Message], identity: ModelIdentity, generation: str) -> list[dict[str, Any]]:
     """Replay portable text and only this login's complete function exchanges and thought signatures."""
     result_ids = {message.tool_call_id for message in messages if message.role == "tool"}
@@ -328,11 +336,8 @@ class UltraProvider:
     def validate_approval_resume(self, messages: Sequence[Message]) -> None:
         """Use the paused answer's saved replay generation to authorize the resume, not just the next request."""
         _authorize(self.model_name, self.config, self.paths, self.execution_identity)
-        answer = next((message for message in reversed(messages) if is_own_model_message(message)), None)
-        replay = _object((answer.provider_data or {}).get(ULTRA_AUTH_MODE)) if answer is not None else {}
-        if replay.get("generation") != self.generation or self.login.generation() != self.generation:
-            msg = "The Google AI Ultra login changed or expired; start a new turn."
-            raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
+        current = self.login.generation()
+        _check_approval_generation(messages, current if current == self.generation else None)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream text, thought summaries and completed function calls without server-side state."""
@@ -445,4 +450,22 @@ def build_provider(
     )
 
 
-__all__ = ["UltraProvider", "build_provider"]
+def validate_live_approval_resume(
+    messages: Sequence[Message],
+    config: Config,
+    paths: RuntimePaths,
+    *,
+    name: str | None,
+    model_id: str | None,
+    execution_identity: ToolExecutionIdentity,
+) -> None:
+    """Recheck an in-place wait against the route and replay generation of its checkpointed Bash batch."""
+    model = config.models.get(name) if name is not None else None
+    if name is None or model is None or not model.uses_google_ai_ultra or model.id != model_id:
+        msg = "The Google AI Ultra route changed; start a new turn."
+        raise AuthenticationFailed(msg, provider=ULTRA_AUTH_MODE)
+    _authorize(name, config, paths, execution_identity)
+    _check_approval_generation(messages, OwnerLogin.open(config, paths).generation())
+
+
+__all__ = ["UltraProvider", "build_provider", "validate_live_approval_resume"]
