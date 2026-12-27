@@ -16,7 +16,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.sessions import _owner
 from mindroom.delegation.state import DelegationChild
-from mindroom.delegation.steering import steering_channel
+from mindroom.delegation.steering import SteeringNote, steering_channel
 from mindroom.durable_write import write_json_file_durable
 from mindroom.hooks.context import (
     DelegationBeforeDispatchContext,
@@ -521,7 +521,6 @@ async def test_a_steer_approved_for_one_model_is_refused_on_another(tmp_path: Pa
     carry: the note is refused on the new route instead of reaching it.
     """
     from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models  # noqa: PLC0415
-    from mindroom.delegation.steering import SteeringNote  # noqa: PLC0415
 
     paths: RuntimePaths = _runtime_paths(tmp_path)
     config = _config(tmp_path)
@@ -579,7 +578,6 @@ async def test_a_steer_approved_for_one_model_is_refused_on_another(tmp_path: Pa
 async def test_a_steer_approved_for_the_current_model_is_delivered(tmp_path: Path) -> None:
     """A queued note whose approved model still matches the child's current model is delivered without a recheck."""
     from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models  # noqa: PLC0415
-    from mindroom.delegation.steering import SteeringNote  # noqa: PLC0415
 
     paths: RuntimePaths = _runtime_paths(tmp_path)
     config = _config(tmp_path)
@@ -630,3 +628,220 @@ async def test_a_steer_approved_for_the_current_model_is_delivered(tmp_path: Pat
         delivered = await _recheck_steering_models(observation, (note,))
 
     assert delivered == (note,)
+
+
+@pytest.mark.asyncio
+async def test_a_model_changed_during_steer_policy_wait_is_rechecked_before_delivery(tmp_path: Path) -> None:
+    """The note keeps the model pair checked before an awaited hook, not a newer pair read at enqueue time."""
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    config = _make_config(
+        {
+            "leader": AgentConfig(display_name="Leader", delegate_to=["child"]),
+            "child": AgentConfig(display_name="Child"),
+        },
+    )
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+    entered, release = asyncio.Event(), asyncio.Event()
+    checked_models: list[str | None] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def hold_old_and_deny_new(ctx: DelegationBeforeDispatchContext) -> None:
+        checked_models.append(ctx.resolved_model)
+        if ctx.resolved_model == "default":
+            entered.set()
+            await release.wait()
+        else:
+            ctx.deny("The new model may not receive steering.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [hold_old_and_deny_new])
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="leader",
+        hook_registry=view.hooks,
+    )
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        agent_workspace_root_path(paths.storage_root, "leader"),
+        execution_identity=_identity(),
+        delegation_executor=default_delegation_executor(),
+    )
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="default",
+        requested_model_name="default",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    with (
+        tool_runtime_context(context),
+        steering_channel(
+            storage_root=paths.storage_root,
+            subagent_id=child.subagent_id,
+            job_id="job",
+            child_agent_name="child",
+            caller_agent_name="leader",
+            owner=context.execution_identity,
+            caller_depth=0,
+            storage_bindings={},
+            title="Report",
+            peers=lambda _prefix: (),
+            model_provider=lambda: child.requested_model_name,
+            resolved_model_provider=lambda: child.model_name,
+        ) as channel,
+    ):
+        pending = asyncio.create_task(tools._enqueue_steering(channel, "Focus on rollout."))
+        await entered.wait()
+        child.requested_model_name = child.model_name = "other"
+        release.set()
+        assert "queued" in str(await pending).lower()
+        note = channel.drain()[0]
+        assert (note.approved_requested_model, note.approved_resolved_model) == ("default", "default")
+        from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models  # noqa: PLC0415
+
+        child_context = replace(context, agent_name="child")
+        delivered = await _recheck_steering_models(
+            ChildRunObservation(child, None, tool_context=child_context),
+            (note,),
+        )
+
+    assert delivered == ()
+    assert checked_models == ["default", "other"]
+
+
+@pytest.mark.asyncio
+async def test_stale_steering_without_tool_context_uses_the_job_dispatch_context(tmp_path: Path) -> None:
+    """A job-backed child rechecks a stale note from its saved dispatch inputs before any tool context exists."""
+    from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models  # noqa: PLC0415
+
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    config = _config(tmp_path)
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+    checked: list[str | None] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def deny_other(ctx: DelegationBeforeDispatchContext) -> None:
+        checked.append(ctx.resolved_model)
+        if ctx.resolved_model == "other":
+            ctx.deny("The new model may not receive steering.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [deny_other])
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="child",
+        hook_registry=view.hooks,
+    )
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="other",
+        requested_model_name="other",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    note = SteeringNote(
+        seq=1,
+        message="Focus on rollout.",
+        caller_agent_name="leader",
+        created_at="2026-12-27T00:00:00+00:00",
+        approved_requested_model="default",
+        approved_resolved_model="default",
+        caller_depth=0,
+    )
+
+    with tool_runtime_context(context):
+        delivered = await _recheck_steering_models(
+            ChildRunObservation(child, None, dispatch_config=config, runtime_paths=paths),
+            (note,),
+        )
+
+    assert delivered == ()
+    assert checked == ["other"]
+
+
+@pytest.mark.asyncio
+async def test_steering_recheck_preserves_the_checked_caller_depth(tmp_path: Path) -> None:
+    """A model change must not turn top-level parent steering into a nested-depth policy dispatch."""
+    from mindroom.delegation.lifecycle import ChildRunObservation, _recheck_steering_models  # noqa: PLC0415
+
+    paths: RuntimePaths = _runtime_paths(tmp_path)
+    config = _config(tmp_path)
+    config.models["other"] = ModelConfig(provider="openai", id="other-model")
+    depths: list[int] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def capture_depth(ctx: DelegationBeforeDispatchContext) -> None:
+        depths.append(ctx.depth)
+        if ctx.depth > 0:
+            ctx.deny("Nested steering is denied.")
+
+    view = publish_hook_plugin(config, paths, "policy-plugin", [capture_depth])
+    child = DelegationChild(
+        delegation_id="d" * 32,
+        parent_tool_call_id="call",
+        caller_agent_name="leader",
+        child_agent_name="child",
+        task="Write the report.",
+        session_id=f"delegate:leader:child:{'a' * 32}",
+        run_id="e" * 32,
+        model_name="other",
+        requested_model_name="other",
+        depth=1,
+        execution_identity=serialize_tool_execution_identity(
+            replace(_identity(), agent_name="child", session_id=f"delegate:leader:child:{'a' * 32}"),
+        ),
+        subagent_id="a" * 32,
+        agent_mode="standard",
+        persona=None,
+        status="running",
+    )
+    context = _delegate_runtime_context(
+        config,
+        paths,
+        execution_identity=_identity(),
+        agent_name="child",
+        hook_registry=view.hooks,
+    )
+    note = SteeringNote(
+        seq=1,
+        message="Focus on rollout.",
+        caller_agent_name="leader",
+        created_at="2026-12-27T00:00:00+00:00",
+        approved_requested_model="default",
+        approved_resolved_model="default",
+        caller_depth=0,
+    )
+
+    with tool_runtime_context(context):
+        delivered = await _recheck_steering_models(ChildRunObservation(child, None, tool_context=context), (note,))
+
+    assert delivered == (note,)
+    assert depths == [0]

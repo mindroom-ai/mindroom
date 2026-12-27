@@ -331,7 +331,12 @@ def agent_model_references(config: Config, agent_name: str) -> tuple[tuple[str, 
     """
     agent = config.agents[agent_name]
     references: list[tuple[str, str]] = [(f"agents.{agent_name}.model", agent.model)]
-    if agent.cold_cache is not None and agent.cold_cache.enabled:
+    cold_cache_enabled = (
+        agent.cold_cache.enabled
+        if agent.cold_cache is not None
+        else config.defaults.cold_cache is not None and config.defaults.cold_cache.enabled
+    )
+    if cold_cache_enabled:
         references.append((f"agents.{agent_name}.cheap_model", cheap_model(config, agent_name) or agent.model))
     elif agent.cheap_model is not None:
         references.append((f"agents.{agent_name}.cheap_model", agent.cheap_model))

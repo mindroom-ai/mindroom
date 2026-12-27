@@ -184,15 +184,22 @@ async def handle_structured_model_command(
     )
 
 
-def available_models_text(config: Config) -> str:
-    """List the configured models with their provider, ID, and reasoning levels."""
+def available_models_text(config: Config, entity_names: Sequence[str] | None = None) -> str:
+    """List configured models every addressed entity may run, or all models when no scope is supplied."""
+    available = config.models.keys() if entity_names is None else selectable_models(config, entity_names)
     return "\n".join(
         f"- `{name}` ({model.provider} {model.id}{f'; {model.reasoning.describe()}' if model.reasoning else ''})"
         for name, model in config.models.items()
+        if name in available
     )
 
 
-def _show_thread_model(config: Config, runtime_paths: RuntimePaths, thread_id: str | None) -> str:
+def _show_thread_model(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    thread_id: str | None,
+    entity_names: Sequence[str],
+) -> str:
     overrides = resolve_thread_model_override(runtime_paths, thread_id, config=config).active
     entities_by_model: dict[str, list[str]] = {}
     for entity_name, model_name in sorted(overrides.items()):
@@ -201,13 +208,13 @@ def _show_thread_model(config: Config, runtime_paths: RuntimePaths, thread_id: s
         current = (
             "This thread overrides the model of these entities; every other entity uses room-level model selection:"
         )
-        for model_name, entity_names in entities_by_model.items():
+        for model_name, override_entities in entities_by_model.items():
             model = config.models[model_name]
-            current += f"\n- `{model_name}` ({model.provider} {model.id}) for {', '.join(entity_names)}"
+            current += f"\n- `{model_name}` ({model.provider} {model.id}) for {', '.join(override_entities)}"
     else:
         current = "No thread model override is set; room-level model selection applies."
     return (
-        f"{current}\n\n**Available models:**\n{available_models_text(config)}\n\n"
+        f"{current}\n\n**Available models:**\n{available_models_text(config, entity_names)}\n\n"
         "Use `/model <name>` or `/model <name>@<level>` inside a thread to switch it, "
         "or `/model reset` to remove the override."
     )
@@ -233,16 +240,17 @@ def handle_model_command(
     are told only to a requester who may address them.
     """
     requested = args_text.strip()
+    entity_names = addressable_responder_names(requester_user_id, room_id, config, runtime_paths, membership_index)
     # Configured model names win over list/reset aliases, so a model named
     # "list", "reset", or "default" stays reachable by its exact name.
     named_model = requested in config.models
     if not named_model and (not requested or requested.lower() in _LIST_ARGUMENTS):
-        return _show_thread_model(config, runtime_paths, thread_id), None
+        return _show_thread_model(config, runtime_paths, thread_id, entity_names), None
     if thread_id is None:
         return _THREAD_REQUIRED_MESSAGE, None
     if not named_model and requested.lower() not in _RESET_ARGUMENTS:
         reason = unsupported_level_message(config.models, requested) or f"Unknown model `{requested}`"
-        return f"❌ {reason}. Available models:\n{available_models_text(config)}", None
+        return f"❌ {reason}. Available models:\n{available_models_text(config, entity_names)}", None
     request = ModelSelectionRequest(
         client.user_id,
         client.device_id or "",

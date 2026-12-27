@@ -252,6 +252,9 @@ class ChildRunObservation:
     parent_channel: ParentChannelState = field(default_factory=ParentChannelState)
     retained_attachment_ids: tuple[str, ...] = ()
     tool_context: ToolRuntimeContext | None = None
+    dispatch_config: Config | None = None
+    runtime_paths: RuntimePaths | None = None
+    inflight_steering: tuple[SteeringNote, ...] = ()
     response: RunRecord | None = None
     # The live record of the child's own run that last reached a request, in which the loop counts each request that
     # ends, a cut-off one too; what an attempt that hands over no terminal record, such as a cancelled one, used is
@@ -965,6 +968,7 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
             return SendRequest()
         observation.steering.released.clear()
         if notes := observation.steering.drain():
+            observation.inflight_steering = notes
             notes = await _recheck_steering_models(observation, notes)
             if notes:
                 state.messages.append(
@@ -975,6 +979,7 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
                     ),
                 )
                 await record_child_steering(observation.audit, notes)
+            observation.inflight_steering = ()
         return SendRequest()
 
     return inject
@@ -1000,10 +1005,14 @@ async def _recheck_steering_models(
     if not stale:
         return notes
     context = observation.tool_context
-    if context is None:
-        return notes
-    config = live_delegation_config(context.config)
-    identity = child_execution_identity(child)
+    snapshot = context.config if context is not None else observation.dispatch_config
+    runtime_paths = context.runtime_paths if context is not None else observation.runtime_paths
+    if snapshot is None or runtime_paths is None:
+        if observation.audit is not None:
+            await record_child_steering(observation.audit, stale, delivered=False)
+        return tuple(note for note in notes if note not in stale)
+    config = live_delegation_config(snapshot)
+    owner_identity = child_execution_identity(child)
     delivered: list[SteeringNote] = []
     dropped: list[SteeringNote] = []
     for note in notes:
@@ -1015,9 +1024,9 @@ async def _recheck_steering_models(
             agent_name=child.child_agent_name,
             task=note.message,
             config=config,
-            runtime_paths=context.runtime_paths,
-            execution_identity=identity,
-            depth=child.depth,
+            runtime_paths=runtime_paths,
+            execution_identity=replace(owner_identity, agent_name=note.caller_agent_name),
+            depth=note.caller_depth,
             operation="steer",
             requested_model=current_requested,
             resolved_model=current_resolved,
@@ -1036,7 +1045,7 @@ async def _recheck_steering_models(
             child,
             dropped,
             config=config,
-            runtime_paths=context.runtime_paths,
+            runtime_paths=runtime_paths,
         )
     return tuple(delivered)
 
@@ -1253,6 +1262,8 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         subagent_cost=received,
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
+        dispatch_config=config,
+        runtime_paths=runtime_paths,
         started_monotonic=started,
         release_start_slot=release_start_slot,
     )
@@ -1294,10 +1305,12 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
                     await job_turn.drain()
                 child.subagents_cost_usd, child.subagents_cost_unknown = received.usd, received.unknown
                 # The record won't accept more events after terminal settlement. An approval pause keeps the mailbox open.
-                undelivered = ()
+                undelivered = observation.inflight_steering
                 if steering is not None and (response is None or response.status != RunStatus.paused):
-                    undelivered = steering.close()
+                    undelivered += steering.close()
+                if undelivered:
                     await record_child_steering(audit, undelivered, delivered=False)
+                    observation.inflight_steering = ()
                 if response is not None:
                     await settle_child_response(
                         child,

@@ -435,6 +435,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
 
     async def _enqueue_steering(self, channel: SteeringChannel, message: str) -> str | None:
         """Recheck live permissions and return a receipt or refusal; None means the turn is closing."""
+        requested_model, resolved_model = channel.requested_model_name, channel.resolved_model_name
         auth = authorize_delegation(
             self._agent_name,
             channel.child_agent_name,
@@ -443,7 +444,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             runtime_paths=self._runtime_paths,
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
-            saved_model=channel.requested_model_name,
+            saved_model=requested_model,
         )
         if isinstance(auth, str):
             return auth
@@ -456,15 +457,23 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             execution_identity=self._execution_identity,
             depth=self._delegation_depth,
             operation="steer",
-            requested_model=channel.requested_model_name,
-            resolved_model=channel.resolved_model_name,
+            requested_model=requested_model,
+            resolved_model=resolved_model,
             subagent_id=channel.subagent_id,
         )
         if denial is not None:
             return denial
         if not delegation_storage_matches(auth, channel.storage_bindings):
             return "Subagent storage scope changed; cannot steer this subagent."
-        return _steering_receipt(channel, channel.enqueue(message))
+        return _steering_receipt(
+            channel,
+            channel.enqueue(
+                message,
+                approved_requested_model=requested_model,
+                approved_resolved_model=resolved_model,
+                caller_depth=self._delegation_depth,
+            ),
+        )
 
     async def _finished_steering(
         self,

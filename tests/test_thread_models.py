@@ -75,7 +75,7 @@ from tests.support.delivery import parsed_route
 from tests.support.turn_inputs import drain_coalescing
 from tests.support.turn_mocks import install_model_providers, make_visible_message
 from tests.test_hook_sender import _agent_bot, _dispatch_context
-from tests.test_model_selection_commands import OTHER, resolved_thread_models, restricted_config
+from tests.test_model_selection_commands import OTHER, fenced_config, resolved_thread_models, restricted_config
 from tests.test_model_selection_scope import ROOM, USER
 from tests.threading_helpers import seed_hydrated_conversation
 from tests.turn_dispatch_helpers import dispatch_test_turn, make_test_turn
@@ -1385,6 +1385,27 @@ def test_model_command_list_alias_shows_models(tmp_path: Path) -> None:
         assert "`large`" in response
 
 
+def test_model_command_list_filters_models_to_every_addressable_entity_fence(tmp_path: Path) -> None:
+    """The text listing must not advertise a model that setting the shared override would refuse."""
+    config = fenced_config(tmp_path)
+    response, _ = handle_model_command(
+        "list",
+        config=config,
+        runtime_paths=runtime_paths_for(config),
+        membership_index=isolated_membership_index(),
+        room_id=ROOM_ID,
+        thread_id=THREAD_ID,
+        requester_user_id="@user:localhost",
+        client=_ROUTER_CLIENT,
+        command_event_id="$command",
+    )
+
+    available = response.split("**Available models:**", 1)[1]
+    assert "`local`" not in available
+    assert "`cloud`" not in available
+    assert "`default`" not in available
+
+
 def test_model_command_rejects_unknown_model(tmp_path: Path) -> None:
     """!model should reject names missing from config.models."""
     config = _config_with_models(tmp_path)
@@ -1601,6 +1622,21 @@ async def test_thread_model_tool_lists_configured_models_without_thread(tmp_path
         "status": "ok",
         "tool": "thread_model",
     }
+
+
+@pytest.mark.asyncio
+async def test_thread_model_tool_list_and_get_filter_entity_fences(tmp_path: Path) -> None:
+    """Tool discovery must offer only aliases every addressed entity may run."""
+    context = _make_tool_context(tmp_path)
+    context.config.agents["test_agent"].allowed_models = ["default"]
+    tool = ThreadModelTools()
+
+    with tool_runtime_context(context):
+        listed = json.loads(await tool.thread_model("list"))
+        current = json.loads(await tool.thread_model("get"))
+
+    assert [model["name"] for model in listed["models"]] == ["default"]
+    assert current["available_models"] == ["default"]
 
 
 @pytest.mark.asyncio

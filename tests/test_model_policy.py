@@ -94,6 +94,45 @@ def test_reference_outside_fence_is_refused(overrides: dict[str, object]) -> Non
         )
 
 
+def test_inherited_cold_cache_cheap_model_outside_fence_is_refused() -> None:
+    """An active inherited cold-cache route must keep its inherited cheap model inside the agent fence."""
+    with pytest.raises(ValidationError, match="allowed_models"):
+        Config.model_validate(
+            {
+                "models": _models(),
+                "defaults": {"cheap_model": _CLOUD, "cold_cache": {}},
+                "agents": {
+                    "coder": {
+                        "display_name": "C",
+                        "role": "R",
+                        "model": _LOCAL,
+                        "allowed_models": [_LOCAL],
+                    },
+                },
+            },
+        )
+
+
+def test_disabled_agent_cold_cache_does_not_inherit_the_default_route() -> None:
+    """An authored disabled override prevents the inherited cold-cache route from running its cheap model."""
+    config = Config.model_validate(
+        {
+            "models": _models(),
+            "defaults": {"cheap_model": _CLOUD, "cold_cache": {}},
+            "agents": {
+                "coder": {
+                    "display_name": "C",
+                    "role": "R",
+                    "model": _LOCAL,
+                    "allowed_models": [_LOCAL],
+                    "cold_cache": {"enabled": False},
+                },
+            },
+        },
+    )
+    assert config.agents["coder"].model == _LOCAL
+
+
 def test_inherited_compaction_model_outside_fence_is_refused() -> None:
     """Refuse a compaction model inherited from ``defaults`` that the agent's fence does not allow.
 

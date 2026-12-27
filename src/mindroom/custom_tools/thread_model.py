@@ -81,6 +81,17 @@ class ThreadModelTools(Toolkit):
             context.require_agent_reply_memberships(),
         )
 
+    @classmethod
+    def _available_models(cls, context: ToolRuntimeContext) -> list[str]:
+        """Return live models every addressed entity and any delegated caller grant allow."""
+        available = context.current_config.models.keys() & selectable_models(
+            context.current_config,
+            cls._addressable_entities(context),
+        )
+        if (allowed := cls._child_allowed_models(context)) is not None:
+            available &= allowed
+        return sorted(available)
+
     @staticmethod
     def _child_allowed_models(context: ToolRuntimeContext, *, immediate: bool = False) -> frozenset[str] | None:
         if (observation := running_child_run()) is None:
@@ -107,8 +118,8 @@ class ThreadModelTools(Toolkit):
     ) -> str | ToolOutcome:
         """List models or inspect, switch, or reset this thread's model override.
 
-        - `list`: list configured models, providers, and reasoning levels (works outside a thread).
-        - `get`: inspect this thread's active/stale model override.
+        - `list`: list models the addressed entities may run, with providers and reasoning levels (works outside a thread).
+        - `get`: inspect this thread's active/stale model override and the models its addressed entities may run.
         - `switch`: set thread model to `model_name` (`name` or `name@level`) until reset; `when` is `next-turn` (default) or `after-toolcall` to continue this reply now.
         - `reset`: clear override, restoring room selection.
         """
@@ -141,21 +152,19 @@ class ThreadModelTools(Toolkit):
     async def _list_models(self) -> str:
         if isinstance(context := tool_context_or_error(self._payload, "Thread model"), str):
             return context
-        allowed = self._child_allowed_models(context)
-        return self._payload(
-            "ok",
-            action="list",
-            models=[
+        available = self._available_models(context)
+        models = []
+        for name in available:
+            model = context.current_config.models[name]
+            models.append(
                 {
                     "name": name,
                     "provider": model.provider,
                     "model_id": model.id,
                     **({"reasoning": model.reasoning.model_dump()} if model.reasoning else {}),
-                }
-                for name, model in sorted(context.config.models.items())
-                if allowed is None or name in allowed
-            ],
-        )
+                },
+            )
+        return self._payload("ok", action="list", models=models)
 
     async def _get_thread_model(self) -> str:
         resolved = self._thread_context()
@@ -163,7 +172,6 @@ class ThreadModelTools(Toolkit):
             return resolved
         context, thread_id = resolved
         override = resolve_thread_model_override(context.runtime_paths, thread_id, config=context.config)
-        allowed = self._child_allowed_models(context)
         stale_fields: dict[str, object] = {}
         if override.stale:
             stale_fields["stale_overrides"] = override.stale
@@ -176,7 +184,7 @@ class ThreadModelTools(Toolkit):
             action="get",
             thread_id=thread_id,
             overrides=override.active,
-            available_models=sorted(name for name in context.config.models if allowed is None or name in allowed),
+            available_models=self._available_models(context),
             **stale_fields,
         )
 

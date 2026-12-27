@@ -73,6 +73,7 @@ class SteeringNote:
     sender_title: str = ""
     approved_requested_model: str | None = None
     approved_resolved_model: str | None = None
+    caller_depth: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,16 +183,26 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
     resolved_model_provider: Callable[[], str | None] | None = None
     released: asyncio.Event = field(default_factory=asyncio.Event, init=False)
 
-    def enqueue(self, message: str, *, sender: SteeringChannel | None = None) -> SteeringReceipt | _Rejection:
-        """Queue a note and return its receipt to the sender.
-
-        The note carries the child's current model pair, which the dispatch policy approved the note for; delivery
-        re-asks the policy when the child's model has changed by then.
-        """
+    def enqueue(
+        self,
+        message: str,
+        *,
+        sender: SteeringChannel | None = None,
+        approved_requested_model: str | None = None,
+        approved_resolved_model: str | None = None,
+        caller_depth: int | None = None,
+    ) -> SteeringReceipt | _Rejection:
+        """Queue a note with the exact model and caller-depth facts its dispatch policy checked."""
         agent, sender_id, title = (
             (sender.child_agent_name, sender.subagent_id, sender.title) if sender else (self.caller_agent_name, "", "")
         )
-        requested_model, resolved_model = self.requested_model_name, self.resolved_model_name
+        if sender is not None:
+            # Peer messages have not passed the dispatch policy yet, so their missing approved pair forces a check
+            # against the receiving child's current model before delivery.
+            approved_requested_model = approved_resolved_model = None
+            caller_depth = sender.depth + 1
+        elif caller_depth is None:
+            caller_depth = self.depth
         admitted = self.enqueue_note(
             message,
             lambda seq, text: SteeringNote(
@@ -201,8 +212,9 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
                 datetime.now(UTC).isoformat(),
                 sender_id,
                 title,
-                approved_requested_model=requested_model,
-                approved_resolved_model=resolved_model,
+                approved_requested_model=approved_requested_model,
+                approved_resolved_model=approved_resolved_model,
+                caller_depth=caller_depth,
             ),
             sender_id,
         )

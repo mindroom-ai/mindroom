@@ -142,12 +142,14 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         execution_identity=owner,
         depth=job.depth,
         operation="continue",
+        grant=delegation_grant(child),
         requested_model=child.requested_model_name,
         resolved_model=child.model_name,
         subagent_id=child.subagent_id,
         session_id=child.session_id,
         persona=child.persona,
         dedicated_worker=child.dedicated_worker,
+        has_fork=child.forked_from_subagent_id is not None,
     )
     if denial is not None:
         return denial
