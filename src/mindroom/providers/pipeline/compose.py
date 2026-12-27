@@ -47,7 +47,7 @@ def wrap_provider(
     provider = WrappedProvider(provider, retrying_stream)
     provider = WrappedProvider(provider, guidance_retry_stream)
     if model_stage is not None:
-        provider = WrappedProvider(provider, *model_stage)
+        provider = WrappedProvider(provider, *model_stage, portable_history=True)
     provider = WrappedProvider(provider, remote_media_stream)
     provider = WrappedProvider(
         provider,

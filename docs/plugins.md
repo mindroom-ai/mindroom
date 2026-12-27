@@ -1731,6 +1731,8 @@ MindRoom only loads a model module for the selected stage; a module used for ano
 The factory receives plugin settings and its private state directory once when preparing a publication, and returns a synchronous binder taking the configured model name, provider, and model identity.
 Invalid settings fail preparation without replacing the published generation; plain configuration validation does not initialize plugin state.
 The binder returns `None` to leave the model unchanged, or a `ModelStage` pair of a stream stage and a `RequestProjection`.
+A model with a bound stage exposes no native history route, so MindRoom uses its ordinary history and compaction instead of planning or replaying provider checkpoints.
+The stage is responsible for projecting the history it passes to the adapter.
 A stage takes an inner `ModelProvider` and a `ModelRequest`, and returns an async iterator of `StreamEvent` values.
 The projection must apply the same deterministic request rewrite for sizing and identity, without performing network I/O; use `inputs` when state affects that rewrite.
 The stage runs after media preparation and before adapter dispatch; compose `request.on_send` for checks that need the rendered body.

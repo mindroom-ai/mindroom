@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import httpx
@@ -12,6 +13,8 @@ import pytest
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
+from mindroom.history.native import configure_native_history, restore_native_history, with_native_history
+from mindroom.history.native_checkpoint import client_compaction_due
 from mindroom.knowledge import refresh_worker
 from mindroom.knowledge.refresh_runner import RefreshChildResult, _serialize_subprocess_refresh_request
 from mindroom.llm.errors import ModelStageError
@@ -21,9 +24,11 @@ from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.registry import build_model_provider
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.tool_system.plugins import load_headless_plugins, prepare_plugins, publish_plugins, release_plugins
+from tests.history_helpers import _completed_run
 from tests.providers.family_support import FAMILIES
 from tests.providers.golden_support import FIXTURE_ROOT, Wire, hide_provider_environment, load_golden
 from tests.providers.test_registry import _golden_model_config
+from tests.test_native_compaction_history import _inputs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -139,6 +144,52 @@ def test_headless_module_reuse_follows_selection(
         generation = load_headless_plugins(config, paths).generation
         imported = any(getattr(module, "__file__", None) == stage_file for module in generation.modules.values())
         assert imported == (config.model_stage is not None)
+
+
+def test_bound_stage_uses_only_portable_history(raw: tuple[dict[str, Any], RuntimePaths]) -> None:
+    """A bound stage opts out of native history planning and compaction, not all models in the config."""
+    data, paths = raw
+    model = {"provider": "anthropic", "id": "claude-opus-5-6", "api_key": "test-key", "context_window": 200000}
+    data["models"] = {"default": model, "unstaged": model}
+    data["agents"] = {"test_agent": {"display_name": "Helper", "model": "default"}}
+    plugin = paths.config_path.parent / "plugin" / "stage.py"
+    plugin.write_text(
+        _STAGE.replace("lambda *_: (stream,", "lambda name, *_: None if name == 'unstaged' else (stream,"),
+    )
+    config = Config.model_validate(data)
+    resolved = _inputs(config)
+    plan = replace(
+        resolved.execution_plan,
+        automatic_compaction=True,
+        trigger_threshold_tokens=120000,
+        limit_tokens=190000,
+    )
+    messages = [Message(role="user", content="Go"), Message(role="assistant", content="Done")]
+    run = _completed_run("paused", messages=messages)
+
+    generation = prepare_plugins(config, paths)
+    publish_plugins(generation)
+    try:
+        for name in ("unstaged", "default"):
+            provider = build_model_provider(config, paths, name)
+            native = configure_native_history(
+                provider,
+                plan=plan,
+                history_settings=resolved.history_settings,
+                session=None,
+                allowed=True,
+                runs=(),
+                static_tokens=0,
+            )
+            resumed = restore_native_history(provider, persisted_run=run, session=None)
+            request = with_native_history(ModelRequest(messages=messages), native)
+            enabled = name == "unstaged"
+            assert (provider.native_history_route is not None) is enabled
+            assert (resumed is not None) is enabled
+            assert (request.native_compaction is not None) is enabled
+            assert client_compaction_due(provider, request, tokens=130000, trigger=120000) is enabled
+    finally:
+        release_plugins(generation)
 
 
 @pytest.mark.asyncio
