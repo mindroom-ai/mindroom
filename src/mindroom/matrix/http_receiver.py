@@ -320,7 +320,7 @@ class MatrixHttpReceiver:
                 if reason == "rate_limited_user_window":
                     # Spread simultaneous retries without tracking refused requests.
                     wait_ms = ceil(admission.user_window_wait_seconds(pin.user_id) * 1000)
-                    retry_after_ms = min(300_000, max(1, wait_ms + crc32(request_id.encode()) % 250))
+                    retry_after_ms = max(1, wait_ms + crc32(request_id.encode()) % 250)
                 self._notice(event, pin, target, request_id, code, retry_after_ms=retry_after_ms)
             return None
 

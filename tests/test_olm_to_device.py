@@ -300,6 +300,18 @@ async def test_first_contact_public_transport_delivers_authenticated_custom_even
 
 
 @pytest.mark.asyncio
+async def test_volatile_reply_uses_existing_olm_session(tmp_path: Path) -> None:
+    async with olm_transport(durable_path=tmp_path / "crypto") as (client, peer, requests, _):
+        send = _sender(client, pin_for(peer))
+        await send(content={})
+        requests.clear()
+        await send(content={"reply": True}, volatile=True)
+        (put,) = requests
+        assert wire_puts(requests) == [put]
+        assert (await decrypt_peer_put(client, peer, put)).source["content"] == {"reply": True}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", [{"authorize": lambda: True}, {"delivery_key": "journal-id"}])
 async def test_volatile_transport_rejects_scoped_delivery(scope: dict) -> None:
     client = AsyncMock(spec=nio.AsyncClient)

@@ -110,12 +110,9 @@ async def send_encrypted_to_device(
             digest = sha256(canonical.encode()).hexdigest()[:32]
         scope = client.scoped_to_device_send(authorize, delivery_digest=digest)
     try:
-        if volatile:
-            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, volatile=True)
-        else:
-            with scope as tx_id:
-                transaction = {} if tx_id is None else {"tx_id": tx_id}
-                response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **transaction)
+        with scope as tx_id:
+            kwargs = {"tx_id": tx_id} if tx_id is not None else {"volatile": True} if volatile else {}
+            response = await client.encrypted_to_device(message, recipient_ed25519=target.ed25519, **kwargs)
     except MatrixToDeviceSendAbortedError as exc:
         msg = "Live authorization changed before encrypted Matrix delivery."
         raise OlmToDeviceSendAbortedError(msg) from exc
