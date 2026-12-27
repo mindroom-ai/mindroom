@@ -289,10 +289,12 @@ def _write_env_file(
 ) -> bool:
     """Create or update .env and return whether the file changed."""
     env_path = runtime_paths.env_path
-    saved_key = env_assignments(env_path, CREDENTIALS_ENCRYPTION_KEY_ENV)
+    saved_key = env_assignments(
+        env_path,
+        CREDENTIALS_ENCRYPTION_KEY_ENV,
+        resolve_from=runtime_paths.process_env if replace_existing else None,
+    )
     key = _fresh_credentials_key(runtime_paths, saved_key)
-    # A dotenv reference may depend on any earlier assignment; keep that file intact.
-    replace_existing = replace_existing and "${" not in saved_key
     if not env_path.exists() or replace_existing:
         existed = env_path.exists()
         content = _env_template(

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dotenv.parser import parse_stream
+from dotenv.variables import Variable, parse_variables
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -33,15 +34,37 @@ def env_path_for_config(config_path: str | Path) -> Path:
     return resolved_config_path.parent / ".env"
 
 
-def env_assignments(env_path: Path, key: str) -> str:
-    """Keep existing dotenv assignments verbatim, including quotes or variable references."""
+def env_assignments(env_path: Path, key: str, *, resolve_from: Mapping[str, str] | None = None) -> str:
+    """Keep existing assignments, freezing interpolation when their source file is being replaced."""
     try:
         content = env_path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return ""
-    return "\n".join(
-        binding.original.string.rstrip("\n") for binding in parse_stream(io.StringIO(content)) if binding.key == key
-    )
+    bindings = list(parse_stream(io.StringIO(content)))
+    assignment = "\n".join(binding.original.string.rstrip("\n") for binding in bindings if binding.key == key)
+    if resolve_from is None or "${" not in assignment:
+        return assignment
+
+    # Match dotenv's file-order precedence, but let missing references propagate through aliases.
+    scope: dict[str, str | None] = dict(resolve_from)
+    for binding in bindings:
+        if binding.key is None:
+            continue
+        scope[binding.key] = (
+            None
+            if binding.value is None
+            else "".join(
+                "\0"
+                if isinstance(part, Variable) and scope.get(part.name, part.default) is None
+                else part.resolve(scope)
+                for part in parse_variables(binding.value)
+            )
+        )
+    resolved = scope.get(key)
+    if not resolved or "\0" in resolved:
+        msg = f"Could not resolve {key} in the existing env file; no files were changed."
+        raise ValueError(msg)
+    return format_env_assignment(key, resolved)
 
 
 def write_private_env_text(env_path: Path, content: str) -> None:

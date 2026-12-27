@@ -1699,14 +1699,14 @@ class TestConfigInit:
                 )
                 assert required is expected, (tool, action)
 
-    @pytest.mark.parametrize("existing", [None, "'${EXISTING_KEY}'", "", "not-a-valid-key"])
+    @pytest.mark.parametrize("existing", [None, "", "not-a-valid-key"])
     def test_init_does_not_rotate_credentials_key(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         existing: str | None,
     ) -> None:
-        """First init generates a real key, and force keeps even blank, interpolated or currently invalid keys."""
+        """First init generates a real key, and force keeps even blank or currently invalid literal keys."""
         name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
         monkeypatch.delenv(name, raising=False)
         target = tmp_path / "config.yaml"
@@ -1726,15 +1726,75 @@ class TestConfigInit:
         assert result.exit_code == 0, result.output
         assert dotenv_values(env_path, interpolate=False)[name] == before
 
-    def test_init_force_keeps_the_value_of_a_referenced_credentials_key(self, tmp_path: Path) -> None:
-        """Replacing .env cannot discard a variable the existing encryption key refers to."""
+    def test_init_force_switches_homeserver_with_a_referenced_credentials_key(self, tmp_path: Path) -> None:
+        """Replacing .env writes the resolved key rather than silently keeping the old homeserver."""
         target = tmp_path / "config.yaml"
         env_path = tmp_path / ".env"
         key = "aW52ZW50ZWQta2V5LWZvci1hLXRlc3QtMzItYnl0ZXM="
-        env_path.write_text(f"OLD_KEY={key}\nMINDROOM_CREDENTIALS_ENCRYPTION_KEY=${{OLD_KEY}}\n", encoding="utf-8")
-        result = runner.invoke(app, ["config", "init", "--path", str(target), "--provider", "openai", "--force"])
+        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
+        env_path.write_text(
+            f"MATRIX_HOMESERVER=https://custom.example.test\nOLD_KEY={key}\n{name}=${{OLD_KEY}}\n",
+            encoding="utf-8",
+        )
+        result = runner.invoke(
+            app,
+            [
+                "config",
+                "init",
+                "--path",
+                str(target),
+                "--provider",
+                "openai",
+                "--force",
+                "--matrix-server",
+                "mindroom.chat",
+                "--no-input",
+            ],
+            env={name: None, "OLD_KEY": "not-the-file-value"},
+        )
         assert result.exit_code == 0, result.output
-        assert dotenv_values(env_path)["MINDROOM_CREDENTIALS_ENCRYPTION_KEY"] == key
+        values = dotenv_values(env_path, interpolate=False)
+        assert values["MATRIX_HOMESERVER"] == "https://mindroom.chat"
+        assert values[name] == key
+        assert "OLD_KEY" not in values
+        assert key not in normalize_console_output(result.output)
+
+    @pytest.mark.parametrize("reference", ["${MISSING_KEY}", "${KEY_ALIAS}"])
+    def test_init_force_refuses_an_unresolved_credentials_key(self, tmp_path: Path, reference: str) -> None:
+        """Refuse even a partial expansion through another variable, before touching starter files."""
+        target = tmp_path / "config.yaml"
+        env_path = tmp_path / ".env"
+        original_config = b"agents: {}\n"
+        name = "MINDROOM_CREDENTIALS_ENCRYPTION_KEY"
+        original_env = (
+            "MATRIX_HOMESERVER=https://custom.example.test\n"
+            "KEY_ALIAS=invented-partial-value${MISSING_KEY}\n"
+            f"{name}={reference}\n"
+        )
+        env_path.write_text(original_env, encoding="utf-8")
+        target.write_bytes(original_config)
+        result = runner.invoke(
+            app,
+            [
+                "config",
+                "init",
+                "--path",
+                str(target),
+                "--provider",
+                "openai",
+                "--force",
+                "--matrix-server",
+                "mindroom.chat",
+                "--no-input",
+            ],
+            env={name: None, "MISSING_KEY": None},
+        )
+        assert result.exit_code == 1
+        assert "Could not resolve" in normalize_console_output(result.output)
+        assert "invented-partial-value" not in result.output
+        assert env_path.read_text(encoding="utf-8") == original_env
+        assert target.read_bytes() == original_config
+        assert set(tmp_path.iterdir()) == {target, env_path}
 
     @pytest.mark.parametrize("mode", ["create", "replace", "keep"])
     @pytest.mark.parametrize("existing_state", [False, True])
