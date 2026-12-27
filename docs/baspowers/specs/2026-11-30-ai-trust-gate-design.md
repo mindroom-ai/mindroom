@@ -238,7 +238,7 @@ For a configured or ad hoc team, use the intersection of all participating membe
 A subagent of another agent uses only that agent's live allowlist, replacing the caller's and any active parent or team scope.
 No taint follows data across turns, so the caller's allowlist was no boundary for what it hands over in the task, and intersecting with it only blocked delegation to a wider zone.
 A copy of the caller (or an unknown target) keeps the active scope intersected with the caller's allowlist.
-The subagent still reads the conversation it was started from and that conversation's attachments, and its Matrix tools use the caller's account, so it can read rooms its own agent is not in; this is not a data boundary.
+The subagent still gets the caller turn's attachments, and its `matrix_message` reads through the caller's account every thread of the starting room (the current-room check ignores the thread) and rooms its own agent is not in; this is not a data boundary.
 When its allowlist admits a tag the caller's active scope does not, it does not inherit the files its caller's turn registered, which narrows the automatic handoff only, not filesystem access on a shared worker.
 `null` and `"any"` inherit; `[]` denies all AI destinations, even without a global `ai_policy`.
 A narrower execution scope can never widen the instance policy, nor an outer scope except at that subagent boundary.

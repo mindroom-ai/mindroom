@@ -12,6 +12,7 @@ import pytest
 
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.ai_policy import _narrow_ai_policy_scope
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.delegate import DelegateTools
@@ -189,19 +190,21 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("caller_zone", "target_zone", "inherits"),
+    ("caller_zone", "target_zone", "outer", "inherits"),
     [
-        (None, None, True),
-        (["local", "remote"], ["local"], True),
-        (["local"], ["remote"], False),
-        (["local"], "any", False),
+        (None, None, None, True),
+        (["local", "remote"], ["local"], None, True),
+        (["local"], ["remote"], None, False),
+        (["local"], "any", None, False),
+        (None, ["local", "remote"], ["local"], False),
     ],
-    ids=["no-zones", "narrower", "other", "wider"],
+    ids=["no-zones", "narrower", "other", "wider", "wider-than-outer-scope"],
 )
 async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
     tmp_path: Path,
     caller_zone: list[str] | None,
     target_zone: list[str] | str | None,
+    outer: list[str] | None,
     *,
     inherits: bool,
 ) -> None:
@@ -241,7 +244,7 @@ async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
         runtime_media_attachments={media.attachment_id: media},
     )
     seen = {}
-    with tool_runtime_context(parent):
+    with tool_runtime_context(parent), _narrow_ai_policy_scope(outer, label="outer"):
         for turn in (child, copy):
             await start_child_turn(
                 turn,

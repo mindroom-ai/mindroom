@@ -247,8 +247,8 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
 - **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
   The zone governs where the subagent's AI calls go, not what it can read.
-  It gets the caller's task and messages, can read the conversation it was started from and that conversation's attachments, and its Matrix tools act through the caller's account.
-  So it can also read another room that the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member of the room.
+  It starts with only the caller's task and messages, but `matrix_message` reads through the caller's account: every thread of the room it was started from, and any other room the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member.
+  It also gets the attachments of the caller's turn, and `matrix_user` acts as the requester's own account.
   When the subagent's zone allows a destination the caller's run may not use, it does not get the files the caller's turn registered, such as downloads or screenshots.
   Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
   To keep a narrow-zone agent's work inside its zone, remove every agent with a wider zone from its `delegate_to`.

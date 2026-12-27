@@ -18536,7 +18536,7 @@ continue_subagent(
 ```
 
 The child starts with no history from the caller's conversation but keeps its own configured tools, workspace, memory, and tool policy.
-Include the relevant facts, constraints, and expected output in `task`, because the child cannot see the caller's conversation.
+Include the relevant facts, constraints, and expected output in `task`, because the child starts without the caller's history, although its tools, such as `matrix_message`, can still read the conversation.
 A child of another agent runs under that agent's own [trust zone](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags).
 When that zone allows a destination the caller's run may not use, the child does not get the files the caller's turn registered, such as downloads or screenshots, though it still gets the conversation's attachments.
 `title` (keyword-only) names the run in a few words for people watching it, such as MindRoom Chat's background jobs bar; it must not be blank, it is shown on one line of at most 80 characters, and follow-ups keep it. Every call must pass it, including calls through `mindroom-agent` and the MCP gateway, which refuse a call without it as invalid arguments.
@@ -20183,8 +20183,8 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   A member's copy of itself stays inside that intersection, but a member's subagent of another agent leaves it and runs under that agent's own zone.
 - **Delegation and subagents:** A subagent of another agent runs under that agent's own zone, so an agent can delegate to one with a wider zone; a copy of the caller stays in the caller's zone.
   The zone governs where the subagent's AI calls go, not what it can read.
-  It gets the caller's task and messages, can read the conversation it was started from and that conversation's attachments, and its Matrix tools act through the caller's account.
-  So it can also read another room that the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member of the room.
+  It starts with only the caller's task and messages, but `matrix_message` reads through the caller's account: every thread of the room it was started from, and any other room the caller's account and the requester are both in when the subagent's agent admits the requester, even if that agent is not a member.
+  It also gets the attachments of the caller's turn, and `matrix_user` acts as the requester's own account.
   When the subagent's zone allows a destination the caller's run may not use, it does not get the files the caller's turn registered, such as downloads or screenshots.
   Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
   To keep a narrow-zone agent's work inside its zone, remove every agent with a wider zone from its `delegate_to`.
@@ -21368,7 +21368,7 @@ The sidecar can create an unreserved root for a configured private agent under a
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
-Another agent's subagent runs under that agent's own trust zone; when that zone is wider than its caller's, it does not inherit the attachments its caller's turn registered, but it still reads the conversation and its files through the caller's Matrix account, and a shared worker still exposes the caller's workspace files.
+Another agent's subagent runs under that agent's own trust zone; when that zone is wider than its caller's, it does not inherit the attachments its caller's turn registered, but its `matrix_message` still reads every thread of the starting room, and other rooms, through the caller's Matrix account, and a shared worker still exposes the caller's workspace files.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
