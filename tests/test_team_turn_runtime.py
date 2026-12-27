@@ -2798,7 +2798,7 @@ async def test_the_next_team_turn_reads_a_leader_fold_s_summary_in_place_of_what
         writer=[answer("Draft.")],
         context_window=4000,
     )
-    install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
+    install_model_providers(monkeypatch, {"summary": summary_model("## Goal\nSUMMARY")})
     earlier = make_visible_message(
         sender="@alice:localhost",
         body="The deploy key is in vault slot 7.",

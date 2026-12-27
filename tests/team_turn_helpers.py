@@ -499,7 +499,6 @@ def squad_turn(
             model["context_window"] = context_window
         authored["models"]["summary"] = {"provider": "openai", "id": "summary-model", "context_window": 100_000}
         authored["defaults"]["compaction"] = {"model": "summary", "reserve_tokens": 500}
-        authored["prompts"] = {"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."}
     team = build_team_turn(
         tmp_path,
         monkeypatch,

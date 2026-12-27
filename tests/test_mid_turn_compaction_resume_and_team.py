@@ -118,7 +118,7 @@ def _personal_fallback(config: Config, monkeypatch: pytest.MonkeyPatch) -> tuple
     config.models[alias] = ModelConfig(provider="codex", id="gpt-6.2-sol", context_window=100_000)
     refusal = ModelSafeguardRefusal(provider="openai", usage=MessageMetrics())
     primary = summary_model(refusal, provider="openai")
-    fallback = summary_model("Summary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
+    fallback = summary_model("## Goal\nSummary from personal fallback", model_id="gpt-6.2-sol", provider="codex")
     install_model_providers(monkeypatch, {"summary": primary, alias: fallback})
     build_model = Mock(wraps=registry.build_single_model_provider)
     monkeypatch.setattr(registry, "build_single_model_provider", build_model)
@@ -211,7 +211,6 @@ def _resumable(
     authored: dict[str, Any] = {
         "agents": {"test_agent": {"display_name": "Test Agent", "tools": tools}},
         "defaults": {"tools": [], "compaction": {"model": "summary", "reserve_tokens": 500}},
-        "prompts": {"COMPACTION_SUMMARY_PROMPT": "Summarize the conversation in plain text."},
         "memory": {"backend": "none"},
         "models": {
             "default": {"provider": "openai", "id": "test-model", "context_window": context_window},
@@ -608,7 +607,7 @@ async def test_scoped_compaction_after_resume_keeps_the_run_local_summary(
     # The first leg's folds were run-local; only the resume's folds reached the scope.
     rows = summary_rows_of(agent.store, TEST_AGENT_SCOPE.key)
     assert [row.summary for row in rows] == [
-        f"SUMMARY-{number}" for number in range(local_summaries + 1, len(summary_calls.inputs) + 1)
+        f"## Goal\nSUMMARY-{number}" for number in range(local_summaries + 1, len(summary_calls.inputs) + 1)
     ]
 
 
