@@ -599,7 +599,7 @@ async def _prepare_turn_child(
     denial = await check_dispatch_policy(
         caller_name=caller,
         agent_name=target.agent_name,
-        task=node.label,
+        task=prompt,
         config=authorized,
         runtime_paths=paths,
         execution_identity=owner,

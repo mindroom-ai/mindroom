@@ -1896,13 +1896,15 @@ class Config(BaseModel):
         for name, agent in self.agents.items():
             if agent.allowed_models is None:
                 continue
+            # Check every configured model alias's transitive fallback chain, not just the aliases the agent's own
+            # fields reference, so a fallback that starts at an allowed alias but leaves the fence is caught.
+            for alias in agent.allowed_models:
+                if issue := transitive_fallback_refusal(self, name, alias):
+                    msg = f"agents.{name}.allowed_models: {issue}"
+                    raise ValueError(msg)
             for label, reference in agent_model_references(self, name):
                 if split_model_reference(reference)[0] not in agent.allowed_models:
                     msg = f"{label} ({reference!r}) is not in agents.{name}.allowed_models ({agent.allowed_models!r})"
-                    raise ValueError(msg)
-            for label, reference in agent_model_references(self, name):
-                if issue := transitive_fallback_refusal(self, name, reference):
-                    msg = f"{label}: {issue}"
                     raise ValueError(msg)
 
     @model_validator(mode="after")

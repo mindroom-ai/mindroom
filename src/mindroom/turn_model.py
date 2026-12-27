@@ -218,8 +218,6 @@ def resolve_team_turn_models(
         member_requested = dict.fromkeys(member_names, explicit)
     else:
         team_requested, team_source = _requested_choice(config, runtime_paths, scope)
-        if scope.entity is not None:
-            _require_allowed(config, scope.entity, team_requested, source=team_source)
         member_requested = {
             member: _requested_model(
                 config,
@@ -228,6 +226,12 @@ def resolve_team_turn_models(
             )[0]
             for member in member_names
         }
+    # Check every requested model against its owner's fence before budgeting, so a disallowed choice refuses the
+    # turn instead of being silently swapped for an allowed budget fallback.
+    if scope.entity is not None:
+        _require_allowed(config, scope.entity, team_requested, source="explicit" if explicit is not None else team_source)
+    for member, requested in member_requested.items():
+        _require_allowed(config, member, requested, source="explicit" if explicit is not None else "member")
     budgeted = {
         name: _budgeted(config, runtime_paths, name, budget) for name in {team_requested, *member_requested.values()}
     }

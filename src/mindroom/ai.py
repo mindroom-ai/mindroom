@@ -43,6 +43,7 @@ from mindroom.delegation.lifecycle import (
     check_dispatch_policy,
     child_terminal_answer,
     child_tool_runtime_context,
+    delegation_grant,
     note_child_run_id,
     observe_child_event,
     reauthorize_child,
@@ -1553,12 +1554,14 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         execution_identity=caller,
         depth=child.depth - 1,
         operation="continue",
+        grant=delegation_grant(child),
         requested_model=child.requested_model_name,
         resolved_model=child.model_name,
         subagent_id=child.subagent_id,
         session_id=child.session_id,
         persona=child.persona,
         dedicated_worker=child.dedicated_worker,
+        has_fork=child.forked_from_subagent_id is not None,
     )
     if denial is not None:
         return denial

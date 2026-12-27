@@ -501,6 +501,7 @@ async def _reauthorize_resumed_child(
         session_id=child.session_id,
         persona=child.persona,
         dedicated_worker=child.dedicated_worker,
+        has_fork=child.forked_from_subagent_id is not None,
     )
     return denial if denial is not None else authorized
 
