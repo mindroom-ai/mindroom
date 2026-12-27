@@ -528,7 +528,6 @@ async def test_fail_closed_sandbox_proxy_dispatch_and_named_worker_refusal(
             runtime_paths=paths,
             turn_id="turn-1",
         )
-        assert named is not None
         with pytest.raises(NamedWorkerError, match="Named workers cannot be used inside a sandboxed subagent"):
             _placed_worker_spec(normal, placement=placement, named=named)
 
@@ -621,7 +620,6 @@ async def test_fail_closed_sandbox_proxy_dispatch_and_named_worker_refusal(
             runtime_paths=paths,
             turn_id="turn-locked",
         )
-        assert call1 is not None
         call1._fleet.admit(call1, call1._fleet.worker_key(_NORMAL_KEY, "box"))
         call2 = named_worker_call(
             "box",
@@ -631,7 +629,6 @@ async def test_fail_closed_sandbox_proxy_dispatch_and_named_worker_refusal(
             runtime_paths=paths,
             turn_id="turn-locked",
         )
-        assert call2 is not None
         with pytest.raises(NamedWorkerError, match="mindroom_output_path is not supported in a sandboxed worker"):
             _build_execute_request(
                 unsandboxed_stand_ins,
@@ -2493,7 +2490,6 @@ def test_resolve_locked_worker_options_policy() -> None:
         resource_profile=None,
         sandbox=None,
         sandbox_specified=False,
-        scope="reply",
     ) == ("small", sb_repo)
     assert resolve_locked_worker_options(
         ("small", sb_repo),
@@ -2501,45 +2497,32 @@ def test_resolve_locked_worker_options_policy() -> None:
         resource_profile="small",
         sandbox=sb_repo,
         sandbox_specified=True,
-        scope="run",
     ) == ("small", sb_repo)
 
-    # Conflicting profile / sandbox raise NamedWorkerError with scope-appropriate wording.
-    with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this reply"):
+    # Conflicting profile / sandbox raise NamedWorkerError with the conflicting locked settings.
+    with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this run"):
         resolve_locked_worker_options(
             ("small", sb_repo),
             worker_name="box",
             resource_profile="large",
             sandbox=None,
             sandbox_specified=False,
-            scope="reply",
         )
-    with pytest.raises(NamedWorkerError, match="was locked with resource_profile small in this run"):
-        resolve_locked_worker_options(
-            ("small", sb_repo),
-            worker_name="box",
-            resource_profile="large",
-            sandbox=None,
-            sandbox_specified=False,
-            scope="run",
-        )
-    with pytest.raises(NamedWorkerError, match=r"was started in sandbox mode .* in this reply"):
+    with pytest.raises(NamedWorkerError, match=r"was started in sandbox mode .* in this run"):
         resolve_locked_worker_options(
             ("small", sb_repo),
             worker_name="box",
             resource_profile=None,
             sandbox=sb_scratch,
             sandbox_specified=True,
-            scope="reply",
         )
-    with pytest.raises(NamedWorkerError, match="was locked without sandbox mode in this run"):
+    with pytest.raises(NamedWorkerError, match="was started without sandbox mode in this run"):
         resolve_locked_worker_options(
             (None, None),
             worker_name="box",
             resource_profile=None,
             sandbox=sb_scratch,
             sandbox_specified=True,
-            scope="run",
         )
 
 

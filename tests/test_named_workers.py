@@ -242,7 +242,7 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> _FakeBackend:
     monkeypatch.setattr(
         named_module,
         "lease_configured_primary_worker_manager",
-        lambda _runtime_paths: _static_worker_manager_lease(fake),
+        lambda _runtime_paths, **_kwargs: _static_worker_manager_lease(fake),
     )
     return fake
 
@@ -259,7 +259,7 @@ def _call(
     agent_name: str | None = "code",
     config: Config | None = _CONFIG,
 ) -> NamedWorkerCall:
-    call = named_worker_call(
+    return named_worker_call(
         name,
         resource_profile,
         sandbox=sandbox,
@@ -270,8 +270,6 @@ def _call(
         runtime_paths=runtime_paths,
         turn_id=turn_id,
     )
-    assert call is not None
-    return call
 
 
 def _run(backend: object, call: NamedWorkerCall, normal_key: str = _ALICE) -> WorkerHandle:
@@ -321,7 +319,7 @@ async def test_a_call_that_asks_for_another_size_of_a_running_worker_is_refused(
     async with execution_resources(response=True):
         _run(backend, _call(runtime_paths, "build", "small"))
 
-        with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this reply"):
+        with pytest.raises(NamedWorkerError, match="was started with resource_profile small in this run"):
             _run(backend, _call(runtime_paths, "build", "large"))
         assert [spec.resource_profile for spec in backend.specs] == ["small"]
 
@@ -377,7 +375,7 @@ async def test_the_workers_of_a_reply_are_removed_when_it_ends(
 
     assert await _retired(backend) == keys
     assert backend.workers == {}
-    with pytest.raises(NamedWorkerError, match="belongs to a reply"):
+    with pytest.raises(NamedWorkerError, match="needs a live reply or job"):
         _call(runtime_paths, "a")
 
 
@@ -426,7 +424,11 @@ async def test_another_reply_and_a_later_reply_get_workers_of_their_own(
 ) -> None:
     """A name maps to another worker in every reply, so a worker a restart left behind is never reached again."""
     # The first reply ends as a restart ends it: nothing removes its worker.
-    monkeypatch.setattr(named_module, "lease_configured_primary_worker_manager", lambda _runtime_paths: None)
+    monkeypatch.setattr(
+        named_module,
+        "lease_configured_primary_worker_manager",
+        lambda _paths, **_kwargs: None,
+    )
     async with execution_resources(response=True):
         left_behind = _run(backend, _call(runtime_paths, "e2e-0"))
         async with execution_resources(response=True):
@@ -661,7 +663,7 @@ async def test_a_call_whose_reply_ended_starts_no_worker(runtime_paths: RuntimeP
         call = _call(runtime_paths, "late")
         spec = call.worker_spec(WorkerSpec(_ALICE))
 
-    with pytest.raises(NamedWorkerError, match="its reply and that reply's background jobs have ended"):
+    with pytest.raises(NamedWorkerError, match="its owning reply or job has ended"):
         ensure_named_worker(cast("WorkerBackend", backend), spec, call)
     assert backend.specs == []
 
@@ -692,14 +694,13 @@ async def test_a_removal_that_fails_is_left_to_cleanup(
 @pytest.mark.parametrize(
     ("name", "resource_profile", "message"),
     [
-        (None, "large", "resource_profile sizes a named worker"),
         ("Upper", None, "worker must be 1 to 32 lowercase letters"),
         ("-leading", None, "worker must be 1 to 32 lowercase letters"),
         ("a" * 33, None, "worker must be 1 to 32 lowercase letters"),
         ("a/b", None, "worker must be 1 to 32 lowercase letters"),
         (3, None, "worker must be 1 to 32 lowercase letters"),
         ("ok", "huge", "resource_profile must be small, standard, or large"),
-        ("ok", None, "belongs to a reply"),
+        ("ok", None, "needs a live reply or job"),
     ],
 )
 def test_a_call_names_a_worker_only_with_usable_arguments_inside_a_reply(
@@ -713,58 +714,34 @@ def test_a_call_names_a_worker_only_with_usable_arguments_inside_a_reply(
         _call(runtime_paths, name, resource_profile)
 
 
-def test_a_call_that_names_no_worker_asks_for_none(runtime_paths: RuntimePaths) -> None:
-    """Without a named-worker request, including default false booleans, a call runs in its normal worker."""
-    assert (
-        named_worker_call(None, None, agent_name="code", config=None, runtime_paths=runtime_paths, turn_id=None) is None
-    )
-    assert (
-        named_worker_call(
-            None,
-            None,
-            sandbox=False,
-            mount_read_only=False,
-            agent_name="code",
-            config=None,
-            runtime_paths=runtime_paths,
-            turn_id=None,
-        )
-        is None
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "kwargs", "message"),
+    ("kwargs", "message"),
     [
-        (None, {"sandbox": True}, "set worker too"),
-        (None, {"mount_dir": "scratch"}, "set worker too"),
-        (None, {"mount_read_only": True}, "set worker too"),
-        (None, {"sandbox": "true"}, "sandbox must be a boolean"),
-        (None, {"mount_dir": 123}, "mount_dir must be a workspace-relative directory path string"),
-        (None, {"mount_read_only": "yes"}, "mount_read_only must be a boolean"),
-        ("s1", {"sandbox": False, "mount_dir": "scratch"}, "mount_dir always runs in sandbox mode"),
-        ("s1", {"mount_read_only": True}, "mount_read_only requires mount_dir"),
-        ("s1", {"sandbox": True, "mount_read_only": True}, "mount_read_only requires mount_dir"),
-        ("s1", {"mount_dir": ""}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "   "}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "/etc"}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "../escape"}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "a/../b"}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "$HOME/sub"}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "~/sub"}, "Invalid mount_dir"),
-        ("s1", {"mount_dir": "a\x00b"}, "NUL bytes"),
-        ("s1", {"mount_dir": "."}, "not the workspace root"),
-        ("s1", {"mount_dir": "./"}, "not the workspace root"),
-        ("s1", {"mount_dir": ".mindroom"}, "hidden or dot-prefixed"),
-        ("s1", {"mount_dir": ".config"}, "hidden or dot-prefixed"),
-        ("s1", {"mount_dir": "a/.git"}, "hidden or dot-prefixed"),
-        ("s1", {"mount_dir": "./.mindroom"}, "hidden or dot-prefixed"),
+        ({"sandbox": "true"}, "sandbox must be a boolean"),
+        ({"mount_dir": 123}, "mount_dir must be a workspace-relative directory path string"),
+        ({"mount_read_only": "yes"}, "mount_read_only must be a boolean"),
+        ({"sandbox": False, "mount_dir": "scratch"}, "mount_dir always runs in sandbox mode"),
+        ({"mount_read_only": True}, "mount_read_only requires mount_dir"),
+        ({"sandbox": True, "mount_read_only": True}, "mount_read_only requires mount_dir"),
+        ({"mount_dir": ""}, "Invalid mount_dir"),
+        ({"mount_dir": "   "}, "Invalid mount_dir"),
+        ({"mount_dir": "/etc"}, "Invalid mount_dir"),
+        ({"mount_dir": "../escape"}, "Invalid mount_dir"),
+        ({"mount_dir": "a/../b"}, "Invalid mount_dir"),
+        ({"mount_dir": "$HOME/sub"}, "Invalid mount_dir"),
+        ({"mount_dir": "~/sub"}, "Invalid mount_dir"),
+        ({"mount_dir": "a\x00b"}, "NUL bytes"),
+        ({"mount_dir": "."}, "not the workspace root"),
+        ({"mount_dir": "./"}, "not the workspace root"),
+        ({"mount_dir": ".mindroom"}, "hidden or dot-prefixed"),
+        ({"mount_dir": ".config"}, "hidden or dot-prefixed"),
+        ({"mount_dir": "a/.git"}, "hidden or dot-prefixed"),
+        ({"mount_dir": "./.mindroom"}, "hidden or dot-prefixed"),
     ],
 )
 async def test_sandbox_argument_validation(
     runtime_paths: RuntimePaths,
-    name: object,
     kwargs: dict[str, object],
     message: str,
 ) -> None:
@@ -772,7 +749,7 @@ async def test_sandbox_argument_validation(
     async with execution_resources(response=True):
         with pytest.raises(NamedWorkerError, match=message):
             named_worker_call(
-                name,
+                "s1",
                 None,
                 agent_name="code",
                 config=_CONFIG,
@@ -1703,7 +1680,7 @@ async def test_a_refused_shell_call_fails_with_the_reason_and_starts_nothing(
 
     with (
         tool_runtime_context(_tool_context(runtime_paths)),
-        pytest.raises(NamedWorkerError, match="belongs to a reply"),
+        pytest.raises(NamedWorkerError, match="needs a live reply or job"),
     ):
         await shell("e2e-0", "true")
 
@@ -1799,7 +1776,7 @@ def test_a_minimal_agent_is_told_of_named_workers_only_when_it_may_run_them(
     if off_cluster and named_workers:
         assert "empty Kubernetes scratch" in prompt
         assert "Mounts are unavailable" in prompt
-        assert "Supply inputs explicitly" in prompt
+        assert "Use `--input` for files and `--env` for exported variables" in prompt
         assert "ordinary Bash commands stay local" in prompt
 
 
@@ -1982,10 +1959,10 @@ async def test_a_response_turn_owns_the_named_workers_of_its_calls(
         yield AttemptResolved(CompletedAttempt(replayable_text="done", has_visible_content=True))
 
     with tool_runtime_context(_tool_context(runtime_paths)):
-        with pytest.raises(NamedWorkerError, match="belongs to a reply"):
+        with pytest.raises(NamedWorkerError, match="needs a live reply or job"):
             _call(runtime_paths, "e2e-0")
         await _collect_turn(attempt)
-        with pytest.raises(NamedWorkerError, match="belongs to a reply"):
+        with pytest.raises(NamedWorkerError, match="needs a live reply or job"):
             _call(runtime_paths, "e2e-0")
 
     assert len(started) == 1
@@ -2630,7 +2607,7 @@ async def test_named_scratch_reclaims_its_quota_after_upgrade_or_rotation(
     monkeypatch.setattr(
         named_module,
         "lease_configured_primary_worker_manager",
-        lambda _paths: _static_worker_manager_lease(after),
+        lambda _paths, **_kwargs: _static_worker_manager_lease(after),
     )
     create = apps.create_namespaced_deployment
 
@@ -3386,6 +3363,7 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
         (("--environment", "other"), "configured", 125, b"locked"),
         (("--output", "never.txt"), "read-only", 125, b"outputs"),
         (("--environment", "tools"), "configured", 255, b"stream failed"),
+        (("--env", "EXAMPLE_CLI_EXPORT"), "cli-exports", 255, b"stream failed"),
         ((), "plugin-veto", 255, b"Shell guard denied this command"),
         (("--sandbox",), "plugin-isolated", 255, b"stream failed"),
     ],
@@ -3395,6 +3373,7 @@ async def test_scheduled_worker_card_does_not_inherit_the_scheduling_reply_worke
         "conflicting-alias",
         "read-only-output",
         "no-runner-exit",
+        "cli-exports",
         "plugin-veto",
         "plugin-isolated",
     ],
@@ -3444,9 +3423,9 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
                 ),
             },
         )
-    if lane == "read-only":
+    if lane in {"read-only", "cli-exports"}:
         paths = scratch_paths
-        shell, config = _scratch_shell(paths, read_only=True)
+        shell, config = _scratch_shell(paths, read_only=lane == "read-only")
     else:
         config = _CONFIG
         shell, _target = _worker_shell(paths, config)
@@ -3470,6 +3449,8 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
     plugins = HookRegistry.from_plugins([_plugin("guard", [guard, environment])])
     policy = detached_policy(plugins, config=config, runtime_paths=paths)
     catalog.authority = _tool_context(paths, config=config)
+    if lane == "cli-exports":
+        monkeypatch.setenv("EXAMPLE_CLI_EXPORT", "value-only-in-calling-shell")
     if lane.startswith("plugin-"):
         catalog.middleware = (policy,)
         catalog.authority = replace(catalog.authority, hooks=HookBindings(registry=plugins))
@@ -3529,6 +3510,13 @@ async def test_cli_stream_distinguishes_admission_refusal_from_runner_failure(  
                 assert (len(backend.specs), len(posts)) == tuple(n + expected_dispatches for n in before)
                 if lane == "plugin-veto":
                     assert seen == [("before", "w"), ("before", "native")]
+                if lane == "cli-exports":
+                    request = posts[-1][1]
+                    assert request["scratch_exports"] == {"EXAMPLE_CLI_EXPORT": "value-only-in-calling-shell"}
+                    assert request["execution_env"] == {}
+                    assert not request["environment"]["set_names"]
+                    assert "value-only-in-calling-shell" not in repr(request["kwargs"])
+                    assert "value-only-in-calling-shell" not in repr(owner._calls)
                 if lane == "plugin-isolated":
                     assert seen == [("before", "w"), ("environment", "w")]
                     assert backend.specs[-1].sandbox is not None

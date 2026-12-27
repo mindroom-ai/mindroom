@@ -19,10 +19,10 @@ from nio.crypto import OlmDevice
 from nio.durable import open_durable_sync
 
 from mindroom.matrix.client_session import MindRoomAsyncClient
-from mindroom.matrix.http_protocol import HTTP_REQUEST_TYPE
+from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_REQUEST_TYPE
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.matrix.http_receiver_support import BOT_ID, USER_ID, mxc_request
-from tests.matrix.http_wire_fixtures import MXC_BODY, POST_REQUEST
+from tests.matrix.http_wire_fixtures import HELLO_AGENT, MXC_BODY, POST_REQUEST
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,7 +93,14 @@ async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sq
         {**POST_REQUEST, "path": "/api/rooms/%21room1%3Aexample.org/secret-requests/card", "body_b64": secret_body},
         {**POST_REQUEST, "path": "/api/follow-up"},
     ]
-    canaries = (inline, MXC_BODY["key"]["k"], card_canary, secret_body)
+    cancel_type, cancel_id = "io.mindroom.http.cancel", "cancel-request-canary"
+    envelopes = [
+        (HTTP_HELLO_REQUEST_TYPE, HELLO_AGENT),
+        *((HTTP_REQUEST_TYPE, request) for request in requests[:-1]),
+        (cancel_type, {"v": 1, "request_id": cancel_id}),
+        (HTTP_REQUEST_TYPE, requests[-1]),
+    ]
+    canaries = (inline, MXC_BODY["key"]["k"], card_canary, secret_body, cancel_id)
     release = Event()
     capturing = closing = None
     unhandled = Mock()
@@ -123,9 +130,9 @@ async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sq
             {
                 "type": "m.room.encrypted",
                 "sender": USER_ID,
-                "content": sender.olm._olm_encrypt(session, recipient, HTTP_REQUEST_TYPE, request),
+                "content": sender.olm._olm_encrypt(session, recipient, event_type, content),
             }
-            for request in requests
+            for event_type, content in envelopes
         ]
         if outcome == "rollback":
             monkeypatch.setattr(durable, "_complete_input", Mock(side_effect=RuntimeError("abort capture")))
@@ -162,14 +169,16 @@ async def test_durable_ingress_keeps_audio_mxc_keys_and_secret_answers_out_of_sq
             if closing is not None:
                 await closing
         if outcome == "deliver":
-            assert [event.source["content"] for event in typed_events] == requests[:-1]
             await ack_completion()
+            assert [(event.type, event.source["content"]) for event in typed_events] == envelopes[:-1]
             # Captures are serialized; the follow-up starts after the first commit.
             await capture("s2", events[-1:])
             if (delivery := client._matrix_http_delivery) is not None:
                 await delivery
             await ack_completion()
-        assert [event.source["content"] for event in typed_events] == (requests if outcome == "deliver" else [])
+        assert [(event.type, event.source["content"]) for event in typed_events] == (
+            envelopes if outcome == "deliver" else []
+        )
         assert durable.poisoned is (outcome in {"commit-error", "rollback"})
         assert client._matrix_http_pending is None
         assert client._matrix_http_delivery is None

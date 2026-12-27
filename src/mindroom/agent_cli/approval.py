@@ -26,6 +26,7 @@ class CliApprovalCall:
     parent_bash_call_id: str
     requirements: tuple[RunRequirement, ...]
     delegation_depth: int
+    uses_bash_exports: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Take an independent wire snapshot before handing ownership to the journal."""
@@ -38,6 +39,7 @@ class CliApprovalCall:
             "parent_bash_call_id": self.parent_bash_call_id,
             "pending_calls": [item.tool_execution.to_dict() for item in self.requirements],
             "delegation_depth": self.delegation_depth,
+            **({"uses_bash_exports": True} if self.uses_bash_exports else {}),
         }
 
     @classmethod
@@ -74,6 +76,7 @@ class CliApprovalCall:
                 RunRequirement(ToolExecution.from_dict(item)) for item in cast("list[dict[str, object]]", pending)
             ),
             delegation_depth=depth,
+            uses_bash_exports=payload.get("uses_bash_exports") is True,
         )
 
 

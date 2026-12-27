@@ -8,6 +8,7 @@ process environment.
 
 from __future__ import annotations
 
+from collections.abc import Mapping  # noqa: TC003 - Pydantic validates this dataclass in prepared requests
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from mindroom.constants import shell_extra_env_values
 from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
 __all__ = [
@@ -28,8 +29,10 @@ __all__ = [
     "current_primary_shell_broker_environment",
     "current_shell_scratch",
     "current_tool_environment",
+    "current_worker_env",
     "git_config_env",
     "shell_scratch_scope",
+    "worker_env_scope",
 ]
 
 
@@ -48,6 +51,8 @@ class ToolEnvironment:
     pass_through: tuple[str, ...] = ()
     path_prepend: tuple[str, ...] = ()
     git_config: tuple[tuple[str, str], ...] = ()
+    # Apply explicit scratch exports only at command launch, after scrubbing the runner environment.
+    scratch_exports: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     def then(self, later: ToolEnvironment) -> ToolEnvironment:
         """Return this environment with ``later``'s changes applied over it."""
@@ -56,6 +61,7 @@ class ToolEnvironment:
             pass_through=(*self.pass_through, *later.pass_through),
             path_prepend=(*later.path_prepend, *self.path_prepend),
             git_config=(*self.git_config, *later.git_config),
+            scratch_exports={**self.scratch_exports, **later.scratch_exports},
         )
 
     @property
@@ -107,6 +113,23 @@ def git_config_env(env: Mapping[str, str], entries: Iterable[tuple[str, str]]) -
 _PRIMARY_BROKER: ContextVar[ToolEnvironment | None] = ContextVar("primary_shell_broker", default=None)
 _COLLECTED: ContextVar[ToolEnvironment | None] = ContextVar("mindroom_tool_environment", default=None)
 _SHELL_SCRATCH: ContextVar[Path | None] = ContextVar("mindroom_shell_scratch", default=None)
+
+_CLI_WORKER_ENV: ContextVar[Mapping[str, str] | None] = ContextVar("cli_worker_env", default=None)
+
+
+@contextmanager
+def worker_env_scope(values: Mapping[str, str] | None) -> Iterator[None]:
+    """Keep values exported by a calling CLI shell out of tool arguments and hooks."""
+    token = _CLI_WORKER_ENV.set(values)
+    try:
+        yield
+    finally:
+        _CLI_WORKER_ENV.reset(token)
+
+
+def current_worker_env() -> Mapping[str, str] | None:
+    """Return the calling CLI shell's explicit exports, if supplied."""
+    return _CLI_WORKER_ENV.get()
 
 
 @contextmanager
