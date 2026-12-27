@@ -152,7 +152,7 @@ Sender device identity is pinned via `pinned_authenticated_sender(client, event)
 
 ### 4.3 Deployment-Wide Concurrency, Byte Budget & Graceful Drain (`src/mindroom/orchestrator.py`)
 
-- One `MatrixHttpTarget` is created per orchestrator process and shared across all `AgentBot` instances so `ToDeviceAdmission` (`hello` and `http.request`), the 32 MiB in-flight byte budget, the 8-task refusal notice cap, and active-task tracking are strictly **deployment-wide** (not multiplied by bot count).
+- One `MatrixHttpTarget` is created per orchestrator process and shared across all `AgentBot` instances so `ToDeviceAdmission` (`hello` and `http.request`), the 32 MiB in-flight byte budget, the 32-task refusal notice cap, and active-task tracking are strictly **deployment-wide** (not multiplied by bot count).
 - **Startup publish order:** `orchestrator.matrix_http_target = target` is assigned ONLY inside `on_started(bound_host, bound_port)` in `_run_api_server` (after Uvicorn starts serving and `_lifespan` has completed startup!).
 - **Shutdown drain order:** In `_run_api_server`'s `finally:` block, **before** `await script_runtime.unbind_api()`, `unbind_room_members(api_main.app)`, and `api_main.unbind_embedded_runtime(api_main.app)`:
   1. Clear `orchestrator.matrix_http_target = None` and set `target.closing = True` (new events receive `unavailable` or drop cleanly).
@@ -230,7 +230,7 @@ Backward compatibility:
 | Backend `hello` admission (deployment-wide) | `window_seconds=10.0`, `max_in_flight=16`, `max_user_in_flight=4`, `max_user_requests=16`, `max_rate_users=1024` | Two independent budgets with these limits: one for steward and agent-scoped hellos, the other shared by all fallback bots. |
 | Backend `http.request` admission (deployment-wide) | `window_seconds=80.0`, `max_in_flight=32`, `max_user_in_flight=12`, `max_user_requests=120`, `max_rate_users=1024` | Shared across all bots; `80.0 s` outer window leaves `5.0 s` headroom past `MAX_TIMEOUT_MS = 75000` to send a `timeout` reply cleanly. |
 | Backend concurrent body byte budget (deployment-wide) | `33554432` (32 MiB) | Sum of in-flight request + response body buffers across all bots; overflow returns `overloaded`. |
-| Backend refusal notice cap (deployment-wide) | Max `1` notice / `2.0 s` per `(user_id, device_id)`, max `8` concurrent notice tasks globally | Applied only to `rate_limited` / `overloaded`; `duplicate_in_flight` and ineligible senders are silently dropped. |
+| Backend refusal notice cap (deployment-wide) | Max `32` concurrent notice tasks globally, with no per-device pacing | Applied only to `rate_limited` / `overloaded`; excess notices, `duplicate_in_flight`, and ineligible senders are silently dropped. |
 | Frontend per-process concurrency cap | `4` in-flight `http.request` calls per Chat device per `hello.epoch` | FIFO `AbortSignal`-aware semaphore shared across rooms and bots for the same server process. |
 
 ### 4. `io.mindroom.http.hello.request` & `io.mindroom.http.hello.response`
@@ -307,7 +307,7 @@ Backward compatibility:
 | Field | Type | Constraints |
 |---|---|---|
 | `v` | `int` | Exact integer `1`. |
-| `request_id` | `str` | Matches `^[A-Za-z0-9._-]{1,128}$`. |
+| `request_id` | `str` | MUST match `^[A-Za-z0-9._-]{1,128}$` and be new for every request, including resends. |
 | `method` | `str` | Exact member of `{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}`. |
 | `path` | `str` | `1..2048` UTF-8 bytes; MUST start with `"/api/"`; MUST NOT contain `?`, `#`, `\`, or any ASCII control char (`< 0x20` or `0x7f`); every `%` MUST be followed by two hex digits `[0-9A-Fa-f]{2}` (reject malformed escapes); MUST NOT contain `.` or `..` segments before OR after percent-decoding; MUST NOT contain percent-encoded `/` (`%2f`/`%2F`), `\` (`%5c`/`%5C`), or control bytes (`%00`..`%1f`, `%7f`). Preserved verbatim as ASGI `raw_path` (`bytes`) and percent-decoded to ASGI `path` (`str`). |
 | `query` | `str` | Optional, default `""`. `0..4096` UTF-8 bytes; MUST NOT start with `?` or contain `#` or ASCII control chars (`< 0x20` or `0x7f`). Encoded as ASGI `query_string`. |

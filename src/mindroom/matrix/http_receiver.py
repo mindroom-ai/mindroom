@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
@@ -68,9 +68,8 @@ __all__ = ["MatrixHttpReceiver", "MatrixHttpTarget"]
 logger = get_logger(__name__)
 _BODY_BUDGET = 32 * 1024 * 1024
 _MXC_TIMEOUT_SECONDS = MXC_IO_MAX_TIMEOUT_MS / 1000
-_NOTICE_INTERVAL = 2.0
-_RETRY_AFTER_MS = int(_NOTICE_INTERVAL * 1000)
-_NOTICE_CONCURRENCY = 8
+_RETRY_AFTER_MS = 2000
+_NOTICE_CONCURRENCY = 32
 _RATE_USERS = 1024
 _SUMMARY_INTERVAL = 30.0
 _WARNING_REASONS = frozenset({"timeout", "internal_error", "delivery_failed", "refusal_delivery_failed"})
@@ -92,7 +91,6 @@ _OBSERVED_REASONS = (
         "cancelled",
     }
 )
-type _Key = tuple[str, str, str]
 type _ReadKey = tuple[nio.AuthenticatedDevice, str]
 type _StartTask = Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
 type _Kind = Literal["hello", "request"]
@@ -143,7 +141,6 @@ class MatrixHttpTarget:
     _tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
     _read_tasks: dict[_ReadKey, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _notices: int = field(default=0, init=False)
-    _notice_times: OrderedDict[tuple[str, str], float] = field(default_factory=OrderedDict, init=False)
     _outcomes: defaultdict[tuple[_Kind, _Stage, str, str], Counter[str]] = field(
         default_factory=lambda: defaultdict(Counter),
         init=False,
@@ -213,24 +210,14 @@ class MatrixHttpTarget:
 
     def send_notice(
         self,
-        key: _Key,
         send: Callable[[], Coroutine[object, object, None]],
         *,
         start_task: _StartTask,
     ) -> None:
         """Bound refusals deployment-wide while the sending bot owns each task's lifetime."""
-        now = time.monotonic()
-        while self._notice_times and next(iter(self._notice_times.values())) <= now - _NOTICE_INTERVAL:
-            self._notice_times.popitem(last=False)
-        peer = key[:2]
-        if (
-            self.closing
-            or self._notices >= _NOTICE_CONCURRENCY
-            or peer in self._notice_times
-            or len(self._notice_times) >= _RATE_USERS
-        ):
+        if self.closing or self._notices >= _NOTICE_CONCURRENCY:
             return
-        self._notice_times[peer] = now
+        now = time.monotonic()
         task = start_task(send())
         self._tasks.add(task)
         self._notices += 1
@@ -324,7 +311,7 @@ class MatrixHttpReceiver:
                 code = (
                     "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
                 )
-                self._notice(event, pin, target, key, code)
+                self._notice(event, pin, target, request_id, code)
             return None
 
         slot = admission.active[key]
@@ -584,14 +571,14 @@ class MatrixHttpReceiver:
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
         target: MatrixHttpTarget,
-        key: _Key,
+        request_id: str,
         code: str,
     ) -> None:
         async def send() -> None:
             async with asyncio.timeout(5):
-                await self._reply(event, pin, _error(target, key[2], code, retry_after_ms=_RETRY_AFTER_MS))
+                await self._reply(event, pin, _error(target, request_id, code, retry_after_ms=_RETRY_AFTER_MS))
 
-        target.send_notice(key, send, start_task=self.start_task)
+        target.send_notice(send, start_task=self.start_task)
 
 
 def _error(

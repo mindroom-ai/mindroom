@@ -62,16 +62,17 @@ async def test_two_bots_share_admission_and_drain_cancels_stragglers(
         for _ in tasks:
             await arrived.get()
     await bots[0].receive({**raw, "request_id": "held-0"})  # duplicate in flight
-    await bots[0].receive({**raw, "request_id": "refused"})
+    refused_ids = [f"refused-{i}" for i in range(3)]
+    for request_id in refused_ids:
+        await bots[0].receive({**raw, "request_id": request_id})
     await bots[1].receive({**raw, "request_id": "next"})
     await asyncio.sleep(0)
-    assert bots[0].reply()["request_id"] == "refused"
-    assert bots[0].reply()["error"]["code"] == "overloaded"
-    assert bots[0].reply()["error"]["retry_after_ms"] > 0
-    if bytes_budget:
-        assert bots[1].reply() == {**bots[0].reply(), "request_id": "next"}
-    else:
-        bots[1].client.encrypted_to_device.assert_not_awaited()
+    replies = [call.args[0].content for call in bots[0].client.encrypted_to_device.await_args_list]
+    assert [reply["request_id"] for reply in replies] == refused_ids
+    for reply in replies:
+        assert reply["error"]["code"] == "overloaded"
+        assert reply["error"]["retry_after_ms"] == 2000
+    assert bots[1].reply() == {**bots[0].reply(), "request_id": "next"}
     await target.drain(timeout_seconds=0)
     assert cancelled == admitted
     assert all(task.cancelled() for task in tasks)
@@ -221,7 +222,7 @@ async def test_quota_exhaustion_after_bodyless_mutation_marks_outcome_unknown(pa
         target._release_bytes(32 * 1024 * 1024)
 
 
-async def test_notice_limit_is_shared_across_devices() -> None:
+async def test_notice_concurrency_is_bounded() -> None:
     target = MatrixHttpTarget(unexpected_asgi, EPOCH)
     seen: list[int] = []
     unblock = asyncio.Event()
@@ -230,13 +231,9 @@ async def test_notice_limit_is_shared_across_devices() -> None:
         seen.append(index)
         await unblock.wait()
 
-    for index in range(9):
-        target.send_notice(
-            (f"@user{index}:example.org", "DEVICE", "busy"),
-            partial(send, index),
-            start_task=asyncio.create_task,
-        )
+    for index in range(33):
+        target.send_notice(partial(send, index), start_task=asyncio.create_task)
     await asyncio.sleep(0)
-    assert seen == list(range(8))
+    assert seen == list(range(32))
     unblock.set()
     await target.drain()
