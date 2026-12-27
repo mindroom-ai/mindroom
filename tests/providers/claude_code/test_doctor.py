@@ -171,3 +171,24 @@ def test_optional_dependency_check_only_never_enters_the_installer(
             fake_cli(tmp_path, {}).runtime_paths,
             auto_install=False,
         )
+
+
+def test_doctor_checks_each_profile_once_and_names_the_failing_alias(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.mkdir()
+    bad.mkdir()
+    cli = fake_cli(tmp_path, profiles={str(good): {}, str(bad): {"status_error": f"Cannot load {bad}"}})
+    model = cli.model(config_dir=str(good))
+    config = Config(models={"default": model, "same-profile": model, "broken-profile": cli.model(config_dir=str(bad))})
+
+    assert _check_providers(config, cli.runtime_paths) == (1, 0, 1)
+
+    output = capsys.readouterr().out
+    assert "broken-profile" in output
+    assert "Cannot load [Claude profile]" in output.replace("\n", " ")
+    assert str(bad) not in output
+    assert [row["config_dir"] for row in cli.events("spawn")] == [str(good), str(bad)]
+    assert not cli.events("user")

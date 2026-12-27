@@ -280,6 +280,7 @@ class LoadedPlugin:
             ),
         )
         bind_room_members(self._app, self._bots)
+        state.room_members_for_listing = state.room_members  # The stand-in has no crypto state to refresh.
         state.room_direct = self._room_direct
         mount_plugin_routes(self._app)
 

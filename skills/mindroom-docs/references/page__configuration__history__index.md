@@ -83,7 +83,9 @@ Set `defaults.compaction: null` or `enabled: false` to turn compaction off every
 
 A dedicated `model` must name an entry under `models:` that defines `context_window`; otherwise config validation fails with `Compaction model references unknown models: ...` or `Explicit compaction model references require a model with context_window: ...`.
 After a failed or refused summary, compaction tries the summary model's `models.<name>.fallbacks` in order, skipping routes without a usable `context_window` or routes excluded by AI policy or budgets.
-With a dedicated summary model, the active model is tried last if it has enough context, was not already in the chain, and would not enter or leave a [named Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+With a dedicated summary model, MindRoom tries the active model as an implicit last resort only if it has enough context, is not already in the chain, and would not switch [named Codex connections](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins) or enter or leave one.
+If either model explicitly selects a [Claude Code profile](https://docs.mindroom.chat/configuration/models/#use-more-than-one-claude-subscription), this implicit fallback also requires both models to resolve to the same Claude Code executable and profile.
+To allow a foreground fallback across these boundaries, list the fallback model explicitly in the summary model's `fallbacks`.
 Each fallback sizes the XML history for its own window. A successful fallback handles the remaining chunks.
 A warm-cache fork stays on its original route; if it fails, any fallback uses a fresh XML summary request rather than the warm prompt.
 
@@ -108,6 +110,8 @@ Team members, workflow participants, and scheduled tasks with a `history_limit` 
 Subagents and replies resuming after a tool approval compact the conversation like any other reply but post no notice.
 
 With automatic compaction, a factual single-line meter appears at 50% and 80% of the compaction trigger, and a fold resets both thresholds.
+When automatic text compaction is available, the agent's system prompt explains when it can happen, including mid-turn, and tells the agent to continue the same work without ending its turn to let compaction happen.
+If the agent can use `compact_context` for its own context, the prompt also tells it that it can compact sooner.
 During multi-step turns, the meter can appear after three completed model answers or two minutes since the start of the turn or the last notice.
 It reports context usage, cache warmth, step and tool counts, active time, and known spend.
 With automatic compaction off, the meter appears only when a prior usage report can size the next request.
@@ -170,7 +174,7 @@ By default (`idle_seconds: null`), MindRoom schedules idle compaction just befor
 If the conversation stays quiet, that is about 3 minutes 24 seconds for a standard Anthropic cache or 50 minutes for an extended cache.
 Routes with elastic or implicit cache lifetimes, such as Gemini, OpenAI, and Codex, are skipped unless you set `idle_seconds` explicitly, even with `prompt_cache_retention: "24h"` on OpenAI or Codex.
 Idle compaction skips cold or uncached conversations, resolved threads, scopes with authored replay limits, and requests that cannot fit the active model's input window.
-Idle compaction intentionally skips a scope with an explicit summary model on a different [Codex connection](https://docs.mindroom.chat/configuration/models/#separate-work-and-personal-codex-sign-ins).
+Idle compaction skips a scope if its explicit summary model does not match the active model under the [same connection rules](#agent-compaction-settings) for named Codex connections and explicitly selected Claude Code profiles.
 It has no cold-summary fallback.
 On eligible direct Anthropic and OpenAI or OpenRouter Responses routes, it attaches a native checkpoint after the last answer instead of replacing stored runs with a text summary.
 Idle compaction sends no standalone Matrix notice; a completed summary or checkpoint appears in the next visible reply's compaction seam.

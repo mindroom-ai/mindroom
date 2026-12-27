@@ -834,11 +834,11 @@ async def require_room_messenger(request: Request, room_id: Annotated[str, Path(
 async def client_rooms(request: Request, candidates: Iterable[str]) -> list[str]:
     """Return those of ``candidates`` the client session's user is joined to now, in their order.
 
-    Each is checked as ``require_room_member`` checks one, all at once, and a room whose check fails is left out. It
+    Use this for listings, not before posting to a room. A room whose check fails is left out. It
     answers 401 without a live session, and 503 when membership is unavailable.
     """
     user = await require_client_user(request)
-    room_members = _bound(ensure_app_state(request.app).room_members)
+    room_members = _bound(ensure_app_state(request.app).room_members_for_listing)
     rooms = list(candidates)
     answers = await asyncio.gather(*map(room_members, rooms), return_exceptions=True)
     return [

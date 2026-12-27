@@ -10,11 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 import pytest
+from aiohttp import web
 
 from mindroom import model_selection
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.commands.handler import handle_command
-from mindroom.commands.model_commands import handle_model_command
+from mindroom.commands.model_commands import handle_model_command, handle_structured_model_command
 from mindroom.commands.parsing import command_parser
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
@@ -34,6 +35,7 @@ from mindroom.turn_record import TurnRecord
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.runtime_fixture_helpers import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.test_model_selection_scope import ROOM, USER, joined_response, picker_client, picker_setup, root_event
+from tests.test_olm_to_device import olm_transport
 from tests.test_turns_focused import _build_harness, _in_room
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")
@@ -96,6 +98,49 @@ def test_parse_thread_model_choice_ignores_invalid_metadata(raw: object) -> None
 
 def _helper_override(paths: RuntimePaths, config: Config) -> str | None:
     return resolve_thread_model_override(paths, "$root", config=config).active.get("helper")
+
+
+@pytest.mark.asyncio
+async def test_structured_model_command_still_refreshes_encryption_recipients(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlike catalog discovery, a command replies in the room and must refresh the sending client's roster."""
+    scope_client, config, paths, index, router, agent = picker_setup(tmp_path)
+    joined = {router: {}, agent: {}, USER: {}}
+    async with olm_transport(
+        sender=router,
+        durable_path=tmp_path / "crypto",
+        on_request=lambda _: web.json_response({"joined": joined}),
+    ) as (client, _, requests, _):
+        session = client._durable_session
+        assert session is not None
+        client.rooms[ROOM] = nio.MatrixRoom(ROOM, router, encrypted=True)
+        cache = session._outbound.member_cache
+        cache[ROOM] = ["@former:example.org", router]
+        monkeypatch.setattr(client, "room_get_event", scope_client.room_get_event)
+        await handle_structured_model_command(
+            {
+                "io.mindroom.model_selection": {
+                    "version": 1,
+                    "runtime_user_id": router,
+                    "runtime_device_id": client.device_id,
+                    "operation": "set",
+                    "model": "default",
+                },
+            },
+            client=client,
+            config=config,
+            runtime_paths=paths,
+            membership_index=index,
+            room_id=ROOM,
+            thread_id="$root",
+            requester_user_id=USER,
+            command_event_id="$command",
+        )
+        assert _helper_override(paths, config) == "default"
+        assert set(cache[ROOM]) == set(joined)
+        assert len(requests) == 2
 
 
 @pytest.mark.parametrize(

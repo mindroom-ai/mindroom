@@ -62,6 +62,7 @@ from mindroom.providers.claude_code import bridge as bridge_module
 from mindroom.providers.claude_code import session as session_module
 from mindroom.providers.claude_code.prompt import rebuild_input
 from mindroom.providers.claude_code.session import SESSIONS
+from mindroom.providers.claude_code.settings import ClaudeCodeTarget
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.usage.settlement import price_run_usage
 from tests.fakes.scripted_model import tool_call
@@ -1108,6 +1109,7 @@ async def test_inherited_claude_settings_are_removed_only_from_the_child(
     child_names = set(spawn["env_names"])
     assert child_names.isdisjoint(inherited | launcher_names | {late_name})
     assert child_names.issuperset(kept)
+    assert spawn["config_dir"] is None  # Do not write an unscripted inherited path to the fake CLI log.
     assert spawn["trusted_env"] == {
         "DISABLE_AUTO_COMPACT": "1",
         "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
@@ -1194,7 +1196,6 @@ async def test_a_configured_cli_name_is_searched_on_path(tmp_path: Path, monkeyp
     provider = cli.provider(cli_path="claude")
 
     assert (await complete(provider, ModelRequest(messages=[user("Hi")]))).content == "On PATH."
-    assert provider.cli_path == "claude"
 
 
 async def test_no_claude_on_path_and_none_configured_reports_not_found(
@@ -1451,9 +1452,9 @@ async def test_a_process_that_is_gone_gives_its_slot_to_no_other(
     new = await SESSIONS.start(
         provider="invented",
         storage_root=cli.storage_root,
+        target=ClaudeCodeTarget.resolve({"cli_path": str(cli.path)}),
         replaces=gone,
         model="invented",
-        cli_path=str(cli.path),
     )
     await _closed()
 

@@ -71,6 +71,7 @@ ALICE, ALICE_BRIDGE, BOB, CAROL, DAVE = (
     "@carol:localhost",
     "@dave:localhost",
 )
+pytestmark = pytest.mark.usefixtures("fake_plain_member_reads")
 
 
 class _Harness:
@@ -390,7 +391,7 @@ def test_client_triggers_require_bound_room_membership_even_without_matches(tmp_
     h = _Harness(tmp_path)
     headers = _signed_in(h.app, ALICE)
     assert h.http.get(CLIENT_TRIGGERS, headers=headers).json() == {"rooms": {}}
-    ensure_app_state(h.app).room_members = None
+    ensure_app_state(h.app).room_members_for_listing = None
     resp = h.http.get(CLIENT_TRIGGERS, headers=headers)
     assert resp.status_code == 503
     assert resp.json() == {"detail": "Room membership is unavailable."}
@@ -414,7 +415,7 @@ def test_client_triggers_bound_membership_concurrency(tmp_path: Path) -> None:
         active -= 1
         return {ALICE: None}
 
-    ensure_app_state(h.app).room_members = _members
+    ensure_app_state(h.app).room_members_for_listing = _members
     resp = h.http.get(CLIENT_TRIGGERS, headers=_signed_in(h.app, ALICE))
     assert resp.status_code == 200
     assert set(resp.json()["rooms"]) == rooms
@@ -433,7 +434,7 @@ def test_client_triggers_use_client_origin_cors_and_no_store(tmp_path: Path, mon
     )
     state = ensure_app_state(main_app)
     monkeypatch.setattr(state, "api_state", _api_state(h.config, paths))
-    monkeypatch.setattr(state, "room_members", ensure_app_state(h.app).room_members)
+    monkeypatch.setattr(state, "room_members_for_listing", ensure_app_state(h.app).room_members_for_listing)
     http = TestClient(main_app)
     auth = _signed_in(main_app, ALICE)
 

@@ -16,7 +16,12 @@ from weakref import WeakKeyDictionary
 
 import httpx
 
-from mindroom.llm.errors import CODEX_INCLUDED_USAGE_BLOCKED, CodexIncludedUsageExhausted, ProviderError
+from mindroom.llm.errors import (
+    CODEX_INCLUDED_USAGE_BLOCKED,
+    AuthenticationFailed,
+    CodexIncludedUsageExhausted,
+    ProviderError,
+)
 from mindroom.usage.limit_store import (
     finite_float,
     format_codex_plan,
@@ -33,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import AttemptDeadlineError
 
 __all__ = [
+    "CodexUsageUnauthorized",
     "codex_allowance_scope_key",
     "fetch_codex_usage",
     "fetch_usage_json",
@@ -58,11 +64,17 @@ _INCLUDED_PLANS = {"free", "go", "plus", "pro", "prolite", "promax", "team", "bu
 
 
 type _UsageResult = dict[str, Any] | Literal["not_signed_in", "probe_failed"]
-type _UsageAttempt = _UsageResult | Literal["transient"]
+type _UsageAttempt = _UsageResult | Literal["transient", "unauthorized"]
 type _Slot = Literal["primary", "secondary"]
 type _ProbeKey = tuple[str, str | None, str, int]
-type _UsageDecision = tuple[str | None, bool, float | None]
+type _UsageDecision = (
+    tuple[Literal["allowed", "unauthorized"], None, None] | tuple[Literal["blocked", "exhausted"], str, float | None]
+)
 _SLOTS: tuple[_Slot, ...] = ("primary", "secondary")
+
+
+class CodexUsageUnauthorized(AuthenticationFailed):
+    """Codex rejected the access token during the included-usage check, before dispatch."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +122,9 @@ async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: flo
             client.stream("GET", url, headers=headers) as response,
         ):
             # Keep refusals and backoff even if reading or closing the response is interrupted.
-            if response.status_code in {401, 403}:
+            if response.status_code == 401:
+                interrupted = "unauthorized"
+            elif response.status_code == 403:
                 interrupted = "not_signed_in"
             elif (
                 response.status_code not in {200, 500, 502, 503, 504}
@@ -135,6 +149,8 @@ async def _read_usage(url: str, headers: dict[str, str], *, overall_timeout: flo
 async def fetch_usage_json(url: str, headers: dict[str, str]) -> _UsageResult:
     """Read a provider's usage object once without following redirects or surfacing upstream errors."""
     result = await _read_usage(url, headers)
+    if result == "unauthorized":
+        return "not_signed_in"
     return "probe_failed" if result == "transient" else result
 
 
@@ -212,7 +228,7 @@ def _retry_after_seconds(windows: list[dict[str, Any]]) -> float | None:
     return min(delays, default=None)
 
 
-def _included_usage_block(payload: object, account_id: str | None) -> _UsageDecision:
+def _included_usage_decision(payload: object, account_id: str | None) -> _UsageDecision:
     # The official usage payload does not require an account echo; the login and account header bind the GET.
     if (
         not isinstance(payload, dict)
@@ -220,7 +236,7 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
         or not isinstance(plan := payload.get("plan_type"), str)
         or plan not in _INCLUDED_PLANS
     ):
-        return _UNVERIFIED, False, None
+        return "blocked", _UNVERIFIED, None
     spend = payload.get("spend_control")
     denial = payload.get("rate_limit_reached_type")
     if (
@@ -228,11 +244,11 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
         or denial not in (None, {"type": "rate_limit_reached"}, {"type": "rate_limit_reached", "details": "default"})
         or payload.get("rate_limit_upsell") is not None
     ):
-        return _UNVERIFIED, False, None
+        return "blocked", _UNVERIFIED, None
     primary = _limit_decision(payload.get("rate_limit"))
     additional = payload.get("additional_rate_limits")
     if primary is None or (additional is not None and not isinstance(additional, list)):
-        return _UNVERIFIED, False, None
+        return "blocked", _UNVERIFIED, None
     primary_allowed, primary_windows = primary
     denied = [] if primary_allowed else [_reset_at(primary_windows)]
     for item in additional or ():
@@ -242,7 +258,7 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
             or not isinstance(item.get("metered_feature"), str)
             or (decision := _limit_decision(item.get("rate_limit"))) is None
         ):
-            return _UNVERIFIED, False, None
+            return "blocked", _UNVERIFIED, None
         if not decision[0]:
             denied.append(_reset_at(decision[1]))
     if denied:
@@ -250,11 +266,11 @@ def _included_usage_block(payload: object, account_id: str | None) -> _UsageDeci
         note = f" Reported reset: {reset}." if reset is not None and all(value == reset for value in denied) else ""
         retry_after_seconds = None if primary_allowed else _retry_after_seconds(primary_windows)
         return (
+            "blocked" if primary_allowed else "exhausted",
             f"Codex included usage is exhausted. This attempt was not sent.{note}",
-            not primary_allowed,
             retry_after_seconds,
         )
-    return (_UNVERIFIED if denial is not None else None), False, None
+    return ("blocked", _UNVERIFIED, None) if denial is not None else ("allowed", None, None)
 
 
 def codex_allowance_scope_key(codex_home: str | Path | None, owner: str | None) -> str | None:
@@ -332,7 +348,7 @@ def _publish_probe(payload: _UsageAttempt, key: _ProbeKey, *, allowed: bool) -> 
             return
         if readings:
             record_codex_windows(scope, readings, plan=format_codex_plan(plan_type), now=observed_at)
-        elif payload == "not_signed_in":
+        elif payload in ("not_signed_in", "unauthorized"):
             mark_codex_passive_stale(scope)
         if not reusable or not windows:
             _SCOPES.pop(scope)
@@ -352,9 +368,14 @@ async def _probe_allowance(token: str, account_id: str | None, key: _ProbeKey | 
     payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
     if payload == "transient":
         payload = await _read_usage(_CODEX_USAGE_URL, headers, overall_timeout=_USAGE_TIMEOUT_SECONDS)
-    decision = (_SIGNED_OUT, False, None) if payload == "not_signed_in" else _included_usage_block(payload, account_id)
+    if payload == "unauthorized":
+        decision = ("unauthorized", None, None)
+    elif payload == "not_signed_in":
+        decision = ("blocked", _SIGNED_OUT, None)
+    else:
+        decision = _included_usage_decision(payload, account_id)
     if key is not None:
-        _publish_probe(payload, key, allowed=decision[0] is None)
+        _publish_probe(payload, key, allowed=decision[0] == "allowed")
     return decision
 
 
@@ -402,19 +423,19 @@ async def require_included_usage(
     if deadline_error is not None:
         deadline_error.error = ProviderError(_UNVERIFIED, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     try:
-        message, verified_exhaustion, retry_after_seconds = await (
-            _probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key)
-        )
+        decision = await (_probe_allowance(token, account_id, None) if key is None else _shared_probe(token, key))
     except asyncio.CancelledError:
         deadline_error = None  # Leave the slot armed for the deadline owner without swallowing cancellation.
         raise
     finally:
         if deadline_error is not None:
             deadline_error.error = None
-    if message is not None:
-        if verified_exhaustion:
-            raise CodexIncludedUsageExhausted(message, provider=provider, retry_after_seconds=retry_after_seconds)
-        raise ProviderError(message, provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
+    if decision[0] == "unauthorized":
+        raise CodexUsageUnauthorized(_SIGNED_OUT, provider=provider, status_code=401)
+    if decision[0] == "exhausted":
+        raise CodexIncludedUsageExhausted(decision[1], provider=provider, retry_after_seconds=decision[2])
+    if decision[0] == "blocked":
+        raise ProviderError(decision[1], provider=provider, code=CODEX_INCLUDED_USAGE_BLOCKED)
     return key[3] if key is not None else 0
 
 

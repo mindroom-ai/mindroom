@@ -11,7 +11,7 @@ from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.request_identity import plain_context_key, request_prefixes, v2_digest
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.claude_code.prompt import plan_continuation, rebuild_input
-from mindroom.providers.claude_code.session import SESSIONS
+from mindroom.providers.claude_code.session import SESSIONS, require_profile
 from mindroom.providers.claude_code.turn import ResultsOutrun, read_step
 from mindroom.providers.extra_kwargs import settings_params
 from mindroom.providers.tool_policy import disables_tools, is_one_off
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import Capabilities, ModelRequest, StreamEvent, TokenCounter
     from mindroom.providers.claude_code.session import LiveSession
-    from mindroom.providers.claude_code.settings import ClaudeCodeSettings
+    from mindroom.providers.claude_code.settings import ClaudeCodeSettings, ClaudeCodeTarget
     from mindroom.token_counting.requests import RequestParts
 
 __all__ = ["ClaudeCodeProvider"]
@@ -35,15 +35,15 @@ __all__ = ["ClaudeCodeProvider"]
 class ClaudeCodeProvider:
     """A Claude model that the user's signed-in Claude Code answers for.
 
-    ``cli_path`` is the configured executable or the one found on PATH, or None when there is neither. ``scope`` names
-    the conversation whose requests may continue one another's idle Claude Code process, or is None outside one.
+    ``scope`` names the conversation whose requests may continue one another's idle Claude Code process, or is None
+    outside one.
     """
 
     identity: ModelIdentity
     capabilities: Capabilities
     settings: ClaudeCodeSettings
     storage_root: Path
-    cli_path: str | None
+    target: ClaudeCodeTarget
     scope: str | None
     # Claude Code keeps no history MindRoom relies on.
     native_history_route: ClassVar[None] = None
@@ -93,12 +93,12 @@ class ClaudeCodeProvider:
     @property
     def _launch_options(self) -> dict[str, Any]:
         """What every Claude Code process of this model starts with."""
-        return {"model": self.identity.id, "cli_path": self.cli_path, "effort": self.settings.effort}
+        return {"model": self.identity.id, "effort": self.settings.effort}
 
     @property
     def _conversation(self) -> str:
         """Identify whose processes a request may continue or close: no request touches a process of another."""
-        return stable_serialize([self.scope, str(self.storage_root), self.cli_path])
+        return stable_serialize([self.scope, str(self.storage_root), self.target.scope_key])
 
     async def _continue(self, request: ModelRequest, tail: list[Message], session: LiveSession) -> bool:
         """Continue with the messages from the last answer on, if they match the parked process."""
@@ -108,6 +108,8 @@ class ClaudeCodeProvider:
             plan = await asyncio.to_thread(plan_continuation, session.answer, tail, self.identity.provider)
             if plan is None:
                 return False
+            if self.target.explicit:
+                await asyncio.to_thread(require_profile, self.target, self.identity.provider)
             results, blocks = plan
             await request.on_send({"model": self.identity.id, "mode": "continue", "results": results, "input": blocks})
             # The process may have gone on meanwhile: nothing comes between this look and what continues it.
@@ -136,6 +138,7 @@ class ClaudeCodeProvider:
             session = await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
+                target=self.target,
                 system=system,
                 tools=tools,
                 replaces=session,
@@ -208,6 +211,7 @@ class ClaudeCodeProvider:
             await SESSIONS.start(
                 provider=self.identity.provider,
                 storage_root=self.storage_root,
+                target=self.target,
                 **self._launch_options,
             ),
         )

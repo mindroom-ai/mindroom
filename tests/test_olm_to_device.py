@@ -228,7 +228,9 @@ async def olm_transport(
     one_time_keys = iter(peer_keys["one_time_keys"].items())
 
     async def handle(request: web.Request) -> web.Response:
-        body = await request.json()
+        body = await request.json() if request.can_read_body else {}
+        if request.path.endswith("/joined_members"):
+            assert (request.headers["Authorization"], request.query_string) == ("Bearer test-token", "")
         requests.append({"path": request.path, "body": body})
         if on_request is not None and (response := on_request(request.path)) is not None:
             return response

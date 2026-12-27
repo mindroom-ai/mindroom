@@ -1,12 +1,14 @@
-"""Read a room's joined members through a client whose member store can refuse a read that a membership change raced."""
+"""Read a room's joined members, with or without refreshing encryption recipients."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 
 import nio
+from nio.durable.transport import HttpError
 
-__all__ = ["read_joined_members", "read_joined_room", "require_joined_member_ids"]
+__all__ = ["read_joined_members", "read_joined_room", "read_plain_joined_members", "require_joined_member_ids"]
 
 # The bots' client refuses a member list with this when its sync applied a change of the room's members during the
 # read, as the join of someone who calls right after joining does; a read after that change answers.
@@ -45,13 +47,37 @@ async def require_joined_member_ids(client: nio.AsyncClient, room_id: str, *, er
     raise RuntimeError(error_message) from nio.RemoteProtocolError(str(response))
 
 
-async def read_joined_room(client: nio.AsyncClient, room_id: str) -> nio.MatrixRoom | None:
-    """Read a fresh joined-only room without modifying nio's owned room projection."""
+async def read_plain_joined_members(client: nio.AsyncClient, room_id: str) -> nio.JoinedMembersResponse | None:
+    """Read for HTTP or to-device replies only, never for a flow that posts to a room.
+
+    A member who leaves while this request is in flight can still appear in its answer.
+    """
+    client._assert_logged_in()
+    session = client._durable_session
+    if session is None:
+        msg = "Plain member reads require a durable sync session"
+        raise nio.LocalProtocolError(msg)
+    session._assert_active()
+    try:
+        body = await session._transport.request(*nio.Api.joined_members("", room_id))
+    except HttpError:
+        return None  # Never surface server-supplied error text.
+    session._assert_active()
+    try:
+        response = nio.JoinedMembersResponse.from_dict(json.loads(body), room_id)
+    except ValueError:
+        return None
+    return response if isinstance(response, nio.JoinedMembersResponse) else None
+
+
+async def read_joined_room(client: nio.AsyncClient, room_id: str, *, plain: bool = False) -> nio.MatrixRoom | None:
+    """Build a fresh joined-only view, refreshing nio's encryption recipients unless ``plain``."""
     current = client.rooms.get(room_id)
     if current is None:
         return None
     try:
-        response = await read_joined_members(client, room_id)
+        read = read_plain_joined_members if plain else read_joined_members
+        response = await read(client, room_id)
     except nio.RoomRecipientsChangedError:
         # Retries can run out; scope checks must fail closed rather than trust an earlier member list.
         return None
