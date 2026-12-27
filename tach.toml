@@ -1556,8 +1556,6 @@ depends_on = [
     "mindroom.session_storage.types",
     "mindroom.sqlite_utils",
     "mindroom.usage.storage",
-    "mindroom.dispatch_source",
-    "mindroom.turn_origin",
 ]
 
 [[interfaces]]
@@ -5980,6 +5978,7 @@ path = "mindroom.history.idle_compaction"
 depends_on = [
     "mindroom.history.native",
     "mindroom.history.native_checkpoint",
+    "mindroom.history.policy",
     "mindroom.run_metadata_keys",
     "mindroom.history.compaction",
     "mindroom.history.replay",

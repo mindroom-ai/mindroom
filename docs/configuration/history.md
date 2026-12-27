@@ -188,11 +188,13 @@ Cold and long-running warm compaction are best-effort and yield to new replies, 
 A schedule with a positive `history_limit` can trigger this maintenance, but its runs still get only their capped recent raw history plus any saved summary.
 A tight observed budget can prevent cold compaction if the new summary and capped tail cannot be shown to fit.
 Missing measurements and older, smaller measured windows can still constrain the fold, even after a larger window is seen or the earlier runs are summarized.
+An older schedule that recorded a first-use prompt size but no cap can bound the summary using its current configured replay window, without assuming how much raw history it needs.
 One task's spare budget does not make room for another task's replay.
 A prompt-only schedule (`history_limit: 0`), a resolved thread, or an authored scope replay limit does not qualify.
 A fresh summary does not warm the conversation's cache, but it can spare the next ordinary reply from having to summarize the backlog.
 
 Set `idle_seconds` to a positive integer to choose the quiet interval; `null` uses the warm deadline when available, or 60 seconds when cold compaction is allowed.
+With `idle_seconds: null` and cold compaction enabled, a schedule with a positive `history_limit` tries eligible warm compaction by the earlier of the usual warm deadline and 60 seconds of quiet.
 The warm threshold defaults to half the ordinary trigger; set either `threshold_tokens` or `threshold_percent` (of the replay window), not both.
 `idle.timeout_seconds` is a positive float (default `60`) that limits each idle request, while shorter `compaction.timeout_seconds` and provider timeouts still apply.
 For example, to give a slow Ollama or OpenAI-compatible summary route up to 1,800 seconds, set both compaction timeouts to `1800` and set `extra_kwargs.timeout: 1800` on that model if its transport would time out sooner.

@@ -32,7 +32,6 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from mindroom.delegation.cost import receipts_metadata, received_delegation_ids, stored_receipts, subagent_cost_metadata
-from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.types import HistoryScope, ScopeSummary, history_scope_state_from_metadata, owner_scope
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import Message
@@ -41,12 +40,7 @@ from mindroom.llm.usage import Decoded, HelperUsage, RequestUsage, RunMetrics
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY
 from mindroom.path_confinement import OS_NOISE_ENTRY_NAMES, read_regular_file_within_root
 from mindroom.postgres_utils import run_with_retry
-from mindroom.run_metadata_keys import (
-    AUTOMATION_ORIGIN_RUN_METADATA_KEY,
-    RECEIVED_DELEGATIONS_KEY,
-    SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY,
-    TURN_INTENT_RUN_METADATA_KEY,
-)
+from mindroom.run_metadata_keys import RECEIVED_DELEGATIONS_KEY
 from mindroom.session_storage.activity import SessionActivity, notify_session_activity
 from mindroom.session_storage.codec import (
     RunColumns,
@@ -72,7 +66,6 @@ from mindroom.session_storage.schema import (
 )
 from mindroom.session_storage.types import ConversationSession, session_state_snapshot
 from mindroom.sqlite_utils import begun
-from mindroom.turn_origin import TurnIntent
 from mindroom.usage.storage import helper_usage_snapshot, run_usage_snapshot
 
 if TYPE_CHECKING:
@@ -885,27 +878,22 @@ class ConversationStore:
         with self.transaction(write=False) as connection:
             return logged_runs(connection, self.names, session_id)
 
-    def scheduled_run_metadata(
+    def replay_run_metadata(
         self,
         session_id: str,
         scope: HistoryScope,
     ) -> list[tuple[str | None, dict[str, Any]]]:
-        """Read scheduled runs' aliases and metadata in log order, including folded runs but not cleared history."""
+        """Read replayable runs' aliases and metadata in log order, including folded runs but not cleared history."""
         with self._read_connection() as connection:
             field = "CAST({} AS json)->>'{}'" if isinstance(connection, PostgresSession) else "json_extract({}, '$.{}')"
-            cap = field.format("run.metadata", SCHEDULED_HISTORY_LIMIT_RUN_METADATA_KEY)
-            intent = field.format("run.metadata", TURN_INTENT_RUN_METADATA_KEY)
-            origin = field.format("run.metadata", AUTOMATION_ORIGIN_RUN_METADATA_KEY)
             model = field.format("run.record", "model_name")
             summaries = relation(connection, self.names.log_summaries)
-            provenance = (TurnIntent.SCHEDULED_FIRE.value, SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND)
             rows = connection.execute(
                 f"SELECT {model}, run.metadata FROM {relation(connection, self.names.log_runs)} AS run "  # noqa: S608
                 "WHERE run.session_id = ? AND run.scope_key = ? AND run.kind = ? AND run.parent_run_id IS NULL "
-                f"AND run.status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) "
-                f"AND ({cap} IS NOT NULL OR {intent} = ? OR {origin} IN (?, ?)) "
+                f"AND run.status NOT IN ({NON_VISIBLE_RUN_STATUS_SQL}) AND run.metadata IS NOT NULL "
                 f"AND {_after_latest_summary_sql('run', summaries, barrier_only=True)} ORDER BY run.seq",
-                (session_id, scope.key, scope.kind, *provenance),
+                (session_id, scope.key, scope.kind),
             )
             return [(alias, metadata) for alias, raw in rows if (metadata := decoded_mapping(raw)) is not None]
 

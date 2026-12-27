@@ -2471,6 +2471,7 @@ async def test_cold_idle_prefers_the_wide_suffix_without_publishing_an_unsafe_ch
         "legacy_fits",
         "legacy_zero",
         "legacy_unmeasured",
+        "legacy_unmeasured_oversized",
     ],
 )
 async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  # noqa: C901, PLR0915 - compare real replay across the fold
@@ -2509,7 +2510,7 @@ async def test_cold_idle_keeps_the_smaller_schedules_next_tick_within_budget(  #
         "small",
         small_cap,
         prompt=small_prompt,
-        first_use=latest_kind == "legacy_unmeasured",
+        first_use=latest_kind.startswith("legacy_unmeasured"),
     )
     assert small.metadata is not None
     _stamp_prepared_tick(small, prepared, limit=None if legacy else small_cap)
@@ -2693,6 +2694,53 @@ async def test_cold_idle_fits_summary_and_retained_tail_beside_ordinary_static_p
         assert decision.reason == ("trigger_unreachable" if unreachable else "under_trigger")
         if not unreachable:
             assert decision.request_tokens == settings.threshold_tokens
+
+
+@pytest.mark.asyncio
+async def test_cold_idle_keeps_ordinary_prompt_headroom_across_folds(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary measurement still bounds the next fold after capped-only ticks replace its raw run."""
+    case = idle_compaction_env
+    store = _seed_cold(case, monkeypatch, older_runs=1)
+    case.model.token_counter = TokenCounter(estimate=utf8_byte_bound)
+    prompt = "x" * 10_850
+    prepared = await _prepare_tick(case, case.model, "default", None, prompt=prompt, first_use=True)
+    session = _stored(store)
+    ordinary = session.runs[0]
+    ordinary.model_name = "default"
+    _stamp_prepared_tick(ordinary, prepared)
+    assert store.save_interrupted_record(session, ordinary) == "written"
+
+    await case.run_after_quiet(60)
+    first = _stored(store)
+    assert first.summary is not None
+    assert all(run.run_id != ordinary.run_id for run in first.runs)
+    assert len(case.xml.requests) == 1
+
+    schedule = ScriptedModel([], identity=model_identity(case.config.models["schedule"]))
+    tick = await _prepare_tick(case, schedule, "schedule", 2)
+    for index in range(2):
+        run = _run(f"capped-after-fold-{index}", "Short check", at=_T0 + 60 + index)
+        run.model_name = "schedule"
+        if index == 0:
+            run.messages[-1].content = _LARGE
+        _stamp_prepared_tick(run, tick, limit=2)
+        assert store.save_run(first, run, record_usage=False) == "written"
+
+    case.xml.turns[:] = [summary_steps("New detail. " * 100)]
+    await case.run_after_quiet(60)
+    assert len(case.xml.requests) == 2
+    after = _stored(store)
+    assert after.summary is not None
+    assert after.summary.row_id == first.summary.row_id
+
+    repeat = await _prepare_tick(case, case.model, "default", None, prompt=prompt)
+    assert repeat.summary is not None
+    assert repeat.summary.text == first.summary.text
+    assert repeat.prepared_history.prepared_context_tokens is not None
+    assert repeat.prepared_history.prepared_context_tokens <= 11_500
 
 
 @pytest.mark.asyncio
