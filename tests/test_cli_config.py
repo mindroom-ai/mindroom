@@ -1760,8 +1760,13 @@ class TestConfigInit:
         assert key not in normalize_console_output(result.output)
 
     @pytest.mark.parametrize("reference", ["${MISSING_KEY}", "${KEY_ALIAS}"])
-    def test_init_force_refuses_an_unresolved_credentials_key(self, tmp_path: Path, reference: str) -> None:
-        """Refuse even a partial expansion through another variable, before touching starter files."""
+    def test_init_force_refuses_an_unresolved_credentials_key(
+        self,
+        tmp_path: Path,
+        reference: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Refuse even a partial expansion before the Codex setup can write credentials."""
         target = tmp_path / "config.yaml"
         env_path = tmp_path / ".env"
         original_config = b"agents: {}\n"
@@ -1773,6 +1778,13 @@ class TestConfigInit:
         )
         env_path.write_text(original_env, encoding="utf-8")
         target.write_bytes(original_config)
+
+        def write_credentials(*_args: object, **_kwargs: object) -> tuple[object, None]:
+            (tmp_path / "codex-credentials").write_text("fake login", encoding="utf-8")
+            return config_cli.default_model_selection("codex"), None
+
+        sign_in = Mock(side_effect=write_credentials)
+        monkeypatch.setattr(config_cli, "resolve_interactive_setup", sign_in)
         result = runner.invoke(
             app,
             [
@@ -1781,7 +1793,7 @@ class TestConfigInit:
                 "--path",
                 str(target),
                 "--provider",
-                "openai",
+                "codex",
                 "--force",
                 "--matrix-server",
                 "mindroom.chat",
@@ -1794,6 +1806,7 @@ class TestConfigInit:
         assert "invented-partial-value" not in result.output
         assert env_path.read_text(encoding="utf-8") == original_env
         assert target.read_bytes() == original_config
+        sign_in.assert_not_called()
         assert set(tmp_path.iterdir()) == {target, env_path}
 
     @pytest.mark.parametrize("mode", ["create", "replace", "keep"])
