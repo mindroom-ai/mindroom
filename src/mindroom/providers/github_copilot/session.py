@@ -15,8 +15,13 @@ from uuid import uuid4
 from copilot import CopilotClient, JsonRpcError, ModelPolicyState, RuntimeConnection
 from copilot.rpc import ModelsListRequest
 
-from mindroom.llm.errors import AuthenticationFailed, InvalidRequest, ProviderError, ProviderUnavailable
-from mindroom.llm.errors import ModelStageError as StageError
+from mindroom.llm.errors import (
+    AuthenticationFailed,
+    InvalidRequest,
+    ModelStageError,
+    ProviderError,
+    ProviderUnavailable,
+)
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.providers.github_copilot.options import isolated_options, verify_isolation
@@ -292,7 +297,7 @@ async def _launch(
             await verify_isolation(session, names, options.provider)
         if not runtime.disconnected:
             live = LiveSession(session, runtime.queue, names, options.provider, runtime)
-    except (StageError, ProviderError):
+    except (ModelStageError, ProviderError):
         raise
     except Exception as error:
         # Raw CLI diagnostics can include credentials, paths, or account details.
