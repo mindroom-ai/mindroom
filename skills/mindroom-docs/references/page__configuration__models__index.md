@@ -20,7 +20,7 @@ Choose a task or match the URL fragment:
   `#kimi-models-with-kimi-code-login`
 
 - Claude with a subscription: `page__configuration__models__claude-with-a-subscription.md`
-  `#claude-models-with-a-claude-subscription`
+  `#claude-models-with-a-claude-subscription` `#use-more-than-one-claude-subscription`
 
 - GitHub Copilot: `page__configuration__models__github-copilot.md`
   `#models-with-github-copilot`

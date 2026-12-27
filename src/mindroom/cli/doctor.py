@@ -672,7 +672,7 @@ def _check_single_provider(
 
 
 def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: RuntimePaths) -> tuple[int, int, int]:
-    """Check each Claude Code executable the ``claude_code`` models run. Returns (passed, failed, warnings).
+    """Check each Claude Code executable and profile pair. Returns (passed, failed, warnings).
 
     Claude Code is started as a request would start it and closed without a prompt, so the check spends nothing of
     the subscription and reads no credential.
@@ -680,23 +680,24 @@ def _check_claude_code(models: Mapping[str, ModelConfig], runtime_paths: Runtime
     from mindroom.providers.claude_code.builder import build_provider  # noqa: PLC0415 - loads the provider families
 
     passed = failed = warnings = 0
-    checked: set[str | None] = set()
+    checked: set[str] = set()
     sdk_unavailable = False
-    for model_config in models.values():
+    for name, model_config in models.items():
         try:
             provider = build_provider(
                 apply_reasoning_level(model_config),
                 runtime_paths,
                 execution_identity=None,
             )
-            if provider.cli_path in checked:
+            if provider.target.scope_key in checked:
                 continue
-            checked.add(provider.cli_path)
+            checked.add(provider.target.scope_key)
             asyncio.run(provider.preflight())
         except (ProviderError, ValueError, ImportError) as exc:
             # A process that did not start may start the next time. A refusal, a wrong setting, or a missing or
             # unfit Claude Agent SDK needs the user.
-            valid, detail = (None if isinstance(exc, ProviderError) and exc.retryable else False), str(exc)
+            valid = None if isinstance(exc, ProviderError) and exc.retryable else False
+            detail = f"{name}: {exc}"
             sdk_unavailable = isinstance(exc, ImportError)
         else:
             valid, detail = True, ""
