@@ -82,7 +82,6 @@ from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_sources import ResponseSources
-from mindroom.tool_system.declarations import ApprovalAlias
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions
@@ -2130,7 +2129,6 @@ async def test_shell_command_allowlist_only_approves_default_cwd_or_an_explicitl
     is_plugin = toolkit_name == "plugin_worker"
     assert (alias is not None) is (worker_command and not is_plugin)
     if alias is not None:
-        assert isinstance(alias, ApprovalAlias)
         assert alias.judged_as == "run_shell_command"
     explicit_workdir = {**command, "workdir": "reports"}
     for arguments in (command, {**command, "workdir": None}, explicit_workdir):

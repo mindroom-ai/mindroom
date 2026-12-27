@@ -192,14 +192,11 @@ class ApprovalAlias:
     ``judge`` returns the arguments of each call of ``judged_as`` one call amounts to, read from that call's arguments
     alone, since an approval covers exactly those: an empty list for a call that amounts to none, and None when its
     arguments cannot tell, which asks for approval whenever ``judged_as``'s rules may.
-    With ``equivalent_spellings``, the first map gets ordinary first-match evaluation, including scripts.
-    Other spellings can add requirements selected by their own arguments, but cannot relax that decision.
     """
 
     judged_as: str
     judge: Callable[[Mapping[str, object]], Sequence[Mapping[str, object]] | None]
     allow_non_resumable_passthrough: bool = False
-    equivalent_spellings: bool = False
 
 
 @dataclass(frozen=True)
@@ -276,7 +273,7 @@ class ToolMetadata:
     # that names none and runs code counts as changing them through every function.
     workspace_writers: tuple[str, ...] = ()
     # The toolkit's functions, by name, whose calls another function's approval rules judge too.
-    approval_aliases: Mapping[str, ApprovalAlias | tuple[ApprovalAlias, ...]] = field(default_factory=dict)
+    approval_aliases: Mapping[str, ApprovalAlias] = field(default_factory=dict)
     # The toolkit's action-dispatched functions whose timed approval grants bind to (tool_name, action).
     action_scoped_grants: tuple[str, ...] = ()
     # Retired function names mapped to their replacement function name, for fail-closed approval rule validation.

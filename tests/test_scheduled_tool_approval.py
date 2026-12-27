@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
+import mindroom.custom_tools.chat_ui as chat_ui_module
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.tools import offered_toolkits
@@ -67,10 +68,8 @@ from mindroom.tool_approval_grants import ANY_ARGUMENTS, EXACT_ARGUMENTS, Schedu
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.invocation import CallResult, ToolCall, ToolCallContext, run_tool_call
-from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     tool_runtime_context,
@@ -3171,46 +3170,6 @@ async def test_replacement_arguments_run_only_under_an_any_arguments_approval(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "replacement",
-    [
-        {"section": "notifications", "setting": "notificationSound"},
-        {"section": "server-accounts"},
-    ],
-    ids=["focused-tile", "new-section"],
-)
-async def test_scheduled_any_arguments_cannot_open_a_new_settings_target(
-    journal_database: Callable[[], EventJournalStore],
-    tmp_path: Path,
-    replacement: dict[str, object],
-) -> None:
-    """An existing scheduled Settings approval cannot be spent on a focused tile or new section."""
-    journal = journal_database()
-    manager = _manager(journal, tmp_path, [])
-    binding = replace(
-        _binding(),
-        toolkit_name="chat_ui",
-        tool_name="open_settings",
-        arguments_json=canonical_arguments({"section": "notifications"}),
-    )
-    try:
-        assert await manager.request_scheduled_call_approval(
-            binding,
-            approver_user_id=_REQUESTER,
-            scheduled_for_text="9:00 AM EDT",
-            any_arguments_offered=True,
-        )
-        assert (await _decide(manager, "approved", scheduled_scope=ANY_ARGUMENTS)).consumed
-        assert await _arm(manager) == "armed"
-        agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
-        result = await _run(manager, agent, arguments_json=canonical_arguments(replacement))
-        assert "only the stored arguments" in _failed_answer(result)
-        assert await _binding_column(journal, "consumed_at_ns") is None
-    finally:
-        await manager.shutdown()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("fired", [True, False], ids=["after-its-time", "before-its-time"])
 async def test_unapproved_call_offers_the_ordinary_way_only_once_its_time_has_come(
     journal_database: Callable[[], EventJournalStore],
@@ -3443,98 +3402,55 @@ async def test_misspelled_argument_is_refused_when_scheduling() -> None:
 
 
 _CHAT_NAVIGATION_SCHEDULE_CASES = (
-    pytest.param("open_settings", '{"section": "notifcations"}', None, "current parameters", id="misspelled-section"),
     pytest.param(
-        "open_settings",
-        '{"section": "notifications", "setting": "messageSpacing"}',
-        None,
+        {"destination": "room/panel/computer"},
+        "This agent has no Computer panel",
+        id="no-worker-computer",
+    ),
+    pytest.param({"destination": "room/panel/computer"}, None, id="worker-computer"),
+    pytest.param({"destination": "settings/unknown"}, "Unknown destination", id="unknown-destination"),
+    pytest.param(
+        {"destination": "settings/notifications", "params": {"setting": "messageSpacing"}},
         "Invalid destination parameters",
         id="setting-on-wrong-page",
     ),
     pytest.param(
-        "open_ui",
-        '{"destination": "settings/unknown"}',
-        None,
-        "Unknown destination",
-        id="unknown-destination",
-    ),
-    pytest.param(
-        "open_ui",
-        '{"destination": "settings/appearance"}',
-        "open_settings",
-        "open_settings destinations are excluded",
-        id="excluded-settings",
-    ),
-    pytest.param(
-        "open_ui",
-        '{"destination": "room/panel/members"}',
-        "open_panel",
-        "open_panel destinations are excluded",
-        id="excluded-panels",
-    ),
-    pytest.param(
-        "open_ui",
-        '{"destination": "room/panel/computer", "params": {"room": "!other:test"}}',
-        None,
+        {"destination": "room/panel/computer", "params": {"room": "!other:test"}},
         "must use the current room",
         id="wrong-room",
     ),
     pytest.param(
-        "open_ui",
-        '{"destination": "room/panel/computer", "params": {"thread": "$other"}}',
-        None,
+        {"destination": "room/panel/computer", "params": {"thread": "$other"}},
         "must use the current thread",
         id="wrong-thread",
     ),
     pytest.param(
-        "open_ui",
-        '{"destination": "room/panel/computer", "params": {"agent": "stranger"}}',
-        None,
+        {"destination": "room/panel/computer", "params": {"agent": "stranger"}},
         "Only this agent",
         id="wrong-agent",
     ),
     pytest.param(
-        "open_settings",
-        '{"section": "general", "setting": "messageSpacing"}',
-        None,
+        {"destination": "settings/general", "params": {"setting": "messageSpacing"}},
         None,
         id="focused-legacy-alias",
     ),
-    pytest.param(
-        "open_ui",
-        '{"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}',
-        "open_panel",
-        None,
-        id="focused-destination",
-    ),
-    pytest.param("open_panel", "{}", "open_settings", None, id="members-with-unrelated-exclusion"),
+    pytest.param({"destination": "room/panel/members"}, None, id="members"),
 )
 
 
-def _chat_navigation_agent(context: ToolRuntimeContext, excluded: str | None) -> _LiveRun:
-    toolkit = get_tool_by_name(
-        "chat_ui",
-        context.runtime_paths,
-        tool_config_overrides={"exclude_tools": [excluded]} if excluded is not None else {},
-        worker_target=None,
-        tools=builtin_tool_registry(),
-    )
-    assert isinstance(toolkit, ChatUITools)
-    return _live_agent(toolkit=toolkit, toolkit_name="chat_ui")
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool_name", "arguments_json", "excluded", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+@pytest.mark.parametrize(("arguments", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
 async def test_schedule_chat_navigation_validates_destination_before_posting_approval(
-    tool_name: str,
-    arguments_json: str,
-    excluded: str | None,
+    arguments: dict[str, object],
     error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only supported Chat navigation arguments reach the approval card."""
-    context = _tool_context(_gated_config(tool_name))
+    """Only supported Chat navigation arguments reach an ordinary scheduled approval card."""
+    context = _tool_context(_gated_config("open_ui"))
     request = AsyncMock(return_value=True)
-    agent = _chat_navigation_agent(context, excluded)
+    agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+    if error is None and arguments["destination"] == "room/panel/computer":
+        monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
 
     with (
         scheduled_call_approvals(request_scheduled_call_approval=request),
@@ -3544,30 +3460,29 @@ async def test_schedule_chat_navigation_validates_destination_before_posting_app
     ):
         await agent.call(
             "schedule_tool_call",
-            tool_name=tool_name,
-            arguments_json=arguments_json,
+            tool_name="open_ui",
+            arguments_json=json.dumps(arguments),
             execute_at="2030-01-02T09:00:00-05:00",
             description="Open Chat destination",
         )
 
     if error is None:
         request.assert_awaited_once()
-        assert request.await_args.args[0].arguments_json == canonical_arguments(json.loads(arguments_json))
-        assert request.await_args.kwargs["any_arguments_offered"] is (tool_name == "open_panel")
+        assert request.await_args.args[0].arguments_json == canonical_arguments(arguments)
+        assert request.await_args.kwargs["any_arguments_offered"] is True
     else:
         request.assert_not_awaited()
         context.client.room_put_state.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool_name", "arguments_json", "excluded", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
+@pytest.mark.parametrize(("arguments", "error"), _CHAT_NAVIGATION_SCHEDULE_CASES)
 async def test_scheduled_chat_navigation_validates_destination_before_spending_approval(
     journal_database: Callable[[], EventJournalStore],
     tmp_path: Path,
-    tool_name: str,
-    arguments_json: str,
-    excluded: str | None,
+    arguments: dict[str, object],
     error: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Valid stored calls send once, and invalid stored arguments leave their approval untouched."""
     journal = journal_database()
@@ -3579,26 +3494,29 @@ async def test_scheduled_chat_navigation_validates_destination_before_spending_a
         requester_id=_REQUESTER,
         agent_name="general",
     )
+    destination = arguments["destination"]
+    if error is None and destination == "room/panel/computer":
+        monkeypatch.setattr(chat_ui_module, "worker_computer_provider", lambda *_: "browser")
     binding = replace(
         _binding(),
         agent_name=context.agent_name,
         toolkit_name="chat_ui",
-        tool_name=tool_name,
-        arguments_json=canonical_arguments(json.loads(arguments_json)),
+        tool_name="open_ui",
+        arguments_json=canonical_arguments(arguments),
     )
     try:
         assert await manager.request_scheduled_call_approval(
             binding,
             approver_user_id=_REQUESTER,
             scheduled_for_text="9:00 AM EDT",
-            any_arguments_offered=False,
+            any_arguments_offered=True,
         )
-        # An exact-only card has no scope picker; a plain approval must arm the stored arguments only.
-        assert (await _decide(manager, "approved")).consumed
+        assert (await _decide(manager, "approved", scheduled_scope=ANY_ARGUMENTS)).consumed
         assert await _arm(manager) == "armed"
-        assert await _binding_column(journal, "armed_scope") == EXACT_ARGUMENTS
+        assert await _binding_column(journal, "armed_scope") == ANY_ARGUMENTS
 
-        result = await _run(manager, _chat_navigation_agent(context, excluded), context=context)
+        agent = _live_agent(toolkit=ChatUITools(), toolkit_name="chat_ui")
+        result = await _run(manager, agent, context=context)
 
         if error is None:
             assert isinstance(result, str)
@@ -3608,9 +3526,11 @@ async def test_scheduled_chat_navigation_validates_destination_before_spending_a
             context.client.room_send.assert_awaited_once()
             action = sent_chat_ui_content(context)["io.mindroom.ui_action"]
             assert isinstance(action, dict)
-            if tool_name == "open_panel":
+            if destination == "room/panel/members":
                 assert action["action"] == "open_panel"
                 assert action["panel"] == "members"
+            elif destination == "room/panel/computer":
+                assert action["action"] == "show_computer"
             else:
                 assert action["destination"] == "settings/appearance"
                 assert action["params"] == {"setting": "messageSpacing"}

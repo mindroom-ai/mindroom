@@ -18,7 +18,7 @@ from mindroom.approval.inbound import _parse_approval_response_event
 from mindroom.approval.manager import ApprovalManager
 from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
-from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, scheduled_call_offers_any_arguments
+from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
@@ -53,7 +53,6 @@ from mindroom.tool_approval_grants import (
     is_current_grant_operation,
 )
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.approval_card_helpers import (
     card_content,
     card_is_terminal,
@@ -650,85 +649,6 @@ async def test_republished_receipt_aliases_remain_terminal(
         continuation = await journal.principal("agent@code").approvals.approval_continuation("subsequent")
         assert continuation is not None
         assert continuation.calls[0].decision.value == "approved"
-    finally:
-        await manager.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "first_args", "next_args"),
-    [
-        (
-            "open_ui",
-            {"destination": "settings/notifications", "params": {"setting": "notificationSound"}},
-            {"destination": "settings/notifications", "params": {"setting": "notifyRoomMention"}},
-        ),
-        (
-            "open_settings",
-            {"section": "notifications"},
-            {"section": "notifications", "setting": "notificationSound"},
-        ),
-        ("open_settings", {"section": "notifications"}, {"section": "server-accounts"}),
-    ],
-)
-async def test_chat_navigation_grants_do_not_cover_new_settings_targets(
-    journal_database: Callable[[], EventJournalStore],
-    tmp_path: Path,
-    tool_name: str,
-    first_args: dict[str, object],
-    next_args: dict[str, object],
-) -> None:
-    """Existing Settings grants cannot cover new pages or focused tiles."""
-    journal = journal_database()
-    manager = _manager(journal, tmp_path)
-    config = Config()
-    tools = builtin_tool_registry()
-
-    async def card(name: str, arguments: dict[str, object], *, timed: bool) -> str:
-        tool = ToolExecution(
-            tool_call_id=f"call-{name}",
-            tool_name=tool_name,
-            tool_args=arguments,
-            requires_confirmation=True,
-            approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
-        )
-        call = ApprovalCall(
-            tool_call_id=f"call-{name}",
-            tool_name=tool_name,
-            invoking_agent="code",
-            toolkit_name="chat_ui",
-            expires_at_ns=9_000_000_000_000_000_000,
-        )
-        operation = timed_grant_operation(config, tool, call, tools=tools)
-        assert (operation is not None) is timed
-        return await _card(
-            journal,
-            manager,
-            name,
-            tool_name=tool_name,
-            arguments=arguments,
-            operation=None,
-            grant_op=operation,
-        )
-
-    try:
-        timed = tool_name == "open_settings"
-        first = await card("first", first_args, timed=timed)
-        store = journal.principal("router@shared")
-        first_card = await pending_card(store.approvals, room_id="!room:test", card_event_id=first)
-        assert first_card is not None
-        assert ("auto_approve_options" in await card_content(store, first_card)) is timed
-        if not timed:
-            assert not (await _approve(manager, first)).consumed
-        assert (await _approve(manager, first, seconds=600 if timed else None)).consumed
-        second = await card("second", next_args, timed=False)
-        second_card = await pending_card(store.approvals, room_id="!room:test", card_event_id=second)
-        assert second_card is not None
-        assert "auto_approve_options" not in await card_content(store, second_card)
-        assert await _call_row(journal, "second") == (None, None)
-        if timed:
-            await card("plain", {"section": "general"}, timed=True)
-            assert await _call_row(journal, "plain") == ("approved", "@human:test")
     finally:
         await manager.shutdown()
 
@@ -1464,6 +1384,8 @@ def test_action_dispatched_scheduled_calls_never_offer_any_arguments(
     action: str,
 ) -> None:
     """Action-dispatched tools cannot offer any-arguments scheduled approvals that could switch actions."""
+    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
+
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
     assert (
         scheduled_call_offers_any_arguments(
@@ -1495,6 +1417,7 @@ def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
     values: tuple[str, str, str],
 ) -> None:
     """Wave 5 dispatch-scoped tools bind per (toolkit_name, value) without hijacking other toolkits."""
+    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.tool_system.registry import builtin_tool_registry  # noqa: PLC0415
 
     config = Config()
@@ -1556,56 +1479,6 @@ def test_toolkit_scoped_dispatch_grant_operation_binds_to_owner_and_value(
             toolkit_name="other_toolkit",
         )
         is True
-    )
-
-
-@pytest.mark.parametrize("toolkit", [None, "chat_ui", "other_toolkit"])
-@pytest.mark.parametrize(
-    ("tool_name", "arguments", "chat_ui_exact"),
-    [
-        ("open_ui", {"destination": "room/panel/computer"}, True),
-        ("open_ui", {"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}, True),
-        ("open_ui", {"destination": "invalid"}, True),
-        ("open_settings", {"setting": "messageSpacing"}, True),
-        ("open_settings", {"section": "server-accounts"}, True),
-        ("open_settings", {"section": "invalid"}, True),
-        ("open_settings", {"section": None}, True),
-        ("open_settings", {"section": "appearance"}, False),
-        ("open_settings", {"section": "general"}, False),
-        ("open_settings", {"section": "account"}, False),
-        ("open_settings", {"section": "notifications"}, False),
-        ("open_settings", {"section": "devices"}, False),
-        ("open_settings", {"section": "emojis-stickers"}, False),
-        ("open_settings", {"section": "developer"}, False),
-        ("open_settings", {"section": "about"}, False),
-        ("open_settings", {"setting": None}, False),
-    ],
-)
-def test_chat_navigation_timed_and_scheduled_grants_share_exact_call_exclusions(
-    toolkit: str | None,
-    tool_name: str,
-    arguments: dict[str, object],
-    *,
-    chat_ui_exact: bool,
-) -> None:
-    """Only new Chat navigation targets disallow timed or any-arguments consent."""
-    config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
-    registry = builtin_tool_registry()
-    eligible = toolkit == "other_toolkit" or not chat_ui_exact
-    operation = grant_operation(config, tool_name, arguments, tools=registry, toolkit_name=toolkit)
-    assert (operation is not None) is eligible
-    assert (
-        scheduled_call_offers_any_arguments(
-            config,
-            tool_name,
-            arguments,
-            requester_id="@alice:example.org",
-            approver_id="@alice:example.org",
-            authored_confirmation=False,
-            tools=registry,
-            toolkit_name=toolkit,
-        )
-        is eligible
     )
 
 
@@ -2260,6 +2133,7 @@ async def test_plugin_action_scoped_grants_scope_timed_approvals_per_action(
     tmp_path: Path,
 ) -> None:
     """Plugin tools declaring action_scoped_grants bind timed grants to (tool_name, action)."""
+    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.tool_system.plugins import refresh_plugins  # noqa: PLC0415
 
     plugin_root = _write_consolidated_plugin(tmp_path)
@@ -2360,6 +2234,7 @@ async def test_plugin_action_scoped_grants_scope_timed_approvals_per_action(
 
 def test_plugin_action_scoped_grants_stay_isolated_to_owning_toolkit(tmp_path: Path) -> None:
     """A plugin's action_scoped_grants must not affect a same-named tool owned by another toolkit."""
+    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.tool_system.plugins import refresh_plugins  # noqa: PLC0415
 
     plugin_root = _write_consolidated_plugin(
@@ -3265,7 +3140,6 @@ async def _card(
     operation: str | None = "binding:shell",
     grant_op: ApprovalOperation | None = None,
     command: object = None,
-    arguments: dict[str, object] | None = None,
     expires_at_ns: int = 9_000_000_000_000_000_000,
 ) -> str:
     responder = journal.principal(journal_principal_id("agent", agent))
@@ -3311,7 +3185,7 @@ async def _card(
         response_event_id=continuation.response_event_id,
         tool_call_id="call-" + name,
         tool_name=tool_name,
-        arguments={"command": name if command is None else command} if arguments is None else arguments,
+        arguments={"command": name if command is None else command},
         room_id="!room:test",
         requester_id=requester,
         approver_user_id=requester,
@@ -4452,6 +4326,8 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
 
 def test_attachment_action_scoped_grants_when_implied_by_matrix_message_and_openclaw_compat() -> None:
     """Action-scoped grants and scheduled_any_arguments stay per-action when attachments is implied or preset."""
+    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
+
     config = Config.model_validate({"tool_approval": {"scheduled_any_arguments": True}})
     registry = builtin_tool_registry()
 
@@ -4788,6 +4664,7 @@ def test_attachments_exclude_view_file_override_loads_cleanly(tmp_path: Path) ->
 
 def test_runtime_crud_action_scoped_grants_and_fail_closed_migration(tmp_path: Path) -> None:
     """Consolidated runtime/session/thread CRUD tools enforce action-scoped grants, wildcard scripts, and filter migration."""
+    from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments  # noqa: PLC0415
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
 
     registry = builtin_tool_registry()

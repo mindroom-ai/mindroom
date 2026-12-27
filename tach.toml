@@ -5435,12 +5435,13 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.turn_restrictions",
     "mindroom.tool_system.context_scope",
+    "mindroom.worker_computer.provider",
 ]
 
 [[modules]]
 path = "mindroom.custom_tools.ui_destinations"
 depends_on = ["mindroom.matrix.ui_destination_links"]
-visibility = ["mindroom.custom_tools.chat_ui", "mindroom.tool_approval_grants", "mindroom.tools.chat_ui"]
+visibility = ["mindroom.custom_tools.chat_ui"]
 
 [[modules]]
 path = "mindroom.custom_tools.matrix_user_authority"
@@ -14184,7 +14185,6 @@ expose = [
     "effective_tool_approval_policy",
     "evaluate_tool_approval",
     "human_gate",
-    "non_resumable_passthrough_alias",
     "resolve_tool_approval_approver",
     "scheduled_call_offers_any_arguments",
     "tool_may_require_approval",
@@ -16170,6 +16170,7 @@ visibility = ["mindroom.config.runtime", "mindroom.worker_computer.provider"]
 path = "mindroom.worker_computer.provider"
 depends_on = ["mindroom.tool_system.computer_provider", "mindroom.worker_computer.sessions"]
 visibility = [
+    "mindroom.custom_tools.chat_ui",
     "mindroom.custom_tools.computer_announcement",
     "mindroom.orchestration.computer_runtime",
     "mindroom.orchestration.server_state",
@@ -19717,12 +19718,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tools.chat_ui"
-depends_on = [
-    "mindroom.custom_tools.chat_ui",
-    "mindroom.custom_tools.ui_destinations",
-    "mindroom.tool_system.declarations",
-    "mindroom.tool_system.registration",
-]
+depends_on = ["mindroom.custom_tools.chat_ui", "mindroom.tool_system.declarations", "mindroom.tool_system.registration"]
 
 [[modules]]
 path = "mindroom.tools.claude_agent"
@@ -23117,7 +23113,6 @@ depends_on = [
     "mindroom.config.models",
     "mindroom.config.tool_aliases",
     "mindroom.credentials.manager",
-    "mindroom.custom_tools.ui_destinations",
     "mindroom.mcp.config",
     "mindroom.reactive_triggers.authoring",
     "mindroom.tool_system.placement",

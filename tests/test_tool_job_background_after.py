@@ -863,15 +863,9 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
             "call_tool",
             "attachment",
             "run_shell_command",
-            "open_settings",
-            "open_panel",
         ):
             assert "background_after" in projected[shown].parameters["properties"]
             assert "background_after" not in projected[shown].parameters.get("required", [])
-
-        for name in ("open_settings", "open_panel"):
-            assert projected[name].parameters["properties"]["background_after"] == background_after_schema(None)
-        assert projected["open_panel"].parameters["properties"]["panel"]["enum"] == ["members", "computer"]
 
         approved_calls: list[str] = []
 

@@ -15,7 +15,6 @@ from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.models import TOOL_PRESETS, ToolConfigEntry
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
-from mindroom.custom_tools.ui_destinations import settings_destination_call, validate_ui_destination
 from mindroom.mcp.config import resolved_mcp_tool_prefix
 from mindroom.reactive_triggers.authoring import is_script_check_write
 from mindroom.tool_system.placement import primary_owns_tool_settings
@@ -44,7 +43,6 @@ __all__ = [
     "grant_operation",
     "is_current_grant_operation",
     "is_shell_toolkit",
-    "requires_exact_chat_navigation_approval",
     "requires_exact_worker_approval",
     "valid_auto_approve_seconds",
 ]
@@ -333,34 +331,11 @@ def _browser_targets_computer(
     )
 
 
-def requires_exact_chat_navigation_approval(
-    config: Config,
-    tool_name: str,
-    arguments: dict[str, object],
-    toolkit_name: str | None,
-) -> bool:
-    """Keep broad Chat navigation approvals within the original unfocused Settings pages."""
-    if tool_name not in {"open_ui", "open_settings"} or (
-        toolkit_name is not None and "chat_ui" not in _candidate_toolkits(config, toolkit_name)
-    ):
-        return False
-    section = arguments.get("section", "general")
-    if tool_name == "open_ui" or arguments.get("setting") is not None or not isinstance(section, str):
-        return True
-    try:
-        wire = validate_ui_destination(*settings_destination_call(section)).wire
-    except ValueError:
-        return True
-    return wire is None or wire.legacy_action != "open_settings"
-
-
-def _grant_excluded(config: Config, tool_name: str, arguments: dict[str, object], toolkit_name: str | None) -> bool:
+def _grant_excluded(tool_name: str, arguments: dict[str, object], toolkit_name: str | None) -> bool:
     if tool_name == "run_worker_command" and (not toolkit_name or is_shell_toolkit(toolkit_name)):
         return True
     # Pairings can change without changing an operation's config binding, even for an explicit computer selector.
     if tool_name in _DESKTOP_GRANT_EXCLUSIONS:
-        return True
-    if requires_exact_chat_navigation_approval(config, tool_name, arguments, toolkit_name):
         return True
     # Creating or replacing scheduled Python must never receive a timed grant, even without a registry.
     if tool_name == "triggers_write":
@@ -381,7 +356,7 @@ def grant_operation(
     requester_id: str | None = None,
 ) -> ApprovalOperation | None:
     """Bind a concrete tool operation, including generic MCP dispatch targets and action-dispatched tools."""
-    if _grant_excluded(config, tool_name, arguments, toolkit_name) or (
+    if _grant_excluded(tool_name, arguments, toolkit_name) or (
         tool_name in BROWSER_FUNCTION_NAMES
         and _browser_targets_computer(
             config,

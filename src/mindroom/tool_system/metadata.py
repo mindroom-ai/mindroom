@@ -339,7 +339,6 @@ def get_tool_by_name(
         )
         configure_toolkit_functions(
             toolkit,
-            excluded=exclude_tools or (),
             offered=offered,
             output_files=output_file_policy,
             to_worker=worker_stand_ins(

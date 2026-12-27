@@ -33,8 +33,8 @@ from mindroom.approval.tool_approval import (
     ToolApprovalScriptError,
     approval_policy_names,
     evaluate_tool_approval,
-    non_resumable_passthrough_alias,
     tool_may_require_approval,
+    toolkit_approval_alias,
 )
 from mindroom.config.judgment_resolution import participation
 from mindroom.config.models import EffectiveToolConfig
@@ -940,8 +940,12 @@ def _apply_tool_approval_capability(
             return None
         if not may_gate:
             return function
-        alias = non_resumable_passthrough_alias(config, tools, registered_tool_name, function.name)
-        return _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias) if alias is not None else None
+        alias = toolkit_approval_alias(config, tools, registered_tool_name, function.name)
+        return (
+            _wrap_non_resumable_alias_entrypoint(function, config=config, alias=alias)
+            if alias is not None and alias.allow_non_resumable_passthrough
+            else None
+        )
 
     def offered(function: ToolFunction) -> ToolFunction | None:
         if function.require_explicit_approval and job_owns_execution():

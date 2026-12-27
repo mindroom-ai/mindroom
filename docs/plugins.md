@@ -224,9 +224,6 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](hooks.md) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-
-Plugin API 1.75 adds tuples of [approval aliases](#approval-aliases) and the optional `ApprovalAlias.equivalent_spellings` flag.
-
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
 
 Plugin API 1.73 adds [model request and answer hooks](hooks.md#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](hooks.md#gate).
@@ -444,7 +441,7 @@ See [Security Posture](architecture/security-posture.md#file-access) for how eac
 | `workspace_writers` | tuple of strings | `()` | The functions that change files in the agent's workspace, by writing them or by running code there, which decide `files` as [Workspace Files](workspace-files.md#who-may-open-and-change-a-workspace) describes; a tool that names none counts every function when it sets `executes_code`; a plugin that passes it states `"mindroom_plugin_api": "1.19"` |
 | `supports_toolkit_filters` | bool | `True` | Accept the [`include_tools` and `exclude_tools`](tools/index.md#filtering-toolkit-functions) inline overrides |
 | `worker_inert_agent_functions` | tuple of strings | `()` | Legacy metadata field retained for compatibility; native tool functions cannot accept an `agent` parameter |
-| `approval_aliases` | mapping of function name to `ApprovalAlias` or a tuple of `ApprovalAlias` | `None` | Functions whose calls other functions' approval rules judge too (see [Approval aliases](#approval-aliases)) |
+| `approval_aliases` | dict of function name to `ApprovalAlias` | `None` | Functions whose calls another function's approval rules judge too (see [Approval aliases](#approval-aliases)) |
 | `action_scoped_grants` | sequence of strings | `()` | Action-dispatched function names whose timed approval grants bind to `(tool_name, action)` instead of only `tool_name` (and whose scheduled calls never offer approving any arguments); a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `retired_functions` | dict of retired name to replacement name | `None` | Retired function names mapped to their replacement function name so config validation fails closed when `tool_approval.rules` still decides a retired name differently from its replacement; a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `function_action_toggles` | mapping of function name to tuple of setting names | `None` | Omit a function from the settings preview if all its constructor action toggles are off and `all` is not set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
@@ -500,17 +497,6 @@ def lines_tools() -> type[LineTools]:
 A call then needs approval when its own rules ask for it or when the `judged_as` rules would ask about any call `judge` returns, so a rule that auto-approves `run_line` does not lift a `run_shell_command` rule.
 `judge` reads only the call's arguments, since an approval covers exactly those: return an empty list for a call that amounts to no call of `judged_as`, and `None` when the arguments cannot tell, which asks whenever the `judged_as` rules may ask.
 The returned calls are judged by the `judged_as` function's own rules, never by an alias of its own, and an alias applies only to the toolkit that declares it.
-
-To apply multiple aliases to one function, map its name to a tuple of `ApprovalAlias` objects; each can require approval, but none can waive a requirement from another alias.
-An alias that names a different function cannot waive a requirement from the called function's own rules.
-Set `equivalent_spellings=True` (default `False`) when `judge` returns different argument spellings of the same call rather than separate calls.
-The first mapping follows normal first-match rule evaluation, including approval scripts.
-When `judged_as` names the called function itself, the first mapping becomes the input to its own rules, so a filtered `auto_approve` rule can match before a catchall that would have required approval on the original arguments.
-Return the original arguments first to preserve their first-match decision.
-A later spelling cannot relax that decision and can only add an approval requirement if it selects a different argument-filtered `require_approval` or script rule.
-A script selected only by a later spelling is not run; the call requires approval instead.
-Plugins using a tuple or setting `equivalent_spellings` declare `"mindroom_plugin_api": "1.75"` in their manifest.
-
 Each key must name one of the toolkit's functions: a toolkit with an alias for any other name fails to build, and the log names the alias.
 When an option can turn an aliased function off, pass every function the toolkit can offer as `function_names` to `register_tool_with_metadata`, so the toolkit still builds without it.
 In a [background script](tools/background-scripts.md#which-tools-a-script-can-call-and-when-it-needs-approval), listing the toolkit in `allowed_tools` does not pre-approve the `judged_as` function: unless a toolkit with that function is pre-approved for the same script, a call asks whenever `judge` returns a call that no rule auto-approves or lets through.

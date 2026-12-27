@@ -9,7 +9,6 @@ import json
 import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import partial
 from typing import TYPE_CHECKING, Literal, get_args
 from urllib.parse import quote
 
@@ -17,12 +16,7 @@ import nio
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
-from mindroom.custom_tools.ui_destinations import (
-    search_ui_destinations,
-    settings_destination_call,
-    ui_settings_sections,
-    validate_ui_destination,
-)
+from mindroom.custom_tools.ui_destinations import search_ui_destinations, validate_ui_destination
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
@@ -42,6 +36,7 @@ from mindroom.reply_scope import current_span
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
+from mindroom.worker_computer.provider import worker_computer_provider
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Mapping
@@ -55,7 +50,6 @@ if TYPE_CHECKING:
 
 __all__ = ["ChatUITools", "show_computer_once"]
 
-_SidePanel = Literal["members", "computer"]
 # The libraries MindRoom Chat serves to canvas pages itself.
 _CanvasLibrary = Literal["chartjs", "d3", "mermaid", "katex"]
 
@@ -101,9 +95,10 @@ _CANVAS_EXAMPLES_HINT = (
     "When explaining something users could better understand by experimenting, "
     "embed interactive examples directly alongside the explanation using `show_canvas`."
 )
-# Added only when the agent has both show_canvas and open_panel.
+# Added only when the agent is offered both show_canvas and open_ui.
 _REAL_WEBSITE_HINT = (
-    "To show a real website, open it in your worker browser (first call shows the Computer panel); a canvas cannot."
+    "To show a real website, open it in your worker browser (first call shows the Computer panel if available); "
+    "a canvas cannot."
 )
 # Only for agents whose operator says the user's Chat allows libraries; where it does not, such pages break.
 _CANVAS_LIBRARIES_HINT = (
@@ -214,7 +209,7 @@ class ChatUITools(Toolkit):
         self._file_access = file_access
         self._canvas_libraries = enable_canvas_libraries
         self._canvas_remote_assets = enable_canvas_remote_assets
-        tools: list[Callable[..., Awaitable[str]]] = [self.find_ui, self.open_ui, self.open_settings, self.open_panel]
+        tools: list[Callable[..., Awaitable[str]]] = [self.find_ui, self.open_ui]
         # Canvases are opt-in, like Chat's own switch, so existing chat_ui agents do not send pages
         # their users' clients refuse to show.
         if enable_show_canvas:
@@ -222,18 +217,11 @@ class ChatUITools(Toolkit):
         super().__init__(name="chat_ui", tools=tools)
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Offer Settings sections, scheduler rejection checks, and redirected canvas state reads."""
+        """Offer scheduler rejection checks and redirected canvas state reads."""
         if function.name == "read_canvas_state":
             return replace(function, offer_output_path=True)
-        if function.name == "open_settings":
-            properties = function.parameters["properties"]
-            properties = {**properties, "section": {**properties["section"], "enum": ui_settings_sections()}}
-            function = replace(function, parameters={**function.parameters, "properties": properties})
-        if function.name in {"open_ui", "open_settings", "open_panel"}:
-            return replace(
-                function,
-                scheduled_call_rejection=partial(self._scheduled_destination_rejection, function.name),
-            )
+        if function.name == "open_ui":
+            return replace(function, scheduled_call_rejection=self._scheduled_destination_rejection)
         return function
 
     @property
@@ -249,7 +237,7 @@ class ChatUITools(Toolkit):
             lines.append("Use find_ui to include copyable in-app links in ordinary replies.")
         if "show_canvas" in enabled:
             lines.append(_CANVAS_EXAMPLES_HINT)
-            if "open_panel" in enabled:
+            if "open_ui" in enabled:
                 lines.append(_REAL_WEBSITE_HINT)
             if "read_canvas_state" in enabled:
                 lines.append("Use read_canvas_state to read state from canvases shown with share_state=true.")
@@ -467,82 +455,46 @@ class ChatUITools(Toolkit):
 
     @tool(offer_background_after=False)
     async def open_ui(self, destination: str, params: dict[str, str] | None = None) -> str:
-        """Ask Chat to open a destination now for the requester. No settings change. Success = request sent, not opened.
+        """Request a Chat view without changing settings. Success means sent, not opened.
+
+        Common IDs: settings/account, connections/models, room/panel/members, room/panel/computer.
+        The first live worker browser call shows Computer if available; reopen only in a later reply.
+        If the user has control, wait for handback.
 
         Args:
-            destination: Chat destination ID, not its URL.
-            params: String parameters for this destination.
+            destination: Chat destination ID, not a URL.
+            params: Optional string parameters.
 
         """
-        return await self._open_destination("open_ui", {"destination": destination, "params": params})
-
-    async def open_settings(self, section: str = "general", setting: str | None = None) -> str:
-        """Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened."""
-        return await self._open_destination("open_settings", {"section": section, "setting": setting})
-
-    async def open_panel(self, panel: _SidePanel = "members") -> str:
-        """Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.
-
-        Args:
-            panel: members or computer.
-
-        """
-        return await self._open_destination("open_panel", {"panel": panel})
-
-    async def _open_destination(self, source: str, arguments: Mapping[str, object]) -> str:
         try:
-            resolved, action = self._resolve_destination(source, arguments)
+            resolved = validate_ui_destination(destination, params)
         except ValueError as exc:
-            return self._payload("error", action=source, message=str(exc))
+            return self._payload("error", action="open_ui", message=str(exc))
 
+        action = resolved.wire.legacy_action if resolved.wire is not None else "open_destination"
         validated = self._validated_context(action)
         if isinstance(validated, str):
             return validated
         context, requester_id = validated
         values = self._destination_params_for_context(resolved, context)
         if isinstance(values, str):
-            return self._payload("error", action=source, message=values)
+            return self._payload("error", action="open_ui", message=values)
         if action == "show_computer":
             return await self._show_computer(context, requester_id)
         body, action_fields = self._destination_notice(resolved, values)
         return await self._send_validated_action(context, requester_id, action, body, action_fields)
 
-    def _resolve_destination(self, source: str, arguments: Mapping[str, object]) -> tuple[ValidatedDestination, str]:
-        destination, params = arguments.get("destination"), arguments.get("params")
-        if source == "open_settings":
-            section = arguments.get("section", "general")
-            if not isinstance(section, str):
-                msg = "Use a Settings section name."
-                raise ValueError(msg)
-            destination, params = settings_destination_call(section, arguments.get("setting"))
-        elif source == "open_panel":
-            destination, params = f"room/panel/{arguments.get('panel', 'members')}", None
-        resolved = validate_ui_destination(destination, params)
-        action = resolved.wire.legacy_action if resolved.wire is not None else "open_destination"
-        self._check_destination_offered(resolved, source, action)
-        return resolved, action
-
+    @staticmethod
     def _scheduled_destination_rejection(
-        self,
-        source: str,
         context: ToolRuntimeContext,
         arguments: Mapping[str, object],
     ) -> str | None:
         try:
-            resolved, _ = self._resolve_destination(source, arguments)
+            resolved = validate_ui_destination(arguments.get("destination"), arguments.get("params"))
         except ValueError as exc:
             return str(exc).removesuffix(".")
-        values = self._destination_params_for_context(resolved, context)
+        values = ChatUITools._destination_params_for_context(resolved, context)
         return values.removesuffix(".") if isinstance(values, str) else None
-
-    def _check_destination_offered(self, resolved: ValidatedDestination, source: str, action: str) -> None:
-        if source == "open_panel" and action == "open_destination":
-            msg = "Use open_ui for other panels."
-            raise ValueError(msg)
-        finishing = self.function_finishing
-        if finishing is not None and resolved.legacy_tool in finishing.excluded:
-            msg = f"{resolved.legacy_tool} destinations are excluded."
-            raise ValueError(msg)
 
     @staticmethod
     def _destination_params_for_context(
@@ -554,12 +506,11 @@ class ChatUITools(Toolkit):
             for key, identity in (("room", context.room_id), ("thread", context.resolved_thread_id)):
                 if key in values and values.pop(key) != identity:
                     return f"Destination must use the current {key}."
-        if (
-            resolved.destination == "room/panel/computer"
-            and "agent" in values
-            and values["agent"] not in {context.agent_name, context.client.user_id}
-        ):
-            return "Only this agent's Computer panel can be opened."
+        if resolved.destination == "room/panel/computer":
+            if "agent" in values and values["agent"] not in {context.agent_name, context.client.user_id}:
+                return "Only this agent's Computer panel can be opened."
+            if worker_computer_provider(context.agent_name, context.current_config, context.runtime_paths) is None:
+                return "This agent has no Computer panel."
         return values
 
     @staticmethod

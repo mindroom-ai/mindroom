@@ -214,76 +214,14 @@
           }
         },
         {
-          "name": "open_panel",
-          "description": "Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.",
-          "parameters": {
-            "type": "object",
-            "properties": {
-              "panel": {
-                "type": "string",
-                "enum": [
-                  "members",
-                  "computer"
-                ],
-                "description": "members or computer."
-              }
-            },
-            "required": []
-          }
-        },
-        {
-          "name": "open_settings",
-          "description": "Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened.",
-          "parameters": {
-            "type": "object",
-            "properties": {
-              "section": {
-                "type": "string",
-                "enum": [
-                  "about",
-                  "account",
-                  "appearance",
-                  "apple-watch",
-                  "archived-rooms",
-                  "chats",
-                  "computers",
-                  "connections",
-                  "developer",
-                  "developer-tools",
-                  "devices",
-                  "emojis-stickers",
-                  "general",
-                  "language",
-                  "local-mindroom",
-                  "mac",
-                  "mindroom",
-                  "mindroom.local-mindroom",
-                  "notifications",
-                  "plugins",
-                  "privacy",
-                  "server-accounts",
-                  "shell",
-                  "sidebar",
-                  "storage",
-                  "thisMac"
-                ]
-              },
-              "setting": {
-                "type": "string"
-              }
-            },
-            "required": []
-          }
-        },
-        {
           "name": "open_ui",
-          "description": "Ask Chat to open a destination now for the requester. No settings change. Success = request sent, not opened.",
+          "description": "Request a Chat view without changing settings. Success means sent, not opened.\nCommon IDs: settings/account, connections/models, room/panel/members, room/panel/computer.\nThe first live worker browser call shows Computer if available; reopen only in a later reply.\nIf the user has control, wait for handback.",
           "parameters": {
             "type": "object",
             "properties": {
               "destination": {
                 "type": "string",
-                "description": "Chat destination ID, not its URL."
+                "description": "Chat destination ID, not a URL."
               },
               "params": {
                 "type": "object",
@@ -293,7 +231,7 @@
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "String parameters for this destination."
+                "description": "Optional string parameters."
               }
             },
             "required": [
@@ -715,76 +653,14 @@
           }
         },
         {
-          "name": "open_panel",
-          "description": "Show Members or the agent's Computer in Chat. The first live worker browser call shows Computer automatically; reopen only in a later reply. If the user takes control, wait for handback. Success = request sent, not opened.",
-          "parameters": {
-            "type": "object",
-            "properties": {
-              "panel": {
-                "type": "string",
-                "enum": [
-                  "members",
-                  "computer"
-                ],
-                "description": "members or computer."
-              }
-            },
-            "required": []
-          }
-        },
-        {
-          "name": "open_settings",
-          "description": "Open Chat Settings and optionally focus a setting without changing it. Common sections: general (default), account, notifications. Success = request sent, not opened.",
-          "parameters": {
-            "type": "object",
-            "properties": {
-              "section": {
-                "type": "string",
-                "enum": [
-                  "about",
-                  "account",
-                  "appearance",
-                  "apple-watch",
-                  "archived-rooms",
-                  "chats",
-                  "computers",
-                  "connections",
-                  "developer",
-                  "developer-tools",
-                  "devices",
-                  "emojis-stickers",
-                  "general",
-                  "language",
-                  "local-mindroom",
-                  "mac",
-                  "mindroom",
-                  "mindroom.local-mindroom",
-                  "notifications",
-                  "plugins",
-                  "privacy",
-                  "server-accounts",
-                  "shell",
-                  "sidebar",
-                  "storage",
-                  "thisMac"
-                ]
-              },
-              "setting": {
-                "type": "string"
-              }
-            },
-            "required": []
-          }
-        },
-        {
           "name": "open_ui",
-          "description": "Ask Chat to open a destination now for the requester. No settings change. Success = request sent, not opened.",
+          "description": "Request a Chat view without changing settings. Success means sent, not opened.\nCommon IDs: settings/account, connections/models, room/panel/members, room/panel/computer.\nThe first live worker browser call shows Computer if available; reopen only in a later reply.\nIf the user has control, wait for handback.",
           "parameters": {
             "type": "object",
             "properties": {
               "destination": {
                 "type": "string",
-                "description": "Chat destination ID, not its URL."
+                "description": "Chat destination ID, not a URL."
               },
               "params": {
                 "type": "object",
@@ -794,7 +670,7 @@
                 "additionalProperties": {
                   "type": "string"
                 },
-                "description": "String parameters for this destination."
+                "description": "Optional string parameters."
               }
             },
             "required": [

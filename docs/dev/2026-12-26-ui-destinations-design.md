@@ -47,7 +47,7 @@ When a `room/*` link omits `room` and no room is mounted, Chat refuses honestly 
 The backend never hardcodes a duplicate destination list in Python.
 Chat exports a deterministic public JSON catalog (`ui-destinations-catalog-v1.json`, `schema_version: 1`) directly from its TypeScript destination definitions and English locale resources (`src/app/i18n/englishResources.ts`).
 Chat unit tests and `node scripts/export-ui-destinations-catalog.mjs --check` enforce byte-for-byte freshness of Chat's committed snapshot against live declarations, and the script supports syncing directly to a backend checkout (`--out`).
-The backend packages the checked-in copy at `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, loads it via `importlib.resources`, validates its schema into frozen dataclasses, and serves both discovery (`find_ui`) and validation (`open_ui`, `open_settings`, `open_panel`) from it without runtime network calls or new services.
+The backend packages the checked-in copy at `src/mindroom/custom_tools/ui_destinations_catalog_v1.json`, loads it via `importlib.resources`, validates its schema into frozen dataclasses, and serves both discovery (`find_ui`) and validation (`open_ui`) from it without runtime network calls or new services.
 
 Cross-repo contract CI (`sharedFixturesParity.test.ts` and `chatUiBackendContract.test.ts`) validates compatibility rather than rigid byte equality across repos: when the backend catalog file is present, Chat validates `schema_version === 1` and asserts that every backend destination, alias, parameter spec, plugin pattern, and legacy wire downgrade resolves cleanly in Chat's live `resolveDestination`.
 Allowing Chat to add new settings or reword English labels without failing backend `main` CI prevents cross-repo lockstep breaks and allows either repository to merge first cleanly while capability-gated contract assertions test both legacy and `open_destination` wire payloads independently.
@@ -96,20 +96,15 @@ New Chat normalizes `show_computer`, `open_panel`, `open_settings`, and `open_de
 
 ### Backend `chat_ui` tool surface, restrictions, and backwards compatibility
 
-The `chat_ui` toolkit exposes two new functions while preserving existing tool names, tool filters, approval rules, and wire compatibility:
-- `find_ui(query="", kind=None, limit=10)`: read-only search over the packaged catalog returning matching fixed `destinations` (with canonical `destination`, `params` specs, `fixed_params`, `kind`, `scope`, `title`, `url`, ready-to-use `markdown` `[Title](mindroom://ui/...)`, and `availability`) plus matching parameterized `patterns` (with `url_template`, `segments`, `optional_tail_segments`, and `params`), automatically binding `room` (and `thread` when present) into the emitted `url` and `markdown` for `scope: "room"` entries whenever a tool runtime room context is active, without sending Matrix events.
-- `open_ui(destination, params=None)`: validates `destination` and `params` against the packaged catalog (including strict plugin patterns), enforces tool restrictions and sender/room scope, and emits an `io.mindroom.ui_action` v1 notice addressed to the requester in the current room or thread.
-- `open_settings(section="general", setting=None)` and `open_panel(panel="members")`: remain registered for existing prompts and tool configs (such as browser instructions referencing `open_panel(panel='computer')`), delegating validation and dispatch through `open_ui` against the packaged catalog instead of hardcoded Python literals.
+`find_ui` returns links from the packaged catalog without sending an active request, binding room-scoped links to the current room and thread when available.
+`open_ui` is the only tool that requests opening a view, so one function filter and one set of approval rules govern active navigation.
+Since it only opens a view, it uses ordinary timed grants and scheduled approvals.
+The retired tool names `open_settings` and `open_panel` are not callable, and old grants for them do not apply to `open_ui`.
+Config validation refuses filters that name a retired function and approval rules that would decide a retired name differently from `open_ui` rather than silently changing the operator's policy.
 
-Tool restrictions and approval policies stay strictly equivalent so `open_ui` never bypasses existing controls:
-- `ToolkitFinishing` records explicit `exclude_tools` names so `open_ui` refuses any `settings` or `settings/*` destination when `open_settings` is excluded and refuses any `room/panel/*` destination (including plugin panels) when `open_panel` is excluded, while explicit `include_tools` allowlists continue to control which functions are offered.
-- `ToolMetadata.approval_aliases` accepts `ApprovalAlias | tuple[ApprovalAlias, ...]` (preserving the existing `ApprovalAlias` constructor and single-alias API), and `chat_ui` registers `open_ui` against both `open_settings` and `open_panel` approval judges so existing approval rules on `open_settings` or `open_panel` (including argument-specific rules) also gate equivalent `open_ui` calls and fail closed on missing or invalid `destination` arguments.
-- Approval cards for `open_ui` and for `open_settings` calls outside the original unfocused sections cover only the specific call, so existing timed grants and scheduled any-arguments approvals do not gain access to newer pages or tiles.
-- Approval scripts get the original inputs for legacy wrapper calls, including omitted arguments, and the established legacy section for new equivalent spellings; other spellings can add argument-specific requirements but cannot relax the primary decision.
-
-Sender and room binding stay strict on agent requests:
-- For `room/panel/computer`, trusted agent requests remain bound to the authenticated requesting agent; if `params` includes `agent`, both backend validation and Chat reject any value that does not match the requesting `agent_user_id` instead of redirecting to another agent or silently dropping `agent` during downgrade.
-- For `scope: "room"` destinations on agent `open_ui` calls, if `params` includes `room` or `thread`, backend validation rejects any value that does not match the active request's canonical `room_id` or `thread_id` so agents cannot emit cross-room notices.
+An active notice is bound to the current room, thread, and requester; destination parameters cannot redirect it.
+An agent can open only its own Computer panel and only when it has a worker computer.
+Scheduled calls are checked when created and when due, since the active context or worker setup can change in between.
 
 Wire downgrade rules preserve older Chat clients automatically whenever an exact v1 equivalent exists:
 - `room/panel/computer` (with no `agent` param or an `agent` param matching the requesting agent, and no cross-room params) emits `action: "show_computer"` through the existing per-reply deduplication lock (`_show_computer`).

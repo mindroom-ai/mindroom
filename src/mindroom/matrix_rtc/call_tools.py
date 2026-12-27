@@ -37,7 +37,7 @@ from mindroom.ai_policy import (
     with_agent_ai_policy_scope,
     with_ai_policy_scope,
 )
-from mindroom.approval.tool_approval import non_resumable_passthrough_alias, tool_may_require_approval
+from mindroom.approval.tool_approval import tool_may_require_approval, toolkit_approval_alias
 from mindroom.background_tasks import (
     drain_tasks,
     run_blocking_until_complete,
@@ -1312,7 +1312,7 @@ def _refuse_text_chat_functions(
             and function.name not in _CALL_UNAVAILABLE_COMPOSITE_FUNCTIONS
             and not tool_may_require_approval(config, function.name, agent_name=agent_name)
             and (
-                alias := non_resumable_passthrough_alias(
+                alias := toolkit_approval_alias(
                     config,
                     tools,
                     function.registered_toolkit or function.toolkit,
@@ -1320,10 +1320,11 @@ def _refuse_text_chat_functions(
                 )
             )
             is not None
+            and alias.allow_non_resumable_passthrough
         ):
             passthrough_aliases[function.name] = alias
-        else:
-            refused.add(function.name)
+            return replace(function, gate=None)
+        refused.add(function.name)
         # A gate pauses the run before any tool-call policy can refuse the call.
         return replace(function, gate=None)
 

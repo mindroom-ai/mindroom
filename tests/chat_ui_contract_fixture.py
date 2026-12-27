@@ -16,10 +16,11 @@ from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import nio
 
+import mindroom.custom_tools.chat_ui as chat_ui_module
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.chat_ui import ChatUITools
@@ -163,9 +164,10 @@ def _contract_cases(*, include_destinations: bool) -> tuple[_ContractCase, ...]:
     )
     # Discovery and state reads send no UI actions for Chat to handle.
     registered_actions = set(ChatUITools(enable_show_canvas=True).functions) - {"find_ui", "read_canvas_state"}
-    if not include_destinations:
-        registered_actions.discard("open_ui")
-    exported_actions = {case.action for case in actions}
+    # Legacy case IDs name wire actions, but both are invoked via open_ui.
+    exported_actions = {
+        "open_ui" if case.action in {"open_settings", "open_panel"} else case.action for case in actions
+    }
     if registered_actions != exported_actions:
         msg = (
             "Chat UI contract action coverage differs from registered tools: "
@@ -177,7 +179,9 @@ def _contract_cases(*, include_destinations: bool) -> tuple[_ContractCase, ...]:
 
 async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
     if case.action == "open_settings":
-        return await tool.open_settings(section=case.argument)
+        return await tool.open_ui(f"settings/{case.argument}")
+    if case.action == "open_panel":
+        return await tool.open_ui(f"room/panel/{case.argument}")
     if case.action == "open_ui":
         return await tool.open_ui(case.argument, case.params)
     if case.action == "show_canvas":
@@ -191,7 +195,8 @@ async def _invoke_contract_case(tool: ChatUITools, case: _ContractCase) -> str:
             width=1440 if case.argument == "page" else None,
             libraries=["chartjs", "katex"] if case.argument == "page" else None,
         )
-    return await tool.open_panel(panel=case.argument)
+    msg = f"Unknown Chat UI contract case: {case.action!r}"
+    raise ValueError(msg)
 
 
 def _contract_event(context: ToolRuntimeContext, event_id: str) -> dict[str, object]:
@@ -244,7 +249,10 @@ async def build_chat_ui_contract(tmp_path: Path, *, include_destinations: bool =
         context.client.upload = AsyncMock(
             return_value=(nio.UploadResponse.from_dict({"content_uri": CONTRACT_CANVAS_DOCUMENT_URL}), None),
         )
-        with tool_runtime_context(context):
+        with (
+            tool_runtime_context(context),
+            patch.object(chat_ui_module, "worker_computer_provider", return_value="browser"),
+        ):
             result = json.loads(await _invoke_contract_case(ChatUITools(), case))
         if result.get("status") != "ok" or result.get("event_id") != event_id:
             msg = f"Chat UI contract case {case_id!r} failed to emit: {result!r}"

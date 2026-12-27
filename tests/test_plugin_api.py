@@ -297,7 +297,7 @@ _SIGNATURES = {
     "AgentLifecycleContext": (
         f"({_HOOK}, entity_name, entity_type, rooms, matrix_user_id, joined_room_ids, stop_reason, *, {_HOOK_HELPERS})"
     ),
-    "ApprovalAlias": "(judged_as, judge, allow_non_resumable_passthrough, equivalent_spellings)",
+    "ApprovalAlias": "(judged_as, judge, allow_non_resumable_passthrough)",
     "ApprovalDecidedContext": f"({_HOOK}, *, {_HOOK_HELPERS}, decision, agent_name, room_id, thread_id)",
     "ApprovalDecisionInfo": (
         "(*, approval_id, card_event_id, tool_name, outcome, reason, decided_by, created_timed_grant)"
@@ -959,7 +959,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 75), "33f1a3ef3a7889f58e29ebf7a2f5ff6a7295e9343989543fdd7c505c025f5a4a")
+_PINNED_VERSION = ((1, 74), "dfa3b9cf1337d7f971df50458ebbc0057bdfdbb91cf3c9cafd2dd73f815edf18")
 
 
 def _is_enum(obj: object) -> bool:

@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import ModuleType
 
-    from mindroom.config.approval import ApprovalRuleConfig
     from mindroom.config.main import Config
     from mindroom.config.resolution import ResolvedAgent
     from mindroom.tool_system.declarations import ApprovalAlias
@@ -49,7 +48,6 @@ __all__ = [
     "effective_tool_approval_policy",
     "evaluate_tool_approval",
     "human_gate",
-    "non_resumable_passthrough_alias",
     "resolve_tool_approval_approver",
     "scheduled_call_offers_any_arguments",
     "tool_may_require_approval",
@@ -228,16 +226,10 @@ def effective_tool_approval_policy(
     )
 
 
-def _iter_approval_aliases(alias: ApprovalAlias | tuple[ApprovalAlias, ...] | None) -> tuple[ApprovalAlias, ...]:
-    if alias is None:
-        return ()
-    return alias if isinstance(alias, tuple) else (alias,)
-
-
 def tool_may_require_approval(
     config: Config,
     tool_name: str,
-    alias: ApprovalAlias | tuple[ApprovalAlias, ...] | None = None,
+    alias: ApprovalAlias | None = None,
     *,
     agent_name: str | None = None,
     fixed_arguments: Mapping[str, Any] | None = None,
@@ -252,9 +244,7 @@ def tool_may_require_approval(
         approved_egress_enabled=config.approved_egress_enabled,
         agent_name=agent_name,
     )
-    return may_ask(tool_name, fixed_arguments=fixed_arguments)[0] or any(
-        may_ask(item.judged_as)[0] for item in _iter_approval_aliases(alias)
-    )
+    return may_ask(tool_name, fixed_arguments=fixed_arguments)[0] or (alias is not None and may_ask(alias.judged_as)[0])
 
 
 def toolkit_approval_alias(
@@ -262,7 +252,7 @@ def toolkit_approval_alias(
     tools: ToolRegistry,
     toolkit: str | None,
     function_name: str,
-) -> ApprovalAlias | tuple[ApprovalAlias, ...] | None:
+) -> ApprovalAlias | None:
     """Return the approval alias that the tool ``toolkit`` names declares for its function ``function_name``.
 
     ``toolkit`` is the registered tool the function comes from, or the authored toolkit a call names, whose preset or
@@ -277,19 +267,6 @@ def toolkit_approval_alias(
     return None
 
 
-def non_resumable_passthrough_alias(
-    config: Config,
-    tools: ToolRegistry,
-    toolkit: str | None,
-    function_name: str,
-) -> ApprovalAlias | None:
-    """Only a single, opted-in alias may be checked without a resumable approval gate."""
-    alias = toolkit_approval_alias(config, tools, toolkit, function_name)
-    return (
-        alias if alias is not None and not isinstance(alias, tuple) and alias.allow_non_resumable_passthrough else None
-    )
-
-
 def approval_policy_names(
     config: Config,
     tools: ToolRegistry,
@@ -301,7 +278,7 @@ def approval_policy_names(
     if registered_toolkit == "scheduler" and function_name == "run_scheduled_call":
         return ()
     alias = toolkit_approval_alias(config, tools, registered_toolkit, function_name)
-    return tuple(dict.fromkeys((function_name, *(item.judged_as for item in _iter_approval_aliases(alias)))))
+    return (function_name, alias.judged_as) if alias is not None else (function_name,)
 
 
 def resolve_tool_approval_approver(
@@ -348,7 +325,7 @@ async def evaluate_tool_approval(
     tool_name: str,
     arguments: dict[str, Any],
     agent_name: str,
-    alias: ApprovalAlias | tuple[ApprovalAlias, ...] | None,
+    alias: ApprovalAlias | None,
     *,
     default_timeout_seconds: float | None = None,
     requester_id: str | None = None,
@@ -359,8 +336,7 @@ async def evaluate_tool_approval(
 
     A call of a function with an approval ``alias`` also needs approval when a call of the function it is judged as,
     one its ``judge`` names, would under that function's own rules; when its arguments cannot tell, whenever those
-    rules may ask. Equivalent spellings can only add argument-specific requirements to the primary decision.
-    ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
+    rules may ask. ``default_timeout_seconds`` overrides the wait only where a rule does not set its own.
     MCP hints require a registered toolkit owner, supplied via ``toolkit_name`` or the matching active call.
     A function name alone never establishes MCP ownership.
     """
@@ -375,13 +351,13 @@ async def evaluate_tool_approval(
             toolkit_name=toolkit_name,
             agent_name=agent_name,
         )
-    apply = partial(_apply_rule, config, runtime_paths, agent_name=agent_name, default_timeout=default_timeout)
-    original = await _match_rules(
+    requires_approval, timeout_seconds = await _evaluate_rules(
         config,
         runtime_paths,
         tool_name,
         arguments,
-        agent_name=agent_name,
+        agent_name,
+        default_timeout=default_timeout,
         toolkit_name=toolkit_name,
         resolve_mcp_read_only=partial(
             _is_mcp_read_only,
@@ -394,87 +370,33 @@ async def evaluate_tool_approval(
             toolkit_name=toolkit_name,
         ),
     )
-    aliases = _iter_approval_aliases(alias)
-    own_alias = next((item for item in aliases if item.equivalent_spellings and item.judged_as == tool_name), None)
-
-    judge = partial(_evaluate_alias, config, runtime_paths, tool_name, arguments, agent_name, default_timeout)
-    own_decision = await apply(tool_name, original) if own_alias is None else await judge(own_alias, original)
-    if own_decision is not None and own_decision[0]:
-        return own_decision
-    for item in aliases:
-        if item is not own_alias and (decision := await judge(item)) is not None and decision[0]:
-            return decision
-    if own_decision is not None:
-        return own_decision
-    return False, default_timeout if original.rule is None else policy.rule_timeout(original.rule, default_timeout)
-
-
-@dataclass(frozen=True, slots=True)
-class _RuleMatch:
-    arguments: dict[str, Any]
-    rule: ApprovalRuleConfig | None = None
-    exempt: bool = False
-
-
-async def _evaluate_alias(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    tool_name: str,
-    arguments: dict[str, Any],
-    agent_name: str,
-    default_timeout: float,
-    alias: ApprovalAlias,
-    original: _RuleMatch | None = None,
-) -> tuple[bool, float] | None:
-    may_ask, timeout = policy.rules_may_ask(
+    if requires_approval or alias is None:
+        return requires_approval, timeout_seconds
+    judged_may_ask, judged_timeout_seconds = policy.rules_may_ask(
         config.tool_approval,
         alias.judged_as,
         approved_egress_enabled=config.approved_egress_enabled,
         agent_name=agent_name,
         default_timeout_seconds=default_timeout,
     )
-    apply = partial(
-        _apply_rule,
-        config,
-        runtime_paths,
-        alias.judged_as,
-        agent_name=agent_name,
-        default_timeout=default_timeout,
-    )
-    if not may_ask:
-        return await apply(original) if original is not None else None
-    calls = await _judged_calls(alias, tool_name, arguments)
-    if calls is None:
-        if original is not None and (decision := await apply(original))[0]:
-            return decision
-        return True, timeout
-    # A projection does not establish that a call belongs to a registered MCP catalog entry.
-    match = partial(_match_rules, config, runtime_paths, alias.judged_as, agent_name=agent_name)
-    if alias.equivalent_spellings and calls:
-        primary, *alternates = calls
-        primary_match = (
-            original if original is not None and original.arguments == primary else await match(dict(primary))
+    if not judged_may_ask:
+        return False, timeout_seconds
+    judged_calls = await _judged_calls(alias, tool_name, arguments)
+    if judged_calls is None:
+        return True, judged_timeout_seconds
+    for judged_arguments in judged_calls:
+        # An alias projects another function's policy, not a witnessed call to an MCP catalog entry.
+        judged = await _evaluate_rules(
+            config,
+            runtime_paths,
+            alias.judged_as,
+            dict(judged_arguments),
+            agent_name,
+            default_timeout=default_timeout,
         )
-        decision = await apply(primary_match)
-        if not decision[0]:
-            for args in alternates:
-                rule = (await match(dict(args))).rule
-                if (
-                    rule is not None
-                    and rule is not primary_match.rule
-                    and rule.arguments is not None
-                    and rule.action != "auto_approve"
-                ):
-                    # Overlapping filters can still select different rules under first-match ordering.
-                    # An alternate-specific script must not receive invented arguments.
-                    decision = True, policy.rule_timeout(rule, default_timeout)
-                    break
-        return decision
-    for args in calls:
-        decision = await apply(await match(dict(args)))
-        if decision[0]:
-            return decision
-    return await apply(original) if original is not None else None
+        if judged[0]:
+            return judged
+    return False, timeout_seconds
 
 
 async def _judged_calls(
@@ -505,18 +427,21 @@ async def _judged_calls(
     return judged_calls
 
 
-async def _match_rules(
+async def _evaluate_rules(
     config: Config,
     runtime_paths: RuntimePaths,
     tool_name: str,
     arguments: dict[str, Any],
-    *,
     agent_name: str,
+    *,
+    default_timeout: float,
     toolkit_name: str | None = None,
     resolve_mcp_read_only: Callable[[], Awaitable[bool]] | None = None,
-) -> _RuleMatch:
+) -> tuple[bool, float]:
+    """Return the decision of the rules that match ``tool_name`` itself for one call of it."""
     if tool_call_is_approval_exempt(tool_name, arguments, runtime_paths):
-        return _RuleMatch(arguments, exempt=True)
+        return False, default_timeout
+
     rule = await policy.match_rule(
         config.tool_approval,
         tool_name,
@@ -526,21 +451,6 @@ async def _match_rules(
         worker_shell=requires_exact_worker_approval(tool_name, toolkit_name),
         resolve_mcp_read_only=resolve_mcp_read_only,
     )
-    return _RuleMatch(arguments, rule)
-
-
-async def _apply_rule(
-    config: Config,
-    runtime_paths: RuntimePaths,
-    tool_name: str,
-    match: _RuleMatch,
-    *,
-    agent_name: str,
-    default_timeout: float,
-) -> tuple[bool, float]:
-    if match.exempt:
-        return False, default_timeout
-    rule = match.rule
     if rule is None:
         return config.tool_approval.default == "require_approval", default_timeout
     timeout_seconds = policy.rule_timeout(rule, default_timeout)
@@ -553,7 +463,7 @@ async def _apply_rule(
         msg = f"Approval script '{resolved_path}' must define callable check(tool_name, arguments, agent_name)."
         raise ToolApprovalScriptError(msg)
     try:
-        result = check(tool_name, match.arguments, agent_name)
+        result = check(tool_name, arguments, agent_name)
         if inspect.isawaitable(result):
             result = await result
     except Exception as exc:

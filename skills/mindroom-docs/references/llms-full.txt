@@ -16430,29 +16430,19 @@ For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` foc
 Success means Chat was asked to open the view, not that the user saw it.
 Views or focused settings that need a newer Chat client still produce a readable notice on older clients.
 
-An `include_tools` list controls which functions the agent can call.
-Excluding `open_settings` also blocks `open_ui` from opening Settings, and excluding `open_panel` blocks it from opening room panels, including plugin panels.
-Approval rules for the older functions still apply when `open_ui` targets the same views.
-For `open_settings` approval rules and scripts, `setting: null` is treated as omitted, and an omitted `section` is not passed to the script.
-Approval cards for `open_ui` and for `open_settings` calls that focus a setting or open a section beyond the seven older ones listed below have no timed grant or scheduled any-arguments option.
-An explicitly enabled conversation-wide `/auto_approve` window still applies to these calls.
+`open_ui` replaces `open_settings` and `open_panel`.
+Configs that name either retired function in `include_tools` or `exclude_tools` fail to load; rewrite approval rules that would treat `open_ui` differently from either retired name.
 
-## Panels, settings, and canvases
+## Panels and canvases
 
-None of these actions touches the user's own computer or browser:
+| Call | What the user sees | What comes back to the agent |
+| --- | --- | --- |
+| `open_ui("room/panel/computer")` | The agent's worker browser in the Computer panel | A message mentioning the agent if the user takes control and hands it back |
+| `open_ui("room/panel/members")` | The people and agents in the room | Nothing from the user |
+| `show_canvas` | A web page the agent wrote, in the Canvas panel or the conversation with `inline=True` | The user's confirmed answer as their next message |
+| `read_canvas_state(canvas_event_id)` | Nothing | The latest state the user's Chat shared for a canvas shown with `share_state=True` |
 
-| Call | What the user sees | What it works on | What comes back to the agent |
-| --- | --- | --- | --- |
-| `open_panel(panel="computer")` | Computer panel | The agent's own worker browser, the one `browser_read`/`browser_control` drives with `target="host"`; real websites | Nothing; if the user takes control and hands it back, a message mentioning the agent |
-| `show_canvas(title=None, html=None, path=None, canvas_event_id=None, share_state=False, inline=False, raw=False, width=None)` | Canvas panel, or the conversation with `inline=True` | A web page the agent wrote; it cannot open websites | The user's confirmed answer, as their next message |
-| `read_canvas_state(canvas_event_id)` | Nothing | A canvas shown with `share_state=True` | What the page last saved, as the user's Chat last shared it |
-| `open_panel(panel="members")` | Members panel | The people and agents in this room | Nothing |
-| `open_settings(section="general")` | Settings dialog | The user's Chat settings, opened at one section; nothing is changed | Nothing |
-
-- `open_panel` accepts only `members` (the default) and `computer`.
-- `open_settings(section="general", setting=None)` accepts canonical Settings page IDs without the `settings/` prefix, as well as the older `general`, `devices`, `emojis-stickers`, and `developer` names.
-- The seven Settings sections supported by older clients are `general` (the default), `account`, `notifications`, `devices`, `emojis-stickers`, `developer`, and `about`.
-- `show_canvas` and `read_canvas_state` exist only when canvases are turned on for the agent; [Interactive Canvases](https://docs.mindroom.chat/canvases/) covers turning them on, answers, shared state, updates, and writing pages.
+`show_canvas` and `read_canvas_state` are available only when canvases are enabled for the agent; see [Interactive Canvases](https://docs.mindroom.chat/canvases/).
 
 The Computer, Canvas, and Members panels share one place on the screen, so opening one replaces whichever is open.
 Requests made in a thread are posted in that thread; requests made at room level stay at room level.
@@ -16463,19 +16453,19 @@ A new inline canvas bound to the current reply also returns a [placement link](h
 
 The [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) toolkit controls the agent's worker browser when routed to that worker.
 The agent's first live worker browser call in a conversation, `browser_control` or a live `browser_read` (`snapshot`/`screenshot`) with `target="host"` or any `browser_mcp` function, already shows the user the Computer panel.
-The agent calls `open_panel(panel="computer")` only to show the panel again in a later reply, for example when the user should log in or after they closed it.
+The agent calls `open_ui("room/panel/computer")` only to show the panel again in a later reply, for example when the user should log in or after they closed it.
 One reply shows the panel once.
 Opening the Computer panel does not navigate or take control:
 
 ```python
 browser_control(action="open", target="host", targetUrl="https://example.org")  # shows the panel
-chat_ui.open_panel(panel="computer")  # shows it again, for example for a login
+chat_ui.open_ui("room/panel/computer")  # shows it again, for example for a login
 ```
 
 To control the user's own local browser instead, use the `browser` tool's `desktop` target through the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/).
 
 The Computer panel needs an enabled [Worker Computer](https://docs.mindroom.chat/tools/worker-computer/), which owns the worker, browser, proxy, and Chat configuration and describes watching, taking control, and handing back.
-If the computer is unavailable, Chat shows an unavailable state in the notice.
+If the agent has no Worker Computer, `open_ui` refuses the request instead of sending a notice.
 An automatic request never replaces a session the user is currently controlling; the user can open it from the notice instead.
 
 ## What the user sees
@@ -22279,9 +22269,6 @@ It does not parse `SKILL.md` contents or evaluate skill eligibility, and it does
 
 `PLUGIN_API_VERSION` in `mindroom.plugin_api` is the version, as `(major, minor)`, of what this page and [Hooks](https://docs.mindroom.chat/hooks/) let plugins use: the manifest format, and the names they say to import from `mindroom.plugin_api` and the other modules they name.
 A change that only adds to the API bumps the minor version, so a plugin written for an earlier minor of the same major keeps working.
-
-Plugin API 1.75 adds tuples of [approval aliases](#approval-aliases) and the optional `ApprovalAlias.equivalent_spellings` flag.
-
 Plugin API 1.74 adds the optional `ProviderCall.claude_explicit_profile` flag, which marks usage from an explicitly selected Claude Code login without recording its path or account.
 
 Plugin API 1.73 adds [model request and answer hooks](https://docs.mindroom.chat/hooks/#model-request-and-answer-hooks) and `required=True` for [`tool:before_call`](https://docs.mindroom.chat/hooks/#gate).
@@ -22499,7 +22486,7 @@ See [Security Posture](https://docs.mindroom.chat/architecture/security-posture/
 | `workspace_writers` | tuple of strings | `()` | The functions that change files in the agent's workspace, by writing them or by running code there, which decide `files` as [Workspace Files](https://docs.mindroom.chat/workspace-files/#who-may-open-and-change-a-workspace) describes; a tool that names none counts every function when it sets `executes_code`; a plugin that passes it states `"mindroom_plugin_api": "1.19"` |
 | `supports_toolkit_filters` | bool | `True` | Accept the [`include_tools` and `exclude_tools`](https://docs.mindroom.chat/tools/#filtering-toolkit-functions) inline overrides |
 | `worker_inert_agent_functions` | tuple of strings | `()` | Legacy metadata field retained for compatibility; native tool functions cannot accept an `agent` parameter |
-| `approval_aliases` | mapping of function name to `ApprovalAlias` or a tuple of `ApprovalAlias` | `None` | Functions whose calls other functions' approval rules judge too (see [Approval aliases](#approval-aliases)) |
+| `approval_aliases` | dict of function name to `ApprovalAlias` | `None` | Functions whose calls another function's approval rules judge too (see [Approval aliases](#approval-aliases)) |
 | `action_scoped_grants` | sequence of strings | `()` | Action-dispatched function names whose timed approval grants bind to `(tool_name, action)` instead of only `tool_name` (and whose scheduled calls never offer approving any arguments); a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `retired_functions` | dict of retired name to replacement name | `None` | Retired function names mapped to their replacement function name so config validation fails closed when `tool_approval.rules` still decides a retired name differently from its replacement; a plugin that passes it states `"mindroom_plugin_api": "1.35"` |
 | `function_action_toggles` | mapping of function name to tuple of setting names | `None` | Omit a function from the settings preview if all its constructor action toggles are off and `all` is not set; a plugin that passes it states `"mindroom_plugin_api": "1.62"` |
@@ -22555,17 +22542,6 @@ def lines_tools() -> type[LineTools]:
 A call then needs approval when its own rules ask for it or when the `judged_as` rules would ask about any call `judge` returns, so a rule that auto-approves `run_line` does not lift a `run_shell_command` rule.
 `judge` reads only the call's arguments, since an approval covers exactly those: return an empty list for a call that amounts to no call of `judged_as`, and `None` when the arguments cannot tell, which asks whenever the `judged_as` rules may ask.
 The returned calls are judged by the `judged_as` function's own rules, never by an alias of its own, and an alias applies only to the toolkit that declares it.
-
-To apply multiple aliases to one function, map its name to a tuple of `ApprovalAlias` objects; each can require approval, but none can waive a requirement from another alias.
-An alias that names a different function cannot waive a requirement from the called function's own rules.
-Set `equivalent_spellings=True` (default `False`) when `judge` returns different argument spellings of the same call rather than separate calls.
-The first mapping follows normal first-match rule evaluation, including approval scripts.
-When `judged_as` names the called function itself, the first mapping becomes the input to its own rules, so a filtered `auto_approve` rule can match before a catchall that would have required approval on the original arguments.
-Return the original arguments first to preserve their first-match decision.
-A later spelling cannot relax that decision and can only add an approval requirement if it selects a different argument-filtered `require_approval` or script rule.
-A script selected only by a later spelling is not run; the call requires approval instead.
-Plugins using a tuple or setting `equivalent_spellings` declare `"mindroom_plugin_api": "1.75"` in their manifest.
-
 Each key must name one of the toolkit's functions: a toolkit with an alias for any other name fails to build, and the log names the alias.
 When an option can turn an aliased function off, pass every function the toolkit can offer as `function_names` to `register_tool_with_metadata`, so the toolkit still builds without it.
 In a [background script](https://docs.mindroom.chat/tools/background-scripts/#which-tools-a-script-can-call-and-when-it-needs-approval), listing the toolkit in `allowed_tools` does not pre-approve the `judged_as` function: unless a toolkit with that function is pre-approved for the same script, a call asks whenever `judge` returns a call that no rule auto-approves or lets through.

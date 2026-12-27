@@ -15,7 +15,6 @@ import pytest
 from mindroom.approval.response import plan_approval_calls
 from mindroom.approval.tool_approval import (
     ToolApprovalScriptError,
-    approval_policy_names,
     evaluate_tool_approval,
     tool_may_require_approval,
     toolkit_approval_alias,
@@ -266,18 +265,14 @@ def test_an_aliased_function_may_need_approval_whenever_the_judged_function_may(
     assert tool_may_require_approval(config, "run_line") is False
 
 
-def _paused_call(name: str, arguments: dict[str, object], *, call_id: str = "call-1") -> ToolExecution:
+def _paused_line(command: str, *, call_id: str = "call-1", tool_name: str = "run_line") -> ToolExecution:
     return ToolExecution(
         tool_call_id=call_id,
-        tool_name=name,
-        tool_args=arguments,
+        tool_name=tool_name,
+        tool_args={"command": command},
         requires_confirmation=True,
         approval_type=POLICY_CONFIRMATION_APPROVAL_TYPE,
     )
-
-
-def _paused_line(command: str, *, call_id: str = "call-1", tool_name: str = "run_line") -> ToolExecution:
-    return _paused_call(tool_name, {"command": command}, call_id=call_id)
 
 
 async def _planned_asks(
@@ -523,7 +518,7 @@ async def test_desktop_approval_rules_gate_run_desktop_shell_and_fail_closed_on_
     # 1. Plain match: desktop rule gates run_desktop_shell.
     plain_config, plain_paths = _config(tmp_path, {"match": "desktop", "action": "require_approval", "timeout_days": 2})
     alias = toolkit_approval_alias(plain_config, builtin_tool_registry(), "desktop", "run_desktop_shell")
-    assert isinstance(alias, ApprovalAlias)
+    assert alias is not None
     assert alias.judged_as == "desktop"
     assert tool_may_require_approval(plain_config, "run_desktop_shell", alias) is True
 
@@ -625,7 +620,7 @@ async def test_desktop_shell_approval_alias_preserves_mindroom_output_path(tmp_p
         {"match": "desktop", "script": "desktop_output_path.py", "timeout_days": 1},
     )
     alias = toolkit_approval_alias(config, builtin_tool_registry(), "desktop", "run_desktop_shell")
-    assert isinstance(alias, ApprovalAlias)
+    assert alias is not None
 
     asks_with_path, _ = await evaluate_tool_approval(
         config,
@@ -670,7 +665,7 @@ async def test_alias_judged_as_rules_respect_agent_name(tmp_path: Path) -> None:
         {"match": "desktop", "agents": "guarded", "action": "require_approval", "timeout_days": 2},
     )
     alias = toolkit_approval_alias(config, builtin_tool_registry(), "desktop", "run_desktop_shell")
-    assert isinstance(alias, ApprovalAlias)
+    assert alias is not None
 
     assert tool_may_require_approval(config, "run_desktop_shell", alias, agent_name="other") is False
     assert tool_may_require_approval(config, "run_desktop_shell", alias, agent_name="guarded") is True
@@ -690,310 +685,3 @@ async def test_alias_judged_as_rules_respect_agent_name(tmp_path: Path) -> None:
         "guarded",
         alias,
     ) == (True, 2 * 86400)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("arguments", "required"),
-    [
-        ({"destination": "settings/appearance", "params": {"setting": "messageSpacing"}}, True),
-        ({"destination": "room/panel/computer"}, True),
-        ({"destination": "room/panel/members"}, False),
-        ({"destination": "connections/models"}, False),
-        ({"destination": "settings"}, True),
-        ({"destination": "room/panel/computer", "params": {"unknown": "invalid"}}, True),
-        ({"params": {}}, True),
-    ],
-)
-async def test_open_ui_uses_both_legacy_approval_policies(
-    tmp_path: Path,
-    arguments: dict[str, object],
-    required: bool,
-) -> None:
-    """Canonical names and setting focus cannot skip argument-specific approvals on older actions."""
-    config, paths = _config(
-        tmp_path,
-        {"match": "open_settings", "arguments": {"section": "general"}, "action": "require_approval"},
-        {"match": "open_panel", "arguments": {"panel": "computer"}, "action": "require_approval"},
-    )
-    registry = builtin_tool_registry()
-    alias = toolkit_approval_alias(config, registry, "chat_ui", "open_ui")
-    assert tool_may_require_approval(config, "open_ui", alias)
-    assert set(approval_policy_names(config, registry, "chat_ui", "open_ui")) == {
-        "open_ui",
-        "open_settings",
-        "open_panel",
-    }
-    assert (await evaluate_tool_approval(config, paths, "open_ui", arguments, "code", alias))[0] is required
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("section", "arguments"),
-    [
-        ("general", {"section": "appearance"}),
-        ("general", {}),
-        ("appearance", {"section": "general"}),
-        ("appearance", {}),
-    ],
-)
-async def test_settings_canonical_and_legacy_rules_gate_either_spelling_and_the_default(
-    tmp_path: Path,
-    section: str,
-    arguments: dict[str, object],
-) -> None:
-    """An allow on the supplied form must not lift a requirement on an equivalent Settings section."""
-    config, paths = _config(
-        tmp_path,
-        {"match": "open_settings", "arguments": {"section": section}, "action": "require_approval"},
-        {"match": "open_settings", "action": "auto_approve"},
-    )
-    tool = _paused_call("open_settings", arguments)
-    assert await _planned_asks(config, paths, "chat_ui", tool) == [True]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fallback", ["default", "catchall-rule", "catchall-script"])
-@pytest.mark.parametrize("allowed_section", ["general", "appearance"])
-async def test_settings_only_primary_allowlist_beats_a_fallback(
-    tmp_path: Path,
-    fallback: str,
-    allowed_section: str,
-) -> None:
-    """A projected allow cannot override the primary's default, catchall, or script decision."""
-    rules: list[dict[str, object]] = [
-        {"match": "open_ui", "action": "auto_approve"},
-        {"match": "open_settings", "arguments": {"section": allowed_section}, "action": "auto_approve"},
-    ]
-    if fallback == "catchall-rule":
-        rules.append({"match": "open_settings", "action": "require_approval"})
-    elif fallback == "catchall-script":
-        (tmp_path / "settings_review.py").write_text(
-            "def check(tool_name, arguments, agent_name):\n"
-            "    assert arguments in ({}, {'section': 'general'}, {'section': 'notifications'})\n"
-            "    return True\n",
-            encoding="utf-8",
-        )
-        rules.append({"match": "open_settings", "script": "settings_review.py"})
-    config, paths = _config(tmp_path, *rules)
-    if fallback == "default":
-        config.tool_approval.default = "require_approval"
-    for tool_name, key, prefix in (("open_settings", "section", ""), ("open_ui", "destination", "settings/")):
-        calls = (
-            _paused_call(tool_name, {key: f"{prefix}{section}"}, call_id=f"call-{section}")
-            for section in ("general", "appearance", "notifications")
-        )
-        default = _paused_call(tool_name, {key: "settings"} if prefix else {}, call_id="call-default")
-        general_needs_approval = allowed_section != "general"
-        assert await _planned_asks(config, paths, "chat_ui", *calls, default) == [
-            general_needs_approval,
-            general_needs_approval,
-            True,
-            general_needs_approval if prefix else True,
-        ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("require_first", [False, True], ids=["later", "earlier"])
-@pytest.mark.parametrize("tool_name", ["open_ui", "open_settings"])
-async def test_settings_specific_requirements_win_over_an_equivalent_allowlist(
-    tmp_path: Path,
-    tool_name: str,
-    *,
-    require_first: bool,
-) -> None:
-    """An explicit requirement for the other spelling is not a fallback, whatever its order."""
-    allow = {"match": "open_settings", "arguments": {"section": "general"}, "action": "auto_approve"}
-    require = {"match": "open_settings", "arguments": {"section": "appearance"}, "action": "require_approval"}
-    rules = (require, allow) if require_first else (allow, require)
-    config, paths = _config(tmp_path, *rules)
-    arguments: dict[str, object] = (
-        {"destination": "settings/general"} if tool_name == "open_ui" else {"section": "general"}
-    )
-    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [True]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "arguments"),
-    [
-        ("open_ui", {"destination": "settings/appearance"}),
-        ("open_settings", {"section": "appearance"}),
-    ],
-)
-async def test_settings_alternate_can_select_a_later_overlapping_requirement(
-    tmp_path: Path,
-    tool_name: str,
-    arguments: dict[str, object],
-) -> None:
-    """General selects the allowlist, but Appearance selects the overlapping requirement."""
-    config, paths = _config(
-        tmp_path,
-        {"match": "open_settings", "arguments": {"section": "general"}, "action": "auto_approve"},
-        {"match": "open_settings", "arguments": {"section": ["general", "appearance"]}, "action": "require_approval"},
-    )
-    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [True]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "arguments", "expected"),
-    [
-        ("open_settings", {"section": "general"}, {"section": "general"}),
-        (
-            "open_settings",
-            {"section": "general", "mindroom_output_path": "out/result.txt", "background_after": 5},
-            {"section": "general", "mindroom_output_path": "out/result.txt", "background_after": 5},
-        ),
-        ("open_settings", {"section": "general", "setting": None}, {"section": "general"}),
-        ("open_settings", {}, {}),
-        ("open_settings", {"setting": None}, {}),
-        (
-            "open_settings",
-            {"setting": None, "mindroom_output_path": "out/result.txt"},
-            {"mindroom_output_path": "out/result.txt"},
-        ),
-        ("open_settings", {"section": "appearance"}, {"section": "general"}),
-        ("open_settings", {"section": "appearance", "setting": None}, {"section": "general"}),
-        ("open_settings", {"setting": "messageSpacing"}, {"setting": "messageSpacing"}),
-        ("open_ui", {"destination": "settings/appearance"}, {"section": "general"}),
-        ("open_ui", {"destination": "settings"}, {"section": "general"}),
-        (
-            "open_ui",
-            {"destination": "settings/appearance", "params": {"setting": "messageSpacing"}},
-            {"section": "general", "setting": "messageSpacing"},
-        ),
-        (
-            "open_ui",
-            {
-                "destination": "settings/appearance",
-                "params": {"setting": "messageSpacing"},
-                "mindroom_output_path": "out/result.txt",
-            },
-            {"section": "general", "setting": "messageSpacing", "mindroom_output_path": "out/result.txt"},
-        ),
-    ],
-)
-@pytest.mark.parametrize("required", [False, True])
-async def test_settings_generic_script_uses_only_the_legacy_input(
-    tmp_path: Path,
-    tool_name: str,
-    arguments: dict[str, object],
-    expected: dict[str, object],
-    *,
-    required: bool,
-) -> None:
-    """Real legacy inputs and their new equivalents invoke the script exactly once."""
-    (tmp_path / "settings_review.py").write_text(
-        "calls = 0\n"
-        "def check(tool_name, arguments, agent_name):\n"
-        "    global calls\n"
-        "    calls += 1\n"
-        "    assert calls == 1\n"
-        "    assert tool_name == 'open_settings'\n"
-        f"    assert arguments == {expected!r}\n"
-        f"    return {required!r}\n",
-        encoding="utf-8",
-    )
-    config, paths = _config(tmp_path, {"match": "open_settings", "script": "settings_review.py"})
-    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [required]
-
-
-@pytest.mark.asyncio
-async def test_settings_script_selected_only_by_an_alternate_spelling_asks(tmp_path: Path) -> None:
-    """A spelling-specific script still gates the action without receiving invented arguments."""
-    (tmp_path / "legacy_review.py").write_text(
-        "def check(tool_name, arguments, agent_name):\n    return {'general': False}[arguments['section']]\n",
-        encoding="utf-8",
-    )
-    config, paths = _config(
-        tmp_path,
-        {"match": "open_settings", "arguments": {"section": "appearance"}, "script": "alternate_review.py"},
-        {"match": "open_settings", "script": "legacy_review.py"},
-    )
-    call = _paused_call("open_settings", {"section": "general"})
-    assert await _planned_asks(config, paths, "chat_ui", call) == [True]
-
-
-@pytest.mark.asyncio
-async def test_open_ui_own_rule_cannot_be_shadowed_by_a_legacy_allowlist(tmp_path: Path) -> None:
-    """Only spellings judged under the same tool name can shadow a fallback."""
-    config, paths = _config(
-        tmp_path,
-        {"match": "open_settings", "arguments": {"section": "general"}, "action": "auto_approve"},
-        {"match": "open_*", "action": "require_approval"},
-    )
-    call = _paused_call("open_ui", {"destination": "settings/general"})
-    assert await _planned_asks(config, paths, "chat_ui", call) == [True]
-
-
-@pytest.mark.asyncio
-async def test_open_panel_default_cannot_skip_a_members_approval_rule(tmp_path: Path) -> None:
-    """Omitting the panel opens Members and must honor the corresponding argument rule."""
-    config, paths = _config(
-        tmp_path,
-        {"match": "open_panel", "arguments": {"panel": "members"}, "action": "require_approval"},
-    )
-    tool = _paused_call("open_panel", {})
-    assert await _planned_asks(config, paths, "chat_ui", tool) == [True]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "field", "value"),
-    [("open_settings", "section", "general"), ("open_panel", "panel", "members")],
-)
-async def test_explicit_wrapper_allowlist_cannot_skip_the_script_for_omitted_arguments(
-    tmp_path: Path,
-    tool_name: str,
-    field: str,
-    value: str,
-) -> None:
-    """A wrapper still asks when its original omission matches a script before any projection."""
-    (tmp_path / "review_omission.py").write_text(
-        f"def check(tool_name, arguments, agent_name):\n    return {field!r} not in arguments\n",
-        encoding="utf-8",
-    )
-    config, paths = _config(
-        tmp_path,
-        {"match": tool_name, "arguments": {field: value}, "action": "auto_approve"},
-        {"match": tool_name, "script": "review_omission.py"},
-    )
-    omitted = _paused_call(tool_name, {}, call_id="omitted")
-    explicit = _paused_call(tool_name, {field: value}, call_id="explicit")
-    assert await _planned_asks(config, paths, "chat_ui", omitted, explicit) == [True, False]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_name", "arguments", "expected"),
-    [
-        ("open_panel", {}, {}),
-        ("open_panel", {"panel": "members"}, {"panel": "members"}),
-        (
-            "open_ui",
-            {"destination": "room/panel/members", "mindroom_output_path": "out/result.txt"},
-            {"panel": "members", "mindroom_output_path": "out/result.txt"},
-        ),
-    ],
-)
-async def test_panel_generic_script_uses_the_legacy_input_once(
-    tmp_path: Path,
-    tool_name: str,
-    arguments: dict[str, object],
-    expected: dict[str, object],
-) -> None:
-    """Keep the omitted legacy panel omitted and carry effective arguments into the new alias."""
-    (tmp_path / "panel_review.py").write_text(
-        "def check(tool_name, arguments, agent_name):\n"
-        "    global calls\n"
-        "    calls += 1\n"
-        "    assert calls == 1\n"
-        "    assert tool_name == 'open_panel'\n"
-        f"    assert arguments == {expected!r}\n"
-        "    return False\n"
-        "calls = 0\n",
-        encoding="utf-8",
-    )
-    config, paths = _config(tmp_path, {"match": "open_panel", "script": "panel_review.py"})
-    assert await _planned_asks(config, paths, "chat_ui", _paused_call(tool_name, arguments)) == [False]

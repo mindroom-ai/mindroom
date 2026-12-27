@@ -39,29 +39,19 @@ For example, `open_ui("settings/appearance", {"setting": "messageSpacing"})` foc
 Success means Chat was asked to open the view, not that the user saw it.
 Views or focused settings that need a newer Chat client still produce a readable notice on older clients.
 
-An `include_tools` list controls which functions the agent can call.
-Excluding `open_settings` also blocks `open_ui` from opening Settings, and excluding `open_panel` blocks it from opening room panels, including plugin panels.
-Approval rules for the older functions still apply when `open_ui` targets the same views.
-For `open_settings` approval rules and scripts, `setting: null` is treated as omitted, and an omitted `section` is not passed to the script.
-Approval cards for `open_ui` and for `open_settings` calls that focus a setting or open a section beyond the seven older ones listed below have no timed grant or scheduled any-arguments option.
-An explicitly enabled conversation-wide `/auto_approve` window still applies to these calls.
+`open_ui` replaces `open_settings` and `open_panel`.
+Configs that name either retired function in `include_tools` or `exclude_tools` fail to load; rewrite approval rules that would treat `open_ui` differently from either retired name.
 
-## Panels, settings, and canvases
+## Panels and canvases
 
-None of these actions touches the user's own computer or browser:
+| Call | What the user sees | What comes back to the agent |
+| --- | --- | --- |
+| `open_ui("room/panel/computer")` | The agent's worker browser in the Computer panel | A message mentioning the agent if the user takes control and hands it back |
+| `open_ui("room/panel/members")` | The people and agents in the room | Nothing from the user |
+| `show_canvas` | A web page the agent wrote, in the Canvas panel or the conversation with `inline=True` | The user's confirmed answer as their next message |
+| `read_canvas_state(canvas_event_id)` | Nothing | The latest state the user's Chat shared for a canvas shown with `share_state=True` |
 
-| Call | What the user sees | What it works on | What comes back to the agent |
-| --- | --- | --- | --- |
-| `open_panel(panel="computer")` | Computer panel | The agent's own worker browser, the one `browser_read`/`browser_control` drives with `target="host"`; real websites | Nothing; if the user takes control and hands it back, a message mentioning the agent |
-| `show_canvas(title=None, html=None, path=None, canvas_event_id=None, share_state=False, inline=False, raw=False, width=None)` | Canvas panel, or the conversation with `inline=True` | A web page the agent wrote; it cannot open websites | The user's confirmed answer, as their next message |
-| `read_canvas_state(canvas_event_id)` | Nothing | A canvas shown with `share_state=True` | What the page last saved, as the user's Chat last shared it |
-| `open_panel(panel="members")` | Members panel | The people and agents in this room | Nothing |
-| `open_settings(section="general")` | Settings dialog | The user's Chat settings, opened at one section; nothing is changed | Nothing |
-
-- `open_panel` accepts only `members` (the default) and `computer`.
-- `open_settings(section="general", setting=None)` accepts canonical Settings page IDs without the `settings/` prefix, as well as the older `general`, `devices`, `emojis-stickers`, and `developer` names.
-- The seven Settings sections supported by older clients are `general` (the default), `account`, `notifications`, `devices`, `emojis-stickers`, `developer`, and `about`.
-- `show_canvas` and `read_canvas_state` exist only when canvases are turned on for the agent; [Interactive Canvases](../canvases.md) covers turning them on, answers, shared state, updates, and writing pages.
+`show_canvas` and `read_canvas_state` are available only when canvases are enabled for the agent; see [Interactive Canvases](../canvases.md).
 
 The Computer, Canvas, and Members panels share one place on the screen, so opening one replaces whichever is open.
 Requests made in a thread are posted in that thread; requests made at room level stay at room level.
@@ -72,19 +62,19 @@ A new inline canvas bound to the current reply also returns a [placement link](.
 
 The [`browser`](web-scraping-and-browser.md#browser) toolkit controls the agent's worker browser when routed to that worker.
 The agent's first live worker browser call in a conversation, `browser_control` or a live `browser_read` (`snapshot`/`screenshot`) with `target="host"` or any `browser_mcp` function, already shows the user the Computer panel.
-The agent calls `open_panel(panel="computer")` only to show the panel again in a later reply, for example when the user should log in or after they closed it.
+The agent calls `open_ui("room/panel/computer")` only to show the panel again in a later reply, for example when the user should log in or after they closed it.
 One reply shows the panel once.
 Opening the Computer panel does not navigate or take control:
 
 ```python
 browser_control(action="open", target="host", targetUrl="https://example.org")  # shows the panel
-chat_ui.open_panel(panel="computer")  # shows it again, for example for a login
+chat_ui.open_ui("room/panel/computer")  # shows it again, for example for a login
 ```
 
 To control the user's own local browser instead, use the `browser` tool's `desktop` target through the [Matrix Desktop Bridge](desktop.md).
 
 The Computer panel needs an enabled [Worker Computer](worker-computer.md), which owns the worker, browser, proxy, and Chat configuration and describes watching, taking control, and handing back.
-If the computer is unavailable, Chat shows an unavailable state in the notice.
+If the agent has no Worker Computer, `open_ui` refuses the request instead of sending a notice.
 An automatic request never replaces a session the user is currently controlling; the user can open it from the notice instead.
 
 ## What the user sees

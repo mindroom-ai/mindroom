@@ -25,8 +25,6 @@ if TYPE_CHECKING:
 __all__ = [
     "ValidatedDestination",
     "search_ui_destinations",
-    "settings_destination_call",
-    "ui_settings_sections",
     "validate_ui_destination",
 ]
 
@@ -155,17 +153,7 @@ class ValidatedDestination:
     params: dict[str, str]
     title: str
     scope: _SCOPE
-    aliases: tuple[str, ...] = ()
     wire: _WireFallback | None = None
-
-    @property
-    def legacy_tool(self) -> Literal["open_settings", "open_panel"] | None:
-        """Which legacy tool's restrictions also apply to this destination."""
-        if self.destination == "settings" or self.destination.startswith("settings/"):
-            return "open_settings"
-        if self.destination.startswith("room/panel/"):
-            return "open_panel"
-        return None
 
 
 def _is_server_origin(value: str) -> bool:
@@ -310,22 +298,6 @@ def _load_catalog() -> _Catalog:
     return _parse_catalog(resource.read_text(encoding="utf-8"))
 
 
-def ui_settings_sections() -> list[str]:
-    """List open_settings section values, including aliases but not focused tiles."""
-    return sorted(
-        destination.removeprefix("settings/")
-        for entry in _load_catalog().destinations
-        if entry.auto_openable and not entry.fixed_params
-        for destination in (entry.id, *entry.aliases)
-        if destination.startswith("settings/")
-    )
-
-
-def settings_destination_call(section: str, setting: object = None) -> tuple[str, dict[str, object] | None]:
-    """Project the legacy Settings wrapper's arguments into the destination catalog."""
-    return f"settings/{section}", {"setting": setting} if setting is not None else None
-
-
 def _active_settings_target(catalog: _Catalog, params: Mapping[str, str]) -> str:
     if not params:
         # An active request needs a definite page, not the client's last-viewed Settings section.
@@ -374,7 +346,6 @@ def validate_ui_destination(destination: object, params: object = None) -> Valid
                 values,
                 focus.title if focus is not None else entry.title,
                 entry.scope,
-                entry.aliases,
                 # A legacy open_settings action cannot focus a specific setting.
                 entry.wire if "setting" not in values else None,
             )

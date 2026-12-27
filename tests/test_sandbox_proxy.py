@@ -8176,9 +8176,9 @@ class TestWorkerToolsOverride:
             worker_target=_worker_target(runtime_paths, "user_agent", "general", execution_identity),
             tools=builtin_tool_registry(),
         )
-        entrypoint = _offered_entrypoint(tool, "open_panel")
+        entrypoint = _offered_entrypoint(tool, "open_ui")
 
-        result = json.loads(asyncio.run(entrypoint(panel=panel)))
+        result = json.loads(asyncio.run(entrypoint(destination=f"room/panel/{panel}")))
         assert result["status"] == "error"
         assert "runtime context" in result["message"]
 
