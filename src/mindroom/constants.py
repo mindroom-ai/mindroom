@@ -9,8 +9,7 @@ import os
 import re
 import shutil
 import sys
-from collections import ChainMap
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -18,7 +17,7 @@ from types import MappingProxyType
 from typing import Literal, TypeGuard, cast, overload
 
 from dotenv.main import DotEnv
-from dotenv.variables import parse_variables
+from dotenv.variables import Variable, parse_variables
 
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
@@ -116,6 +115,7 @@ __all__ = [
     "encryption_keys_dir",
     "ensure_writable_config_path",
     "env_key_for_provider",
+    "expand_dotenv_values",
     "exported_process_env",
     "find_config_path",
     "is_hosted_matrix_homeserver",
@@ -659,22 +659,38 @@ class RuntimeEnvFileError(ValueError):
     """The `.env` beside `config.yaml` cannot be read; its message names the file and the fix."""
 
 
+def expand_dotenv_values(
+    assignments: Iterable[tuple[str, str | None]],
+    process_env: Mapping[str, str],
+    *,
+    unresolved: str = "",
+) -> dict[str, str]:
+    """Expand in file order, letting earlier .env entries override the process environment."""
+    scope: dict[str, str | None] = dict(process_env)
+    values: dict[str, str | None] = {}
+    for key, value in assignments:
+        scope[key] = values[key] = (
+            None
+            if value is None
+            else "".join(
+                unresolved
+                if isinstance(part, Variable) and scope.get(part.name, part.default) is None
+                else part.resolve(scope)
+                for part in parse_variables(value)
+            )
+        )
+    return {key: value for key, value in values.items() if value is not None}
+
+
 def _runtime_env_file_values_for_path(env_path: Path, process_env: Mapping[str, str]) -> dict[str, str]:
     """Read a runtime `.env`, expanding references against its own entries and process env snapshot."""
     if not env_path.is_file():
         return {}
-    values: dict[str, str | None] = {}
-    # Match dotenv_values' precedence: earlier .env lines win over exported variables during interpolation.
-    expansion_env = ChainMap(values, dict[str, str | None](process_env))
     try:
-        for key, value in DotEnv(env_path, encoding="utf-8-sig").parse():
-            values[key] = (
-                None if value is None else "".join(part.resolve(expansion_env) for part in parse_variables(value))
-            )
+        return expand_dotenv_values(DotEnv(env_path, encoding="utf-8-sig").parse(), process_env)
     except UnicodeDecodeError as exc:
         msg = f"{env_path} is not UTF-8 text ({exc.reason} at byte {exc.start}); save it as UTF-8."
         raise RuntimeEnvFileError(msg) from exc
-    return {key: value for key, value in values.items() if isinstance(value, str)}
 
 
 def _resolve_runtime_relative_path(raw_value: str, *, base_dir: Path, home_dir: str | None = None) -> Path:

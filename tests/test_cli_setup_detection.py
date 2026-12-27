@@ -1195,6 +1195,7 @@ class TestInteractiveConfigInit:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Piped `config init --matrix-server self-hosted` keeps the legacy provider prompt without running probes."""
+        monkeypatch.delenv("MINDROOM_CREDENTIALS_ENCRYPTION_KEY", raising=False)
         probe_mock = Mock(side_effect=AssertionError("detection must not run when non-TTY"))
         monkeypatch.setattr(setup_detection, "detect_available_providers", probe_mock)
         monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: False)
@@ -1220,7 +1221,9 @@ class TestInteractiveConfigInit:
         )
         assert res_existing_env.exit_code == 0, res_existing_env.output
         assert load_config_yaml(t_existing_env).models["default"].provider == "codex"
-        assert existing_env.read_text(encoding="utf-8") == original_env
+        suffix = existing_env.read_text(encoding="utf-8").removeprefix(original_env)
+        assert suffix.splitlines()[:-1] == ["", "# Key for stored credentials; back it up and do not change it"]
+        assert suffix.splitlines()[-1].startswith("MINDROOM_CREDENTIALS_ENCRYPTION_KEY=")
 
         t_no_input = tmp_path / "no_input" / "config.yaml"
         res_no_input = runner.invoke(
