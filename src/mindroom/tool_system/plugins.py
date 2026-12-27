@@ -23,6 +23,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
+from mindroom.asgi_scope import ROUTE_TEMPLATE_SCOPE_KEY
 from mindroom.automations.registry import iter_module_automations
 from mindroom.command_registry import BUILTIN_COMMAND_REGISTRY, CommandRegistry, iter_module_commands
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
@@ -1426,6 +1427,7 @@ class PluginRoutesApp:
             async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
                 original = self._route.original_route
                 scope["route"] = original
+                scope[ROUTE_TEMPLATE_SCOPE_KEY] = f"{scope.get('root_path', '')}{self._route.path_format}"
                 _apply_router_form_limits(scope, self._form_limits)
                 with _plugin_route_dispatch_context(self._route, scope):
                     await original.handle(scope, receive, send)

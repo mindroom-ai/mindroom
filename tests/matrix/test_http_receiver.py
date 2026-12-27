@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
@@ -16,7 +15,7 @@ from structlog.testing import capture_logs
 
 from mindroom.bot import AgentBot
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.matrix import http_receiver
+from mindroom.matrix import http_receiver, olm_to_device
 from mindroom.matrix.http_protocol import HTTP_HELLO_REQUEST_TYPE, HTTP_HELLO_RESPONSE_TYPE
 from mindroom.matrix.http_receiver import MatrixHttpTarget
 from mindroom.matrix.olm_to_device import ToDeviceDroppedError
@@ -54,15 +53,22 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("fake_plain_member_reads")]
 
 
-def _failure_summary(level: str, *outcomes: tuple[str, str, str, dict[str, int]]) -> dict[str, object]:
+def _summary(level: str, *outcomes: tuple[str, str, str, int]) -> dict[str, object]:
     return {
-        "event": "matrix_http_failure_summary",
+        "event": "matrix_http_summary",
         "log_level": level,
         "outcomes": [
-            {"kind": kind, "stage": stage, "reason": reason, "count": sum(buckets.values()), "elapsed_buckets": buckets}
-            for kind, stage, reason, buckets in outcomes
+            {"kind": kind, "stage": stage, "reason": reason, "count": count} for kind, stage, reason, count in outcomes
         ],
     }
+
+
+def _without_elapsed_buckets(logs: list[EventDict]) -> list[EventDict]:
+    for event in logs:
+        if event["event"] == "matrix_http_summary":
+            for outcome in event["outcomes"]:
+                assert sum(outcome.pop("elapsed_buckets").values()) == outcome["count"]
+    return logs
 
 
 async def test_shared_summary_flushes_when_traffic_stops(paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -73,7 +79,7 @@ async def test_shared_summary_flushes_when_traffic_stops(paths: RuntimePaths, mo
     emitted = asyncio.Event()
 
     def signal_summary(_logger: object, _method: str, event: EventDict) -> EventDict:
-        if event["event"] == "matrix_http_failure_summary":
+        if event["event"] == "matrix_http_summary":
             emitted.set()
         return event
 
@@ -89,7 +95,13 @@ async def test_shared_summary_flushes_when_traffic_stops(paths: RuntimePaths, mo
         await asyncio.wait_for(emitted.wait(), timeout=2)
         await target.drain()
 
-    assert logs == [_failure_summary("info", ("hello", "reserve", "duplicate_in_flight", {"n/a": 200}))]
+    assert _without_elapsed_buckets(logs) == [
+        _summary(
+            "info",
+            ("hello", "answered", "ok", 1),
+            ("hello", "reserve", "duplicate_in_flight", 200),
+        ),
+    ]
 
 
 async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: RuntimePaths) -> None:
@@ -109,15 +121,15 @@ async def test_drain_batches_dispatch_refusal_and_failed_deliveries(paths: Runti
         assert timer.cancelled()
         await target.drain()
 
-    assert logs == [
+    assert _without_elapsed_buckets(logs) == [
         {"event": "matrix_http_delivery_failed", "log_level": "debug", "error_type": "OlmToDeviceError"},
         {"event": "matrix_http_refusal_delivery_failed", "log_level": "debug", "error_type": "OlmToDeviceError"},
-        _failure_summary(
+        _summary(
             "warning",
-            ("request", "delivery", "delivery_failed", {"<1s": 1}),
-            ("request", "dispatch", "epoch_mismatch", {"<1s": 1}),
-            ("request", "refusal_delivery", "refusal_delivery_failed", {"<1s": 1}),
-            ("request", "reserve", "rate_limited_user_inflight", {"n/a": 1}),
+            ("request", "delivery", "delivery_failed", 1),
+            ("request", "dispatch", "epoch_mismatch", 1),
+            ("request", "refusal_delivery", "refusal_delivery_failed", 1),
+            ("request", "reserve", "rate_limited_user_inflight", 1),
         ),
     ]
 
@@ -133,11 +145,11 @@ async def test_refusal_drops_when_sender_device_changes_before_reply(paths: Runt
         await target.drain()
 
     bot.client.encrypted_to_device.assert_not_awaited()
-    assert logs == [
-        _failure_summary(
+    assert _without_elapsed_buckets(logs) == [
+        _summary(
             "info",
-            ("request", "drop", "sender_device_changed", {"<1s": 1}),
-            ("request", "reserve", "rate_limited_user_inflight", {"n/a": 1}),
+            ("request", "drop", "sender_device_changed", 1),
+            ("request", "reserve", "rate_limited_user_inflight", 1),
         ),
     ]
 
@@ -149,30 +161,38 @@ async def test_dispatch_failure_buckets_use_elapsed_time_without_exception_detai
     error_type: type[Exception],
     code: str,
 ) -> None:
-    delay = iter((0, 17))
-    offset = 0
-    monkeypatch.setattr(http_receiver, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset))
+    delays = (0, 0.25, 1, 5, 15)
+    delay = iter(delays)
+    monotonic = 100.0
+    clock = SimpleNamespace(monotonic=lambda: monotonic)
+    monkeypatch.setattr(http_receiver, "time", clock)
+    monkeypatch.setattr(olm_to_device, "time", clock)
 
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        nonlocal offset
-        offset = next(delay)
+        nonlocal monotonic
+        monotonic += next(delay)
         msg = "private client API details"
         raise error_type(msg)
 
     target = MatrixHttpTarget(app, EPOCH)
     bot = make_bot(target, paths)
     with capture_logs(processors=[merge_contextvars]) as logs, bound_contextvars(path="/private/path", user_id=USER_ID):
-        for _ in range(2):
+        for _ in delays:
             await bot.receive(GET_REQUEST)
             assert bot.reply()["error"]["code"] == code
         await target.drain()
 
     debug_logs = (
-        [{"event": "matrix_http_dispatch_failed", "log_level": "debug", "error_type": "RuntimeError"}] * 2
+        [{"event": "matrix_http_dispatch_failed", "log_level": "debug", "error_type": "RuntimeError"}] * len(delays)
         if code == "internal_error"
         else []
     )
-    assert logs == [*debug_logs, _failure_summary("warning", ("request", "dispatch", code, {"<1s": 1, ">=15s": 1}))]
+    buckets = dict.fromkeys(("<0.25s", "0.25-1s", "1-5s", "5-15s", ">=15s"), 1)
+    assert logs[-1]["outcomes"][0]["elapsed_buckets"] == buckets
+    assert _without_elapsed_buckets(logs) == [
+        *debug_logs,
+        _summary("warning", ("request", "dispatch", code, len(delays))),
+    ]
 
 
 async def test_room_eligibility_does_not_restrict_addressed_agent_hello(
@@ -213,7 +233,7 @@ async def test_room_hello_fanout_costs_one_slot_per_admission_across_syncs(paths
     assert fallback.reply(HTTP_HELLO_RESPONSE_TYPE) == HELLO_RESPONSE
     assert len(target.hello_admission.rates[USER_ID]) == 1
     assert len(target.fallback_hello_admission.rates[USER_ID]) == 1
-    assert logs == []
+    assert _without_elapsed_buckets(logs) == [_summary("info", ("hello", "answered", "ok", 2))]
 
 
 @pytest.mark.parametrize("failure", ["membership", "send"])
@@ -487,7 +507,7 @@ async def test_no_dispatch_if_freshness_or_olm_authority_changes_during_download
         await bot.receive(mxc_request())
         await target.drain()
     stage = "dispatch" if reason == "request_expired" else "drop"
-    assert logs == [_failure_summary("info", ("request", stage, reason, {"<1s": 1}))]
+    assert _without_elapsed_buckets(logs) == [_summary("info", ("request", stage, reason, 1))]
     if reason == "request_expired":
         assert bot.reply()["error"]["code"] == "request_expired"
     else:
