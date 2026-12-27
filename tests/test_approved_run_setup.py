@@ -851,7 +851,7 @@ async def test_a_switch_after_approval_does_not_repeat_a_folded_request(
     prompt = "Describe the field notes."
     photo = Image(url="https://example.test/field.png")
     compact = calls(tool_call("compact_context", "compact"))
-    summarize = AsyncMock(return_value="The field notes were reviewed.")
+    summarize = AsyncMock(return_value="## Goal\nThe field notes were reviewed.")
     monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", summarize)
     async with _chat(tmp_path, monkeypatch, compact, _publish(), calls(_SWITCH), answer("Done.")) as chat:
         config = chat.bot.config
