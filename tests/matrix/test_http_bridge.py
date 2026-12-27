@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from typing import TYPE_CHECKING
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from starlette.responses import StreamingResponse
 from structlog.contextvars import bound_contextvars, merge_contextvars
 from structlog.testing import capture_logs
 
@@ -47,8 +49,10 @@ from tests.matrix.http_wire_fixtures import (
     REDIRECT,
 )
 from tests.minimal_agent_fixtures import ScriptedProvider
+from tests.test_model_catalog_receiver import known_devices
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
     from starlette.types import Message, Receive, Scope, Send
@@ -56,6 +60,65 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("enforce_turn_authorization")]
+
+
+@pytest.mark.usefixtures("paths")
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
+async def test_only_the_requesting_device_can_cancel_an_inflight_read(tmp_path: Path, method: str) -> None:
+    started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    room = _Room(_base_config(), _paths(tmp_path), ("assistant",))
+    app = create_client_api_app(room.app)
+
+    @app.api_route("/api/cancel-test", methods=[method])
+    async def blocked() -> StreamingResponse:
+        async def stream() -> AsyncIterator[bytes]:
+            yield b"held"
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        return StreamingResponse(stream())
+
+    target = MatrixHttpTarget(app, EPOCH)
+    bot = make_bot(target, room.paths, user=ALICE)
+    other_user = "@bob:localhost"
+    bot.client.olm = known_devices({ALICE: ["DEVICE", "OTHER"], other_user: ["DEVICE"]})
+    request = {**GET_REQUEST, "path": "/api/cancel-test", "method": method, "epoch": EPOCH, "expires_at_ms": NOW}
+    cancel = {"v": 1, "request_id": request["request_id"]}
+    cancel_type = "io.mindroom.http.cancel"
+    assert bot.schedule(cancel, cancel_type) is None  # Not yet seen; no reservation or rate charge.
+    assert not target.request_admission.rates
+    task = bot.schedule(request)
+    assert task is not None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        assert target._bytes == (0 if method == "HEAD" else 8)
+        assert bot.schedule(cancel, cancel_type, device_id="OTHER") is None
+        assert bot.schedule(cancel, cancel_type, sender=other_user) is None
+        assert bot.schedule({**cancel, "v": True}, cancel_type) is None
+        assert not task.cancelling()
+        assert bot.schedule(cancel, cancel_type) is None
+        if method == "POST":
+            release.set()
+            await task
+            assert bot.reply()["status"] == 200
+        else:
+            await asyncio.wait({task}, timeout=1)
+            assert task.cancelled()
+            assert cancelled.is_set()
+            bot.client.encrypted_to_device.assert_not_awaited()
+            assert target._outcomes["request", "drop", "cancelled", ""].total() == 1
+        assert not target.request_admission.active
+        assert target._bytes == 0
+        assert bot.schedule(cancel, cancel_type) is None  # Already finished.
+        assert len(target.request_admission.rates[ALICE]) == 1
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await target.drain()
 
 
 async def test_p4_asgi_scope_contains_only_authenticated_identity_and_http_data(paths: RuntimePaths) -> None:

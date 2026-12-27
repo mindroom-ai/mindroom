@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
@@ -21,8 +21,11 @@ from mindroom.matrix.http_asgi import invoke_client_api_asgi, is_secret_answer_p
 from mindroom.matrix.http_media import download_encrypted_http_body, upload_encrypted_http_body
 from mindroom.matrix.http_protocol import (
     ERROR_CODES,
+    HTTP_CANCEL_TYPE,
     HTTP_HELLO_REQUEST_TYPE,
     HTTP_HELLO_RESPONSE_TYPE,
+    HTTP_INGRESS_TYPES,
+    HTTP_PROTOCOL_VERSION,
     HTTP_REQUEST_TYPE,
     HTTP_RESPONSE_TYPE,
     MAX_ENVELOPE_JSON_BYTES,
@@ -65,9 +68,8 @@ __all__ = ["MatrixHttpReceiver", "MatrixHttpTarget"]
 logger = get_logger(__name__)
 _BODY_BUDGET = 32 * 1024 * 1024
 _MXC_TIMEOUT_SECONDS = MXC_IO_MAX_TIMEOUT_MS / 1000
-_NOTICE_INTERVAL = 2.0
-_RETRY_AFTER_MS = int(_NOTICE_INTERVAL * 1000)
-_NOTICE_CONCURRENCY = 8
+_RETRY_AFTER_MS = 2000
+_NOTICE_CONCURRENCY = 32
 _RATE_USERS = 1024
 _SUMMARY_INTERVAL = 30.0
 _WARNING_REASONS = frozenset({"timeout", "internal_error", "delivery_failed", "refusal_delivery_failed"})
@@ -89,7 +91,7 @@ _OBSERVED_REASONS = (
         "cancelled",
     }
 )
-type _Key = tuple[str, str, str]
+type _ReadKey = tuple[nio.AuthenticatedDevice, str]
 type _StartTask = Callable[[Coroutine[object, object, None]], asyncio.Task[None]]
 type _Kind = Literal["hello", "request"]
 type _Stage = Literal["reserve", "drop", "dispatch", "delivery", "refusal_delivery", "answered"]
@@ -128,7 +130,7 @@ class MatrixHttpTarget:
         default_factory=lambda: ToDeviceAdmission(
             window_seconds=80.0,
             max_in_flight=32,
-            max_user_in_flight=6,
+            max_user_in_flight=12,
             max_user_requests=120,
             max_rate_users=_RATE_USERS,
         ),
@@ -137,13 +139,22 @@ class MatrixHttpTarget:
     closing: bool = field(default=False, init=False)
     _bytes: int = field(default=0, init=False)
     _tasks: set[asyncio.Task[None]] = field(default_factory=set, init=False)
+    _read_tasks: dict[_ReadKey, asyncio.Task[None]] = field(default_factory=dict, init=False)
     _notices: int = field(default=0, init=False)
-    _notice_times: OrderedDict[tuple[str, str], float] = field(default_factory=OrderedDict, init=False)
     _outcomes: defaultdict[tuple[_Kind, _Stage, str, str], Counter[str]] = field(
         default_factory=lambda: defaultdict(Counter),
         init=False,
     )
     _summary_timer: asyncio.TimerHandle | None = field(default=None, init=False)
+
+    def _cancel_read(self, key: _ReadKey, raw: dict[object, object]) -> None:
+        if (
+            raw.keys() == {"v", "request_id"}
+            and type(raw["v"]) is int
+            and raw["v"] == HTTP_PROTOCOL_VERSION
+            and (task := self._read_tasks.pop(key, None)) is not None
+        ):
+            task.cancel()
 
     def _record_outcome(
         self,
@@ -199,24 +210,17 @@ class MatrixHttpTarget:
 
     def send_notice(
         self,
-        key: _Key,
         send: Callable[[], Coroutine[object, object, None]],
         *,
         start_task: _StartTask,
     ) -> None:
         """Bound refusals deployment-wide while the sending bot owns each task's lifetime."""
-        now = time.monotonic()
-        while self._notice_times and next(iter(self._notice_times.values())) <= now - _NOTICE_INTERVAL:
-            self._notice_times.popitem(last=False)
-        peer = key[:2]
-        if (
-            self.closing
-            or self._notices >= _NOTICE_CONCURRENCY
-            or peer in self._notice_times
-            or len(self._notice_times) >= _RATE_USERS
-        ):
+        if self.closing:
             return
-        self._notice_times[peer] = now
+        now = time.monotonic()
+        if self._notices >= _NOTICE_CONCURRENCY:
+            self._record_outcome("request", "refusal_delivery", "refusal_delivery_failed", now)
+            return
         task = start_task(send())
         self._tasks.add(task)
         self._notices += 1
@@ -271,20 +275,27 @@ class MatrixHttpReceiver:
     target_getter: Callable[[], MatrixHttpTarget | None]
     start_task: _StartTask
 
-    def receive(self, event: nio.AuthenticatedToDeviceEvent) -> asyncio.Task[None] | None:  # noqa: C901 - trust checks precede scheduling
+    def receive(  # noqa: C901, PLR0915 - trust checks precede scheduling
+        self,
+        event: nio.AuthenticatedToDeviceEvent,
+    ) -> asyncio.Task[None] | None:
         """Admit an authenticated local event and schedule it on this bot's task owner."""
         if (
             not isinstance(event, nio.AuthenticatedToDeviceEvent)
-            or event.type not in {HTTP_REQUEST_TYPE, HTTP_HELLO_REQUEST_TYPE}
+            or event.type not in HTTP_INGRESS_TYPES
             or not is_eligible_local_matrix_user(event.sender, self.runtime_paths)
+            or (target := self.target_getter()) is None
+            or target.closing
         ):
-            return None
-        if (target := self.target_getter()) is None or target.closing:
             return None
         pin = pinned_authenticated_sender(self.client, event, PinnedMatrixDevice)
         raw = event.source.get("content")
         request_id = request_id_from_content(raw)
-        if pin is None or request_id is None:
+        if pin is None or request_id is None or not isinstance(raw, dict):
+            return None
+        read_key = (event.authenticated_sender, request_id)
+        if event.type == HTTP_CANCEL_TYPE:
+            target._cancel_read(read_key, raw)
             return None
         hello = None
         if event.type == HTTP_HELLO_REQUEST_TYPE and (hello := self._hello_for_admission(raw)) is None:
@@ -303,7 +314,7 @@ class MatrixHttpReceiver:
                 code = (
                     "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
                 )
-                self._notice(event, pin, target, key, code)
+                self._notice(event, pin, target, request_id, code)
             return None
 
         slot = admission.active[key]
@@ -315,7 +326,11 @@ class MatrixHttpReceiver:
             self._check_sender(event, pin)
             if hello is not None:
                 return ("ok", "") if await self._hello(event, pin, target, hello, admission) else None
-            return await self._request(event, pin, target, key, received)
+            response, route = await self._request(event, pin, target, request_id, received)
+            # After handoff, the durable Matrix transport owns delivery.
+            target._read_tasks.pop(read_key, None)
+            await self._reply(event, pin, response)
+            return (f"{response.status // 100}xx", route) if response.status is not None else None
 
         def on_answered(answer: _Answer | None, received_at: float) -> None:
             if answer is not None:
@@ -336,11 +351,17 @@ class MatrixHttpReceiver:
             ),
         )
         target._tasks.add(task)
+        if event.type == HTTP_REQUEST_TYPE and raw.get("method") in ("GET", "HEAD"):
+            target._read_tasks[read_key] = task
 
         def finished(done: asyncio.Task[None]) -> None:
             # Also release if cancelled before run_admitted entered, without touching a reused key.
             if admission.active.get(key) is slot:
                 del admission.active[key]
+                if done.cancelled():
+                    target._record_outcome(kind, "drop", "cancelled", received[0])
+            if target._read_tasks.get(read_key) is done:
+                del target._read_tasks[read_key]
             target._tasks.discard(done)
 
         task.add_done_callback(finished)
@@ -417,9 +438,9 @@ class MatrixHttpReceiver:
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
         target: MatrixHttpTarget,
-        key: _Key,
+        request_id: str,
         received: tuple[float, int],
-    ) -> _Answer | None:
+    ) -> tuple[HttpMatrixResponse, str]:
         monotonic_received, wall_received = received
         route = ""
         try:
@@ -431,19 +452,20 @@ class MatrixHttpReceiver:
             async with asyncio.timeout(remaining) as deadline:
                 response, route = await self._dispatch(event, pin, target, request, deadline)
         except TimeoutError:
-            response = _error(target, key, "timeout")
+            response = _error(target, request_id, "timeout")
         except HttpProtocolError as exc:
-            retry_after_ms = _RETRY_AFTER_MS if exc.code == "overloaded" else None
-            response = _error(target, key, exc.code, retry_after_ms=retry_after_ms)
+            response = _error(target, request_id, exc.code)
         except ToDeviceDroppedError:
             raise
         except Exception as exc:
             Context().run(logger.debug, "matrix_http_dispatch_failed", error_type=type(exc).__name__)
-            response = _error(target, key, "internal_error")
+            response = _error(target, request_id, "internal_error")
+        # A handler may catch cancellation for cleanup; a cancelled request still gets no reply.
+        if (task := asyncio.current_task()) is not None and task.cancelling():
+            raise asyncio.CancelledError
         if response.error is not None:
             target._record_outcome("request", "dispatch", response.error.code, monotonic_received)
-        await self._reply(event, pin, response)
-        return (f"{response.status // 100}xx", route) if response.status is not None else None
+        return response, route
 
     async def _dispatch(
         self,
@@ -470,7 +492,7 @@ class MatrixHttpReceiver:
 
         # The bounded download assembles ciphertext, then decodes into a separate plaintext buffer.
         if not reserve(2 * request.body_mxc.size if request.body_mxc is not None else len(body)):
-            raise HttpProtocolError("overloaded")
+            return _error(target, request.request_id, "overloaded", retry_after_ms=_RETRY_AFTER_MS), ""
         try:
             when = deadline.when()
             assert when is not None
@@ -552,19 +574,25 @@ class MatrixHttpReceiver:
         event: nio.AuthenticatedToDeviceEvent,
         pin: PinnedMatrixDevice,
         target: MatrixHttpTarget,
-        key: _Key,
+        request_id: str,
         code: str,
     ) -> None:
         async def send() -> None:
             async with asyncio.timeout(5):
-                await self._reply(event, pin, _error(target, key, code, retry_after_ms=_RETRY_AFTER_MS))
+                await self._reply(event, pin, _error(target, request_id, code, retry_after_ms=_RETRY_AFTER_MS))
 
-        target.send_notice(key, send, start_task=self.start_task)
+        target.send_notice(send, start_task=self.start_task)
 
 
-def _error(target: MatrixHttpTarget, key: _Key, code: str, *, retry_after_ms: int | None = None) -> HttpMatrixResponse:
+def _error(
+    target: MatrixHttpTarget,
+    request_id: str,
+    code: str,
+    *,
+    retry_after_ms: int | None = None,
+) -> HttpMatrixResponse:
     return HttpMatrixResponse(
-        request_id=key[2],
+        request_id=request_id,
         epoch=target.boot_epoch,
         error=HttpMatrixError.for_code(code, retry_after_ms=retry_after_ms),
     )
