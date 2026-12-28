@@ -22506,7 +22506,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.frontend_assets"
-depends_on = ["mindroom.constants"]
+depends_on = ["mindroom.constants", "mindroom.file_locks"]
 
 [[modules]]
 path = "mindroom.headless"
