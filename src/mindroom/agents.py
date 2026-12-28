@@ -2249,6 +2249,11 @@ def _create_sandbox_agent(
         provider = _build_agent_model_provider(config, runtime_paths, model.model_name, execution_identity)
     persona_prompt = persona.system_prompt if persona is not None else None
     agent = config.resolve_agent(agent_name)
+    channel = execution_channel(execution_identity)
+    request_template = ModelRequest(
+        messages=(),
+        overrides=RequestOverrides(wait_for_connectivity=channel == "matrix"),
+    )
     if worker_sandbox.network is not None:
 
         def eligible() -> bool:
@@ -2273,10 +2278,7 @@ def _create_sandbox_agent(
                 f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}",
                 instructions=(),
             ),
-            request_template=ModelRequest(
-                messages=(),
-                overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
-            ),
+            request_template=request_template,
             history_settings=agent.history_settings,
             surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
             tool_policy=(),
@@ -2325,7 +2327,6 @@ def _create_sandbox_agent(
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
         max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
-    channel = execution_channel(execution_identity)
     subagent_context = _subagent_context(config, agent_name, delegation_depth, (), channel=channel)
     prompt = PromptSpec(
         persona=persona_prompt,
@@ -2368,10 +2369,7 @@ def _create_sandbox_agent(
         model_name=model.model_name,
         spec=spec,
         prompt=prompt,
-        request_template=ModelRequest(
-            messages=(),
-            overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
-        ),
+        request_template=request_template,
         history_settings=agent.history_settings,
         tool_policy=bind_live_tools(spec.model_functions, middleware),
         tool_jobs=tool_jobs,
