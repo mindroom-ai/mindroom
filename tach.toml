@@ -15647,7 +15647,6 @@ depends_on = [
     "mindroom.delegation.parent_updates",
     "mindroom.constants",
     "mindroom.delegation.state",
-    "mindroom.delegation.steering",
     "mindroom.delegation.storage",
     "mindroom.tool_system.worker_routing",
     "mindroom.background_tasks",

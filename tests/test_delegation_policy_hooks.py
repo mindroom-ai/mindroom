@@ -226,6 +226,23 @@ async def test_emit_policy_fails_closed_on_error_and_timeout(tmp_path: Path, kin
 
 
 @pytest.mark.asyncio
+async def test_emit_policy_fails_closed_on_invalid_return(tmp_path: Path) -> None:
+    """Returning False is a broken policy hook, not an implicitly allowed dispatch."""
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def invalid_return(_ctx: DelegationBeforeDispatchContext) -> bool:
+        return False
+
+    registry = HookRegistry.from_plugins([_plugin("policy-plugin", [invalid_return])])
+    context = _context(tmp_path)
+
+    await emit_policy(registry, EVENT_DELEGATION_BEFORE_DISPATCH, context)
+
+    assert context.denied
+    assert context.deny_reason == "Delegation policy hook policy-plugin:invalid_return must return None."
+
+
+@pytest.mark.asyncio
 async def test_a_failed_delegation_hook_logs_its_type_and_no_payload(tmp_path: Path) -> None:
     """The failure log names the error class and never the brief the hook was reading."""
     private_brief = f"Deploy using {_PRIVATE_KEY_MARKER} from the repo."

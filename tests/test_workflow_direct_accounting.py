@@ -17,7 +17,8 @@ import pytest_asyncio
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.budgets.pricing import model_prices
 from mindroom.budgets.spend import collect_monthly_spend
-from mindroom.config.models import ModelPricing
+from mindroom.config.budgets import BudgetsConfig
+from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import primary_records_dir
 from mindroom.delegation.background import child_snapshot, delegation_child
 from mindroom.delegation.recovery import read_child_evidence, read_child_run
@@ -205,6 +206,29 @@ async def test_reply_owned_watch_workflow_persists_restrictions_for_its_child(
     finally:
         await stack.finish_attempt("Finished.")
         await asyncio.wait_for(task, SETTLE_TIMEOUT_SECONDS)
+
+
+async def test_a_model_free_workflow_plan_skips_the_fenced_budget_fallback(direct: tuple[_Turn, WorkflowStack]) -> None:
+    """An exhausted model budget cannot preempt a planned workflow that needs no lead model."""
+    turn, stack = direct
+    config = turn.bot.config
+    config.agents["general"].model = "priced"
+    config.agents["general"].allowed_models = ["priced", "local"]
+    config.models.update(
+        priced=ModelConfig(provider="openai", id="priced", pricing=ModelPricing(input=1, output=1)),
+        local=ModelConfig(provider="ollama", id="local"),
+        excluded=ModelConfig(provider="openai", id="excluded"),
+    )
+    config.budgets = BudgetsConfig(monthly_limit_usd=0, fallback_model="excluded")
+    plans, ended = _planner(turn)
+
+    task = await _start(turn, stack)
+    telemetry = await _finish_and_read_run(stack, task, ended, "Model-free report.")
+
+    assert [ctx.default_model_name for ctx in plans] == ["priced"]
+    assert telemetry.model_name is None
+    assert any("Model-free report." in text for text in turn.homeserver.bodies)
+    assert not turn.models["default"].requests
 
 
 async def _finish_and_read_run(

@@ -259,7 +259,7 @@ class ChildRunObservation:
     inflight_steering: tuple[SteeringNote, ...] = ()
     turn_prompt: str = ""
     turn_operation: DelegationTurnOperation = "start"
-    delivered_parent_steering: list[SteeringNote] = field(default_factory=list)
+    delivered_parent_steering: list[str] = field(default_factory=list)
     # Alias pair -> (configured destination, count of approved parent steering notes).
     approved_routes: dict[tuple[str, str], tuple[tuple[object, ...] | None, int]] = field(
         default_factory=dict,
@@ -293,6 +293,11 @@ class ChildRunObservation:
         """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
         if self.job_control is not None:
             self.work_paused_baseline = self.job_control.total_human_wait_seconds(now=self.started_monotonic)
+
+    @property
+    def pinned_config(self) -> Config | None:
+        """Return the snapshot the child's current adapter uses."""
+        return self.tool_context.config if self.tool_context is not None else self.dispatch_config
 
     def work_elapsed_seconds(self, *, now: float | None = None) -> float:
         """Return the working time of this leg, excluding in-turn human decisions."""
@@ -978,9 +983,7 @@ async def child_tool_result(
 def child_steering_before_request_hook() -> BeforeRequestHook:
     """Append unread steering to the owning child run before sizing and checkpointing its request.
 
-    A note carries the child's model the dispatch policy approved it for. The child can switch models before the
-    note is delivered, so a note whose approved model pair differs from the child's current model is asked again
-    before it joins the request; a denial drops the note instead of delivering it to the new route.
+    The route check immediately before appending binds every parent note to the actual pinned adapter.
     """
 
     async def inject(state: LoopState) -> SendRequest:
@@ -992,31 +995,22 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
             observation.inflight_steering = notes
             notes = await recheck_steering_models(observation, notes)
             if notes:
+                parent_tasks = tuple(note.message for note in notes if not note.sender_id)
                 state.messages.append(
                     Message(
                         role="user",
                         content=format_steering_message(notes),
-                        meta=MessageMeta(parent_steering=True),
+                        meta=MessageMeta(parent_steering=True, parent_steering_tasks=parent_tasks),
                     ),
                 )
                 child = observation.child
                 route = child.requested_model_name, child.model_name
                 previous_count = len(observation.delivered_parent_steering)
-                observation.delivered_parent_steering.extend(note for note in notes if not note.sender_id)
-                snapshot = (
-                    observation.tool_context.config
-                    if observation.tool_context is not None
-                    else observation.dispatch_config
-                )
-                if (
-                    snapshot is not None
-                    and (
-                        destination := delegation_route_destination(live_delegation_config(snapshot), child.model_name)
-                    )
-                    is not None
-                    and observation.approved_routes.get(route) == (destination, previous_count)
-                ):
-                    observation.approved_routes[route] = destination, len(observation.delivered_parent_steering)
+                observation.delivered_parent_steering.extend(parent_tasks)
+                if (snapshot := observation.pinned_config) is not None:
+                    destination = delegation_route_destination(snapshot, child.model_name)
+                    if observation.approved_routes.get(route) == (destination, previous_count):
+                        observation.approved_routes[route] = destination, len(observation.delivered_parent_steering)
                 await record_child_steering(observation.audit, notes)
             observation.inflight_steering = ()
         return SendRequest()
@@ -1193,6 +1187,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     runtime_paths: RuntimePaths,
     carried_cost: SubagentCost | None = None,
     resume: bool = False,
+    approved_steering: tuple[str, ...] = (),
     prompt: str | None = None,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
@@ -1241,14 +1236,14 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         runtime_paths=runtime_paths,
         turn_prompt=child.task if prompt is None else prompt,
         turn_operation="continue" if resume or child.previous_delegation_id is not None else "start",
-        delivered_parent_steering=list(retained.delivered_parent_steering),
+        delivered_parent_steering=list(approved_steering),
         started_monotonic=started,
         release_start_slot=release_start_slot,
     )
-    # Admission approved this snapshot's route. A paused route also already saw the retained steering.
+    # Start admission or approval resume explicitly authorized these inputs for this snapshot.
     observation.approved_routes[child.requested_model_name, child.model_name] = (
         delegation_route_destination(config, child.model_name),
-        len(observation.delivered_parent_steering),
+        len(approved_steering),
     )
 
     async def authorize_fallback(candidate: str, pinned_config: Config) -> bool:

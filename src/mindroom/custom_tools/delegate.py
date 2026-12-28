@@ -27,7 +27,7 @@ from mindroom.delegation.lifecycle import (
     prepare_child_turn,
 )
 from mindroom.delegation.personas import list_profiles, render_profile_listing
-from mindroom.delegation.policy import check_child_dispatch_policy, check_dispatch_policy
+from mindroom.delegation.policy import check_child_dispatch_policy, check_dispatch_policy, delegation_route_destination
 from mindroom.delegation.sessions import SubagentSessionError, load_subagent, resolve_subagent_id
 from mindroom.delegation.state import CONTINUE_SUBAGENT, RUN_SUBAGENT, STEER_SUBAGENT
 from mindroom.delegation.steering import (
@@ -454,6 +454,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return "Subagent storage scope changed; cannot steer this subagent."
         if (rejection := channel.rejection()) is not None:
             return _steering_receipt(channel, rejection)
+        destination = delegation_route_destination(auth, resolved_model) if resolved_model is not None else None
         denial = await check_dispatch_policy(
             caller_name=self._agent_name,
             agent_name=channel.child_agent_name,
@@ -481,6 +482,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
                 message,
                 approved_requested_model=requested_model,
                 approved_resolved_model=resolved_model,
+                approved_destination=destination,
                 caller_depth=self._delegation_depth,
             ),
         )

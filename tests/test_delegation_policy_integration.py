@@ -11,12 +11,17 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.approval import manager as approval_manager
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
+from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
+from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import ChildRunObservation
 from mindroom.delegation.policy import recheck_steering_models
+from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import _owner
 from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.delegation.steering import (
@@ -28,6 +33,7 @@ from mindroom.delegation.steering import (
     steering_channel,
 )
 from mindroom.durable_write import write_json_file_durable
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.hooks.context import (
     DelegationBeforeDispatchContext,
     HookBindings,
@@ -37,6 +43,7 @@ from mindroom.hooks.types import (
     EVENT_DELEGATION_BEFORE_DISPATCH,
 )
 from mindroom.llm.errors import AuthenticationFailed
+from mindroom.llm.runs import RunStatus
 from mindroom.providers import registry
 from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -48,6 +55,7 @@ from tests.delegation_helpers import (
     _delegate_runtime_context,
     _runtime_paths,
     default_delegation_executor,
+    registered_report_tool,
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
@@ -57,7 +65,14 @@ from tests.test_background_subagent_behavior import _IDENTITY as _JOB_IDENTITY
 from tests.test_background_subagent_behavior import _Conversation
 from tests.test_delegate_tools import _make_config
 from tests.test_delegation_direct_audit import _identity
-from tests.tool_job_helpers import JOB_TEST_TIMEOUT, answer_of, delegating_config, wait_for_status
+from tests.tool_job_helpers import (
+    JOB_TEST_TIMEOUT,
+    DelegatingLeader,
+    JobApprovalCards,
+    answer_of,
+    delegating_config,
+    wait_for_status,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -930,6 +945,150 @@ async def test_child_cannot_dispatch_to_a_repointed_alias(
         assert not resolve_thread_model_override(paths, "$thread", config=live).active
         tool_result = next(message for message in local.requests[-1].messages if message.tool_call_id == "switch")
         assert json.loads(str(tool_result.content))["status"] == "error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["while-running", "approval-denied", "approval-allowed"])
+async def test_parent_steering_cannot_cross_a_repointed_alias_without_authorization(  # noqa: C901, PLR0915 - exercise the full approval and delivery boundary.
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A new parent note cannot reach a stale adapter, and approval cannot replay notes onto an unauthorized one."""
+    running = change == "while-running"
+    config = delegating_config(
+        child_tools=["report"],
+        rules=[ApprovalRuleConfig(match="write_report", action="require_approval")],
+    )
+    config.agents["code"].model = "child-route"
+    old_provider, new_provider = ("openai", "ollama") if running else ("ollama", "openai")
+    config.models["child-route"] = ModelConfig(provider=old_provider, id="child-before-reload")
+    live = config
+    conversation = _Conversation(tmp_path, monkeypatch, config=config)
+    entered, release = asyncio.Event(), asyncio.Event()
+    steers = ("Include the release timeline.", "Also include the backup plan.")
+    peer = "Peer-only suggestion."
+    seen: list[tuple[str, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def steering_policy(ctx: DelegationBeforeDispatchContext) -> None:
+        if ctx.operation == "steer":
+            provider = ctx.config.models["child-route"].provider
+            seen.append((provider, ctx.task))
+            if provider == "openai" and change != "approval-allowed" and ctx.task == steers[-1]:
+                ctx.deny("Keep the backup plan local.")
+
+    async def wait_for_parent() -> None:
+        entered.set()
+        await release.wait()
+
+    def reload_alias() -> Config:
+        updated = config.model_copy(deep=True)
+        updated.models["child-route"] = ModelConfig(provider=new_provider, id="child-after-reload")
+        publish_test_plugins(updated, conversation.paths)
+        return updated
+
+    first = ScriptedModel(
+        [
+            [Await(wait_for_parent), *calls(tool_call("missing_tool", "hold"))],
+            answer("Finished.") if running else calls(tool_call("write_report", "gated")),
+        ],
+    )
+    resumed = ScriptedModel([answer("Finished after approval.")])
+    providers = {"child-route": first}
+    with registered_report_tool() as reports:
+        await conversation.open()
+        install_model_providers(monkeypatch, providers)
+        view = publish_hook_plugin(config, conversation.paths, "steering-policy", [steering_policy])
+        context = replace(
+            _delegate_runtime_context(
+                config,
+                conversation.paths,
+                execution_identity=_JOB_IDENTITY,
+                hook_registry=view.hooks,
+            ),
+            config_provider=lambda: live,
+        )
+        cards = JobApprovalCards(asyncio.get_running_loop().create_future(), conversation.runtime.journal)
+        monkeypatch.setattr(approval_manager, "get_approval_store", lambda: cards)
+        leader = DelegatingLeader(config, conversation.paths, _JOB_IDENTITY, conversation.agents)
+        tools = DelegateTools(
+            "leader",
+            conversation.paths,
+            config,
+            agent_workspace_root_path(conversation.paths.storage_root, "leader"),
+            execution_identity=_JOB_IDENTITY,
+            delegation_executor=default_delegation_executor(),
+        )
+        try:
+            async with asyncio.timeout(JOB_TEST_TIMEOUT):
+                with tool_runtime_context(context):
+                    parent = await leader.reply(
+                        calls(
+                            tool_call(
+                                "run_subagent",
+                                "start",
+                                agent_name="code",
+                                task="Plan the rollout",
+                                background_after=0,
+                            ),
+                        ),
+                        answer("Parent free."),
+                    )
+                    handle, _ = json.JSONDecoder().raw_decode(str(answer_of(parent, "start").content))
+                    await entered.wait()
+                    if running:
+                        live = reload_alias()
+                    for text in steers:
+                        queued = await tools.steer_subagent(subagent_id=handle["subagent_id"], message=text)
+                        assert json.loads(queued)["status"] == "queued"
+                    channel = find_steering_channel(conversation.paths.storage_root, handle["subagent_id"])
+                    assert channel is not None
+                    assert isinstance(
+                        channel.enqueue(peer, sender=replace(channel, subagent_id="b" * 32)),
+                        SteeringReceipt,
+                    )
+                    release.set()
+                    if not running:
+                        await cards.posted.wait()
+                        if change == "approval-denied":
+                            # The paused request itself must be enough, even without the separate tool-state ledger.
+                            state = subagent_sessions_dir(conversation.paths) / f"{handle['subagent_id']}.json"
+                            payload = json.loads(state.read_text())
+                            payload.pop("delivered_parent_steering", None)
+                            write_json_file_durable(state, payload)
+                        live = reload_alias()
+                        providers["child-route"] = resumed
+                        cards.decision.set_result(BackgroundApprovalDecision("approved", None))
+                    status = "failed" if change == "approval-denied" else "completed"
+                    await wait_for_status(conversation.runtime, handle["job_id"], status)
+        finally:
+            release.set()
+            if not cards.decision.done():
+                cards.decision.cancel()
+            await conversation.close()
+
+    assert len(first.requests) == 2
+    assert (reports.written, len(resumed.requests)) == ((["written"], 1) if change == "approval-allowed" else ([], 0))
+    assert seen == [("ollama", task) for task in steers] + ([] if running else [("openai", task) for task in steers])
+    for text in steers:
+        assert any(text in str(m.content) for m in first.requests[-1].messages) is not running
+        if resumed.requests:
+            assert any(text in str(m.content) for m in resumed.requests[0].messages)
+    if running:
+        assert any(peer in str(m.content) for m in first.requests[-1].messages)
+        [audit] = list(tmp_path.glob("agents/code/workspace/.mindroom/delegations/*/*/events.jsonl"))
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        assert [e["data"]["delivered"] for e in events if e["kind"] == "parent_steering"] == [False, False]
+    else:
+        job = conversation.runtime.retained_job(handle["job_id"])
+        assert job is not None
+        child_run = await read_child_run(delegation_child(job), live, conversation.paths)
+        assert child_run is not None
+        assert child_run.status is (RunStatus.error if change == "approval-denied" else RunStatus.completed)
+        if change == "approval-denied":
+            assert job.result is not None
+            assert "Keep the backup plan local." in job.result
 
 
 @pytest.mark.asyncio

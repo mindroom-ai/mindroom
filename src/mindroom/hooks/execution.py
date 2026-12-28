@@ -675,6 +675,9 @@ async def emit_policy(
                     context.denied = True
                     context.deny_reason = delegation_hook.deny_reason
                     return
+                if invocation.value is not None:
+                    context.deny(f"Delegation policy hook {hook.plugin_name}:{hook.hook_name} must return None.")
+                    return
                 continue
             contact = cast("ContactBeforeSendContext", bound)
             context.text = contact.text

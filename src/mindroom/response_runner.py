@@ -2161,6 +2161,8 @@ class ResponseRunner:
         runtime_model: TurnModel | None = None
         team_models: TeamTurnModelSelection | None = None
         placeholder_model_name: str | None = None
+        # A planner (or resumed workflow) may answer without a model.
+        has_planner = has_turn_planners(self.deps.tool_runtime)
         if team is None:
             _approve_continued_reply(participation, request)
             if saved is None:
@@ -2176,11 +2178,12 @@ class ResponseRunner:
                     ),
                     None,
                 )
-                placeholder_model_name = self._placeholder_model_name(
-                    target,
-                    requester_id=request.response_envelope.requester_id,
-                    explicit=runtime_model.model_name,
-                )
+                if not has_planner and (request.requires_model_loop or not replay):
+                    placeholder_model_name = self._placeholder_model_name(
+                        target,
+                        requester_id=request.response_envelope.requester_id,
+                        explicit=runtime_model.model_name,
+                    )
         else:
             team_models = resolve_team_turn_models(
                 self.deps.runtime.config,
@@ -2195,13 +2198,7 @@ class ResponseRunner:
                 self._turn_budget(request),
             )
             placeholder_model_name = team_models.team_model_name
-        # A planner (or resumed workflow) may answer without a model.
-        has_planner = has_turn_planners(self.deps.tool_runtime)
-        self._set_span_reply_model(
-            placeholder_model_name
-            if team is not None or request.requires_model_loop or not (has_planner or replay)
-            else None,
-        )
+        self._set_span_reply_model(placeholder_model_name)
         activate_run(participation)
         may_show_placeholder = request.contact is None and request.participation is None
         new_placeholder_event_id = await self._send_placeholder(

@@ -118,6 +118,7 @@ agents:
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](../thread-exports.md#thread-exports) |
 
 `allowed_models` applies to replies, cheap-model switches, compaction, listening, memory extraction, skill review, and their provider fallbacks.
+Automatic thread titles are skipped if the agent's `allowed_models` excludes the room model or the configured `defaults.thread_summary_model` used to generate them.
 A `name@level` variant is allowed when its base alias is allowed.
 A saved override, explicit choice, or budget swap outside the fence refuses the turn rather than silently choosing another model.
 A configured team uses the intersection of its fenced members' aliases for the coordinator.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -38,13 +39,13 @@ from mindroom.delegation.recovery import (
     interrupt_stopped_child,
     read_child_evidence,
 )
-from mindroom.delegation.sessions import subagent_liveness
+from mindroom.delegation.sessions import load_paused_child_tools, subagent_liveness
 from mindroom.delegation.state import (
     DELEGATION_VETOED_KEY,
     DelegationChild,
     child_execution_identity,
 )
-from mindroom.delegation.steering import steering_channel
+from mindroom.delegation.steering import retained_parent_steering, steering_channel
 from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.failure_text import failure_text
 from mindroom.history.interrupted_replay import stored_turn_input
@@ -129,6 +130,7 @@ async def _run_child(
     runtime: ToolJobRuntime,
     turn_prompt: str | None = None,
     policy_prompt: str | None = None,
+    approved_steering: tuple[str, ...] = (),
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
@@ -148,6 +150,7 @@ async def _run_child(
             runtime_paths=runtime_paths,
             carried_cost=carried_cost,
             resume=approval_calls is not None,
+            approved_steering=approved_steering,
             prompt=policy_prompt if approval_calls is not None else turn_prompt,
             steering=steering,
             job_turn=job_turn,
@@ -471,15 +474,12 @@ def _require_interactive_approval(owner: ToolExecutionIdentity) -> None:
 async def _reauthorize_resumed_child(
     child: DelegationChild,
     prompt: str,
+    paused: RunRecord,
     live_config: Config,
     runtime_paths: RuntimePaths,
     owner: ToolExecutionIdentity,
-) -> Config | str:
-    """Recheck a paused child's grant and ask the dispatch policy again, returning the live config or a refusal.
-
-    Resuming after an approval is new parent content going to the child, so it earns the policy the same say a fresh
-    delegation has, even though the child itself was already approved.
-    """
+) -> tuple[Config, tuple[str, ...]] | str:
+    """Recheck a paused child's grant, prompt and every retained parent task on the resumed route."""
     try:
         authorized = reauthorize_child(
             child,
@@ -502,15 +502,23 @@ async def _reauthorize_resumed_child(
             )
         ):
             return str(refusal)
-    denial = await check_child_dispatch_policy(
+    steering = retained_parent_steering(paused.messages, child.caller_agent_name)
+    # A fold may have absorbed an earlier note into the summary that the resumed request also replays.
+    delivered = (await load_paused_child_tools(child, runtime_paths)).delivered_parent_steering
+    steering += tuple((Counter(delivered) - Counter(steering)).elements())
+    check = partial(
+        check_child_dispatch_policy,
         child,
-        task=prompt,
         config=authorized,
         runtime_paths=runtime_paths,
         execution_identity=owner,
-        operation="continue",
     )
-    return denial if denial is not None else authorized
+    if (denial := await check(task=prompt, operation="continue")) is not None:
+        return denial
+    for task in steering:
+        if (denial := await check(task=task, operation="steer")) is not None:
+            return denial
+    return authorized, steering
 
 
 async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one job even when it pauses.
@@ -650,7 +658,14 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 authorized = (
                     "Cannot verify the paused delegation prompt."
                     if policy_prompt is None
-                    else await _reauthorize_resumed_child(child, policy_prompt, live_config, runtime_paths, owner)
+                    else await _reauthorize_resumed_child(
+                        child,
+                        policy_prompt,
+                        outcome.response,
+                        live_config,
+                        runtime_paths,
+                        owner,
+                    )
                 )
                 if isinstance(authorized, str):
                     await end_paused_turn()
@@ -663,11 +678,13 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         undispatched_call_ids=confirmation_call_ids(outcome.response),
                     )
                     break
+                config, approved_steering = authorized
                 outcome = await run(
-                    config=authorized,
+                    config=config,
                     approval_calls=calls,
                     turn_prompt=turn_prompt,
                     policy_prompt=policy_prompt,
+                    approved_steering=approved_steering,
                     steering=steering,
                     job_turn=job_turn,
                 )

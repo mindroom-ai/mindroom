@@ -168,7 +168,8 @@ def _delegate_runtime_context(
     room = None
     if room_id is not None:
         accounts = entity_ids(config, runtime_paths)
-        room = nio.MatrixRoom(room_id, accounts[recipient].full_id)
+        own_account = accounts.get(recipient)
+        room = nio.MatrixRoom(room_id, own_account.full_id if own_account is not None else "")
         for name in config.agents:
             account = accounts[name].full_id
             room.add_member(account, account, None)

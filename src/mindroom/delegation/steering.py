@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
     from pathlib import Path
 
+    from mindroom.llm.messages import Message
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
     "find_owned_steering_channel",
     "find_steering_channel",
     "format_steering_message",
+    "retained_parent_steering",
     "steering_channel",
     "valid_steering_id",
 ]
@@ -42,6 +44,7 @@ MAX_PENDING_STEERS = 5
 MAX_TOTAL_STEERS_PER_TURN = 20
 STEERING_UNAVAILABLE = "Subagent ID is not available in this conversation."
 _STEERING_ID_PATTERN = re.compile(r"[a-f0-9]{8,32}")
+_PARENT_HEADER = "[PARENT STEERING UPDATE from "
 
 type _DelegationGrant = Literal["delegate", "workflow"]
 type _ChildStatus = Literal["running", "awaiting_approval"]
@@ -61,9 +64,8 @@ def valid_steering_id(value: str) -> bool:
 class SteeringNote:
     """A redacted message addressed to one live turn.
 
-    ``approved_requested_model`` and ``approved_resolved_model`` record the child's model the dispatch policy saw
-    when the note was queued. A child can switch models before the note is delivered, so delivery re-asks the policy
-    when the child's current model differs from the approved pair.
+    The approved model pair and destination record what dispatch policy saw when the note was queued.
+    Destination settings are only kept in the live mailbox, never serialized.
     """
 
     seq: int
@@ -74,6 +76,7 @@ class SteeringNote:
     sender_title: str = ""
     approved_requested_model: str | None = None
     approved_resolved_model: str | None = None
+    approved_destination: tuple[object, ...] | None = field(default=None, repr=False)
     caller_depth: int = 0
 
 
@@ -208,6 +211,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
         sender: SteeringChannel | None = None,
         approved_requested_model: str | None = None,
         approved_resolved_model: str | None = None,
+        approved_destination: tuple[object, ...] | None = None,
         caller_depth: int | None = None,
     ) -> SteeringReceipt | _Rejection:
         """Queue a note with the exact model and caller-depth facts its dispatch policy checked."""
@@ -227,6 +231,7 @@ class SteeringChannel(SteeringMailbox[SteeringNote]):
                 title,
                 approved_requested_model=approved_requested_model,
                 approved_resolved_model=approved_resolved_model,
+                approved_destination=approved_destination,
                 caller_depth=caller_depth,
             ),
             sender_id,
@@ -350,8 +355,29 @@ def format_steering_message(notes: Sequence[SteeringNote]) -> str:
         (
             f"[MESSAGE from {note.caller_agent_name} {note.sender_id}, {json.dumps(note.sender_title, ensure_ascii=False)}]"
             if note.sender_id
-            else f"[PARENT STEERING UPDATE from {note.caller_agent_name}]"
+            else f"{_PARENT_HEADER}{note.caller_agent_name}]"
         )
         + f"\n{note.message}"
         for note in notes
     )
+
+
+def retained_parent_steering(messages: Sequence[Message], caller_name: str) -> tuple[str, ...]:
+    """Read the original parent tasks that a paused request will replay, excluding peers and runtime notices."""
+    tasks: list[str] = []
+    header = f"{_PARENT_HEADER}{caller_name}]\n"
+    for message in messages:
+        if message.role != "user" or not message.meta.parent_steering:
+            continue
+        if message.meta.parent_steering_tasks is not None:
+            tasks.extend(message.meta.parent_steering_tasks)
+            continue
+        # Older paused requests joined notes as plain text; only a single, unambiguous parent task can be recovered.
+        text = message.content
+        if not isinstance(text, str) or _PARENT_HEADER not in text:
+            continue
+        if not text.startswith(header) or "\n\n[" in text[len(header) :]:
+            msg = "Cannot verify the parent steering retained by this paused delegation."
+            raise ValueError(msg)
+        tasks.append(text[len(header) :])
+    return tuple(tasks)

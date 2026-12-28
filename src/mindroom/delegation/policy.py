@@ -258,13 +258,14 @@ async def authorize_child_route(
         notes = observation.delivered_parent_steering
         # A steer's approval for the current route doesn't carry to any other route, even one used earlier in the turn.
         while approved_count < len(notes):
-            denial = await _check_steering_route(
+            denial = await check_child_dispatch_policy(
                 child,
-                notes[approved_count],
-                config,
-                runtime_paths,
-                requested_model=requested_model,
-                resolved_model=resolved_model,
+                task=notes[approved_count],
+                operation="steer",
+                config=config,
+                runtime_paths=runtime_paths,
+                execution_identity=replace(child_execution_identity(child), agent_name=child.caller_agent_name),
+                route=route,
             )
             if denial is not None:
                 return denial
@@ -280,33 +281,32 @@ async def recheck_steering_models(
     observation: ChildRunObservation,
     notes: tuple[SteeringNote, ...],
 ) -> tuple[SteeringNote, ...]:
-    """Drop queued notes the dispatch policy would refuse on the child's current model.
-
-    A note approved for one model must not reach a different one: when the child's requested or resolved model
-    changed since the note was queued, the policy is asked again with the current pair, and a denial audits the
-    note undelivered instead of appending it to the request.
-    """
+    """Keep peer notes and parent notes approved for the child's actual, still-live adapter."""
+    parents = tuple(note for note in notes if not note.sender_id)
+    if not parents:
+        return notes
     child = observation.child
     current_requested, current_resolved = child.requested_model_name, child.model_name
-    stale = [
-        note
-        for note in notes
-        if not note.sender_id
-        and (note.approved_requested_model, note.approved_resolved_model) != (current_requested, current_resolved)
-    ]
-    if not stale:
-        return notes
     context = observation.tool_context
-    snapshot = context.config if context is not None else observation.dispatch_config
+    snapshot = observation.pinned_config
     runtime_paths = context.runtime_paths if context is not None else observation.runtime_paths
     if snapshot is None or runtime_paths is None:
-        await record_child_steering(observation.audit, stale, delivered=False)
-        return tuple(note for note in notes if note not in stale)
+        await record_child_steering(observation.audit, parents, delivered=False)
+        return tuple(note for note in notes if note.sender_id)
     config = live_delegation_config(snapshot)
+    pinned_destination = delegation_route_destination(snapshot, current_resolved)
+    if _destination_drifted(snapshot, config, current_resolved, pinned_destination):
+        await record_undelivered_child_steering(child, parents, config=config, runtime_paths=runtime_paths)
+        return tuple(note for note in notes if note.sender_id)
+
     delivered: list[SteeringNote] = []
     dropped: list[SteeringNote] = []
+    route = current_requested, current_resolved, pinned_destination
     for note in notes:
-        if note not in stale:
+        if (
+            note.sender_id
+            or (note.approved_requested_model, note.approved_resolved_model, note.approved_destination) == route
+        ):
             delivered.append(note)
             continue
         denial = await _check_steering_route(
@@ -328,4 +328,17 @@ async def recheck_steering_models(
             config=config,
             runtime_paths=runtime_paths,
         )
+    # A hook or audit write can suspend. Return parent notes to the caller for immediate append only if still safe.
+    if (
+        observation.pinned_config is not snapshot
+        or (child.requested_model_name, child.model_name) != (current_requested, current_resolved)
+        or _destination_drifted(snapshot, live_delegation_config(snapshot), current_resolved, pinned_destination)
+    ):
+        await record_undelivered_child_steering(
+            child,
+            [note for note in delivered if not note.sender_id],
+            config=config,
+            runtime_paths=runtime_paths,
+        )
+        return tuple(note for note in delivered if note.sender_id)
     return tuple(delivered)
