@@ -255,11 +255,11 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   Ordinary standard-mode children recall their own and team memories when enabled; sandboxed children do not.
   Memory plugins may read room state through the calling turn's bot.
   When available, `matrix_message` reads as that bot (the outermost turn's bot for nested children) and sees only threads visible under Matrix history rules.
-  It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and contact rooms the agent's owner is invited to.
+  It can read the starting room, rooms the bot and requester share where the child's agent admits the requester, and, when the requester is the agent's owner and that agent admits them, its contact rooms.
   `matrix_user` acts as the requester.
 - **Files:** Supporting tools can use inbound attachments carried in the caller's tool context; workflow agent nodes do not inherit them automatically.
   Inbound attachments are never inlined automatically into the model request.
-  Under the live instance policy, an extra allowed tag for any purpose blocks inheritance of caller-registered files, even if no destination has that tag.
+  The child does not inherit files the caller's turn registered if, under the live instance policy, its zone allows a tag for any purpose that the caller's run does not, even if no destination has that tag.
   A shared worker or workspace can still expose those files.
 - **Containment:** `delegate_to` limits direct delegation only; children can delegate through their own lists.
   The [`workflow` tool](tools/workflows.md) can also run agents whose bots are in the run's room and that may answer the requester there.
