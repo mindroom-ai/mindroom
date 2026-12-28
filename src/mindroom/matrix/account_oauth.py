@@ -8,10 +8,12 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field, PositiveInt, StringConstraints
 
+from mindroom.constants import runtime_matrix_homeserver, runtime_matrix_public_homeserver
 from mindroom.origins import is_loopback_host, normalized_origin
 from mindroom.tls_trust import verifying_ssl_context
 
@@ -64,7 +66,7 @@ class MatrixAccountChallenge:
     expires_at: datetime
 
 
-def _https_origin(url: object) -> str:
+def _https_origin(url: object, *, internal_origin: str | None = None) -> str:
     """Require agreement between the HTTP client and browser about the URL's authority."""
     if isinstance(url, str) and not any(ord(char) <= 32 or char in "\\#" for char in url):
         origin = normalized_origin(url)
@@ -73,22 +75,32 @@ def _https_origin(url: object) -> str:
             if (
                 "%" not in parsed.netloc.decode("ascii")
                 and normalized_origin(str(parsed)) == origin
-                and (parsed.scheme == "https" or is_loopback_host(parsed.host))
+                and (parsed.scheme == "https" or is_loopback_host(parsed.host) or origin == internal_origin)
             ):
                 return origin
     msg = "The Matrix homeserver advertised an unsafe login URL."
     raise MatrixAccountUnavailableError(msg)
 
 
-def _endpoint(value: str, origin: str) -> str:
-    if _https_origin(value) != origin:
+def _endpoint(value: str, origin: str, *, internal_origin: str | None = None) -> str:
+    if _https_origin(value, internal_origin=internal_origin) not in (origin, internal_origin):
         msg = "The Matrix homeserver advertised a login URL outside its issuer's origin."
         raise MatrixAccountUnavailableError(msg)
     return value
 
 
+def _homeserver_origins(paths: RuntimePaths, homeserver: str) -> tuple[str, str | None]:
+    public_origin = (
+        normalized_origin(runtime_matrix_public_homeserver(paths))
+        if homeserver == runtime_matrix_homeserver(paths).rstrip("/")
+        else None
+    )
+    internal_origin = normalized_origin(homeserver) if public_origin else None
+    return _https_origin(homeserver, internal_origin=internal_origin), public_origin
+
+
 def http_client(paths: RuntimePaths) -> httpx.AsyncClient:
-    """Keep credential-bearing requests on verified HTTPS (or explicitly configured loopback HTTP)."""
+    """Verify TLS and never forward login requests across redirects."""
     return httpx.AsyncClient(
         timeout=httpx.Timeout(10.0),
         follow_redirects=False,
@@ -107,21 +119,27 @@ class _Metadata(BaseModel):
     token_endpoint_auth_methods_supported: list[str] | None = None
 
 
-async def discover(client: httpx.AsyncClient, homeserver: str) -> _Metadata:
-    """Read metadata from the configured server; never send credentials to the discovery endpoint."""
-    _https_origin(homeserver)
+async def discover(client: httpx.AsyncClient, paths: RuntimePaths) -> _Metadata:
+    """Read and validate metadata from the configured server before routing any credentials."""
+    homeserver = runtime_matrix_homeserver(paths).rstrip("/")
+    home_origin, public_origin = _homeserver_origins(paths, homeserver)
     try:
         response = await client.get(f"{homeserver}/_matrix/client/v1/auth_metadata")
         response.raise_for_status()
         metadata = _Metadata.model_validate(response.json())
         origin = _https_origin(metadata.issuer)
-        for endpoint in (
-            metadata.registration_endpoint,
-            metadata.device_authorization_endpoint,
-            metadata.token_endpoint,
-            metadata.revocation_endpoint,
-        ):
+        endpoints = {
+            "registration_endpoint": metadata.registration_endpoint,
+            "device_authorization_endpoint": metadata.device_authorization_endpoint,
+            "token_endpoint": metadata.token_endpoint,
+            "revocation_endpoint": metadata.revocation_endpoint,
+        }
+        internal = urlsplit(homeserver) if origin == public_origin else None
+        for name, endpoint in endpoints.items():
             _endpoint(endpoint, origin)
+            if internal is not None:
+                routed = urlsplit(endpoint)._replace(scheme=internal.scheme, netloc=internal.netloc).geturl()
+                endpoints[name] = _endpoint(routed, home_origin, internal_origin=home_origin)
     except _NETWORK_ERRORS:
         raise MatrixAccountUnavailableError(_NO_DEVICE) from None
     if (metadata.grant_types_supported is not None and _DEVICE_GRANT not in metadata.grant_types_supported) or (
@@ -129,7 +147,7 @@ async def discover(client: httpx.AsyncClient, homeserver: str) -> _Metadata:
         and "none" not in metadata.token_endpoint_auth_methods_supported
     ):
         raise MatrixAccountUnavailableError(_NO_DEVICE)
-    return metadata
+    return metadata.model_copy(update=endpoints)
 
 
 class _DeviceCode(BaseModel):
@@ -215,12 +233,13 @@ class MatrixGrant(BaseModel):
     expires_at: float | None
     rejected: bool = False
 
-    def validate_endpoints(self) -> None:
-        """Fail closed on unusable stored endpoints before sending any credential."""
-        _https_origin(self.homeserver)
-        origin = _https_origin(self.issuer)
-        _endpoint(self.token_endpoint, origin)
-        _endpoint(self.revocation_endpoint, origin)
+    def validate_endpoints(self, paths: RuntimePaths) -> None:
+        """Allow issuer endpoints, and internal endpoints only while their configured route still matches."""
+        home_origin, public_origin = _homeserver_origins(paths, self.homeserver)
+        issuer_origin = _https_origin(self.issuer)
+        internal_origin = home_origin if issuer_origin == public_origin else None
+        _endpoint(self.token_endpoint, issuer_origin, internal_origin=internal_origin)
+        _endpoint(self.revocation_endpoint, issuer_origin, internal_origin=internal_origin)
 
 
 async def poll(  # noqa: C901 - keep RFC 8628 timing and provider outcomes together
@@ -328,10 +347,10 @@ async def refresh(client: httpx.AsyncClient, grant: MatrixGrant) -> MatrixGrant:
     )
 
 
-async def revoke(client: httpx.AsyncClient, grant: MatrixGrant) -> bool:
+async def revoke(client: httpx.AsyncClient, grant: MatrixGrant, paths: RuntimePaths) -> bool:
     """Revoke both tokens (Tuwunel revokes their device when it sees either)."""
     try:
-        grant.validate_endpoints()
+        grant.validate_endpoints(paths)
         tokens = [("access_token", grant.access_token)]
         if grant.refresh_token is not None:
             tokens.insert(0, ("refresh_token", grant.refresh_token))
