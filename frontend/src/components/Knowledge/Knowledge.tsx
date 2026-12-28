@@ -340,7 +340,7 @@ export function Knowledge() {
   const [reindexing, setReindexing] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [creatingBase, setCreatingBase] = useState(false);
-  const [deletingBase, setDeletingBase] = useState<string | null>(null);
+  const [deletingBase, setDeletingBase] = useState(false);
   const [deletingFiles, setDeletingFiles] = useState<
     { baseId: string; path: string }[]
   >([]);
@@ -406,14 +406,14 @@ export function Knowledge() {
   );
 
   useEffect(() => {
-    // The config draft changes before a create or delete commits on the server.
-    if (selectedBase === deletingBase || (!selectedBase && creatingBase)) {
+    // Wait until a new base commits before auto-selecting it.
+    if (!selectedBase && creatingBase) {
       return;
     }
     if (!baseNames.includes(selectedBase)) {
       selectBase(baseNames.length === 1 ? baseNames[0] : "");
     }
-  }, [baseNames, creatingBase, deletingBase, selectBase, selectedBase]);
+  }, [baseNames, creatingBase, selectBase, selectedBase]);
 
   const loadData = useCallback(async (baseId: string) => {
     if (selectedBaseRef.current !== baseId) {
@@ -714,9 +714,7 @@ export function Knowledge() {
       return;
     }
 
-    const nextBase = baseNames.find((name) => name !== selectedBase) ?? "";
-
-    setDeletingBase(selectedBase);
+    setDeletingBase(true);
     setError(null);
 
     try {
@@ -730,9 +728,6 @@ export function Knowledge() {
         );
         return;
       }
-      if (selectedBaseRef.current === selectedBase) {
-        selectBase(nextBase);
-      }
       toast({
         title: "Knowledge base deleted",
         description: `Deleted '${selectedBase}'.`,
@@ -744,17 +739,9 @@ export function Knowledge() {
         err instanceof Error ? err.message : "Failed to delete knowledge base",
       );
     } finally {
-      setDeletingBase(null);
+      setDeletingBase(false);
     }
-  }, [
-    baseNames,
-    deleteKnowledgeBase,
-    reportFailure,
-    saveConfig,
-    selectBase,
-    selectedBase,
-    toast,
-  ]);
+  }, [deleteKnowledgeBase, reportFailure, saveConfig, selectedBase, toast]);
 
   const uploadFiles = useCallback(
     async (selectedFiles: File[]) => {
@@ -1118,7 +1105,7 @@ export function Knowledge() {
               <Button
                 variant="outline"
                 onClick={handleDeleteBase}
-                disabled={!selectedBase || deletingBase !== null || isDirty}
+                disabled={!selectedBaseConfig || deletingBase || isDirty}
                 className="w-full sm:w-auto"
               >
                 <Trash2 className="h-4 w-4 mr-2" />
@@ -1315,7 +1302,7 @@ export function Knowledge() {
           </CardContent>
         </Card>
 
-        {selectedBase ? (
+        {selectedBaseConfig ? (
           <>
             <Card>
               <CardHeader className="pb-3">
@@ -1752,21 +1739,19 @@ export function Knowledge() {
                   </div>
                 ) : null}
 
-                {selectedBaseConfig && (
-                  <SchemaSection
-                    title="More settings"
-                    definition="KnowledgeBaseConfig"
-                    value={selectedBaseConfig}
-                    path={["knowledge_bases", selectedBase]}
-                    exclude={KNOWLEDGE_BASE_EDITOR_FIELDS}
-                    onFieldChange={(key, next) =>
-                      updateConfigValue(
-                        ["knowledge_bases", selectedBase, key],
-                        next,
-                      )
-                    }
-                  />
-                )}
+                <SchemaSection
+                  title="More settings"
+                  definition="KnowledgeBaseConfig"
+                  value={selectedBaseConfig}
+                  path={["knowledge_bases", selectedBase]}
+                  exclude={KNOWLEDGE_BASE_EDITOR_FIELDS}
+                  onFieldChange={(key, next) =>
+                    updateConfigValue(
+                      ["knowledge_bases", selectedBase, key],
+                      next,
+                    )
+                  }
+                />
 
                 <div className="flex justify-end">
                   <Button
@@ -1905,7 +1890,7 @@ export function Knowledge() {
           </Card>
         )}
 
-        {selectedBase && (
+        {selectedBaseConfig && (
           <>
             {settingsSourceType === "git" ? (
               <Card>

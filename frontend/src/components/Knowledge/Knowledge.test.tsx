@@ -755,6 +755,108 @@ describe("Knowledge", () => {
     }
   });
 
+  it("removes the deleted base editor while a failed save remains recoverable", async () => {
+    const { useConfigStore: store } = await vi.importActual<
+      typeof import("@/store/configStore")
+    >("@/store/configStore");
+    const config: Config = {
+      agents: {},
+      models: { default: { provider: "test", id: "test-model" } },
+      memory: {
+        embedder: { provider: "test", config: { model: "test-embedder" } },
+      },
+      router: { model: "default" },
+      knowledge_bases: {
+        alpha: {
+          path: "./knowledge_docs/alpha",
+          watch: true,
+          description: "Alpha notes",
+        },
+        beta: { path: "./knowledge_docs/beta", watch: false },
+        gamma: { path: "./knowledge_docs/gamma", watch: false },
+      },
+    };
+    store.setState({
+      ...store.getInitialState(),
+      config,
+      loadedConfig: config,
+      committedGeneration: 1,
+    });
+    (useConfigStore as unknown as Mock).mockImplementation(store);
+    setKnowledgeApiMock({
+      alpha: sharedFilePayloads("alpha", 17),
+      beta: sharedFilePayloads("beta", 29),
+      gamma: sharedFilePayloads("gamma", 43),
+    });
+    const rejectedSave = deferredJsonResponse(
+      { detail: "Cannot save the configuration now" },
+      503,
+    );
+    const fetchMock = vi.mocked(global.fetch);
+    const listResponses = fetchMock.getMockImplementation()!;
+    const submittedConfigs: Config[] = [];
+    fetchMock.mockImplementation((url, init) => {
+      if (url === "/api/config/save" && init?.method === "PUT") {
+        submittedConfigs.push(JSON.parse(String(init.body)) as Config);
+        return submittedConfigs.length === 1
+          ? rejectedSave.promise
+          : Promise.resolve(jsonResponse({ success: true }));
+      }
+      return listResponses(url, init);
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      render(<Knowledge />);
+      fireEvent.click(await screen.findByRole("button", { name: /^alpha /i }));
+      expect(await screen.findByLabelText("Search Description")).toHaveValue(
+        "Alpha notes",
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Delete Active Base" }),
+      );
+      expect(submittedConfigs[0]?.knowledge_bases).not.toHaveProperty("alpha");
+
+      const staleEditor = screen.queryByLabelText("Search Description");
+      if (staleEditor) {
+        fireEvent.change(staleEditor, {
+          target: { value: "Edited after deletion" },
+        });
+      }
+      expect(store.getState().config?.knowledge_bases).not.toHaveProperty(
+        "alpha",
+      );
+      expect(staleEditor).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^gamma /i }));
+      await screen.findByText("Total Size: 43 B");
+
+      await act(async () => rejectedSave.resolve());
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Delete failed",
+          description: "Cannot save the configuration now",
+        }),
+      );
+      expect(store.getState().loadedConfig?.knowledge_bases).toHaveProperty(
+        "alpha",
+      );
+      expect(store.getState().config?.knowledge_bases).not.toHaveProperty(
+        "alpha",
+      );
+      expect(screen.getByText("Active: gamma")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Save Settings" }));
+      await waitFor(() => expect(store.getState().isDirty).toBe(false));
+      expect(submittedConfigs).toHaveLength(2);
+      expect(submittedConfigs[1]?.knowledge_bases).not.toHaveProperty("alpha");
+      expect(store.getState().loadedConfig?.knowledge_bases).not.toHaveProperty(
+        "alpha",
+      );
+      expect(screen.getByText("Active: gamma")).toBeInTheDocument();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
   async function renderCreateForm() {
     mockStore({});
     setKnowledgeApiMock({});
