@@ -1044,12 +1044,12 @@ def _build_execute_request(
 
 
 @contextmanager
-def _forward_worker_metadata() -> Iterator[None]:
-    """Forward the worker exchange's facts, except those only the primary can report."""
+def _forward_worker_metadata() -> Iterator[dict[str, object]]:
+    """Capture the worker exchange's facts and forward them to a structured caller."""
     metadata: dict[str, object] = {}
     try:
         with structured_tool_result() as metadata:
-            yield
+            yield metadata
     finally:
         for key in ("worker_wait_ms", "sandbox"):
             metadata.pop(key, None)
@@ -1230,7 +1230,8 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
                 stream.put(frame)
 
         scrape_budget = trafilatura_request_budget_seconds(tool_name, function_name, args=wire_args, kwargs=wire_kwargs)
-        with _forward_worker_metadata() if structured else nullcontext():
+        named_transfer = named is not None and transfer is not None
+        with _forward_worker_metadata() if structured or named_transfer else nullcontext() as metadata:
             result = execute_worker_proxy_request(
                 config=worker_proxy_client_config(
                     proxy_config,
@@ -1273,6 +1274,15 @@ def _call_proxy_sync(  # noqa: C901, PLR0912, PLR0915 - one worker lease owns ex
                 shell_scope=shell_scope,
                 on_files=deliver,
             )
+        if (
+            named_transfer
+            and metadata is not None
+            and metadata.get("not_started") is True
+            and isinstance(result, ToolOutcome)
+            and result.is_error
+        ):
+            # Refuse before formatting consumes the worker's first-start header.
+            raise NamedWorkerError(str(result.content))
         if (
             stream is not None
             and pending_exit is not None

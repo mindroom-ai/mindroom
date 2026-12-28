@@ -68,6 +68,7 @@ from mindroom.tool_system.worker_routing import (
     pinned_worker_kind,
     pinned_worker_state_scope_key,
     resolve_worker_target,
+    worker_root_path,
 )
 from mindroom.workers import named as named_module
 from mindroom.workers.backend import WorkerBackendDefaults
@@ -3601,6 +3602,102 @@ def _native_file_transfer_config(*, scratch: bool) -> Config:
     if scratch:
         config.defaults.allow_shell_without_worker = True
     return config
+
+
+@pytest.mark.asyncio
+async def test_cli_worker_input_refusal_keeps_first_start_header(  # noqa: PLR0915 - one CLI window and worker for the refusal and recovery
+    runtime_paths: RuntimePaths,
+    backend: _FakeBackend,
+    file_transfer_runner: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A definite pre-spawn refusal exits 125 and leaves the next command's first-start header intact."""
+    from fastapi import FastAPI  # noqa: PLC0415
+
+    from mindroom.agent_cli.lifetime import response_cli_lifetime  # noqa: PLC0415
+    from mindroom.agent_cli.session import CliTurnOwner, TurnToolRegistry  # noqa: PLC0415
+    from mindroom.agent_cli.shell_contract import AgentCliShellEnv, current_agent_cli_shell_env  # noqa: PLC0415
+    from mindroom.api.agent_cli import bind_agent_cli_registry, router  # noqa: PLC0415
+    from mindroom.tool_system.output_files import ToolOutputFilePolicy  # noqa: PLC0415
+    from tests.support.turn_inputs import live_turn_tools_for_test  # noqa: PLC0415
+    from tests.test_agent_tool_calls import _catalog  # noqa: PLC0415
+    from tests.test_workers_run_stream import _serve, _Stack  # noqa: PLC0415
+
+    config = _native_file_transfer_config(scratch=False)
+    shell, _ = _worker_shell(runtime_paths, config)
+    catalog = await _catalog(tmp_path, [replace(adapt_toolkit(shell, key="shell"), name="shell")])
+    context = _tool_context(runtime_paths, config=config)
+    catalog.authority = context
+    workspace = context.agent_workspace_root(create=True)
+    payload = b"\0\xff\n"
+    (workspace / "duplicate").write_bytes(payload)
+    (workspace / "source").write_bytes(payload)
+    endpoint, token = file_transfer_runner
+    ensure = backend.ensure_worker
+
+    def reach(spec: WorkerSpec, **kwargs: Any) -> WorkerHandle:  # noqa: ANN401 - backend seam
+        handle = ensure(spec, **kwargs)
+        if len(backend.specs) == 1:
+            worker_workspace = worker_root_path(runtime_paths.storage_root, spec.worker_key) / "workspace"
+            worker_workspace.mkdir(parents=True)
+            (worker_workspace / "duplicate").write_bytes(b"existing worker input")
+        return replace(handle, endpoint=endpoint, auth_token=token)
+
+    monkeypatch.setattr(backend, "ensure_worker", reach)
+    monkeypatch.setattr(sandbox_proxy_module, "lease_worker_manager", lambda *_: _static_worker_manager_lease(backend))
+
+    async def authorize(_key: object, _args: object) -> None:
+        pass
+
+    owner = live_turn_tools_for_test(
+        CliTurnOwner(catalog.effective_execution_identity, _TURN, "run"),
+        catalog=catalog,
+        authorize=authorize,
+        output_file_policy=ToolOutputFilePolicy(workspace),
+    )
+    registry = TurnToolRegistry()
+    registry.register(owner)
+    app = FastAPI()
+    app.include_router(router)
+    bind_agent_cli_registry(app, registry)
+    primary, serving, url = await _serve(app)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    owner.shell_env = AgentCliShellEnv(url, grant.raw_token)
+
+    async def run_cli() -> None:
+        shell_env = current_agent_cli_shell_env()
+        assert shell_env is not None
+        assert shell_env.window is not None
+        stack = _Stack(url, grant.raw_token, owner, shell_env.window, registry)
+        code, stdout, stderr = await stack.run("--input", "duplicate", "--", "touch", "sentinel")
+        worker_workspace = worker_root_path(runtime_paths.storage_root, backend.specs[-1].worker_key) / "workspace"
+        assert not (worker_workspace / "sentinel").exists()
+        assert (code, stdout) == (125, b""), stderr
+        assert b"Transfer destination 'duplicate' already exists." in stderr
+        assert b"[worker:" not in stderr
+
+        code, stdout, stderr = await stack.run("--input=source", "--output=result", "--", "cp", "source", "result")
+        assert (code, stdout, stderr) == (0, b"", b"mindroom-agent: started worker w\n")
+        assert (workspace / "result").read_bytes() == payload
+
+        code, stdout, stderr = await stack.run("--output", "missing", "--", "touch", "sentinel")
+        assert (code, stdout) == (255, b""), stderr
+        assert b"Command ended, but file transfer failed:" in stderr
+        assert (worker_workspace / "sentinel").is_file()
+        assert not (workspace / "missing").exists()
+
+        code, stdout, stderr = await stack.run("--output", "missing", "--", "bash", "-c", "exit 7")
+        assert (code, stdout) == (7, b""), stderr
+
+    try:
+        with catalog.tool_scope():
+            async with execution_resources(response=True, jobs_enabled=False), response_cli_lifetime():
+                await owner.run_native_shell(run_cli)
+    finally:
+        await owner.close()
+        primary.should_exit = True
+        await serving
 
 
 @pytest.mark.asyncio
