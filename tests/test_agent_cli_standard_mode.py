@@ -18,7 +18,6 @@ from mindroom import agents, ai
 from mindroom.agent_cli.cli_shell_window import STANDARD_CLI_NOTE, cli_callable
 from mindroom.agent_cli.events import emit_cli_tool_event, managed_shell_events, stream_cli_events
 from mindroom.agent_cli.lifetime import current_cli_lifetime
-from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
@@ -41,7 +40,6 @@ from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
 from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, render_body
 from mindroom.reply_scope import SpanHandle
-from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_jobs.control import pending_human_messages_context
@@ -69,7 +67,7 @@ from tests.minimal_agent_fixtures import (
     ScriptedProvider,
     install_scripted_shell,
     offered_tools,
-    settled_receipt,
+    settled_shell_call,
     shell_cli_owner,
 )
 from tests.reply_span_helpers import reply_span
@@ -459,17 +457,7 @@ async def test_nested_shell_exception_is_masked_before_the_cli_receipt_and_call_
             detail = f"launch failed: T{shell_env.token}/W{shell_env.window}"
             raise ShellLaunchError(detail)
         owner = shell_cli_owner(running_api)
-        await owner.operation(
-            ToolCallOperation(
-                operation="tools.call",
-                call_id=call_id,
-                toolkit="shell",
-                function="run_shell_command",
-                arguments={"args": "inner"},
-            ),
-            window=shell_env.window,
-        )
-        receipt = await settled_receipt(owner, str(call_id))
+        receipt = await settled_shell_call(owner, shell_env.window, call_id, "inner")
         receipts.append(receipt)
         return str(receipt["outcome"])
 
@@ -579,17 +567,7 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C9
         assert shell_env.window is not None
         owner = shell_cli_owner(running_api)
         for call_id, command in ((failed_id, "failed"), (child_id, "child"), (late_id, "late")):
-            await owner.operation(
-                ToolCallOperation(
-                    operation="tools.call",
-                    call_id=call_id,
-                    toolkit="shell",
-                    function="run_shell_command",
-                    arguments={"args": command},
-                ),
-                window=shell_env.window,
-            )
-            receipts.append(await settled_receipt(owner, str(call_id)))
+            receipts.append(await settled_shell_call(owner, shell_env.window, call_id, command))
         shell_finished.set()
         return "outer finished"
 
@@ -614,7 +592,6 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C9
 
         monkeypatch.setattr(jobs, "wait", wait_with_elapsed_budget)
     assert ctx.room_id is not None
-    sources = ResponseSources(("$source",), ("$source",))
     principal = jobs.journal.principal("helper")
     try:
         async with reply_span(
@@ -654,7 +631,7 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C9
         restarted = replace(span.runtime, generation="restarted")
         await restarted.start()
         async with restarted.span_scope():
-            replay = await restarted.claim(sources=sources, room_id=ctx.room_id, thread_id=ctx.thread_id)
+            replay = await restarted.claim(sources=span.span.sources, room_id=ctx.room_id, thread_id=ctx.thread_id)
             assert isinstance(replay, SpanHandle)
             body, (*_, restored_child) = render_body(replay.base)
             assert "⏳" not in body
@@ -714,10 +691,10 @@ async def test_handoff_seals_only_its_own_shell_and_not_a_child_stream() -> None
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(sibling())
             await sibling_started.wait()
-            with managed_shell_events("a" * 16) as seal:
+            with managed_shell_events("a" * 16) as shell:
                 call = ReportedCall("handed-off", "demo", {})
                 emit_cli_tool_event(AgentToolCallStep("started", key, call), "shell")
-                seal()
+                shell.seal()
                 released.set()
                 late = ReportedCall("late", "demo", {})
                 emit_cli_tool_event(AgentToolCallStep("started", key, late), "shell")

@@ -34,6 +34,7 @@ class _ShellForwarder:
     job_id: str
     pending: dict[str, ToolStarted] = field(default_factory=dict)
     sealed: bool = False
+    handoffs: tuple[ToolCompleted, ...] = ()
 
     def forward(self, event: ToolStarted | ToolCompleted) -> None:
         if self.sealed or self.sink is None:
@@ -45,29 +46,30 @@ class _ShellForwarder:
             self.pending.pop(call_id, None)
         self.sink(event)
 
-    def seal(self) -> tuple[ToolCompleted, ...]:
+    def seal(self) -> None:
+        if self.sealed:
+            return
         self.sealed = True
-        handoffs = tuple(
+        self.handoffs = tuple(
             ToolCompleted(replace(start.call, background_job_id=self.job_id), origin=start.origin)
             for start in self.pending.values()
         )
         self.pending.clear()
         if self.sink is not None:
-            for event in handoffs:
+            for event in self.handoffs:
                 self.sink(event)
-        return handoffs
 
 
 _SHELL_FORWARDER: ContextVar[_ShellForwarder | None] = ContextVar("cli_shell_forwarder", default=None)
 
 
 @contextmanager
-def managed_shell_events(job_id: str) -> Iterator[Callable[[], tuple[ToolCompleted, ...]]]:
+def managed_shell_events(job_id: str) -> Iterator[_ShellForwarder]:
     """Give the admitted shell (and its CLI window) a revocable path to this reply's event sink."""
     forwarder = _ShellForwarder(_SINK.get(), job_id)
     token = _SHELL_FORWARDER.set(forwarder)
     try:
-        yield forwarder.seal
+        yield forwarder
     finally:
         _SHELL_FORWARDER.reset(token)
 

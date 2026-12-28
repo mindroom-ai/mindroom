@@ -45,6 +45,7 @@ from mindroom.matrix_content_keys import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
+    TOOL_TRACE_CONTENT_KEY,
 )
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import (
@@ -1151,6 +1152,39 @@ class TestStreamingBehavior:
         allow_send_to_finish.set()
         await consume_task
         await _finish_delivery(delivery_queue, delivery_task)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("background_job_id", ["a" * 16, None], ids=["handoff", "ordinary"])
+    async def test_handoff_refreshes_recent_edit_while_sibling_is_quiet(self, background_job_id: str | None) -> None:
+        """Drain delivery requests, not the turn: the sibling is still pending and sends no more chunks."""
+        client = _sending_client_mock()
+        streaming = _StreamingResponse(
+            provenance=UNRESTRICTED_OUTPUT,
+            target=MessageTarget.resolve("!test:localhost", None, "$original"),
+            config=self.config,
+            runtime_paths=runtime_paths_for(self.config),
+            show_tool_calls=True,
+            **reply_hooks(),
+        )
+        streaming.event_id = "$answer"
+        nested = ReportedCall("child", "demo", {})
+        sibling = ReportedCall("sibling", "quiet", {})
+        with patch("mindroom.streaming.time.time", return_value=100.0):
+            starts = _aiter(ToolStarted(nested), ToolStarted(sibling))
+            await _consume_streaming_chunks_for_test(client, starts, streaming)
+            assert client.room_send.await_count == 1
+            first_edit = client.room_send.await_args.kwargs["content"]
+            assert "m.new_content" in first_edit
+            assert _shown_body(first_edit).count("⏳") == 2
+            ended = ToolCompleted(ReportedCall("child", "demo", {}, background_job_id=background_job_id))
+            await _consume_streaming_chunks_for_test(client, _aiter(ended), streaming)
+        assert client.room_send.await_count == (2 if background_job_id is not None else 1)
+        if background_job_id is not None:
+            edit = client.room_send.await_args.kwargs["content"]
+            assert _shown_body(edit).count("⏳") == 1
+            handoff, pending = edit["m.new_content"][TOOL_TRACE_CONTENT_KEY]["events"]
+            assert handoff["background_job_id"] == background_job_id
+            assert pending["type"] == "tool_call_started"
 
     @pytest.mark.asyncio
     async def test_visible_tool_start_burst_coalesces_to_one_nonterminal_send(self) -> None:

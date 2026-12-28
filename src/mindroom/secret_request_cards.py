@@ -200,8 +200,8 @@ async def ask_with_card(
 
     The request returned is settled: its `outcome` is done and the posted card shows it.
 
-    The card, and each edit of it, names the reply whose tool call asks and that call, when the reply shows an event.
-    A call made through the CLI from a Bash call has a line of its own in the reply, so the card names that call.
+    The card and its edits keep the reply and call anchor chosen at publication, if the reply shows an event.
+    A CLI card has no anchor when its shell already handed off before publication.
     """
     thread_id = context.resolved_thread_id
     latest_thread_event_id = context.reply_to_event_id

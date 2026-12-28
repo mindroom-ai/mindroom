@@ -395,6 +395,8 @@ def fit_silent_run_content(
 def _trim_audit_trace_field(trace: dict[str, Any], field_name: str) -> None:
     """Remove optional detail without discarding the calls it describes."""
     for entry in trace.get("events", ()):
+        if field_name == "tool_call_id" and entry.get("background_job_id") is not None:
+            continue  # A handoff is not a valid trace entry without its call ID.
         if field_name in entry:
             del entry[field_name]
             entry["truncated"] = trace["content_truncated"] = True

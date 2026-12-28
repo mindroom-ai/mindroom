@@ -1579,6 +1579,7 @@ async def _consume_streaming_chunks(  # noqa: C901 - one branch per chunk or del
                 _queue_delivery_request(
                     delivery_queue,
                     progress_hint=weights is None,
+                    force_refresh=streaming.show_tool_calls and chunk.call.background_job_id is not None,
                     prior_delta_at=prior_delta_at if weights else None,
                 )
             elif weights is not None:

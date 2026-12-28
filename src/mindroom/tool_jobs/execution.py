@@ -98,7 +98,6 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState
-    from mindroom.llm.events import ToolCompleted
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_jobs.approvals import ToolJobApproval
     from mindroom.tool_jobs.detached import DetachedJobTurn
@@ -789,13 +788,6 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
     clock = asyncio.get_running_loop().time
     deadline = None if turn is None or not background_after else clock() + background_after
     claim = None
-    handoffs: tuple[ToolCompleted, ...] = ()
-
-    def seal_at_release() -> None:
-        nonlocal handoffs
-        if seal_shell_events is not None:
-            handoffs = seal_shell_events()
-
     retained = False
     job: JobSpec | None = None
     reference: ExecutionResourceReference | None = None
@@ -839,7 +831,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     else nullcontext()
                 )
                 try:
-                    with shell_events as seal_shell_events:
+                    with shell_events as shell:
                         _, claim = await runtime.start(
                             job_id,
                             tool_name=job.tool_name,
@@ -901,7 +893,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 else None,
                 pause_on_human_wait=pause_current_active_run,
                 release=turn.released if turn is not None else None if steering is None else steering.released,
-                on_release=seal_at_release if seal_shell_events is not None else None,
+                on_release=None if shell is None else shell.seal,
             )
             if waited.claim is None:
                 if binding is not None and "workflow" not in binding.adapter:
@@ -916,8 +908,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                 result, retained = await _deliver_inline_outcome(runtime, waited.job, waited.claim, job_call, output)
         # A released wait's call returned its job handle, which names the job a restart's account points to. A
         # failed call is recorded as failed, with the text the model reads.
-        if reply is not None and handoffs:
-            await reply.record_shell_handoffs(handoffs)
+        if reply is not None and shell is not None and shell.handoffs:
+            await reply.record_shell_handoffs(shell.handoffs)
         await record_return(result)
     except Exception as failure:
         # The call fails with what ended it, as the model reads it, such as the runtime refusing the job or this

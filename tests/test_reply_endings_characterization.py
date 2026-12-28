@@ -36,7 +36,6 @@ from structlog.testing import capture_logs
 
 from mindroom import plugin_api
 from mindroom import reply_lifecycle as rl
-from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
@@ -150,7 +149,7 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
-from tests.minimal_agent_fixtures import install_scripted_shell, settled_receipt, shell_cli_owner
+from tests.minimal_agent_fixtures import install_scripted_shell, settled_shell_call, shell_cli_owner
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import (
@@ -1462,17 +1461,7 @@ async def test_silent_schedule_audit_keeps_nested_cli_handoff_in_presentation_or
         assert shell_env.window is not None
         owner = shell_cli_owner(running_api)
         for call_id, command in ((first, "first"), (second, "second")):
-            await owner.operation(
-                ToolCallOperation(
-                    operation="tools.call",
-                    call_id=call_id,
-                    toolkit="shell",
-                    function="run_shell_command",
-                    arguments={"args": command},
-                ),
-                window=shell_env.window,
-            )
-            await settled_receipt(owner, str(call_id))
+            await settled_shell_call(owner, shell_env.window, call_id, command)
         return "Check finished."
 
     install_scripted_shell(monkeypatch, run_shell_command)

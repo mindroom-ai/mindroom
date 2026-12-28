@@ -39,7 +39,7 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.api.conftest import publish_api_config
 from tests.delegation_helpers import turn_tool_context
-from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import ScriptedProvider
 from tests.runtime_fixture_helpers import test_runtime_paths
 from tests.support.matrix_http import matrix_identity
@@ -91,7 +91,6 @@ async def client_and_jobs(
         },
     )
     publish_api_config(main.app, config)
-    persist_entity_accounts(config, paths)
     responders = {name: identity.full_id for name, identity in entity_ids(config, paths).items()}
 
     async def members(_room: str) -> dict[str, str]:
@@ -109,8 +108,7 @@ async def client_and_jobs(
             scope[AUTHENTICATED_USER_SCOPE_KEY] = matrix_identity(viewer)
             await main.client_api_app(scope, receive, send)
         else:
-            if viewer in tokens:
-                scope["headers"] = [*scope["headers"], (b"authorization", f"Bearer {tokens[viewer]}".encode())]
+            scope["headers"] = [*scope["headers"], (b"authorization", f"Bearer {tokens[viewer]}".encode())]
             await main.app(scope, receive, send)
 
     journals: list[EventJournalStore] = []
@@ -146,9 +144,9 @@ def _path(job_id: str = _JOB_ID, room_id: str = _ROOM) -> str:
     return f"/api/rooms/{room_id}/background-jobs/{job_id}"
 
 
-def _params(coordinator: ToolJobRuntimeCoordinator, **override: str) -> dict[str, str]:
+def _params(coordinator: ToolJobRuntimeCoordinator) -> dict[str, str]:
     responders = entity_ids(coordinator.config_provider(), coordinator.runtime_paths)
-    return {"sender_id": responders["helper"].full_id, "thread_id": _THREAD, **override}
+    return {"sender_id": responders["helper"].full_id, "thread_id": _THREAD}
 
 
 def _spec(
@@ -162,7 +160,6 @@ def _spec(
         "depth": 0,
         "tool_name": SHELL_FUNCTION,
         "toolkit_name": "shell",
-        "kind": "tool",
         "adapter": {
             "authority": {
                 **authority_snapshot(config, _OWNER.agent_name),
@@ -303,8 +300,8 @@ async def test_inspection_excludes_ineligible_jobs(
         ],
     ):
         job_id = f"{index:016x}"
-        await start_job(runtime, job_id, **_spec(coordinator, partial(_result, "Unlisted output."), **override))
-        waited = await runtime.wait(job_id, owner=override.get("owner", _OWNER), depth=override.get("depth", 0))
+        job = await start_job(runtime, job_id, **_spec(coordinator, partial(_result, "Unlisted output."), **override))
+        waited = await runtime.wait(job_id, owner=job.owner, depth=job.depth)
         await runtime.acknowledge_wait(job_id, waited.claim, returned_inline=inline)
         assert (await client.get(_path(job_id), params=params)).status_code == 404
 

@@ -442,9 +442,9 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
     handle.reply = MagicMock(event_id=reply_event_id)
     token = _current_slot.set(SpanSlot(handle=handle) if in_reply else None)
     try:
-        with tool_runtime_context(context), managed_shell_events("0123456789abcdef") as handoff:
+        with tool_runtime_context(context), managed_shell_events("0123456789abcdef") as shell:
             if mode == "handed-off":
-                handoff()
+                shell.seal()
             run = (
                 ask()
                 if mode == "direct"
@@ -454,12 +454,12 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
     finally:
         _current_slot.reset(token)
     card = await _posted_card(context, task)
+    if mode == "cli-wrapped":
+        # Settled edits must keep an anchor published before the handoff.
+        shell.seal()
     secret_request_registry().resolve(_request_id(card), "declined")
     await task
 
-    if mode == "cli-wrapped":
-        # Settled edits must keep an anchor published before the handoff.
-        handoff()
     named = (
         {"response_event_id": "$reply", "tool_call_id": "call-ask"}
         if reply_event_id is not None and mode != "handed-off"

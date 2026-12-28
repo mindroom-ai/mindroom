@@ -973,12 +973,11 @@ def _start_tool_call(
     reply = None if span is None else reply_messages.lock(transaction, principal_id, span.reply_id)
     if span is None or reply is None or not rl.admits_tool_start(reply, span):
         return False
-    reply_spans.record_tool_call(
+    reply_spans.record_tool_calls(
         transaction,
         principal_id,
         span_id=span_id,
-        call_id=call_id,
-        entry_json=entry_json,
+        calls=((call_id, entry_json),),
         now_ns=now_ns,
     )
     return True
@@ -1101,13 +1100,7 @@ class ReplyStore(PrincipalRows):
 
     async def record_tool_call(self, *, span_id: str, call_id: str, entry_json: str, now_ns: int) -> None:
         """Record what a started tool call returned, replacing its start."""
-        await self._write(
-            reply_spans.record_tool_call,
-            span_id=span_id,
-            call_id=call_id,
-            entry_json=entry_json,
-            now_ns=now_ns,
-        )
+        await self.record_tool_calls(span_id=span_id, calls=((call_id, entry_json),), now_ns=now_ns)
 
     async def record_tool_calls(self, *, span_id: str, calls: tuple[tuple[str, str], ...], now_ns: int) -> None:
         """Record one span's call entries together, including presentation-only handoffs."""
