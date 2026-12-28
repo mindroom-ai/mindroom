@@ -13310,7 +13310,9 @@ On a non-Kubernetes Linux primary with Bubblewrap, an agent with `file_access: u
 This mode requires Bubblewrap with `--bind-fd` and `--ro-bind-fd` support.
 Relative paths start at the caller's workspace; `mount_read_only=true` prevents writes to the selected directory.
 The child shares the host kernel, gets a fresh temporary `HOME` per command, and sees neither the parent's tools nor its shell credentials.
-Mount one repository rather than a parent directory of several repositories, because only the `.git` entry at the mount root is protected.
+Python versions installed by uv are mounted read-only, so existing project environments keep working.
+A directory that contains them, or the Python environment that runs MindRoom, is refused.
+Mount one repository rather than a parent directory of several repositories, because only existing Git metadata at the mount root is protected.
 Git metadata is read-only and Git configuration is hidden, so the child can inspect changes but should leave commits to the parent; SSH Git is unsupported.
 Git's submodule metadata is hidden, so `git status` can fail when a repository has initialized submodules.
 Git LFS files can show as modified because the child does not inherit your Git configuration.

@@ -249,6 +249,15 @@ def _probe_local_sandbox() -> tuple[str, bool]:
     raise LocalSandboxError(msg)
 
 
+def _python_roots(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
+    prefixes = (Path(sys.prefix), Path(sys.base_prefix))
+    if policy.directory_sandbox is None:
+        return prefixes
+    # A system Python's prefix can be /usr or /usr/local, not a dedicated runtime directory.
+    leaves = (root / leaf for root in prefixes for leaf in ("bin", "lib", "lib64"))
+    return (*leaves, policy.host_home / ".local/share/uv/python")
+
+
 def _granted_mounts(
     policy: LocalSandboxPolicy,
     hidden: tuple[Path, ...],
@@ -261,6 +270,9 @@ def _granted_mounts(
         roots.append((policy.workdir_root, writable))
     # Canonical targets are masked, but a configured credential's symlink must not be writable either.
     protected = (*hidden, *sensitive, *policy.deny_paths, Path("/"), policy.host_home.resolve())
+    if policy.directory_sandbox is not None:
+        # A child that can replace a Python folder chooses what its next command mounts there.
+        protected += tuple(path for root in _python_roots(policy) for path in (root, root.resolve()))
     mounts: dict[Path, bool] = {}
     for root, write in roots:
         path = root.resolve(strict=True)
@@ -345,14 +357,7 @@ def _mounts(
             if saved != workspace and saved.is_relative_to(workspace) and saved.is_dir():
                 mounts[saved] = False
     # Keep the runtime interpreter available for the Linux broker relay.
-    prefixes = (Path(sys.prefix), Path(sys.base_prefix))
-    if policy.directory_sandbox is not None:
-        # A system Python's prefix can be /usr or /usr/local, not a dedicated runtime directory.
-        prefixes = (
-            *(root / leaf for root in prefixes for leaf in ("bin", "lib", "lib64")),
-            policy.host_home / ".local/share/uv/python",
-        )
-    for root in prefixes:
+    for root in _python_roots(policy):
         path = root.resolve()
         if (
             root.is_absolute()

@@ -837,7 +837,9 @@ for dest in (pathlib.Path('.venv/new'), pathlib.Path('written')):
     assert not (await _run(child, "import pathlib; assert not (pathlib.Path.home() / 'marker').exists()")).failed
     hidden = policy.workspace / ".hidden"
     hidden.mkdir()
-    for root in (policy.workspace, hidden, policy.host_home, ssh, tmp_path):
+    # A mount that contains a Python folder would let one command redirect what the next one mounts.
+    python_parents = (uv_python, uv_python.parents[1], Path(sys.prefix))
+    for root in (policy.workspace, hidden, policy.host_home, ssh, tmp_path, *python_parents):
         refused = await _run(replace(child, workspace=root), "raise AssertionError('must not start')")
         assert refused.failed
         assert "Unsafe local shell sandbox root" in refused.message
