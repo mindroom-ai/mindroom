@@ -408,20 +408,17 @@ def _merge_attempt_trace(
         matches = slots[_audit_call_key(entry)]
         if matches:
             index = matches.popleft()
-            # Prefer the shown handoff's preview, but don't mistake a stopped replay card for a real completion.
-            if entry.background_job_id is not None or (
-                captured and trace[index].type == "tool_call_started" and entry.type == "tool_call_completed"
-            ):
+            # The shown completion owns its outcome, but a stopped replay card cannot settle a started record.
+            if entry.type == "tool_call_completed" and (captured or trace[index].type == "tool_call_completed"):
                 trace[index] = entry
         else:
             index = len(trace)
             trace.append(entry)
         shown_slots.append(index)
-    if any(entry.background_job_id is not None for entry in presented):
-        # Reorder the displayed slots without displacing journal-only executions.
-        shown = [trace[index] for index in shown_slots]
-        for index, entry in zip(sorted(shown_slots), shown, strict=True):
-            trace[index] = entry
+    # Keep the shown order without displacing journal-only executions.
+    shown = [trace[index] for index in shown_slots]
+    for index, entry in zip(sorted(shown_slots), shown, strict=True):
+        trace[index] = entry
     return trace
 
 

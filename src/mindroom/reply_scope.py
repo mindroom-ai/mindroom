@@ -498,11 +498,6 @@ class ReplyRuntime:
         stored = await self.store.replies.tool_calls(span_ids)
         return tuple(_deserialize_recorded_calls(stored))
 
-    async def reply_tool_calls(self, reply_id: str) -> tuple[ToolTraceEntry, ...]:
-        """Read the reply's call records, including earlier attempts and presentation-only handoffs."""
-        spans = await self.store.replies.spans(reply_id)
-        return await self._span_tool_calls(tuple(span.span_id for span in spans))
-
     async def reply_tool_call_attempts(self, reply_id: str) -> dict[tuple[str, ...], list[ToolTraceEntry]]:
         """Read each attempt's call records, including the spans of any approval continuations."""
         store = self.store.replies

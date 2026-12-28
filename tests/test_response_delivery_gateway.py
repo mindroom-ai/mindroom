@@ -134,14 +134,18 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 
-@pytest.mark.asyncio
-async def test_silent_audit_merges_journal_handoff_at_its_captured_position(journal_store: EventJournalStore) -> None:
+@pytest.mark.parametrize("prior_attempt", [False, True], ids=["current", "replay"])
+async def test_silent_audit_merges_journal_handoff_at_its_captured_position(
+    journal_store: EventJournalStore,
+    *,
+    prior_attempt: bool,
+) -> None:
     """The journal-only closure does not displace earlier unjournaled calls or lose its safe preview."""
     owner = journal_store.principal("test")
     job_id = "a" * 16
     outer, earlier, handoff, later = (
         ToolTraceEntry("tool_call_completed", "shell", tool_call_id="outer"),
-        ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="done"),
+        ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="denied", is_error=True),
         ToolTraceEntry(
             "tool_call_completed",
             "demo",
@@ -151,9 +155,17 @@ async def test_silent_audit_merges_journal_handoff_at_its_captured_position(jour
         ),
         ToolTraceEntry("tool_call_completed", "demo", tool_call_id="later"),
     )
+    retry = replace(earlier, result_preview="done", is_error=False)
     journal_only = ToolTraceEntry("tool_call_completed", "audit_only")
-    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, show_tool_calls=False) as span:
-        for entry in (outer, journal_only, later):
+    captured = (outer, earlier, handoff, later, retry)
+    async with reply_span(
+        owner,
+        source_event_id="$silent",
+        room_id=_ROOM_ID,
+        show_tool_calls=prior_attempt,
+        placeholder_event_id="$progress" if prior_attempt else None,
+    ) as span:
+        for entry in (outer, journal_only, later, retry):
             await owner.replies.record_tool_call(
                 span_id=span.span_id,
                 call_id=str(entry.tool_call_id),
@@ -164,11 +176,20 @@ async def test_silent_audit_merges_journal_handoff_at_its_captured_position(jour
                 await span.record_shell_handoffs(
                     (ToolCompleted(ReportedCall("nested", "demo", {}, background_job_id=job_id)),),
                 )
-        captured = (outer, earlier, handoff, replace(earlier, result_preview="ran again"), later)
-        expected = (*captured[:2], journal_only, *captured[2:])
-        assert await _silent_run_trace(span, captured) == {
-            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))},
-        }
+        if prior_attempt:
+            shown = span.presentation("old work", captured)
+            assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
+        else:
+            audit = await _silent_run_trace(span, captured)
+    if prior_attempt:
+        restarted = replace(span.runtime, generation="restarted")
+        await restarted.start()
+        async with restarted.span_scope():
+            replay = await restarted.claim(sources=span.span.sources, room_id=_ROOM_ID, thread_id=None)
+            assert isinstance(replay, SpanHandle)
+            audit = await _silent_run_trace(replay, ())
+    expected = (*captured[:2], journal_only, *captured[2:])
+    assert audit == {TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))}}
 
 
 @pytest.mark.parametrize(

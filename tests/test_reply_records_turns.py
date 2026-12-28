@@ -2333,8 +2333,9 @@ async def test_a_replay_no_longer_shows_the_call_its_stopped_attempt_left_runnin
         assert event["type"] == "tool_call_completed"
         assert event["is_error"] is True
         assert event["result_preview"] == "Interrupted before returning a result; outcome unknown."
-        recorded = await restarted._reply_runtime.reply_tool_calls((await _reply(restarted)).reply_id)
-        assert [entry.type for entry in recorded] == (["tool_call_started"] if runs else [])
+        attempts = await restarted._reply_runtime.reply_tool_call_attempts((await _reply(restarted)).reply_id)
+        recorded = [entry.type for group in attempts.values() for entry in group]
+        assert recorded == (["tool_call_started"] if runs else [])
     finally:
         response.cancel()
         with suppress(asyncio.CancelledError):
@@ -2389,14 +2390,16 @@ async def test_a_provider_tool_call_keeps_its_id_in_the_reply_cards_and_records(
             await asyncio.wait_for(_wait_until_sent(bot, "🔧 `save_file` [1] ⏳"), timeout=5)
             reply = await _reply(bot)
             _, (pending,) = render_body(decode_presentation(reply.possibly_shown or reply.presentation))
-            (started,) = await bot._reply_runtime.reply_tool_calls(reply.reply_id)
+            attempts = await bot._reply_runtime.reply_tool_call_attempts(reply.reply_id)
+            [[started]] = attempts.values()
             assert pending.type == started.type == "tool_call_started"
             assert pending.tool_call_id == started.tool_call_id == call_id
 
             finish.set()
             assert await asyncio.wait_for(response, timeout=5) == Owned()
             [card] = _last_trace_events(bot)
-            (completed,) = await bot._reply_runtime.reply_tool_calls(reply.reply_id)
+            attempts = await bot._reply_runtime.reply_tool_call_attempts(reply.reply_id)
+            [[completed]] = attempts.values()
             assert card["type"] == completed.type == "tool_call_completed"
             assert card["tool_call_id"] == completed.tool_call_id == pending.tool_call_id
         finally:
