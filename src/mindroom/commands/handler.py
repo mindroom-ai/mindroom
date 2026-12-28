@@ -710,6 +710,7 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
                 runtime_paths=context.runtime_paths,
                 membership_index=context.agent_reply_memberships,
                 room_id=room.room_id,
+                room=room,
                 thread_id=effective_thread_id,
                 requester_user_id=requester_user_id,
                 command_event_id=event.event_id,

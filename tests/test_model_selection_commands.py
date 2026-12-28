@@ -1014,6 +1014,33 @@ def test_typed_model_command_outside_a_thread_carries_no_result(tmp_path: Path, 
     assert result is None
 
 
+@pytest.mark.parametrize("supply_room", [True, False], ids=["supplied-room", "no-room"])
+def test_typed_model_command_without_cached_room(tmp_path: Path, *, supply_room: bool) -> None:
+    """Use the room supplied by dispatch, but never pick a model without a joined roster."""
+    client, config, paths, index, _, _ = picker_setup(tmp_path)
+    room = client.rooms.pop(ROOM)
+
+    text, _ = handle_model_command(
+        "default",
+        client=client,
+        config=config,
+        runtime_paths=paths,
+        membership_index=index,
+        room_id=ROOM,
+        room=room if supply_room else None,
+        thread_id="$root",
+        requester_user_id=USER,
+        command_event_id="$command",
+    )
+
+    if supply_room:
+        assert text.startswith("✅")
+        assert _helper_override(paths, config) == "default"
+    else:
+        assert text == "❌ This thread is unavailable for model selection."
+        assert _helper_override(paths, config) is None
+
+
 @pytest.mark.parametrize("structured", [False, True], ids=["typed", "picker"])
 @pytest.mark.asyncio
 async def test_model_command_reply_names_only_the_model_the_command_named(

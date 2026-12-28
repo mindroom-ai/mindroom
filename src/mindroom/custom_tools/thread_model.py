@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.ai_policy import model_selection_refusal, selectable_models
+from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.config.models import split_model_reference, unsupported_level_message
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
@@ -74,17 +76,36 @@ class ThreadModelTools(Toolkit):
 
     @staticmethod
     def _responders(context: ToolRuntimeContext) -> tuple[str, ...]:
-        room = context.room if context.room is not None else context.client.rooms.get(context.room_id)
+        rooms = getattr(context.client, "rooms", None)
+        room = (
+            context.room
+            if context.room is not None
+            else (rooms.get(context.room_id) if isinstance(rooms, Mapping) else None)
+        )
+        config = context.current_config
+        membership_index = context.require_agent_reply_memberships()
         if room is None:
-            return ()
+            # Detached or recovered turns can lack a roster; still enforce the requester's responder access.
+            return tuple(
+                name
+                for name in (*config.agents, *config.teams)
+                if is_sender_allowed_for_responder(
+                    context.requester_id,
+                    name,
+                    context.room_id,
+                    config,
+                    context.runtime_paths,
+                    membership_index,
+                )
+            )
         return tuple(
             name
             for name, _ in joined_model_picker_entities(
                 room,
                 context.requester_id,
-                context.current_config,
+                config,
                 context.runtime_paths,
-                context.require_agent_reply_memberships(),
+                membership_index,
             )
         )
 

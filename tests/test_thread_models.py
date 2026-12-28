@@ -7,6 +7,7 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2154,6 +2155,46 @@ async def test_thread_model_tool_does_not_use_the_fence_of_an_unjoined_responder
         "helper": "expensive",
         "restricted": "default",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_thread_model_tool_without_room_intersects_only_authorized_fences(tmp_path: Path) -> None:
+    """Detached turns without a room or client cache keep both responder access checks and model fences."""
+    config = fenced_config(tmp_path)
+    paths = runtime_paths_for(config)
+    context = make_test_tool_runtime_context(
+        agent_name="coder",
+        target=MessageTarget.resolve(room_id=ROOM, thread_id="$root", reply_to_event_id=None),
+        requester_id=USER,
+        client=SimpleNamespace(user_id=entity_identity_registry(config, paths).current_id("coder").full_id),
+        config=config,
+        runtime_paths=paths,
+        relations=make_relation_lookup(),
+        conversation_reader=make_conversation_reader_mock(),
+    )
+    tool = ThreadModelTools()
+
+    with tool_runtime_context(context):
+        listed = json.loads(await tool.thread_model("list"))
+        denied = json.loads(await tool.thread_model("switch", "local"))
+        assert listed["models"] == []
+        assert denied["message"] == "`local` is not allowed here."
+        assert not resolve_thread_model_override(paths, "$root", config=config).active
+
+        config.agents["planner"].access = ResponderAccessConfig(users=[OTHER])
+        switched = json.loads(await tool.thread_model("switch", "local"))
+        current = json.loads(await tool.thread_model("get"))
+        reset = json.loads(await tool.thread_model("reset"))
+
+    assert switched["status"] == "ok"
+    assert current["overrides"] == {"coder": "local"}
+    assert reset["cleared"] is True
+
+    with tool_runtime_context(replace(context, requester_id="@outsider:localhost")):
+        denied = json.loads(await tool.thread_model("switch", "local"))
+    assert denied["message"] == "This thread is unavailable for model selection."
+    assert not resolve_thread_model_override(paths, "$root", config=config).active
 
 
 @pytest.mark.asyncio

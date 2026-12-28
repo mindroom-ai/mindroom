@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import selectable_models
@@ -23,7 +24,7 @@ from mindroom.thread_models import (
 from mindroom.turn_model import TurnBudget
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection
 
     import nio
 
@@ -238,6 +239,7 @@ def handle_model_command(
     thread_id: str | None,
     requester_user_id: str,
     command_event_id: str,
+    room: nio.MatrixRoom | None = None,
     budget_monitor: BudgetMonitor | None = None,
 ) -> tuple[str, dict | None]:
     """Show, set, or clear the model override for one Matrix thread.
@@ -251,19 +253,23 @@ def handle_model_command(
     # Configured model names win over list/reset aliases, so a model named
     # "list", "reset", or "default" stays reachable by its exact name.
     named_model = requested in config.models
-    room = client.rooms.get(room_id)
+    resolved_room = (
+        room
+        if room is not None
+        else (rooms.get(room_id) if isinstance(rooms := getattr(client, "rooms", None), Mapping) else None)
+    )
     names = (
         tuple(
             name
             for name, _ in joined_model_picker_entities(
-                room,
+                resolved_room,
                 requester_user_id,
                 config,
                 runtime_paths,
                 membership_index,
             )
         )
-        if room is not None
+        if resolved_room is not None
         else ()
     )
     allowed = selectable_models(config, names) if names else frozenset()

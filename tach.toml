@@ -5726,6 +5726,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_model"
 depends_on = [
+    "mindroom.authorization",
     "mindroom.delegation.policy",
     "mindroom.config.models",
     "mindroom.custom_tools.tool_payloads",
