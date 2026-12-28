@@ -200,7 +200,7 @@ async def test_matrix_api_edit_cannot_replace_an_approval_card(
     *,
     dry_run: bool,
 ) -> None:
-    """The raw API cannot bypass the card edit guard but keeps its existing unreadable-target policy."""
+    """The raw API cannot replace a card, or a target it cannot read and so cannot rule out."""
     card_content: dict[str, Any] = {"msgtype": "m.notice", "body": "Review the arguments"}
     if target != "unmarked":
         card_content[TOOL_APPROVAL_CONTENT_KEY] = True
@@ -229,7 +229,7 @@ async def test_matrix_api_edit_cannot_replace_an_approval_card(
             ),
         )
 
-    allowed = target in {"unmarked", "unreadable"}
+    allowed = target == "unmarked"
     assert payload["status"] == ("ok" if allowed else "error")
     if not allowed:
         assert payload["message"] == "A related event is unavailable."

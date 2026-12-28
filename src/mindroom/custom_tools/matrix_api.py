@@ -715,9 +715,10 @@ class MatrixApiTools(Toolkit):
         for target in targets:
             if isinstance(target, str) and target and not await window.allows_event(target):
                 return False
-        # Keep the existing visibility and thread checks for an unreadable edit target.
+        # An unreadable edit target could be an approval card, so refuse it too.
         if relates_to.get("rel_type") == "m.replace" and isinstance(original_id, str) and original_id:
-            return not is_tool_approval_event(await window.authorized_event_source(original_id))
+            original = await window.authorized_event_source(original_id)
+            return original is not None and not is_tool_approval_event(original)
         return True
 
     async def _send_event(  # noqa: PLR0911

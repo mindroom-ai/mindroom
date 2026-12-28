@@ -591,7 +591,7 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
 
 @pytest.mark.asyncio
 async def test_matrix_api_send_event_room_mode_edit_errors_when_thread_lookup_fails() -> None:
-    """Room-mode edits should fail closed when thread classification cannot be resolved."""
+    """Room-mode edits should fail closed when their target cannot be read."""
     tool = MatrixApiTools()
     # The journal is unreadable, so nothing local can classify the target.
     broken = make_relation_lookup()
@@ -621,7 +621,7 @@ async def test_matrix_api_send_event_room_mode_edit_errors_when_thread_lookup_fa
     assert payload == {
         "action": "send_event",
         "event_type": "m.room.message",
-        "message": "Failed to resolve threaded Matrix message send target.",
+        "message": "A related event is unavailable.",
         "room_id": ctx.room_id,
         "status": "error",
         "tool": "matrix_api",
