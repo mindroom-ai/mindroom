@@ -227,7 +227,7 @@ expose = [
 [[modules]]
 path = "mindroom.agent_cli.bash"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.tool_access",
     "mindroom.tool_system.tool_function",
@@ -362,7 +362,7 @@ depends_on = [
 path = "mindroom.agent_cli.projection"
 depends_on = [
     "mindroom.agent_cli.json_io",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.tool_function",
     "mindroom.llm",
@@ -404,31 +404,6 @@ expose = [
     "ToolListOperation",
     "ToolSearchOperation",
     "parse_operation",
-]
-
-[[modules]]
-path = "mindroom.agent_cli.shell_contract"
-depends_on = []
-visibility = [
-    "mindroom.agent_cli.client",
-    "mindroom.agent_cli.shell_access",
-    "mindroom.agent_cli.turn",
-    "mindroom.api.agent_cli",
-    "mindroom.terminal.client",
-    "mindroom.tool_system.tool_environment",
-]
-
-[[interfaces]]
-from = ["mindroom.agent_cli.shell_contract"]
-expose = [
-    "AGENT_CLI_TOKEN_ENV",
-    "AGENT_CLI_URL_ENV",
-    "AGENT_CLI_WINDOW_ENV",
-    "AGENT_CLI_WINDOW_HEADER",
-    "AgentCliShellEnv",
-    "bound_agent_cli_shell_env",
-    "current_agent_cli_shell_env",
-    "unbound_agent_cli_shell_env",
 ]
 
 [[modules]]
@@ -485,7 +460,6 @@ depends_on = [
     "mindroom.agent_cli.protocol",
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.shell_contract",
-    "mindroom.shell_commands",
     "mindroom.cancellation",
     "mindroom.response_turn",
     "mindroom.tool_jobs.resources",
@@ -575,6 +549,51 @@ from = ["mindroom.agent_cli.shell_access"]
 expose = [
     "agent_cli_shell_env",
     "minimal_shell_problems",
+]
+
+[[modules]]
+path = "mindroom.agent_cli.shell_contract"
+depends_on = []
+visibility = [
+    "mindroom.custom_tools.code_mode",
+    "mindroom.config.runtime",
+    "mindroom.agent_cli.bash",
+    "mindroom.agent_cli.cli_shell_window",
+    "mindroom.agent_cli.client",
+    "mindroom.agent_cli.shell_access",
+    "mindroom.agent_cli.turn",
+    "mindroom.api.agent_cli",
+    "mindroom.delegation.personas",
+    "mindroom.agent_cli.minimal_agent",
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.agent_cli.projection",
+    "mindroom.delegation.workers",
+    "mindroom.tailnet_ssh.links",
+    "mindroom.terminal.client",
+    "mindroom.approval.policy",
+    "mindroom.tool_system.agent_tool_calls",
+    "mindroom.tool_system.tool_environment",
+    "mindroom.tool_system.tool_hooks",
+    "mindroom.shell.output_capture",
+    "mindroom.shell.policy",
+    "mindroom.custom_tools.terminal",
+    "mindroom.terminal.resolution",
+]
+
+[[interfaces]]
+from = ["mindroom.agent_cli.shell_contract"]
+expose = [
+    "AGENT_CLI_TOKEN_ENV",
+    "AGENT_CLI_URL_ENV",
+    "AGENT_CLI_WINDOW_ENV",
+    "AGENT_CLI_WINDOW_HEADER",
+    "AgentCliShellEnv",
+    "SHELL_FUNCTION",
+    "WORKER_SHELL_FUNCTION",
+    "bound_agent_cli_shell_env",
+    "current_agent_cli_shell_env",
+    "is_shell_command",
+    "unbound_agent_cli_shell_env",
 ]
 
 [[modules]]
@@ -2111,7 +2130,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.approval.policy"
-depends_on = ["mindroom.shell_commands", "mindroom.config.approval"]
+depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.config.approval"]
 visibility = ["mindroom.approval.tool_approval"]
 
 [[interfaces]]
@@ -3770,7 +3789,6 @@ visibility = ["mindroom.api.client_api"]
 [[modules]]
 path = "mindroom.api.client_api"
 depends_on = [
-    "mindroom.api.background_jobs",
     "mindroom.api.secret_requests",
     "mindroom.matrix.http_asgi",
     "mindroom.api.personal_status",
@@ -7568,7 +7586,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.config.runtime"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.config.agent",
     "mindroom.config.contacts",
     "mindroom.config.generated_agents",
@@ -7613,7 +7631,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.tailnet_ssh.links"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.runtime_resolution",
     "mindroom.tailnet_ssh.projection",
     "mindroom.tailnet_ssh.store",
@@ -11496,7 +11514,7 @@ depends_on = [
     "mindroom.agent_activity.classify",
     "mindroom.agent_activity.models",
     "mindroom.agent_activity.recorder",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.ai_policy",
     "mindroom.config.resolution",
     "mindroom.tool_system.declarations",
@@ -15076,7 +15094,7 @@ visibility = [
 [[modules]]
 path = "mindroom.delegation.personas"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.knowledge.search",
     "mindroom.knowledge.utils",
     "mindroom.tool_system.declarations",
@@ -15848,7 +15866,6 @@ depends_on = ["mindroom.logging_config"]
 path = "mindroom.terminal.client"
 depends_on = [
     "mindroom.agent_cli.shell_contract",
-    "mindroom.shell_commands",
     "mindroom.bounded_bytes",
     "mindroom.http_error_detail",
     "mindroom.terminal.session",
@@ -16612,8 +16629,6 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.runtime"
 depends_on = [
-    "mindroom.shell_commands",
-    "mindroom.session_ids",
     "mindroom.delegation.steering",
     "mindroom.active_runs",
     "mindroom.workflow_constants",
@@ -16640,7 +16655,6 @@ depends_on = [
     "mindroom.tool_system.context_scope",
 ]
 visibility = [
-    "mindroom.api.background_jobs",
     "mindroom.custom_tools.subagent_parent",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom.delegation.execution",
@@ -16674,7 +16688,6 @@ visibility = ["mindroom.tool_jobs.runtime", "mindroom.tool_system.events", "mind
 path = "mindroom.tool_jobs.instances"
 depends_on = []
 visibility = [
-    "mindroom.api.background_jobs",
     "mindroom.workflow_runs.peer_delivery",
     "mindroom._headless_workflow",
     "mindroom.headless",
@@ -16897,7 +16910,6 @@ visibility = [
 path = "mindroom.tool_jobs.execution"
 depends_on = [
     "mindroom.tool_system.cli_events",
-    "mindroom.shell_commands",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",
@@ -17069,7 +17081,7 @@ visibility = ["mindroom.knowledge.collections", "mindroom.knowledge.index_reader
 path = "mindroom.tool_system.agent_tool_calls"
 depends_on = [
     "mindroom.ai_policy",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.tool_jobs.control",
     "mindroom.tool_system.dedicated_threads",
@@ -17170,7 +17182,7 @@ depends_on = [
     "mindroom.agent_cli.context",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.shell_access",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tool_calls",
     "mindroom.tool_system.tool_function",
 ]
@@ -17184,7 +17196,7 @@ depends_on = [
     "mindroom.agent_cli.context",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.response_owner",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_access",
     "mindroom.agent_loop.build",
@@ -17227,7 +17239,7 @@ path = "mindroom.agent_cli.minimal_mode_preflight"
 depends_on = [
     "mindroom.agent_cli.session",
     "mindroom.agent_cli.shell_access",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.runtime_resolution",
     "mindroom.tool_system.toolkits",
@@ -19378,41 +19390,6 @@ depends_on = [
 
 # Shell execution engine: strictly acyclic DAG from process/output primitives up to registry, scope, policy, and supervisor.
 [[modules]]
-path = "mindroom.shell_commands"
-depends_on = []
-visibility = [
-    "mindroom.agent_cli.bash",
-    "mindroom.agent_cli.cli_shell_window",
-    "mindroom.agent_cli.minimal_agent",
-    "mindroom.agent_cli.minimal_mode_preflight",
-    "mindroom.agent_cli.projection",
-    "mindroom.agent_cli.turn",
-    "mindroom.approval.policy",
-    "mindroom.config.runtime",
-    "mindroom.custom_tools.code_mode",
-    "mindroom.custom_tools.terminal",
-    "mindroom.delegation.personas",
-    "mindroom.delegation.workers",
-    "mindroom.shell.output_capture",
-    "mindroom.shell.policy",
-    "mindroom.tailnet_ssh.links",
-    "mindroom.terminal.client",
-    "mindroom.terminal.resolution",
-    "mindroom.tool_jobs.execution",
-    "mindroom.tool_jobs.runtime",
-    "mindroom.tool_system.agent_tool_calls",
-    "mindroom.tool_system.tool_hooks",
-]
-
-[[interfaces]]
-from = ["mindroom.shell_commands"]
-expose = [
-    "SHELL_FUNCTION",
-    "WORKER_SHELL_FUNCTION",
-    "is_shell_command",
-]
-
-[[modules]]
 path = "mindroom.shell._process_target"
 depends_on = []
 visibility = ["mindroom.shell.process"]
@@ -19454,7 +19431,7 @@ visibility = [
 [[modules]]
 path = "mindroom.shell.output_capture"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.path_confinement",
     "mindroom.shell.output",
     "mindroom.tool_system.output_files",
@@ -19549,7 +19526,7 @@ visibility = [
 [[modules]]
 path = "mindroom.shell.policy"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.shell.background_scope",
     "mindroom.tool_jobs.control",
 ]
@@ -21382,7 +21359,7 @@ path = "mindroom.custom_tools.code_mode"
 depends_on = [
     "mindroom.inline_byte_limits",
     "mindroom.nested_callability",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.agent_loop",
     "mindroom.approval.tool_owners",
     "mindroom.background_tasks",
@@ -21515,7 +21492,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.terminal"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.config.main",
     "mindroom.constants",
@@ -22489,7 +22466,7 @@ depends_on = [
     "mindroom.delegation.personas",
     "mindroom.shell.local_sandbox",
     "mindroom.config.worker_backend",
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
     "mindroom.background_tasks",
     "mindroom.delegation.fork_policy",
@@ -23141,7 +23118,7 @@ depends_on = []
 [[modules]]
 path = "mindroom.terminal.resolution"
 depends_on = [
-    "mindroom.shell_commands",
+    "mindroom.agent_cli.shell_contract",
     "mindroom.runtime_resolution",
     "mindroom.terminal.client",
     "mindroom.tool_system.agent_tools",
@@ -23591,21 +23568,6 @@ depends_on = [
     "mindroom.agent_activity.classify",
     "mindroom.logging_config",
 ]
-
-[[modules]]
-path = "mindroom.api.background_jobs"
-depends_on = [
-    "mindroom.api.client_sessions",
-    "mindroom.api.config_lifecycle",
-    "mindroom.config.personal_agents",
-    "mindroom.entity_resolution",
-    "mindroom.plugin_http",
-    "mindroom.requester_identity",
-    "mindroom.room_agent_access",
-    "mindroom.tool_jobs.instances",
-    "mindroom.tool_jobs.runtime",
-]
-visibility = ["mindroom.api.client_api"]
 
 [[modules]]
 path = "mindroom.api.agent_activity"

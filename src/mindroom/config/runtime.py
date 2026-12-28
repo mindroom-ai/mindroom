@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ValidationError
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.config.agent import AgentConfig
 from mindroom.config.contacts import CONTACT_CONTROL_TOOLS
 from mindroom.config.generated_agents import expand_generated_agents
@@ -48,7 +49,6 @@ from mindroom.config.yaml_includes import (
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.computer_provider import (

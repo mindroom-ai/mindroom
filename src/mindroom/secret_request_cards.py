@@ -216,8 +216,12 @@ async def ask_with_card(
     job_checkpoint(approval=True)
     # Decide at publication, not before the thread lookup. Edits keep the anchor the posted card used.
     call = current_tool_call()
-    if call is not None and not cli_call_excluded_from_reply():
-        card = replace(card, response_event_id=current_reply_event_id(), tool_call_id=call.context.call_id)
+    if not cli_call_excluded_from_reply():
+        card = replace(
+            card,
+            response_event_id=current_reply_event_id(),
+            tool_call_id=None if call is None else call.context.call_id,
+        )
     registry = secret_request_registry()
     request = registry.register(
         room_id=context.room_id,

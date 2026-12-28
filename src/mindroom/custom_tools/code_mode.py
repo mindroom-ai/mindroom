@@ -18,6 +18,7 @@ from pydantic import StrictBool
 from pydantic import ValidationError as PydanticValidationError
 
 from mindroom import monty_runtime
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -29,7 +30,6 @@ from mindroom.logging_config import get_logger
 from mindroom.mcp.errors import MCPToolCallError
 from mindroom.nested_callability import inline_nested_callable
 from mindroom.redaction import redact_sensitive_text
-from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,

@@ -18,10 +18,10 @@ import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contract introspection
 from mindroom.constants import RuntimePaths  # noqa: TC001  # resolved by tool contract introspection
-from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.terminal.client import TerminalDetachedError
 from mindroom.terminal.lines import prompt_after
 from mindroom.terminal.resolution import agent_terminals

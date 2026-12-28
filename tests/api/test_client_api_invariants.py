@@ -73,7 +73,6 @@ EXPECTED_CLIENT_API_OPERATIONS = frozenset(
         ("GET", "/api/client/agents"),
         ("GET", "/api/client/codex-usage"),
         ("GET", "/api/client/codex-usage/available"),
-        ("GET", f"{_ROOM}/background-jobs/{{job_id}}"),
         ("GET", "/api/audit/agent-actions"),
         ("GET", "/api/audit/agent-actions/{action_id}"),
         ("GET", "/api/client/triggers"),

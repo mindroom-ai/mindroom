@@ -16,7 +16,6 @@ from mindroom.api.agent_profiles import router as agent_profiles_router
 from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import share_app_state
 from mindroom.api.auth import verify_user
-from mindroom.api.background_jobs import router as background_jobs_router
 from mindroom.api.client_agents import router as client_agents_router
 from mindroom.api.client_codex_usage import router as client_codex_usage_router
 from mindroom.api.composer import router as composer_router
@@ -67,7 +66,6 @@ CLIENT_API_ROUTERS = (
     client_triggers_router,
     agent_terminals_router,
     agent_activity_router,
-    background_jobs_router,
 )
 
 _MATRIX_PLUGIN_AUTH = (require_client_user, require_room_member, require_room_reader, require_room_messenger)

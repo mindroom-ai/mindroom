@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.config.approval import ApprovalRuleConfig
-from mindroom.shell_commands import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping

@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, current_agent_cli_shell_env
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState
 from mindroom.agent_loop.run import run_agent
@@ -23,7 +23,6 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
-from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.metadata import get_tool_by_name
 from tests.fakes.request_sizing import PlainRequestSizing

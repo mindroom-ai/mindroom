@@ -39,9 +39,8 @@ def test_silent_run_fit_trims_results_before_args_without_omitting_calls(args_le
     assert all("result_preview" in entry for entry in events)  # The original trace was not mutated.
 
 
-@pytest.mark.parametrize("max_calls", [1, 2])
-def test_silent_run_fit_preserves_required_handoff_identity(max_calls: int) -> None:
-    """Even when fitting the audit strips optional IDs or trailing entries, the prefix round-trips."""
+def test_silent_run_fit_preserves_required_handoff_identity() -> None:
+    """When fitting strips optional IDs, the handoff retains its identity and still round-trips."""
     handoff = {
         "type": "tool_call_completed",
         "tool_name": "demo",
@@ -56,13 +55,12 @@ def test_silent_run_fit_preserves_required_handoff_identity(max_calls: int) -> N
 
     def fits_wire(candidate: dict[str, Any]) -> bool:
         events = candidate.get(TOOL_TRACE_CONTENT_KEY, {}).get("events", [])
-        return len(events) <= max_calls and all(e.get("tool_call_id") != "optional" for e in events)
+        return all(e.get("tool_call_id") != "optional" for e in events)
 
     fitted = fit_silent_run_content(content, fits_wire=fits_wire)
     entries = message_tool_trace(fitted)
     assert entries is not None
-    identities = [("child", "a" * 16), (None, None)]
-    assert [(entry.tool_call_id, entry.background_job_id) for entry in entries] == identities[:max_calls]
+    assert [(entry.tool_call_id, entry.background_job_id) for entry in entries] == [("child", "a" * 16), (None, None)]
 
 
 def test_silent_run_fit_can_send_an_audit_without_any_tool_entries() -> None:

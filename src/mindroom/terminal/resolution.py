@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.terminal.client import WorkerTerminals
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.agent_tools import resolve_agent_tools

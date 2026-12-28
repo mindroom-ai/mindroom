@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -52,9 +52,7 @@ from mindroom.event_journal.tool_jobs import (
 )
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
-from mindroom.session_ids import create_session_id
 from mindroom.shell.background_scope import bind_shell_background_scope
-from mindroom.shell_commands import is_shell_command
 from mindroom.tool_jobs.background_after import validate_wait_seconds
 from mindroom.tool_jobs.control import (
     JobControl,
@@ -83,7 +81,6 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
     from pathlib import Path
 
-    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
     from mindroom.delegation.steering import SteeringChannel
@@ -102,7 +99,6 @@ __all__ = [
     "SOURCE_TURN_KEY",
     "AcknowledgeWait",
     "BackgroundJob",
-    "BackgroundJobInspection",
     "BackgroundOutcome",
     "EncodedResultPayload",
     "JobAccessError",
@@ -147,14 +143,6 @@ type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "int
 type _BackgroundStatus = Literal["running", "awaiting_approval", "cancel_requested"] | _OutcomeStatus
 
 
-class BackgroundJobInspection(TypedDict):
-    """The requester-visible status of an owning shell job."""
-
-    job_id: str
-    tool: Literal["shell"]
-    status: _BackgroundStatus
-
-
 JOB_ID_LENGTH = 16
 
 
@@ -181,7 +169,6 @@ _SUBAGENT_START_SLOTS = 4
 _RUNNING_STATUSES = frozenset({"running", "awaiting_approval"})
 _UNAVAILABLE = "Tool job is not available in this conversation."
 _JOB_PREFIX_PATTERN = re.compile(r"[a-f0-9]{8,63}")
-_FULL_JOB_ID = re.compile(rf"[a-f0-9]{{{JOB_ID_LENGTH}}}(?:[a-f0-9]{{{64 - JOB_ID_LENGTH}}})?")
 _JOB_SUMMARY_MAX_CHARS = 500
 PRE_EXECUTION_APPROVAL_KEY = "pre_execution_approval"
 DESKTOP_PAIRING_REF_KEY = "desktop_pairing_ref"
@@ -1009,12 +996,10 @@ class ToolJobRuntime:
         source_turn: Callable[[], dict[str, Any] | None] = lambda: None,
         reply_stopped: Callable[[BackgroundJob], Awaitable[bool]] | None = None,
         workflow_cost: Callable[[BackgroundJob], Awaitable[tuple[float | None, bool] | None]] | None = None,
-        inspection_grant: Callable[[BackgroundJob, Config], JobGrant] | None = None,
     ) -> None:
         # Saves land only while this runtime's generation owns the jobs, which its creator takes before recovery.
         self._store = store
         self._grant = grant
-        self._inspection_grant = inspection_grant
         # Rechecks a retained function's current authority immediately before application entry; raises if revoked.
         self.authorize_execution = authorize_execution
         self._cancel = cancel
@@ -1038,7 +1023,6 @@ class ToolJobRuntime:
         # Refreshed after deletions; expire_ended is the sole delete path for cold rows.
         self._cold_ended_rooms: frozenset[tuple[str, str]] = frozenset()
         self._cold_legacy_ids: set[str] = set()
-        self._expiry_revision = 0
         self._child_start_slots = asyncio.Semaphore(_SUBAGENT_START_SLOTS)
         self._lock = asyncio.Lock()
         self._admissions: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -1300,68 +1284,6 @@ class ToolJobRuntime:
             return entry
         saved = await self._store.load_by_id(job_id, cold_only=True)
         return None if saved is None else _Entry(_parse_saved_job(saved))
-
-    async def inspect_shell_job(
-        self,
-        job_id: str,
-        *,
-        room_id: str,
-        thread_id: str | None,
-        check_membership: Callable[[], Awaitable[bool]],
-        access_config: Callable[[ToolExecutionIdentity], Config | None],
-    ) -> BackgroundJobInspection | None:
-        """Read one visible shell job in place, checking current authority after any cold storage wait."""
-        inspection_grant = self._inspection_grant
-        if inspection_grant is None or _FULL_JOB_ID.fullmatch(job_id) is None:
-            return None
-
-        async with self._lock:
-            entry = None
-            if not (self._shutting_down or self._closed):
-                with suppress(ValueError):  # Invalid saved snapshot.
-                    entry = await self._find_exact_entry(job_id)
-            expiry_revision = self._expiry_revision
-
-        if self._shutting_down or self._closed or not await check_membership() or entry is None:
-            return None
-
-        async with self._lock:
-            current = self._entries.get(job_id)
-            # A cold row may have expired during the Matrix read. Hot entries still in the index stay current.
-            if (
-                self._shutting_down
-                or self._closed
-                or (current is not entry and self._expiry_revision != expiry_revision)
-            ):
-                return None
-            entry = current or entry
-            job = entry.job
-            owner = job.owner
-            # The job stores the authored entry (possibly a preset); its construction names the real toolkit.
-            authority = job.adapter.get("authority")
-            construction = authority.get("construction") if isinstance(authority, dict) else None
-            toolkit = construction.get("name") if isinstance(construction, dict) else None
-            if (
-                _returned_inline(entry)
-                or owner.channel != "matrix"
-                or owner.room_id != room_id
-                or owner.resolved_thread_id != thread_id
-                or owner.session_id != create_session_id(room_id, thread_id)
-                or job.kind != "tool"
-                or job.depth != 0
-                or job.silent
-                or not is_shell_command(toolkit, job.tool_name)
-            ):
-                return None
-            config = access_config(owner)
-            if (
-                config is None
-                or self._grant(job) != "allowed"
-                or inspection_grant(job, config) != "allowed"
-                or not job_visible_to_current_follow_up(job)
-            ):
-                return None
-            return BackgroundJobInspection(job_id=job.job_id, tool="shell", status=job.status)
 
     async def _conversation_candidates(
         self,
@@ -2853,7 +2775,6 @@ class ToolJobRuntime:
 
                     async def delete_job(job_id: str = job.job_id) -> None:
                         await self._store.delete(job_id)
-                        self._expiry_revision += 1
                         self._cold_legacy_ids.discard(job_id)
                         if job_id in self._entries:
                             self._remove_entry(job_id)

@@ -16,11 +16,11 @@ from dataclasses import dataclass, field, replace
 from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.agent_loop.spec import UnstoredSession
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.runs import RunRequirement
-from mindroom.shell_commands import SHELL_FUNCTION, WORKER_SHELL_FUNCTION
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.invocation import CallResult, model_tool_outcome, run_tool_call

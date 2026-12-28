@@ -6,8 +6,8 @@ import json
 import shlex
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.shell.background_scope import current_shell_background_scope
-from mindroom.shell_commands import SHELL_FUNCTION
 from mindroom.tool_jobs.control import job_owns_execution
 
 if TYPE_CHECKING:

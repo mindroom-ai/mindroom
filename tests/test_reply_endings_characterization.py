@@ -27,7 +27,6 @@ from dataclasses import dataclass, field, replace
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
 
 import aiohttp
 import nio
@@ -36,7 +35,6 @@ from structlog.testing import capture_logs
 
 from mindroom import plugin_api
 from mindroom import reply_lifecycle as rl
-from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.approval.card_actions import shutdown_approval_runtime
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
@@ -129,7 +127,6 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.teams.resume import continued_team_pause
-from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import CollectedStreamPresentation, tool_markers_in_text
 from mindroom.tool_system.runtime_context import (
@@ -149,7 +146,6 @@ from tests.bot_helpers import make_test_agent_bot
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
-from tests.minimal_agent_fixtures import install_scripted_shell, settled_shell_call, shell_cli_owner
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
 from tests.runtime_fixture_helpers import (
@@ -180,14 +176,11 @@ from tests.support.turn_deps import (
 )
 from tests.support.turn_inputs import drain_coalescing, message_origin
 from tests.support.turn_mocks import install_model_providers
-from tests.test_agent_cli_shell_access import running_api  # noqa: F401 - pytest fixture
-from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from pathlib import Path
 
-    from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.bot import AgentBot
     from mindroom.config.models import ToolConfigEntry
     from mindroom.constants import RuntimePaths
@@ -1429,76 +1422,6 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
     assert call["tool_call_id"] == "check"
     assert call["tool_name"] == "calculate"
     assert "42" in call["result_preview"]
-
-
-@pytest.mark.parametrize("unjournaled", [False, True], ids=["handoff", "unjournaled-sibling"])
-async def test_silent_schedule_audit_keeps_nested_cli_handoff_in_presentation_order(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
-    unjournaled: bool,
-) -> None:
-    """A handoff's journal row must not displace the safe preview and position from the silent trace."""
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=True,
-        show_tool_calls=False,
-        tools=["shell", "calculator"],
-        scripts={
-            "default": [
-                calls(tool_call("run_shell_command", "outer", args="check")),
-                calls(tool_call("calculate", "later", action="multiply", a=6, b=7)),
-                answer("NO_REPLY"),
-            ],
-        },
-    )
-    turn.bot.config.background_tool_jobs.enabled = True
-    turn.bot.orchestrator.agent_cli_registry = running_api
-    first, second = uuid4(), uuid4()
-    second_started = asyncio.Event()
-
-    async def run_shell_command(args: str) -> str:
-        if args == "first":
-            return "Read finished."
-        if args == "second":
-            second_started.set()
-            await asyncio.Event().wait()
-        shell_env = current_agent_cli_shell_env()
-        assert shell_env is not None
-        assert shell_env.window is not None
-        owner = shell_cli_owner(running_api)
-        if unjournaled:
-            await settled_shell_call(owner, shell_env.window, first, "first")
-        await settled_shell_call(owner, shell_env.window, second, "second")
-        return "Check finished."
-
-    install_scripted_shell(monkeypatch, run_shell_command)
-    # Release the real job wait only after the second nested call starts, with no wall-clock race.
-    monkeypatch.setattr("mindroom.tool_jobs.runtime.current_pending_human_messages", lambda: second_started)
-    jobs = await tool_job_runtime(turn.bot.runtime_paths.storage_root)
-    try:
-        with background_runtime_scope(turn.bot.runtime_paths, jobs):
-            assert await turn.runner.generate_response(_auditable_schedule(_plain_request(_target()))) == Owned()
-    finally:
-        await jobs.shutdown()
-
-    [audit] = turn.homeserver.audits.values()
-    assert audit[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
-    outer, *siblings, handed_off, later = _trace_events(audit)
-    expected_children = [str(first), str(second)] if unjournaled else [str(second)]
-    assert [event["tool_call_id"] for event in (outer, *siblings, handed_off, later)] == [
-        "outer",
-        *expected_children,
-        "later",
-    ]
-    if unjournaled:
-        assert siblings[0]["result_preview"] == "Read finished."
-    assert "42" in later["result_preview"]
-    assert handed_off["type"] == "tool_call_completed"
-    assert handed_off["args_preview"] == "args=second"
-    assert handed_off["background_job_id"] == json.loads(outer["result_preview"])["job_id"]
-    assert {"result_preview", "is_error"}.isdisjoint(handed_off)
 
 
 @pytest.mark.parametrize(

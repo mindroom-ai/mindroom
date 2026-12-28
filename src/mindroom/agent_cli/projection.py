@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.shell_contract import is_shell_command
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.llm.media import File
-from mindroom.shell_commands import is_shell_command
 from mindroom.tool_system.output_files import (
     ToolOutputFileRequest,
     finalize_tool_output_file,

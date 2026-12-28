@@ -42,6 +42,7 @@ PACKAGE_LAYERS: dict[str, int] = {
 ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
     {
         ("agent_cli", "approval"),
+        ("agent_cli", "config"),
         ("agent_cli", "tool_system"),
         ("agent_loop", "tool_system"),
         ("api", "call_transcripts"),
@@ -115,6 +116,7 @@ ALLOWED_UPWARD_LAYER_EDGES = frozenset(
         ("approval", "reply_turn"),
         ("call_transcripts", "api"),
         ("commands", "api"),
+        ("config", "agent_cli"),
         ("config", "delegation"),
         ("config", "history"),
         ("config", "tool_system"),

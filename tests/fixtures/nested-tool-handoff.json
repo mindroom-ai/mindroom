@@ -16,15 +16,5 @@
         "background_job_id": "0123456789abcdef"
       }
     ]
-  },
-  "running": {
-    "job_id": "0123456789abcdef",
-    "tool": "shell",
-    "status": "running"
-  },
-  "completed": {
-    "job_id": "0123456789abcdef",
-    "tool": "shell",
-    "status": "completed"
   }
 }

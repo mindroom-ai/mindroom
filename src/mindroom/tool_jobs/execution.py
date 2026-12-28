@@ -36,7 +36,6 @@ from mindroom.logging_config import get_logger
 from mindroom.reply_scope import current_reply_event_id, current_span
 from mindroom.session_storage.types import session_state_snapshot
 from mindroom.shell.policy import shell_job_wait_seconds
-from mindroom.shell_commands import is_shell_command
 from mindroom.tool_jobs.approvals import ask_tool_call_approval
 from mindroom.tool_jobs.authorization import toolkit_authority
 from mindroom.tool_jobs.background_after import (
@@ -827,7 +826,8 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                         reply_id, stop_order = parent.reply_id, parent.reply_stop_order
                 shell_events = (
                     managed_shell_events(job_id)
-                    if is_shell_command(function.registered_toolkit, function.name)
+                    if function.registered_toolkit == "shell"
+                    and shell_job_wait_seconds("shell", function.name) is not None
                     else nullcontext()
                 )
                 try:

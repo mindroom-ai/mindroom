@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 
 import pytest
 
@@ -540,14 +539,3 @@ def test_public_workflow_cancel_previews_survive_trace_restore() -> None:
     assert fresh == serialize_tool_trace(deserialize_tool_trace(stored))
     assert fresh[0]["args_preview"] == fresh[1]["args_preview"] == "action=cancel, run_id=wf-example"
     assert fresh[1]["result_preview"] == result
-
-
-def test_restart_keeps_a_recorded_shell_handoff_in_a_stale_pending_slot() -> None:
-    """Cutting short a pending display keeps the recorded handoff, not a false interruption."""
-    pending = ToolTraceEntry("tool_call_started", "demo", tool_call_id="nested", args_preview="hello")
-    handed_off = replace(pending, type="tool_call_completed", background_job_id="0123456789abcdef")
-    shown = Presentation(segments=(_answer("🔧 `demo` [1] ⏳", pending),))
-    ended = after_restart(shown, recorded_by_span={"span-1": (handed_off,)})
-    body, (tool,) = render_body(decode_presentation(encode_presentation(ended)))
-    assert "⏳" not in body
-    assert serialize_tool_trace((tool,)) == serialize_tool_trace((handed_off,))

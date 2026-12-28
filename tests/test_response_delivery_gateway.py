@@ -39,6 +39,7 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
     _reply_body,
     _segment_transaction_id,
+    _silent_run_trace,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -65,6 +66,7 @@ from mindroom.final_delivery import (
 from mindroom.history.types import CompactionLifecycleFailure, CompactionLifecycleStart, CompactionOutcome
 from mindroom.hooks.context import AfterResponseContext, HookBindings, HookContextSupport, ResponseDraft, ResponseResult
 from mindroom.hooks.registry import HookRegistry
+from mindroom.llm.events import ReportedCall, ToolCompleted
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
 from mindroom.matrix.large_messages import (
@@ -98,7 +100,7 @@ from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, 
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
-from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
+from mindroom.tool_system.events import ToolTraceEntry, serialize_tool_trace, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.interactive_answers import bind_interactive_answers
@@ -130,6 +132,41 @@ if TYPE_CHECKING:
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.runtime_protocols import OrchestratorRuntime
+
+
+@pytest.mark.asyncio
+async def test_silent_audit_merges_journal_handoff_at_its_captured_position(journal_store: EventJournalStore) -> None:
+    """The journal-only closure does not displace earlier unjournaled calls or lose its safe preview."""
+    owner = journal_store.principal("test")
+    job_id = "a" * 16
+    outer, earlier, handoff, later = (
+        ToolTraceEntry("tool_call_completed", "shell", tool_call_id="outer"),
+        ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="done"),
+        ToolTraceEntry(
+            "tool_call_completed",
+            "demo",
+            tool_call_id="nested",
+            args_preview="mode=read",
+            background_job_id=job_id,
+        ),
+        ToolTraceEntry("tool_call_completed", "demo", tool_call_id="later"),
+    )
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, show_tool_calls=False) as span:
+        for entry in (outer, later):
+            await owner.replies.record_tool_call(
+                span_id=span.span_id,
+                call_id=str(entry.tool_call_id),
+                entry_json=json.dumps(serialize_tool_trace((entry,))[0]),
+                now_ns=time.time_ns(),
+            )
+            if entry is outer:
+                await span.record_shell_handoffs(
+                    (ToolCompleted(ReportedCall("nested", "demo", {}, background_job_id=job_id)),),
+                )
+        captured = (outer, earlier, handoff, later)
+        assert await _silent_run_trace(span, captured) == {
+            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(captured))},
+        }
 
 
 async def _empty_stream() -> AsyncIterator[str]:
@@ -2214,7 +2251,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert delivery.result is None
 
     @pytest.mark.parametrize("existing_event_id", [None, "$placeholder"], ids=["message", "edit"])
-    async def test_completed_reply_waits_for_its_sidecar_without_losing_the_answer(  # noqa: PLR0915 - one ordered recovery through the durable outbox.
+    async def test_completed_reply_waits_for_its_sidecar_without_losing_the_answer(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
@@ -2241,14 +2278,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert original["body"] == request.response_text
         if existing_event_id is None:
             assert "new_text" not in pending.response_intent
-        trace = original[TOOL_TRACE_CONTENT_KEY]["events"]
-        assert trace[0]["result_preview"] == "Sample detail. " * 3900
-        assert trace[1] == {
-            "type": "tool_call_completed",
-            "tool_name": "demo",
-            "tool_call_id": "nested",
-            "background_job_id": "0123456789abcdef",
-        }
+        assert original[TOOL_TRACE_CONTENT_KEY]["events"][0]["result_preview"] == "Sample detail. " * 3900
         poisoned.upload.assert_awaited_once()
         poisoned.room_send.assert_not_awaited()
 
@@ -2564,13 +2594,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             tool_name="shell",
             result_preview="Sample detail. " * 3900,
         )
-        handed_off = ToolTraceEntry(
-            type="tool_call_completed",
-            tool_name="demo",
-            tool_call_id="nested",
-            background_job_id="0123456789abcdef",
-        )
-        return replace(self._final_request(body), tool_trace=[tool_call, handed_off])
+        return replace(self._final_request(body), tool_trace=[tool_call])
 
     @staticmethod
     async def _enqueue_ready_in_another_room(alice: PrincipalStore, client: AsyncMock) -> None:

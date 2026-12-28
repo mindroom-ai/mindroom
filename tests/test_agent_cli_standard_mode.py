@@ -537,38 +537,33 @@ async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("release", ["steer", "timeout"])
-async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C901, PLR0915 - one ordered CLI lifecycle
+async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # noqa: PLR0915 - one release and recovery flow.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
     release: Literal["steer", "timeout"],
 ) -> None:
-    """Release the wait with one pending CLI call; later work still executes but cannot change this reply."""
+    """The shell can keep working after handoff, but the original reply keeps only its foreground observations."""
     runtime = _helper_runtime(tmp_path, running_api)
-    runtime.config.background_tool_jobs = BackgroundToolJobsConfig(enabled=True)
+    runtime.config.background_tool_jobs.enabled = True
     arguments = {"args": "outer", "background_after": 60} if release == "timeout" else {"args": "outer"}
-    provider = ScriptedProvider(steps=[[("run_shell_command", arguments)], "done"])
-    provider.install(monkeypatch)
-    pending_seen, release_child, shell_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    failed_id, child_id, late_id = uuid4(), uuid4(), uuid4()
+    ScriptedProvider(steps=[[("run_shell_command", arguments)], "done"]).install(monkeypatch)
+    started, finish, finished = (asyncio.Event() for _ in range(3))
+    early, pending, late = (uuid4() for _ in range(3))
     receipts = []
 
     async def run_shell_command(args: str) -> str:
-        if args == "failed":
-            msg = "Controlled failure"
-            raise RuntimeError(msg)
-        if args == "child":
-            await release_child.wait()
-            return "child finished"
-        if args == "late":
-            return "late finished"
+        if args != "outer":
+            if args == "pending":
+                await finish.wait()
+            return f"{args} finished"
         shell_env = current_agent_cli_shell_env()
         assert shell_env is not None
         assert shell_env.window is not None
         owner = shell_cli_owner(running_api)
-        for call_id, command in ((failed_id, "failed"), (child_id, "child"), (late_id, "late")):
+        for call_id, command in ((early, "early"), (pending, "pending"), (late, "late")):
             receipts.append(await settled_shell_call(owner, shell_env.window, call_id, command))
-        shell_finished.set()
+        finished.set()
         return "outer finished"
 
     install_scripted_shell(monkeypatch, run_shell_command)
@@ -576,21 +571,20 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C9
         _turn_context(),
         run_id=None,
         execution_identity=runtime.execution_identity,
-        supports_native_tool_approval=True,
         show_tool_calls=True,
+        supports_native_tool_approval=True,
     )
     presentation = CollectedStreamPresentation(show_tool_calls=True)
     jobs = await tool_job_runtime(tmp_path)
     if release == "timeout":
         wait = jobs.wait
 
-        async def wait_with_elapsed_budget(job_id: str, *, timeout: float, **kwargs: Any) -> _JobWait:  # noqa: ANN401, ASYNC109
-            # Model the deadline expiring after the nested start, without racing a short wall-clock budget.
-            assert 0 < timeout <= 60
-            await pending_seen.wait()
+        async def expired_wait(job_id: str, *, timeout: float, **kwargs: Any) -> _JobWait:  # noqa: ANN401, ASYNC109
+            assert timeout > 0
+            await started.wait()
             return await wait(job_id, timeout=0, **kwargs)
 
-        monkeypatch.setattr(jobs, "wait", wait_with_elapsed_budget)
+        monkeypatch.setattr(jobs, "wait", expired_wait)
     assert ctx.room_id is not None
     principal = jobs.journal.principal("helper")
     try:
@@ -604,119 +598,83 @@ async def test_managed_native_shell_handoff_closes_pending_cli_call(  # noqa: C9
             with (
                 tool_runtime_context(runtime),
                 background_runtime_scope(runtime.runtime_paths, jobs),
-                pending_human_messages_context(pending_seen if release == "steer" else None),
+                pending_human_messages_context(started if release == "steer" else None),
             ):
                 async for event in ai.stream_agent_response(ctx, runtime.runtime_paths, runtime.config):
                     presentation.apply_chunk(event)
-                    if isinstance(event, ToolStarted) and event.call.tool_call_id == str(child_id):
-                        pending = Segment(
+                    if isinstance(event, ToolStarted) and event.call.tool_call_id == str(pending):
+                        stale = Segment(
                             "answer",
                             presentation.response_text,
                             span.span_id,
                             tuple(presentation.tool_trace),
                         )
-                        assert "⏳" in pending.text
                         assert (
-                            await span.runtime.write_ahead(span, Presentation(segments=(pending,)))
+                            await span.runtime.write_ahead(span, Presentation(segments=(stale,)))
                             is ProgressPermission.SEND
                         )
-                        pending_seen.set()
+                        started.set()
                     if isinstance(event, ToolCompleted) and event.call.tool_call_id == "provider-1-0":
                         job_id = json.loads(str(event.call.result))["job_id"]
-                        child = presentation.tool_trace[2]
-                        assert child.type == "tool_call_completed"
-                        assert child.background_job_id == job_id
-                        release_child.set()
-                        await shell_finished.wait()
-        # A rolled-back reader classifies this row by type alone and must not see a successful execution.
-        stored_calls = map(json.loads, await principal.replies.tool_calls((span.span_id,)))
-        [stored_child] = [call for call in stored_calls if call.get("tool_call_id") == str(child_id)]
-        assert stored_child["type"] == "tool_call_started"
-        assert stored_child["background_job_id"] == job_id
+                        finish.set()
+                        await asyncio.wait_for(finished.wait(), 5)
+        outer, first, handoff = presentation.tool_trace
+        assert outer.background_job_id is first.background_job_id is None
+        assert first.result_preview == "early finished"
+        assert (handoff.background_job_id, handoff.result_preview) == (job_id, None)
+        assert [receipt["outcome"] for receipt in receipts] == ["early finished", "pending finished", "late finished"]
+        stored = map(json.loads, await principal.replies.tool_calls((span.span_id,)))
+        [record] = [call for call in stored if call.get("tool_call_id") == str(pending)]
+        assert (record["type"], record["background_job_id"]) == ("tool_call_started", job_id)
         restarted = replace(span.runtime, generation="restarted")
         await restarted.start()
         async with restarted.span_scope():
             replay = await restarted.claim(sources=span.span.sources, room_id=ctx.room_id, thread_id=ctx.thread_id)
             assert isinstance(replay, SpanHandle)
-            body, (*_, restored_child) = render_body(replay.base)
+            body, (*_, restored) = render_body(replay.base)
             assert "⏳" not in body
-            assert restored_child.background_job_id == job_id
-            assert restored_child.result_preview is None
-            assert not restored_child.is_error
-            assert restored_child.args_preview == "args=child"
-            assert restored_child.tool_call_id == str(child_id)
-            recorded = await restarted.interrupted_tool_calls(replay)
-            guidance, account = stopped_attempt_account(recorded, partial_text="")
+            assert (restored.background_job_id, restored.args_preview) == (job_id, "args=pending")
+            guidance, account = stopped_attempt_account(await restarted.interrupted_tool_calls(replay), partial_text="")
             assert job_id in account
-            assert "args=child" not in guidance + account
+            assert "args=pending" not in guidance + account
     finally:
         await jobs.shutdown()
 
-    outer, failed, child = presentation.tool_trace
-    assert (outer.tool_call_id, failed.tool_call_id, child.tool_call_id) == (
-        "provider-1-0",
-        str(failed_id),
-        str(child_id),
-    )
-    assert outer.background_job_id is None
-    assert failed.is_error
-    assert failed.background_job_id is None
-    assert child.result_preview is None
-    assert not child.is_error
-    assert not presentation.tool_tracker.pending_tools
-    assert "⏳" not in presentation.response_text
-    assert [(receipt["status"], receipt["outcome"]) for receipt in receipts] == [
-        ("failed", "Controlled failure"),
-        ("completed", "child finished"),
-        ("completed", "late finished"),
-    ]
-
 
 @pytest.mark.asyncio
-async def test_handoff_seals_only_its_own_shell_and_not_a_child_stream() -> None:
-    """One shell's seal leaves sibling invocations and separately owned streams alone."""
-    released = asyncio.Event()
-    sibling_started = asyncio.Event()
+async def test_handoff_seal_stays_with_its_shell_and_stream() -> None:
+    """A sibling invocation and a new reply stream keep their own forwarding."""
     key = ToolKey("demo", "demo")
 
-    async def sibling() -> None:
-        with managed_shell_events("b" * 16):
-            call = ReportedCall("sibling", "demo", {})
-            emit_cli_tool_event(AgentToolCallStep("started", key, call), "other-shell")
-            sibling_started.set()
-            await released.wait()
-            emit_cli_tool_event(AgentToolCallStep("completed", key, replace(call, result="worked")), "other-shell")
+    def start(call_id: str) -> None:
+        emit_cli_tool_event(AgentToolCallStep("started", key, ReportedCall(call_id, "demo", {})), "parent")
 
-    async def distinct_stream() -> AsyncIterator[None]:
-        call = ReportedCall("descendant", "demo", {})
-        emit_cli_tool_event(AgentToolCallStep("started", key, call), "child-shell")
+    async def child() -> AsyncIterator[None]:
+        start("child")
         yield None
 
     async def source() -> AsyncIterator[None]:
-        async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(sibling())
-            await sibling_started.wait()
-            with managed_shell_events("a" * 16) as shell:
-                call = ReportedCall("handed-off", "demo", {})
-                emit_cli_tool_event(AgentToolCallStep("started", key, call), "shell")
+        with managed_shell_events("a" * 16) as shell:
+            start("handoff")
+            with managed_shell_events("b" * 16):
+                start("sibling")
                 shell.seal()
-                released.set()
-                late = ReportedCall("late", "demo", {})
-                emit_cli_tool_event(AgentToolCallStep("started", key, late), "shell")
-                child_events = [event async for event in stream_cli_events(distinct_stream())]
-                assert len(child_events) == 1
-                assert isinstance(child_events[0], ToolStarted)
-                assert child_events[0].call.tool_call_id == "descendant"
+                emit_cli_tool_event(
+                    AgentToolCallStep("completed", key, ReportedCall("sibling", "demo", {}, result="ok")),
+                    "parent",
+                )
+            start("late")
+            [event] = [event async for event in stream_cli_events(child())]
+            assert isinstance(event, ToolStarted)
+            assert event.call.tool_call_id == "child"
         yield None
 
-    events = [event async for event in stream_cli_events(source()) if isinstance(event, ToolCompleted | ToolStarted)]
-    assert [
-        (type(event), event.call.tool_call_id, event.call.background_job_id, event.call.result) for event in events
-    ] == [
-        (ToolStarted, "sibling", None, None),
-        (ToolStarted, "handed-off", None, None),
-        (ToolCompleted, "handed-off", "a" * 16, None),
-        (ToolCompleted, "sibling", None, "worked"),
+    events = [event async for event in stream_cli_events(source()) if event is not None]
+    assert [(type(event), event.call.tool_call_id, event.call.background_job_id) for event in events] == [
+        (ToolStarted, "handoff", None),
+        (ToolStarted, "sibling", None),
+        (ToolCompleted, "handoff", "a" * 16),
+        (ToolCompleted, "sibling", None),
     ]
 
 
