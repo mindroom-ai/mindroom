@@ -310,10 +310,10 @@ def test_wheel_bundles_skills_without_duplicate_docs_or_avatar_assets() -> None:
 
 
 def test_runtime_dependency_requires_released_durable_nio() -> None:
-    """The wheel pins NIO 1.5.1.
+    """The wheel pins NIO 1.5.2.
 
-    This release imports a room-key export without blocking the event loop and
-    returns how many keys it read, which the owner device's API reports.
+    This release adds ``encrypted_to_device(..., volatile=True)``, which every
+    HTTP-over-Matrix reply and catalog reply uses.
     """
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     dependencies = tomllib.loads(pyproject.read_text())["project"]["dependencies"]
@@ -331,8 +331,8 @@ def test_runtime_dependency_requires_released_durable_nio() -> None:
         "1.2.0", "1.2.1",
         "1.3.0",
         "1.4.0", "1.4.1", "1.4.2", "1.4.3", "1.4.4", "1.4.5", "1.4.6", "1.4.7", "1.4.8", "1.4.9", "1.4.10", "1.4.11", "1.4.12", "1.4.13", "1.4.14",
-        "1.5.0",
+        "1.5.0", "1.5.1",
     ):  # fmt: skip
         assert Version(older) not in requirement.specifier
-    assert str(requirement.specifier) == "==1.5.1"
+    assert str(requirement.specifier) == "==1.5.2"
     assert Version("2.0.0") not in requirement.specifier

@@ -3969,6 +3969,7 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.external_triggers.store",
     "mindroom.requester_identity",
+    "mindroom.room_agent_access",
 ]
 
 # Keep the nested script check response component name stable in OpenAPI.
