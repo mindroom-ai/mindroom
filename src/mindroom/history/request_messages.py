@@ -6,9 +6,10 @@ The replay limits keep the newest runs, messages, and tool results of a scope's 
 
 from __future__ import annotations
 
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import dropwhile, islice, takewhile
+from itertools import islice, takewhile
 from typing import TYPE_CHECKING
 
 from mindroom.history.message_content import project_history_media_for_replay, with_tool_calls
@@ -80,7 +81,7 @@ def scope_history_messages(
 
     ``runs`` are the session's runs in stored order. The two limits are the request's own, which a replay plan may
     narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
-    replay; leading tool results and their media follow-ups are dropped when the window cuts off their calls.
+    replay; leading tool results cannot replay without their calls, even when a media follow-up precedes them.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
@@ -112,9 +113,14 @@ def _project_history(
     selected = replayable_messages(replayed)
     if num_history_messages is not None:
         conversation = [index for index, message in enumerate(selected) if not message.is_turn_context]
-        newest = conversation[-num_history_messages:] if num_history_messages > 0 else []
-        # Resuming approval can put a tool result after the batch's media follow-up.
-        newest = list(dropwhile(lambda i: selected[i].role == "tool" or is_media_follow_up(selected[i]), newest))
+        newest = deque(conversation[-num_history_messages:] if num_history_messages > 0 else ())
+        while newest:
+            message = selected[newest[0]]
+            # A resumed result can follow tool media. The notice text alone could be a user quoting it.
+            before_result = len(newest) > 1 and selected[newest[1]].role == "tool"
+            if message.role != "tool" and not (before_result and is_media_follow_up(message)):
+                break
+            newest.popleft()
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
         window = selected[max(len(stem), newest[0]) :] if newest else []

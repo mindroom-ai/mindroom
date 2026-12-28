@@ -63,7 +63,13 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Image
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
-from mindroom.llm.messages import CONTEXT_GAUGE_KEY, Message, is_continuation_notice, is_media_follow_up
+from mindroom.llm.messages import (
+    CONTEXT_GAUGE_KEY,
+    MEDIA_FOLLOW_UP_TEXT,
+    Message,
+    is_continuation_notice,
+    is_media_follow_up,
+)
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
@@ -431,6 +437,24 @@ async def test_a_failed_approval_resume_does_not_duplicate_results_after_tool_me
         assert any(is_media_follow_up(message) for message in request.messages)
         sent, replayed = _wire(model.requests[1]), _wire(request)
         assert replayed[: len(sent)] == sent
+
+
+@pytest.mark.asyncio
+async def test_message_window_keeps_user_text_that_quotes_the_tool_media_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching the notice's text does not make a user prompt part of a tool batch."""
+    prompt = f"{MEDIA_FOLLOW_UP_TEXT}\n\nThis notice appeared on an unrelated image."
+    config = _config(tmp_path)
+    config.agents["general"].num_history_messages = 2
+    model = ScriptedModel([answer("Noted."), answer("OK.")])
+    install_model_providers(monkeypatch, {"default": model})
+
+    await _respond(config, prompt=prompt)
+    await _respond(config, prompt="Continue", event_id="$next")
+
+    assert [message.content for message in model.requests[1].messages if message.from_history] == [prompt, "Noted."]
 
 
 @pytest.mark.asyncio
