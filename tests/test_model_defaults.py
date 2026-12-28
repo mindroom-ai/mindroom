@@ -174,7 +174,6 @@ def test_saas_default_config_expands_a_personal_mind(tmp_path: Path) -> None:
     assert mind.rooms == []
     assert mind.accept_invites is True
     assert mind.delegate_to == ["alice_mind"]
-    assert "matrix_user" not in config.resolve_agent(entry.agent_name).tools.tool_names
 
 
 @pytest.mark.asyncio

@@ -1195,7 +1195,6 @@ class TestInteractiveConfigInit:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Piped `config init --matrix-server self-hosted` keeps the legacy provider prompt without running probes."""
-        monkeypatch.delenv("MINDROOM_CREDENTIALS_ENCRYPTION_KEY", raising=False)
         probe_mock = Mock(side_effect=AssertionError("detection must not run when non-TTY"))
         monkeypatch.setattr(setup_detection, "detect_available_providers", probe_mock)
         monkeypatch.setattr(config_cli, "terminal_is_interactive", lambda: False)
