@@ -320,7 +320,9 @@ If `matty threads` looks empty or flaky, use `matty messages --format json` to d
 - Replies stream only while the requester's Matrix presence is online; check the `Streaming decision ... is_online=` log line.
   A raw-API tester stays offline unless something keeps calling `/sync?set_presence=online`, so run a small keepalive loop for streaming scenarios and set presence `offline` to test the non-streaming path.
 - Stop is a `🛑` reaction on the agent reply.
-  Approve is a `✅` reaction on the agent's `🔒 … wants to run …` notice; deny is a text reply whose `m.in_reply_to` is the card (with `is_falling_back` false in a thread).
+  React with `✅` to approve the agent's `🔒 … wants to run …` notice or `❌` to deny it.
+  To deny with a reason, send a text reply whose `m.in_reply_to` targets the card (with `is_falling_back` false in a thread).
+  In Element X, a reply only denies from inside the thread view, so use `❌` to deny reliably.
 - When a follow-up should go to another agent, put that agent in `m.mentions`; the body text alone does not route it.
 - Sync tools such as `sleep` run in threads that cannot be preempted: a cancelled job stays `cancel_requested` until the call returns, and the process lingers on SIGTERM until it does.
 - Stop backends by exact PID, and wait for the old process to exit before restarting it; otherwise the new backend stops with "Another MindRoom is already running with the storage at …" while the old one keeps serving.

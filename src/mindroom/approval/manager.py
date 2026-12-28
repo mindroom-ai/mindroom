@@ -94,6 +94,7 @@ _DEADLINE_SWEEP_SECONDS = 60.0
 _EVENT_TYPE = "io.mindroom.tool_approval"
 # What an approval request or settlement meets before the approval runtime and the card store are bound.
 RUNTIME_NOT_READY_REASON = "Tool approval runtime is not ready."
+_DENY_CARD_INSTRUCTIONS = "❌ to deny · Reply to this message to deny with a reason"
 _DEFAULT_TRUNCATED_APPROVAL_REASON = (
     "Cannot approve: the tool arguments cannot be shown in full, so a human cannot review "
     "exactly what would run. Retry with a smaller or simpler payload — for example save large content to a "
@@ -718,7 +719,9 @@ class ApprovalManager:
             grant_operation = None
             prepared.pop("auto_approve_options", None)
             prepared.pop("approval_scope", None)
-            instructions = "Full arguments are unavailable; this call can't be approved · Reply to this message to deny"
+            instructions = (
+                f"Full arguments are unavailable; this call can't be approved · React {_DENY_CARD_INSTRUCTIONS}"
+            )
             prepared["body"] = f"{prepared['body'].rsplit('\n\n', 1)[0]}\n\n{instructions}"
             prepared["formatted_body"] = f"{prepared['formatted_body'].rsplit('<p>', 1)[0]}<p>{instructions}</p>"
         return ApprovalCardReservation(
@@ -1385,9 +1388,9 @@ class ApprovalManager:
         if preview_too_long:
             preview = "…"
         instructions = (
-            "The full arguments are too long to show here; review them in MindRoom Chat · Reply to this message to deny"
+            f"The full arguments are too long to show here; review them in MindRoom Chat · React {_DENY_CARD_INSTRUCTIONS}"
             if arguments_truncated or preview_too_long
-            else "React ✅ to approve · Reply to this message to deny"
+            else f"React ✅ to approve or {_DENY_CARD_INSTRUCTIONS}"
         )
         content: dict[str, Any] = {
             "msgtype": "m.notice",

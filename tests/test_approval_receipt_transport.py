@@ -766,7 +766,9 @@ async def test_contacts_request_card_preserves_only_a_resolved_display_label(  #
         assert "@room" in initial["body"]
         assert initial["m.mentions"] == {}
         assert "<pre><code>" in initial["formatted_body"]
-        assert "React ✅ to approve" in initial["body"]
+        instructions = "React ✅ to approve or ❌ to deny · Reply to this message to deny with a reason"
+        assert initial["body"].endswith(f"\n\n{instructions}")
+        assert initial["formatted_body"].endswith(f"<p>{instructions}</p>")
         pending = await cards.load_matrix_delivery(delivery_id=initial["approval_id"], stage=DeliveryStage.INITIAL)
         assert pending is not None
         result = await handle_card_response_for_test(
@@ -1207,7 +1209,10 @@ async def test_card_with_unavailable_argument_evidence_is_not_approvable(
         assert card.approvable is False
         assert card.payload["approvable"] is False
         assert "full_arguments" not in card.payload
-        instruction = "Full arguments are unavailable; this call can't be approved · Reply to this message to deny"
+        instruction = (
+            "Full arguments are unavailable; this call can't be approved · "
+            "React ❌ to deny · Reply to this message to deny with a reason"
+        )
         assert card.payload["body"].endswith(f"\n\n{instruction}")
         assert card.payload["formatted_body"].endswith(f"<p>{instruction}</p>")
         assert client.upload.await_count == int(size == 70_000)

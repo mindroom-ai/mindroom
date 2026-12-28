@@ -26,6 +26,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.models import (
     AdmissionResult,
     DepartureSource,
@@ -94,7 +95,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
     from pathlib import Path
 
+    from mindroom.approval.manager import ApprovalManager
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.hooks.context import ReactionReceivedContext
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.response_sources import SourceFate
@@ -163,6 +166,7 @@ def _reaction_event(
     *,
     sender: str = "@user:localhost",
     timestamp: int = 1,
+    target: str | None = None,
 ) -> nio.ReactionEvent:
     event = nio.Event.parse_event(
         {
@@ -173,7 +177,7 @@ def _reaction_event(
             "content": {
                 "m.relates_to": {
                     "rel_type": "m.annotation",
-                    "event_id": "$approval" if key in ("✅", "✅\ufe0f") else "$response",
+                    "event_id": target or ("$approval" if key in ("✅", "✅\ufe0f") else "$response"),
                     "key": key,
                 },
             },
@@ -195,6 +199,47 @@ def _message_event(event_id: str) -> nio.RoomMessageText:
     )
     assert isinstance(event, nio.RoomMessageText)
     return event
+
+
+async def _send_scheduled_approval_card(
+    manager: ApprovalManager,
+    cards: ApprovalDeliveryView,
+    binding: ScheduledCallBinding,
+    sender_principal_id: str,
+    *,
+    legacy: bool,
+) -> str:
+    """Request a new card or send a legacy card frozen before the upgrade."""
+    if not legacy:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=binding.requester_id,
+            scheduled_for_text="in one minute",
+            any_arguments_offered=False,
+        )
+        return "m.room.message"
+
+    assert await cards.approvals.reserve_scheduled_call_approval(
+        binding=binding,
+        card=ApprovalCardReservation(
+            delivery_id=f"scheduled-approval:{binding.task_id}",
+            tool_call_id=binding.task_id,
+            event_type=TOOL_APPROVAL_CONTENT_KEY,
+            payload={
+                "body": "Approval required",
+                "tool_name": binding.tool_name,
+                "status": "pending",
+                "scheduled_task_id": binding.task_id,
+                "approval_target": "scheduled_call",
+            },
+            approver_user_id=binding.requester_id,
+            approvable=True,
+            sender_principal_id=sender_principal_id,
+        ),
+        any_arguments_offered=False,
+    )
+    assert (await manager.recover_cards_on_startup()).complete
+    return TOOL_APPROVAL_CONTENT_KEY
 
 
 def _claimed_test_selection(
@@ -2309,10 +2354,12 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("enforce_turn_authorization")
+    @pytest.mark.parametrize("key", ["✅", "❌\ufe0f"])
     async def test_interrupted_approval_reaction_replay_cannot_become_hook_input(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """A reaction claimed by approval handling must never fall through to hooks."""
         legacy_config = self._config_for_storage(tmp_path)
@@ -2337,7 +2384,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(router_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _reaction_event("✅", "$approval-reaction")
+        event = _reaction_event(key, "$approval-reaction", target="$approval")
         failure = RuntimeError("crash after approval reaction side effect")
 
         async def fail_after_claim(**kwargs: object) -> ApprovalActionResult:
@@ -2372,6 +2419,8 @@ class TestAgentBot(AgentBotTestBase):
             authorize_responder: Callable[[str], bool] | None = None,
         ) -> ApprovalActionResult:
             assert before_consume is None
+            assert _action.status == ("approved" if key == "✅" else "denied")
+            assert _action.reason is None
             assert authorize_responder is not None
             assert authorize_responder("calculator") is False
             return ApprovalActionResult(consumed=False)
@@ -2502,10 +2551,12 @@ class TestAgentBot(AgentBotTestBase):
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["👍", "❌"])
     async def test_interrupted_interactive_reaction_replays_only_its_durable_consumer(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """An interactive claim must survive a crash before turn handoff completes."""
         config = self._config_for_storage(tmp_path)
@@ -2513,11 +2564,11 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _reaction_event("👍", "$interactive-reaction", timestamp=2_000)
+        event = _reaction_event(key, "$interactive-reaction", timestamp=2_000)
         selection = InteractiveSelection(
             question_event_id="$response",
             question_text="Choose",
-            selection_key="👍",
+            selection_key=key,
             selected_label="Chosen",
             selected_value="chosen",
             thread_id=None,
@@ -2566,18 +2617,21 @@ class TestAgentBot(AgentBotTestBase):
         assert await restarted._journal_dispatcher.store.pending() == ()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["👍", "❌", "❌\ufe0f"])
     async def test_interrupted_hook_reaction_replays_hooks_without_reentering_builtins(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
     ) -> None:
         """A claimed generic hook keeps at-least-once delivery without reclassification."""
         config = self._config_for_storage(tmp_path)
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock()
+        bot.client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(_message_event("$response").source)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        event = _reaction_event("👍", "$hook-reaction")
+        event = _reaction_event(key, "$hook-reaction")
         emissions: list[str] = []
 
         @hook(EVENT_REACTION_RECEIVED)
@@ -2688,15 +2742,24 @@ class TestAgentBot(AgentBotTestBase):
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("enforce_turn_authorization")
-    async def test_element_checkmark_approves_a_new_card_and_edits_it(
+    @pytest.mark.parametrize(
+        ("key", "legacy"),
+        [("✅\ufe0f", False), ("❌", False), ("❌\ufe0f", False), ("❌", True), ("❌\ufe0f", True)],
+        ids=["approve", "deny", "deny-element", "deny-legacy", "deny-legacy-element"],
+    )
+    async def test_card_reaction_records_a_decision_and_edits_the_card(
         self,
         mock_agent_user: AgentMatrixUser,
         tmp_path: Path,
+        key: str,
+        *,
+        legacy: bool,
     ) -> None:
         """Send a real card and pass Element's reaction through the durable dispatcher to its resolution."""
         requester_id = "@user:localhost"
+        other_id = "@other:localhost"
         config = self._config_for_storage(tmp_path)
-        config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[requester_id])
+        config.agents[mock_agent_user.agent_name].access = ResponderAccessConfig(users=[requester_id, other_id])
         runtime_paths = runtime_paths_for(config)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
@@ -2733,31 +2796,75 @@ class TestAgentBot(AgentBotTestBase):
             execute_at_ns=time.time_ns() + 60_000_000_000,
         )
         try:
-            assert await manager.request_scheduled_call_approval(
+            wire_type = await _send_scheduled_approval_card(
+                manager,
+                cards,
                 binding,
-                approver_user_id=binding.requester_id,
-                scheduled_for_text="in one minute",
-                any_arguments_offered=False,
+                bot.journal_principal().principal_id,
+                legacy=legacy,
             )
             sent = client.room_send.await_args.kwargs
-            assert sent["message_type"] == "m.room.message"
-            assert sent["content"]["msgtype"] == "m.notice"
-            assert sent["content"][TOOL_APPROVAL_CONTENT_KEY] is True
+            assert sent["message_type"] == wire_type
+            assert (sent["content"].get(TOOL_APPROVAL_CONTENT_KEY) is True) is not legacy
+            if not legacy:
+                assert sent["content"]["msgtype"] == "m.notice"
             client.room_get_event.return_value = nio.RoomGetEventResponse.from_dict(
-                {**_message_event("$approval").source, "sender": client.user_id, "content": sent["content"]},
+                {
+                    **_message_event("$approval").source,
+                    "type": wire_type,
+                    "sender": client.user_id,
+                    "content": sent["content"],
+                },
             )
 
-            await _dispatch_reaction(bot, room, _reaction_event("✅\ufe0f", "$checkmark", sender=requester_id))
+            approve = key.startswith("✅")
+            if not approve:
+                await _dispatch_reaction(
+                    bot,
+                    room,
+                    _reaction_event(key, "$other-reaction", sender=other_id, target="$approval"),
+                )
+                assert client.room_send.await_count == 1
+                assert (
+                    await manager.arm_scheduled_call_approval(
+                        binding.task_id,
+                        binding.workflow_digest,
+                        any_arguments_allowed=False,
+                    )
+                    == "unarmed"
+                )
+
+            await _dispatch_reaction(
+                bot,
+                room,
+                _reaction_event(key, "$decision", sender=requester_id, target="$approval"),
+            )
 
             call = await manager.scheduled_call(binding.task_id)
             assert call is not None
-            assert call.approved_scope == "exact_arguments"
+            assert call.approved_scope == ("exact_arguments" if approve else None)
+            assert await manager.arm_scheduled_call_approval(
+                binding.task_id,
+                binding.workflow_digest,
+                any_arguments_allowed=False,
+            ) == ("armed" if approve else "denied")
+            if not approve:
+                assert (
+                    await manager.claim_scheduled_call(
+                        call,
+                        arguments_json=binding.arguments_json,
+                        approver_user_id=requester_id,
+                    )
+                    == "not_approved"
+                )
             assert client.room_send.await_count == 2
             edit = client.room_send.await_args.kwargs
-            assert edit["message_type"] == "m.room.message"
+            assert edit["message_type"] == wire_type
             assert edit["content"]["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$approval"}
-            assert edit["content"]["m.new_content"]["status"] == "approved"
-            assert edit["content"]["m.new_content"][TOOL_APPROVAL_CONTENT_KEY] is True
+            replacement = edit["content"]["m.new_content"]
+            assert replacement["status"] == ("approved" if approve else "denied")
+            assert (replacement.get(TOOL_APPROVAL_CONTENT_KEY) is True) is not legacy
+            assert "resolution_reason" not in replacement
         finally:
             await bot._journal_dispatcher.stop()
             await shutdown_approval_runtime()

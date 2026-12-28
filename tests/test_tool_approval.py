@@ -1751,6 +1751,7 @@ def test_approval_notice_escapes_directional_and_invisible_controls(count: int) 
         else:
             assert "review them in MindRoom Chat" in body
             assert "React ✅" not in body
+            assert "React ❌ to deny · Reply to this message to deny with a reason" in body
     if count == 1:
         assert "café<&" in card["body"]
         assert "café&lt;&amp;" in card["formatted_body"]
@@ -1781,9 +1782,10 @@ def test_approval_arguments_preview_marks_sanitizer_truncation() -> None:
     )
 
     assert card["arguments_truncated"] is True
-    assert "React ✅" not in card["body"]
-    assert "review them in MindRoom Chat" in card["formatted_body"]
-    assert "Reply to this message to deny" in card["body"]
+    for body in (card["body"], card["formatted_body"]):
+        assert "React ✅" not in body
+        assert "review them in MindRoom Chat" in body
+        assert "React ❌ to deny · Reply to this message to deny with a reason" in body
 
 
 def test_approval_arguments_preview_marks_nested_sanitizer_truncation() -> None:
