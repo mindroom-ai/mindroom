@@ -5956,7 +5956,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.timing",
     "mindroom.history.summary_focus",
-    "mindroom.history.types", "mindroom.config.model_policy",
+    "mindroom.history.types",
 ]
 visibility = [
     "mindroom.delegation.execution",
@@ -6385,6 +6385,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.runtime"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.history.native_checkpoint",
     "mindroom.history.tool_pruning",
     "mindroom.llm",
@@ -6405,7 +6406,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.logging_config",
     "mindroom.redaction",
-    "mindroom.timing", "mindroom.config.model_policy",
+    "mindroom.timing",
 ]
 
 [[modules]]
@@ -14810,6 +14811,41 @@ depends_on = ["mindroom.config.legacy_fields", "mindroom.config.tool_aliases"]
 [[modules]]
 path = "mindroom.ai_policy"
 depends_on = ["mindroom.config.ai_policy", "mindroom.logging_config", "mindroom.config.tool_aliases", "mindroom.config.model_policy", "mindroom.config.models"]
+
+[[interfaces]]
+from = ["mindroom.ai_policy"]
+expose = [
+    "AIPolicyError",
+    "AIPolicyScope",
+    "ModelPolicyError",
+    "agent_ai_policy_scope",
+    "allowed_tags",
+    "check_active_model_allowed",
+    "check_tags_allowed",
+    "check_tool_allowed",
+    "current_ai_policy_scope",
+    "current_fallback_route_authorizer",
+    "entity_ai_policy_scope",
+    "fallback_route_authorizer",
+    "intersect_allowlists",
+    "is_mem0_extraction_allowed",
+    "is_model_allowed",
+    "model_selection_refusal",
+    "model_tags",
+    "narrowed_ai_policy",
+    "rebind_ai_policy_scope",
+    "refresh_active_ai_policy_scope",
+    "require_embedder_allowed",
+    "require_mem0_llm_allowed",
+    "require_tags_allowed",
+    "require_tool_allowed",
+    "restricted_ai_policy_scope",
+    "retained_destination",
+    "selectable_models",
+    "team_ai_policy_scope",
+    "with_agent_ai_policy_scope",
+    "with_ai_policy_scope",
+]
 
 [[modules]]
 path = "mindroom.ai_policy_audit"

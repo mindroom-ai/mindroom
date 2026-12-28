@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AIPolicyError",
     "AIPolicyScope",
+    "ModelPolicyError",
     "agent_ai_policy_scope",
     "allowed_tags",
     "check_active_model_allowed",

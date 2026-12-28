@@ -815,9 +815,17 @@ async def test_empty_workflow_policy_denial_does_not_dispatch(gated: WorkflowSta
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("leg", ["correction", "continuation"])
-async def test_policy_on_approval_resume_sees_the_prompt_of_the_paused_leg(gated: WorkflowStack, leg: str) -> None:
-    """A correction and a restart continuation each resume their own input, not the first prompt of the node."""
+@pytest.mark.parametrize(
+    ("leg", "restart_while_paused"),
+    [("correction", False), ("continuation", False), ("continuation", True)],
+    ids=["correction", "continuation", "recovered-continuation"],
+)
+async def test_policy_on_approval_resume_sees_the_prompt_of_the_paused_leg(
+    gated: WorkflowStack,
+    leg: str,
+    restart_while_paused: bool,
+) -> None:
+    """Both policy and a switched model see the current leg's input, even after a restart during approval."""
     seen: list[tuple[str, str]] = []
 
     @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
@@ -831,8 +839,14 @@ async def test_policy_on_approval_resume_sees_the_prompt_of_the_paused_leg(gated
     cards: _Cards = gated.cards  # type: ignore[attr-defined]
     request = _PROMPT | {"schema": {"type": "boolean"}} if leg == "correction" else _PROMPT
     gated_call = calls(tool_call("append", "held", line="approved"))
+    final = "true" if leg == "correction" else "done"
     if leg == "correction":
-        gated.child_script(answer("not a boolean"), gated_call, answer("true"))
+        model = gated.child_script(
+            answer("not a boolean"),
+            gated_call,
+            calls(configure_model_switch(gated)),
+            answer(final),
+        )
         await gated.submit("@0", "agent", request)
     else:
         # A settled tool receipt makes recovery send a continuation note instead of simply resending the task.
@@ -847,11 +861,9 @@ async def test_policy_on_approval_resume_sees_the_prompt_of_the_paused_leg(gated
         cards.asked.clear()
         await gated.restart()
         publish()
-        gated.child_script(gated_call, answer("done"))
+        model = gated.child_script(gated_call, calls(configure_model_switch(gated)), answer(final))
         await gated.continue_agents()
         assert await gated.recover() == [gated.run_id]
-        job = gated.node_job("@0")
-        assert job.status not in TERMINAL_STATUSES, (job.status, job.result)
     await gated.until(lambda: cards.asked == ["held"])
     initial, latest = seen[0], seen[-1]
     # The first approval in the continuation case ran before restart on the original prompt.
@@ -865,7 +877,19 @@ async def test_policy_on_approval_resume_sees_the_prompt_of_the_paused_leg(gated
     prompt = stored_turn_input(paused.messages).prompt_text
     assert prompt is not None
     assert latest[1] in prompt
+    if restart_while_paused:
+        await gated.restart()
+        publish()
+        model = gated.child_script(calls(configure_model_switch(gated)), answer(final))
+        await gated.continue_agents()
+        assert await gated.recover() == [gated.run_id]
     await cards.decide("held")
-    assert await gated.result("@0", "agent", request) == (True if leg == "correction" else "done")
-    assert seen == [*before_resume, ("continue", prompt)]
+    assert await gated.result("@0", "agent", request) == (True if leg == "correction" else final)
+    assert seen == [*before_resume, ("continue", prompt), ("continue", prompt)]
+    [switched_prompt] = [
+        message.get_content_string()
+        for message in model.requests[-1].messages
+        if message.role == "user" and not message.from_history and latest[1] in message.get_content_string()
+    ]
+    assert switched_prompt == prompt
     assert gated.counting_tool.lines == (["approved"] if leg == "correction" else ["before restart", "approved"])

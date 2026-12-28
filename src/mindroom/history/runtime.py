@@ -10,8 +10,8 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
+from mindroom.ai_policy import ModelPolicyError  # privata: ignore — avoid a history → config dependency.
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.failure_text import failure_text
 from mindroom.history.compaction import (
     ConversationChangedError,

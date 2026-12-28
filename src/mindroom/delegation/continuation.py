@@ -203,7 +203,7 @@ async def continued_subagent_job(  # noqa: C901, PLR0911, PLR0912 - one restart 
         tool_name=CONTINUE_SUBAGENT,
         arguments=arguments,
         run_child=run_delegated_child_response,
-        prompt=prompt,
+        prompt=prompt if paused is None else await _retained_turn_prompt(job, child),
         config=authorized,
         runtime_paths=runtime_paths,
         refresh_scheduler=None if orchestrator is None else orchestrator.knowledge_refresh_scheduler,
@@ -455,6 +455,13 @@ async def _stopped_turn(job: BackgroundJob, config: Config, runtime_paths: Runti
     return child
 
 
+async def _retained_turn_prompt(job: BackgroundJob, child: DelegationChild) -> str:
+    """Recover the turn's unrendered input, including any saved restart continuation."""
+    original = await original_prompt(child)
+    sent = job.adapter.get(_PROMPT_KEY) or original
+    return sent.replace(_CALL_PROMPT_MARK, original) if child.workflow_run_id is not None else sent
+
+
 async def _continuation_prompt(
     job: BackgroundJob,
     child: DelegationChild,
@@ -469,10 +476,7 @@ async def _continuation_prompt(
     continuation note, what it was sent, and an account of its run's calls: the child's history limits apply to the
     recovered run as to any turn, and may leave out both.
     """
-    original = await original_prompt(child)
-    sent = job.adapter.get(_PROMPT_KEY) or original
-    if child.workflow_run_id is not None:
-        sent = sent.replace(_CALL_PROMPT_MARK, original)
+    sent = await _retained_turn_prompt(job, child)
     if child.delegation_id != delegation_child(job).delegation_id:
         return sent
     if run is None:

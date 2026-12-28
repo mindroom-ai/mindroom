@@ -24,6 +24,7 @@ from mindroom.delegation.lifecycle import (
     child_tool_result,
     child_tool_runtime_context,
     finish_child_turn,
+    original_prompt,
     reauthorize_child,
     reserve_child_turn,
     settle_child_response,
@@ -126,16 +127,18 @@ async def _run_child(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     approval_calls: Sequence[ApprovalCall] | None,
     runtime: ToolJobRuntime,
-    prompt: str | None = None,
+    turn_prompt: str | None = None,
+    policy_prompt: str | None = None,
     carried_cost: SubagentCost | None = None,
     steering: SteeringChannel | None = None,
     job_turn: ChildJobTurn | None = None,
 ) -> _ChildOutcome:
     """Run the reserved child in its execution scope; the caller holds its liveness through settlement.
 
-    ``approval_calls`` names the paused child's calls by its own IDs. When it is None, a fresh run receives
-    ``prompt`` or the child's task. ``carried_cost`` is the spend inherited from before this job started.
+    ``turn_prompt`` is unrendered. On approval resume, ``policy_prompt`` is the stored input that route policy
+    must recheck, not the text to render again if the model switches. ``carried_cost`` is inherited job spend.
     """
+    assert approval_calls is None or policy_prompt is not None
     needs_slot = approval_calls is None and child.workflow_run_id is None
     async with (
         runtime.child_start_slot() if needs_slot else nullcontext() as release_start_slot,
@@ -145,7 +148,7 @@ async def _run_child(
             runtime_paths=runtime_paths,
             carried_cost=carried_cost,
             resume=approval_calls is not None,
-            prompt=prompt,
+            prompt=policy_prompt if approval_calls is not None else turn_prompt,
             steering=steering,
             job_turn=job_turn,
             release_start_slot=release_start_slot,
@@ -170,7 +173,7 @@ async def _run_child(
                 runtime_paths=runtime_paths,
                 refresh_scheduler=refresh_scheduler,
                 approval_calls=approval_calls,
-                prompt=prompt,
+                prompt=turn_prompt,
                 carried_cost=carried_cost,
             )
         # The child's latest record: the one its run's stream ended with, or, for a child that did not run, the one
@@ -230,7 +233,6 @@ async def _execute_child(
             refresh_scheduler=refresh_scheduler,
         )
     assert context is not None
-    assert prompt is not None
     evidence = await _await_checkpoint(
         partial(
             read_child_evidence,
@@ -292,7 +294,7 @@ async def _execute_child(
             run_child,
             config,
             runtime_paths,
-            prompt=prompt,
+            prompt=prompt if prompt is not None else await original_prompt(child),
             refresh_scheduler=refresh_scheduler,
             paused=PausedRun(
                 record=persisted,
@@ -522,7 +524,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
     runtime_paths: RuntimePaths,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     runtime: ToolJobRuntime,
-    prompt: str | None,
+    turn_prompt: str | None,
     paused: _ChildOutcome | None = None,
     carried_cost: SubagentCost | None = None,
 ) -> tuple[DelegationTerminalStatus, str, str]:
@@ -626,7 +628,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
             outcome = paused or await run(
                 config=config,
                 approval_calls=None,
-                prompt=prompt,
+                turn_prompt=turn_prompt,
                 steering=steering,
                 job_turn=job_turn,
             )
@@ -644,11 +646,11 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 )
                 # Approval does not override a delegation grant or model policy changed since the child paused.
                 live_config = live_delegation_config(config)
-                prompt = stored_turn_input(outcome.response.messages).prompt_text
+                policy_prompt = stored_turn_input(outcome.response.messages).prompt_text
                 authorized = (
                     "Cannot verify the paused delegation prompt."
-                    if prompt is None
-                    else await _reauthorize_resumed_child(child, prompt, live_config, runtime_paths, owner)
+                    if policy_prompt is None
+                    else await _reauthorize_resumed_child(child, policy_prompt, live_config, runtime_paths, owner)
                 )
                 if isinstance(authorized, str):
                     await end_paused_turn()
@@ -664,7 +666,8 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                 outcome = await run(
                     config=authorized,
                     approval_calls=calls,
-                    prompt=prompt,
+                    turn_prompt=turn_prompt,
+                    policy_prompt=policy_prompt,
                     steering=steering,
                     job_turn=job_turn,
                 )
@@ -773,7 +776,7 @@ def delegation_call_job(  # noqa: C901 - Workflow file receipts and ordinary chi
                 runtime_paths=runtime_paths,
                 refresh_scheduler=refresh_scheduler,
                 runtime=runtime,
-                prompt=prompt,
+                turn_prompt=prompt,
                 paused=resumed,
                 carried_cost=carried_cost,
             )

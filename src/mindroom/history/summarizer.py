@@ -12,13 +12,13 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from mindroom.ai_policy import (
     AIPolicyError,
+    ModelPolicyError,  # privata: ignore — avoid a history → config dependency.
     check_active_model_allowed,
     current_ai_policy_scope,
     current_fallback_route_authorizer,
     rebind_ai_policy_scope,
     refresh_active_ai_policy_scope,
 )
-from mindroom.config.model_policy import ModelPolicyError
 from mindroom.failure_text import failure_text
 from mindroom.history.policy import same_compaction_connection
 from mindroom.history.replay import HistorySummaryBudgetError, estimate_summary_text_tokens
