@@ -2273,7 +2273,10 @@ def _create_sandbox_agent(
                 f"Git is read-only: leave changes uncommitted. HOME is temporary per command. {internet}",
                 instructions=(),
             ),
-            request_template=ModelRequest(messages=()),
+            request_template=ModelRequest(
+                messages=(),
+                overrides=RequestOverrides(wait_for_connectivity=execution_channel(execution_identity) == "matrix"),
+            ),
             history_settings=agent.history_settings,
             surface=AgentSurface(mode="standard", worker_sandbox=worker_sandbox),
             tool_policy=(),
