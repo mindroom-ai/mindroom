@@ -562,20 +562,27 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
         ],
     )
     install_model_providers(monkeypatch, {"default": provider})
-    started, finish, finished = (asyncio.Event() for _ in range(3))
-    early, pending, late = (uuid4() for _ in range(3))
+    started, finish, finished, nested_blocked = (asyncio.Event() for _ in range(4))
+    early, cancelled, pending, late = (uuid4() for _ in range(4))
     receipts = []
 
     async def run_shell_command(args: str) -> str:
         if args != "outer":
-            if args == "pending":
+            if args in {"cancelled", "pending"}:
+                nested_blocked.set()
                 await finish.wait()
             return f"{args} finished"
         shell_env = current_agent_cli_shell_env()
         assert shell_env is not None
         assert shell_env.window is not None
         owner = shell_cli_owner(running_api)
-        for call_id, command in ((early, "early"), (pending, "pending"), (late, "late")):
+        receipts.append(await settled_shell_call(owner, shell_env.window, early, "early"))
+        async with asyncio.TaskGroup() as group:
+            cancelling = group.create_task(settled_shell_call(owner, shell_env.window, cancelled, "cancelled"))
+            await asyncio.wait_for(nested_blocked.wait(), 5)
+            await owner.cancel_call(str(cancelled), window=shell_env.window)
+        assert cancelling.result()["status"] == "cancelled"
+        for call_id, command in ((pending, "pending"), (late, "late")):
             receipts.append(await settled_shell_call(owner, shell_env.window, call_id, command))
         finished.set()
         return "outer finished"
@@ -634,10 +641,15 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
                         job_id = json.loads(str(event.call.result))["job_id"]
                         finish.set()
                         await asyncio.wait_for(finished.wait(), 5)
-        *calculations, outer, first, handoff = presentation.tool_trace
+        *calculations, outer, first, abandoned, handoff = presentation.tool_trace
         assert [entry.tool_call_id for entry in calculations] == ["call_a", "call_b", "call_a"]
         assert outer.background_job_id is first.background_job_id is None
         assert first.result_preview == "early finished"
+        assert (abandoned.tool_call_id, abandoned.type, abandoned.background_job_id) == (
+            str(cancelled),
+            "tool_call_started",
+            None,
+        )
         assert (handoff.background_job_id, handoff.result_preview) == (job_id, None)
         assert handoff.parent_bash_call_id == outer.tool_call_id == "provider-1-0"
         assert [receipt["outcome"] for receipt in receipts] == ["early finished", "pending finished", "late finished"]
@@ -669,6 +681,7 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
                 ("calculate", "call_a"),
                 (outer.tool_name, outer.tool_call_id),
                 (first.tool_name, first.tool_call_id),
+                (abandoned.tool_name, abandoned.tool_call_id),
                 (handoff.tool_name, handoff.tool_call_id),
             ]
             assert [entry.args_preview for entry in entries[1:4]] == [entry.args_preview for entry in calculations]

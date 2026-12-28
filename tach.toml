@@ -10902,6 +10902,7 @@ visibility = [
 from = ["mindroom.tool_system.cli_events"]
 expose = [
     "cli_call_excluded_from_reply",
+    "discard_pending_cli_handoff",
     "emit_cli_suspension",
     "emit_cli_tool_event",
     "managed_shell_events",

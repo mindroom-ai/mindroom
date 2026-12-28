@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "cli_call_excluded_from_reply",
+    "discard_pending_cli_handoff",
     "emit_cli_suspension",
     "emit_cli_tool_event",
     "managed_shell_events",
@@ -86,6 +87,13 @@ def cli_call_excluded_from_reply() -> bool:
     """Whether this shell has already handed off its observation in the inherited reply."""
     forwarder = _SHELL_FORWARDER.get()
     return forwarder is not None and forwarder.sealed and forwarder.sink is _SINK.get()
+
+
+def discard_pending_cli_handoff(call_id: str) -> None:
+    """A settled CLI call cannot hand off, even if it emitted no terminal event."""
+    forwarder = _SHELL_FORWARDER.get()
+    if forwarder is not None and forwarder.sink is _SINK.get():
+        forwarder.pending.pop(call_id, None)
 
 
 @dataclass(frozen=True)
