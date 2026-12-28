@@ -143,7 +143,7 @@ from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
-from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, raw_tool_call, tool_call, usage
+from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.goal_helpers import goal_context
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
@@ -2006,8 +2006,7 @@ async def test_visible_automation_no_reply_audits_without_showing_a_reply(
         assert bool(call.get("is_error")) is failed_tool
         assert ("does not exist" if failed_tool else "42") in call["result_preview"]
     else:
-        attempts = await turn.bot._reply_runtime.reply_tool_call_attempts(reply.reply_id)
-        assert any(attempts.values())
+        assert await turn.bot._reply_runtime.reply_tool_calls(reply.reply_id)
         assert TOOL_TRACE_CONTENT_KEY not in audit
     assert not await turn.pending()
     assert turn.bot.client.room_typing.await_args_list
@@ -2944,43 +2943,6 @@ async def test_automation_no_report_after_restarting_a_tool_run(  # noqa: C901, 
     assert "echoed after" in events[-1]["result_preview"]
 
 
-async def test_silent_schedule_audit_keeps_an_argument_refusal_before_a_reused_call_id(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A planning refusal never runs, but still precedes the calls that do."""
-    turn = await _turn(
-        tmp_path,
-        monkeypatch,
-        streaming=False,
-        show_tool_calls=False,
-        tools=["calculator"],
-        scripts={
-            "default": [
-                calls(raw_tool_call("calculate", "a", "{not json")),
-                calls(tool_call("calculate", "b", action="multiply", a=2, b=5)),
-                calls(tool_call("calculate", "a", action="multiply", a=6, b=7)),
-                answer("NO_REPLY"),
-            ],
-        },
-    )
-    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
-    assert await turn.runner.generate_response(request) == Owned()
-
-    attempts = await turn.bot._reply_runtime.reply_tool_call_attempts((await turn.reply()).reply_id)
-    [recorded] = attempts.values()
-    assert [entry.tool_call_id for entry in recorded] == ["b", "a"]
-    [content] = turn.homeserver.audits.values()
-    events = _trace_events(content)
-    assert [(event["tool_call_id"], event.get("is_error", False)) for event in events] == [
-        ("a", True),
-        ("b", False),
-        ("a", False),
-    ]
-    assert "10" in events[1]["result_preview"]
-    assert "42" in events[2]["result_preview"]
-
-
 async def test_silent_schedule_audit_completes_a_started_record_from_the_captured_trace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2998,8 +2960,7 @@ async def test_silent_schedule_audit_completes_a_started_record_from_the_capture
     with patch.object(type(turn.bot.journal_principal().replies), "record_tool_call", side_effect=RuntimeError):
         assert await turn.runner.generate_response(request) == Owned()
 
-    attempts = await turn.bot._reply_runtime.reply_tool_call_attempts((await turn.reply()).reply_id)
-    [[record]] = attempts.values()
+    [record] = await turn.bot._reply_runtime.reply_tool_calls((await turn.reply()).reply_id)
     assert record.type == "tool_call_started"
     [content] = turn.homeserver.audits.values()
     [call] = _trace_events(content)
@@ -3016,11 +2977,7 @@ async def test_silent_schedule_audit_preparation_error_does_not_publish_a_visibl
     """A failed audit preparation leaves the run suppressed, without replay or a visible error."""
     turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("NO_REPLY")]})
     request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
-    with patch.object(
-        ReplyRuntime,
-        "reply_tool_call_attempts",
-        side_effect=RuntimeError("Trace temporarily unreadable"),
-    ):
+    with patch.object(ReplyRuntime, "reply_tool_calls", side_effect=RuntimeError("Trace temporarily unreadable")):
         assert await turn.runner.generate_response(request) == Owned()
     assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
     assert not await turn.pending()

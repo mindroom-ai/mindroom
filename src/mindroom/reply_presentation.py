@@ -173,7 +173,7 @@ class Segment:
     # A team document's restorable state; ``text`` is its rendered body.
     team_state: Mapping[str, object] | None = None
     note: NoteKind | None = None
-    # Aligned with tool_trace when a frozen display combines cards from several spans.
+    # Aligned with tool_trace when a frozen display needs to reconcile pending cards from several spans.
     trace_span_ids: tuple[str | None, ...] = ()
 
     def __post_init__(self) -> None:
@@ -181,10 +181,6 @@ class Segment:
         if (self.kind == "note") != (self.note is not None):
             msg = "A note segment carries a note kind and an answer segment carries none"
             raise ValueError(msg)
-
-    def tool_span_id(self, index: int) -> str | None:
-        """Return the span that produced this card, even in a flattened display."""
-        return self.trace_span_ids[index] if index < len(self.trace_span_ids) else self.span_id
 
 
 def note_segment(kind: NoteKind, text: str | None = None) -> Segment:
@@ -272,12 +268,18 @@ def render_body(presentation: Presentation) -> tuple[str, tuple[ToolTraceEntry, 
     return (body or presentation.placeholder), trace
 
 
+def _entry_span_id(segment: Segment, index: int) -> str | None:
+    return segment.trace_span_ids[index] if index < len(segment.trace_span_ids) else segment.span_id
+
+
 def with_display_body(presentation: Presentation, body: str, trace: tuple[ToolTraceEntry, ...]) -> Presentation:
     """Freeze a whole display body separately from the canonical segments that produced it."""
     trace_span_ids: tuple[str | None, ...] = ()
-    if trace:
+    if any(entry.type == "tool_call_started" for entry in trace):
         source_spans = tuple(
-            segment.tool_span_id(index) for segment in presentation.segments for index in range(len(segment.tool_trace))
+            _entry_span_id(segment, index)
+            for segment in presentation.segments
+            for index in range(len(segment.tool_trace))
         )
         if len(source_spans) == len(trace) and any(span_id is not None for span_id in source_spans):
             trace_span_ids = source_spans
@@ -335,7 +337,7 @@ def pending_span_ids(presentation: Presentation) -> tuple[str, ...]:
             span_id
             for segment in presentation.segments
             for index, entry in enumerate(segment.tool_trace)
-            if entry.type == "tool_call_started" and (span_id := segment.tool_span_id(index)) is not None
+            if entry.type == "tool_call_started" and (span_id := _entry_span_id(segment, index)) is not None
         ),
     )
 
@@ -368,7 +370,8 @@ def _cut_short(work: Segment, *, recorded_by_span: Mapping[str, Sequence[ToolTra
         return work
     # Providers can reuse IDs within a span; only reconcile keys that identify one call in both traces.
     shown_keys = tuple(
-        (work.tool_span_id(index), entry.tool_name, entry.tool_call_id) for index, entry in enumerate(work.tool_trace)
+        (_entry_span_id(work, index), entry.tool_name, entry.tool_call_id)
+        for index, entry in enumerate(work.tool_trace)
     )
     shown_counts = Counter(shown_keys)
     completed_calls: dict[tuple[str | None, str, str | None], ToolTraceEntry] = {}
@@ -407,7 +410,7 @@ def _cut_short(work: Segment, *, recorded_by_span: Mapping[str, Sequence[ToolTra
                 background_job_id=None if completed is None else completed.background_job_id,
                 started_at=None,
             )
-    return replace(work, text=text, tool_trace=tuple(trace))
+    return replace(work, text=text, tool_trace=tuple(trace), trace_span_ids=())
 
 
 def after_restart(

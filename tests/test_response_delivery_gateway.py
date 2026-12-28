@@ -93,14 +93,19 @@ from mindroom.plugin_api import answer_interactive_question, hook
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment, with_display_body
+from mindroom.reply_presentation import Presentation, ProgressPermission, Segment, note_segment
 from mindroom.reply_scope import SpanHandle, current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import StreamCompletion, TerminalStreamAnswer
-from mindroom.tool_system.events import ToolTraceEntry, serialize_tool_trace, tool_markers_out_of_text
+from mindroom.tool_system.events import (
+    ToolTraceEntry,
+    message_tool_trace,
+    serialize_tool_trace,
+    tool_markers_out_of_text,
+)
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
 from mindroom.turns.interactive_answers import bind_interactive_answers
@@ -134,38 +139,23 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 
-@pytest.mark.parametrize("prior_attempt", [False, True], ids=["current", "replay"])
-async def test_silent_audit_merges_journal_handoff_at_its_captured_position(
-    journal_store: EventJournalStore,
-    *,
-    prior_attempt: bool,
-) -> None:
-    """The journal-only closure does not displace earlier unjournaled calls or lose its safe preview."""
+async def test_silent_audit_projects_handoffs_without_moving_executions(journal_store: EventJournalStore) -> None:
+    """A displayed handoff keeps its earlier sibling; an undisplayed one stays where the journal recorded it."""
     owner = journal_store.principal("test")
-    job_id = "a" * 16
-    outer, earlier, handoff, later = (
-        ToolTraceEntry("tool_call_completed", "shell", tool_call_id="outer"),
-        ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="denied", is_error=True),
-        ToolTraceEntry(
-            "tool_call_completed",
-            "demo",
-            tool_call_id="nested",
-            args_preview="mode=read",
-            background_job_id=job_id,
-        ),
-        ToolTraceEntry("tool_call_completed", "demo", tool_call_id="later"),
+    outer = ToolTraceEntry("tool_call_completed", "shell", tool_call_id="outer")
+    earlier = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="earlier", result_preview="done")
+    handoff = ToolTraceEntry(
+        "tool_call_completed",
+        "demo",
+        tool_call_id="nested",
+        args_preview="mode=read",
+        background_job_id="a" * 16,
     )
-    retry = replace(earlier, result_preview="done", is_error=False)
-    journal_only = ToolTraceEntry("tool_call_completed", "audit_only")
-    captured = (outer, earlier, handoff, later, retry)
-    async with reply_span(
-        owner,
-        source_event_id="$silent",
-        room_id=_ROOM_ID,
-        show_tool_calls=prior_attempt,
-        placeholder_event_id="$progress" if prior_attempt else None,
-    ) as span:
-        for entry in (outer, journal_only, later, retry):
+    fallback = replace(handoff, tool_call_id="fallback", args_preview=None)
+    later = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="nested", result_preview="ordinary result")
+    after = ToolTraceEntry("tool_call_completed", "demo", tool_call_id="after")
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, show_tool_calls=False) as span:
+        for entry in (outer, later):
             await owner.replies.record_tool_call(
                 span_id=span.span_id,
                 call_id=str(entry.tool_call_id),
@@ -174,83 +164,53 @@ async def test_silent_audit_merges_journal_handoff_at_its_captured_position(
             )
             if entry is outer:
                 await span.record_shell_handoffs(
-                    (ToolCompleted(ReportedCall("nested", "demo", {}, background_job_id=job_id)),),
+                    tuple(
+                        ToolCompleted(ReportedCall(call_id, "demo", {}, background_job_id=handoff.background_job_id))
+                        for call_id in ("nested", "fallback")
+                    ),
                 )
-        if prior_attempt:
-            shown = span.presentation("old work", captured)
-            assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
-        else:
-            audit = await _silent_run_trace(span, captured)
-    if prior_attempt:
-        restarted = replace(span.runtime, generation="restarted")
-        await restarted.start()
-        async with restarted.span_scope():
-            replay = await restarted.claim(sources=span.span.sources, room_id=_ROOM_ID, thread_id=None)
-            assert isinstance(replay, SpanHandle)
-            audit = await _silent_run_trace(replay, ())
-    expected = (*captured[:2], journal_only, *captured[2:])
-    assert audit == {TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))}}
+        captured = (outer, earlier, handoff, later, after, handoff)
+        expected = (outer, fallback, later, earlier, handoff, after)
+        assert await _silent_run_trace(span, captured) == {
+            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace(expected))},
+        }
 
 
-@pytest.mark.parametrize(
-    ("current_record", "old_visible"),
-    [("completed", False), ("started", False), (None, False), (None, True)],
-)
-async def test_silent_audit_does_not_complete_an_earlier_attempts_call(
+@pytest.mark.parametrize("finished", [False, True], ids=["started", "success"])
+async def test_silent_audit_keeps_the_durable_retry_when_replay_cuts_its_card_short(
     journal_store: EventJournalStore,
-    current_record: str | None,
     *,
-    old_visible: bool,
+    finished: bool,
 ) -> None:
-    """A provider reuses an ID after restart, even if the new call is denied before journaling."""
+    """A refusal and its retry share an ID, so the interrupted card is not a durable outcome."""
     owner = journal_store.principal("test")
-    old = ToolTraceEntry("tool_call_started", "demo", args_preview="old", tool_call_id="call_a")
-    new = replace(
-        old,
-        type="tool_call_completed",
-        args_preview="new",
-        result_preview="denied" if current_record is None else "done",
-        is_error=current_record is None,
+    retry = ToolTraceEntry("tool_call_started", "demo", tool_call_id="reused", args_preview="valid arguments")
+    refusal = ToolTraceEntry(
+        "tool_call_completed",
+        "demo",
+        tool_call_id="reused",
+        result_preview="denied",
+        is_error=True,
     )
-    async with reply_span(
-        owner,
-        source_event_id="$silent",
-        room_id=_ROOM_ID,
-        show_tool_calls=old_visible,
-        placeholder_event_id="$progress" if old_visible else None,
-    ) as span:
-        assert await owner.replies.start_tool_call(
+    recorded = replace(retry, type="tool_call_completed", result_preview="done") if finished else retry
+    async with reply_span(owner, source_event_id="$silent", room_id=_ROOM_ID, placeholder_event_id="$progress") as span:
+        await owner.replies.record_tool_call(
             span_id=span.span_id,
-            call_id="old-row",
-            entry_json=json.dumps(serialize_tool_trace((old,))[0]),
+            call_id="retry-row",
+            entry_json=json.dumps(serialize_tool_trace((recorded,))[0]),
             now_ns=time.time_ns(),
         )
-        if old_visible:
-            shown = with_display_body(span.presentation("old work", (old,)), "formatted old work", (old,))
-            assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
+        shown = span.presentation("old work", (refusal, retry))
+        assert await span.runtime.write_ahead(span, shown) is ProgressPermission.SEND
     restarted = replace(span.runtime, generation="restarted")
     await restarted.start()
     async with restarted.span_scope():
-        replay = await restarted.claim(
-            sources=span.span.sources,
-            room_id=_ROOM_ID,
-            thread_id=None,
-            show_tool_calls=old_visible,
-        )
+        replay = await restarted.claim(sources=span.span.sources, room_id=_ROOM_ID, thread_id=None)
         assert isinstance(replay, SpanHandle)
-        replay_cards = tuple(entry for segment in replay.base.segments for entry in segment.tool_trace)
-        assert [entry.type for entry in replay_cards] == (["tool_call_completed"] if old_visible else [])
-        if current_record is not None:
-            row = new if current_record == "completed" else replace(new, type="tool_call_started", result_preview=None)
-            await owner.replies.record_tool_call(
-                span_id=replay.span_id,
-                call_id="new-row",
-                entry_json=json.dumps(serialize_tool_trace((row,))[0]),
-                now_ns=time.time_ns(),
-            )
-        assert await _silent_run_trace(replay, (new,)) == {
-            TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": list(serialize_tool_trace((old, new)))},
-        }
+        events = message_tool_trace(await _silent_run_trace(replay, ()))
+        assert events is not None
+        [outcome] = [entry for entry in events if entry.args_preview == retry.args_preview]
+        assert serialize_tool_trace((outcome,)) == serialize_tool_trace((recorded,))
 
 
 async def _empty_stream() -> AsyncIterator[str]:
