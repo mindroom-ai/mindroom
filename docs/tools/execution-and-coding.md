@@ -233,11 +233,17 @@ Forks, workflow script calls, and workflow follow-ups cannot use this mode, but 
 
 ### Workers vs. Local OS Sandbox
 
-| Choose | When to use it | What it isolates |
+Use Docker or Kubernetes workers for multi-user deployments or untrusted workloads: worker-routed tools and terminals run in containers, away from the MindRoom runtime.
+Use the local OS sandbox on a trusted, single-user Mac or Linux host without containers: it confines only shell commands, using Bubblewrap on Linux and Seatbelt on macOS.
+With neither, an allowed local shell runs with MindRoom's host permissions, which suits only a trusted agent that needs host access.
+
+| What to sandbox | Local OS sandbox | Worker containers |
 | --- | --- | --- |
-| [Docker or Kubernetes workers](../deployment/sandbox-proxy.md) | Multi-user deployments or untrusted workloads. | Worker-routed tools and terminals run in containers, away from the MindRoom runtime. |
-| Local OS Sandbox | A trusted, single-user Mac or Linux host without Docker or Kubernetes. | Only `shell` commands are sandboxed; an exact host command can run once after you approve its card. |
-| Off | A trusted local development or power-user agent that needs host access. | No local OS sandbox; an allowed local shell runs with MindRoom's host permissions. |
+| An agent's own shell | Set [`local_sandbox`](#shell); IP networking is off unless `local_sandbox_network` allows it. | Run `shell` in a [Docker or Kubernetes worker](../deployment/sandbox-proxy.md). |
+| One subagent | Linux only: [`run_subagent(mount_dir="…")`](#local-directory-sandboxed-subagents) from an agent whose own `local_sandbox` is off; public internet is on unless `network=false`. | Kubernetes only: a [dedicated worker](agent-orchestration.md#dedicated-workers) with `sandbox=true` or `mount_dir`; in [off-cluster scratch mode](../deployment/kubernetes.md#off-cluster-scratch-workers), `dedicated_worker=true` alone is enough. |
+| One command | Not available. | Kubernetes only: [`run_worker_command`](#named-workers) with `sandbox=true` or `mount_dir`; scratch workers are always sandboxed and accept neither. |
+
+[`python_sandbox`](#python_sandbox), [`e2b`](automation-and-platforms.md#e2b), and [`daytona`](automation-and-platforms.md#daytona) are separate tools that run code in their own sandboxes and do not change where `shell` runs.
 
 ### Example
 
