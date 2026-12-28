@@ -20,7 +20,7 @@ from mindroom.constants import subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import ChildRunObservation
-from mindroom.delegation.policy import recheck_steering_models
+from mindroom.delegation.policy import DispatchRouteSnapshot, recheck_steering_models
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import _owner
 from mindroom.delegation.state import DelegationChild, SubagentPersona
@@ -642,7 +642,12 @@ async def test_stale_steering_without_tool_context_uses_the_job_dispatch_context
 
     with tool_runtime_context(context):
         delivered = await recheck_steering_models(
-            ChildRunObservation(child, None, dispatch_config=config, runtime_paths=paths),
+            ChildRunObservation(
+                child,
+                None,
+                dispatch_snapshot=DispatchRouteSnapshot.capture(config, paths),
+                runtime_paths=paths,
+            ),
             (note,),
         )
 
@@ -872,35 +877,66 @@ async def test_provider_failover_checks_dispatch_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route_change", ["failover", "switch"])
-async def test_child_cannot_dispatch_to_a_repointed_alias(
+@pytest.mark.parametrize(
+    ("edit", "policy"),
+    [
+        ("api_key", None),
+        ("extra_kwargs", None),
+        ("id", None),
+        ("provider", "retained"),
+        ("id", "added"),
+        ("id", "removed"),
+        ("id", "awaiting"),
+    ],
+)
+async def test_child_route_drift_requires_dispatch_policy(  # noqa: C901, PLR0915 - exercise both route changes against the same reloads.
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     route_change: str,
+    edit: str,
+    policy: str | None,
 ) -> None:
-    """A hook allowing only Ollama must not approve a pinned OpenAI adapter after hot reload."""
+    """An alias edit is harmless without a hook, but a hook must only approve the actual adapter."""
     config = _route_config()
-    config.models["local"].id = f"delegation-reload-{route_change}"
+    config.models["local"].id = f"delegation-reload-{route_change}-{edit}-{policy}"
     if route_change == "failover":
         config.models["local"].fallbacks = ["cloud"]
     live = config
     paths = _runtime_paths(tmp_path)
     owner = replace(_JOB_IDENTITY, thread_id="$thread", resolved_thread_id="$thread")
     task = "Plan the rollout"
-    seen: list[tuple[str, str]] = []
+    seen: list[str] = []
 
     @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
-    async def ollama_only(ctx: DelegationBeforeDispatchContext) -> None:
+    async def inspect_route(ctx: DelegationBeforeDispatchContext) -> None:
         assert ctx.resolved_model is not None
-        provider = ctx.config.models[ctx.resolved_model].provider
-        seen.append((ctx.resolved_model, provider))
-        if provider != "ollama":
+        seen.append(ctx.resolved_model)
+        if edit == "provider" and ctx.config.models[ctx.resolved_model].provider != "ollama":
             ctx.deny("Keep the brief on Ollama.")
+        if policy == "awaiting" and ctx.resolved_model == "cloud":
+            await asyncio.sleep(0)
+            reload_alias()
 
-    async def reload_while_local_is_running() -> None:
+    def reload_alias() -> None:
         nonlocal live
         live = config.model_copy(deep=True)
-        live.models["cloud"] = ModelConfig(provider="ollama", id="delegation-reload-cloud")
-        publish_test_plugins(live, paths)
+        updates = {
+            "api_key": "new-test-key",
+            "extra_kwargs": {"temperature": 0.8},
+            "id": "edited",
+            "provider": "ollama",
+        }
+        live.models["cloud"] = live.models["cloud"].model_copy(update={edit: updates[edit]})
+        if policy == "added":
+            publish_hook_plugin(live, paths, "route-policy", [inspect_route])
+        else:
+            if policy == "removed":
+                live.plugins = []
+            publish_test_plugins(live, paths)
+
+    async def reload_while_local_is_running() -> None:
+        if policy != "awaiting":
+            reload_alias()
         if route_change == "failover":
             await _unavailable()
 
@@ -919,7 +955,11 @@ async def test_child_cannot_dispatch_to_a_repointed_alias(
     cloud = ScriptedModel([answer("Cloud received the brief")])
     providers = {config.models["local"].id: local, config.models["cloud"].id: cloud}
     monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: providers[model.id])
-    view = publish_hook_plugin(config, paths, "ollama-only", [ollama_only])
+    view = (
+        publish_test_plugins(config, paths)
+        if policy in (None, "added")
+        else publish_hook_plugin(config, paths, "route-policy", [inspect_route])
+    )
     context = replace(
         _delegate_runtime_context(config, paths, execution_identity=owner, hook_registry=view.hooks),
         config_provider=lambda: live,
@@ -935,17 +975,21 @@ async def test_child_cannot_dispatch_to_a_repointed_alias(
     with tool_runtime_context(context):
         result = await tools.run_subagent(agent_name="code", task=task, model="local")
 
-    assert not cloud.requests
-    assert seen == [("local", "ollama")]
-    assert any(task in str(message.content) for message in local.requests[0].messages)
+    assert seen == {None: [], "added": [], "awaiting": ["local", "cloud"]}.get(policy, ["local"])
+    assert len(cloud.requests) == (1 if policy is None else 0)
+    expected = "Local is unavailable" if route_change == "failover" else "Local finished"
+    assert ("Cloud received the brief" if policy is None else expected) in str(result)
     if route_change == "failover":
         assert len(local.requests) == 1
-        assert "Local is unavailable" in str(result)
-    else:
-        assert "Local finished" in str(result)
-        assert not resolve_thread_model_override(paths, "$thread", config=live).active
-        tool_result = next(message for message in local.requests[-1].messages if message.tool_call_id == "switch")
-        assert json.loads(str(tool_result.content))["status"] == "error"
+        return
+    active = resolve_thread_model_override(paths, "$thread", config=live).active
+    assert active.get("code") == ("cloud" if policy is None else None)
+    request = cloud.requests[-1] if policy is None else local.requests[-1]
+    tool_result = next(message for message in request.messages if message.tool_call_id == "switch")
+    payload = json.loads(str(tool_result.content))
+    assert payload["status"] == ("ok" if policy is None else "error")
+    if policy is not None:
+        assert payload["message"] == "Model `cloud` changed during this delegated turn."
 
 
 @pytest.mark.asyncio

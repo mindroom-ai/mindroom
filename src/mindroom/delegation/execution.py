@@ -33,7 +33,7 @@ from mindroom.delegation.lifecycle import (
 )
 from mindroom.delegation.parent_updates import ParentChannelState, parent_channel_result
 from mindroom.delegation.policy import (
-    SteeringDispatchSnapshot,
+    DispatchRouteSnapshot,
     check_child_dispatch_policy,
     delegation_grant,
     live_delegation_config,
@@ -625,7 +625,7 @@ async def _run_job_child(  # noqa: C901, PLR0915 - Reserve, run and settle one j
                         peers=lambda prefix: runtime.peer_channels(job_id, runtime_paths.storage_root, prefix),
                         model_provider=lambda: child.requested_model_name,
                         resolved_model_provider=lambda: child.model_name,
-                        dispatch_snapshot=SteeringDispatchSnapshot.capture(config, runtime_paths),
+                        dispatch_snapshot=DispatchRouteSnapshot.capture(config, runtime_paths),
                         has_persona_override=child.persona is not None,
                         has_tool_override=child.persona is not None and child.persona.tools is not None,
                         dedicated_worker=child.dedicated_worker,

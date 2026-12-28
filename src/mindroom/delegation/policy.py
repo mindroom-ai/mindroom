@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DelegationGrant",
     "DelegationTurnOperation",
-    "SteeringDispatchSnapshot",
+    "DispatchRouteSnapshot",
     "authorize_child_route",
     "check_child_dispatch_policy",
     "check_dispatch_policy",
@@ -65,42 +65,28 @@ def delegation_route_destination(config: Config, model_name: str) -> tuple[objec
     return None if model is None else model.configured_destination()
 
 
-def _destination_drifted(
-    pinned_config: Config,
-    live_config: Config,
-    resolved_model: str,
-    destination: tuple[object, ...] | None,
-) -> bool:
-    """Across snapshots, require a known, unchanged destination."""
-    if live_config is pinned_config:
-        return False
-    return destination is None or destination != delegation_route_destination(live_config, resolved_model)
-
-
 def _has_dispatch_hooks(config: Config, runtime_paths: RuntimePaths) -> bool:
     return config_plugins(config, runtime_paths).hooks.has_hooks(EVENT_DELEGATION_BEFORE_DISPATCH)
 
 
 @dataclass(frozen=True, slots=True)
-class SteeringDispatchSnapshot:
+class DispatchRouteSnapshot:
     """The child's pinned adapter config and whether it started under a dispatch policy."""
 
     config: Config
     has_policy: bool
 
     @classmethod
-    def capture(cls, config: Config, runtime_paths: RuntimePaths) -> SteeringDispatchSnapshot:
+    def capture(cls, config: Config, runtime_paths: RuntimePaths) -> DispatchRouteSnapshot:
         """Retain hook presence even if a reload later removes the plugin from the published generation."""
         return cls(config, _has_dispatch_hooks(config, runtime_paths))
 
     def drifted(self, live: Config, resolved_model: str, runtime_paths: RuntimePaths) -> bool:
         """Refuse a repointed adapter only when the pinned or live config has a dispatch policy."""
-        return _destination_drifted(
-            self.config,
-            live,
-            resolved_model,
-            delegation_route_destination(self.config, resolved_model),
-        ) and (
+        if live is self.config:
+            return False
+        destination = delegation_route_destination(self.config, resolved_model)
+        return (destination is None or destination != delegation_route_destination(live, resolved_model)) and (
             self.has_policy
             or _has_dispatch_hooks(self.config, runtime_paths)
             or _has_dispatch_hooks(live, runtime_paths)
@@ -267,8 +253,11 @@ async def authorize_child_route(
         config = live_delegation_config(pinned_config)
         destination = delegation_route_destination(pinned_config, resolved_model)
         stale_route = f"Model `{resolved_model}` changed during this delegated turn."
+        dispatch = observation.dispatch_snapshot
+        if dispatch is None or dispatch.config is not pinned_config:
+            dispatch = DispatchRouteSnapshot.capture(pinned_config, runtime_paths)
         # The hook must see the destination the adapter will actually use, not a repointed alias.
-        if _destination_drifted(pinned_config, config, resolved_model, destination):
+        if dispatch.drifted(config, resolved_model, runtime_paths):
             return stale_route
         child = observation.child
         route = requested_model, resolved_model
@@ -304,7 +293,7 @@ async def authorize_child_route(
                 return denial
             approved_count += 1
         # Hooks can suspend while the operator is reloading the config.
-        if _destination_drifted(pinned_config, live_delegation_config(pinned_config), resolved_model, destination):
+        if dispatch.drifted(live_delegation_config(pinned_config), resolved_model, runtime_paths):
             return stale_route
         observation.approved_routes[route] = destination, approved_count
         return None
@@ -327,9 +316,9 @@ async def recheck_steering_models(
         await record_child_steering(observation.audit, parents, delivered=False)
         return tuple(note for note in notes if note.sender_id)
     config = live_delegation_config(snapshot)
-    dispatch = observation.steering.dispatch_snapshot if observation.steering is not None else None
+    dispatch = observation.dispatch_snapshot
     if dispatch is None or dispatch.config is not snapshot:
-        dispatch = SteeringDispatchSnapshot.capture(snapshot, runtime_paths)
+        dispatch = DispatchRouteSnapshot.capture(snapshot, runtime_paths)
     if dispatch.drifted(config, current_resolved, runtime_paths):
         await record_undelivered_child_steering(child, parents, config=config, runtime_paths=runtime_paths)
         return tuple(note for note in notes if note.sender_id)

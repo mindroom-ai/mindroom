@@ -50,7 +50,7 @@ from mindroom.delegation.parent_updates import ParentChannelState, scoped_parent
 from mindroom.delegation.personas import caller_toolkit_names
 from mindroom.delegation.policy import (
     DelegationGrant,
-    SteeringDispatchSnapshot,
+    DispatchRouteSnapshot,
     authorize_child_route,
     delegation_grant,
     delegation_route_destination,
@@ -255,7 +255,7 @@ class ChildRunObservation:
     # Whether the child's own zone is wider than its caller's run, so the files its caller's turn registered stay out.
     withholds_caller_files: bool = False
     tool_context: ToolRuntimeContext | None = None
-    dispatch_config: Config | None = None
+    dispatch_snapshot: DispatchRouteSnapshot | None = None
     runtime_paths: RuntimePaths | None = None
     inflight_steering: tuple[SteeringNote, ...] = ()
     dropped_parent_steering: int = 0
@@ -299,7 +299,9 @@ class ChildRunObservation:
     @property
     def pinned_config(self) -> Config | None:
         """Return the snapshot the child's current adapter uses."""
-        return self.tool_context.config if self.tool_context is not None else self.dispatch_config
+        if self.tool_context is not None:
+            return self.tool_context.config
+        return self.dispatch_snapshot.config if self.dispatch_snapshot is not None else None
 
     def work_elapsed_seconds(self, *, now: float | None = None) -> float:
         """Return the working time of this leg, excluding in-turn human decisions."""
@@ -415,9 +417,17 @@ def active_delegation_edges(owner: ToolExecutionIdentity) -> tuple[tuple[str, st
     return tuple(reversed(edges))
 
 
-def _pin_steering_snapshot(steering: SteeringChannel | None, config: Config, runtime_paths: RuntimePaths) -> None:
-    if steering is not None and (steering.dispatch_snapshot is None or steering.dispatch_snapshot.config is not config):
-        steering.dispatch_snapshot = SteeringDispatchSnapshot.capture(config, runtime_paths)
+def _pin_dispatch_snapshot(
+    steering: SteeringChannel | None,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> DispatchRouteSnapshot:
+    if steering is not None and (dispatch := steering.dispatch_snapshot) is not None and dispatch.config is config:
+        return dispatch
+    dispatch = DispatchRouteSnapshot.capture(config, runtime_paths)
+    if steering is not None:
+        steering.dispatch_snapshot = dispatch
+    return dispatch
 
 
 def child_tool_runtime_context(
@@ -471,7 +481,9 @@ def child_tool_runtime_context(
         ),
         runtime_media_attachments=previous.runtime_media_attachments if previous is not None else dict(caller_media),
     )
-    _pin_steering_snapshot(observation.steering, config, context.runtime_paths)
+    dispatch = observation.dispatch_snapshot
+    if dispatch is None or dispatch.config is not config:
+        observation.dispatch_snapshot = _pin_dispatch_snapshot(observation.steering, config, context.runtime_paths)
     return observation.tool_context
 
 
@@ -1218,7 +1230,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
     having received; an attempt that resumes a stored run adds what that run's row holds (``_execute_child``).
     """
     started = monotonic()
-    _pin_steering_snapshot(steering, config, runtime_paths)
+    dispatch = _pin_dispatch_snapshot(steering, config, runtime_paths)
     audit = await open_child_audit(child, config=config, runtime_paths=runtime_paths)
     parent = _CHILD_RUN.get()
     # The caller's context is current until the child's run rebinds it. A nested child's caller is a child, whose context
@@ -1251,7 +1263,7 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         subagent_cost=received,
         parent_channel=retained.parent_channel,
         retained_attachment_ids=retained.attachment_ids,
-        dispatch_config=config,
+        dispatch_snapshot=dispatch,
         runtime_paths=runtime_paths,
         turn_prompt=child.task if prompt is None else prompt,
         turn_operation="continue" if resume or child.previous_delegation_id is not None else "start",
