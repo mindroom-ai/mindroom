@@ -5481,6 +5481,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.matrix.client_room_admin",
     "mindroom.matrix.visible_body",
+    "mindroom.matrix_content_keys",
     "mindroom.tool_system.events",
     "mindroom.matrix_identifiers",
     "mindroom.matrix.media",
