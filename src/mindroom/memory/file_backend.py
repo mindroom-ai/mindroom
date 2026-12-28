@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import threading
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -12,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unicodedata import normalize
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 import regex
@@ -81,6 +83,11 @@ _MAX_MEMORY_SCAN_BYTES = 16 << 20
 _MAX_MEMORY_SCAN_ENTRIES = 4096
 _MAX_MEMORY_DIR_DEPTH = 8
 _READ_CHUNK_BYTES = 1 << 16
+
+# Built-in appends and read-modify-replaces share one lock per scope in this process only.
+# Snapshot publishers and external editors do not participate. Never put a lock file in a workspace.
+_SCOPE_WRITE_LOCKS: WeakValueDictionary[Path, threading.Lock] = WeakValueDictionary()
+_SCOPE_WRITE_LOCKS_GUARD = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -309,9 +316,17 @@ def write_scope_markdown_file(scope_path: Path, relative_path: Path, payload: by
         atomic_write_bytes_at(directory_fd, relative_path.name, payload, file_mode=0o644 if mode is None else mode)
 
 
+def _scope_write_lock(scope_path: Path) -> threading.Lock:
+    """Get the scope's live writer lock, shared by all backend instances."""
+    root = scope_path.resolve()  # Key only; file access still uses the original path with no-follow opens.
+    with _SCOPE_WRITE_LOCKS_GUARD:
+        return _SCOPE_WRITE_LOCKS.setdefault(root, threading.Lock())
+
+
 def _append_scope_markdown_line(scope_path: Path, relative_path: Path, line: str, *, initial_text: bytes) -> None:
     """Append one entry line through an append-only descriptor that follows no link."""
     with (
+        _scope_write_lock(scope_path),
         open_directory_within_root(scope_path) as scope_fd,
         open_directory_within_root(scope_fd, relative_path.parent, create=True) as directory_fd,
     ):
@@ -762,7 +777,11 @@ def _first_scope_memory(scopes: list[MemoryScope], memory_id: str) -> MemoryResu
 
 def _replace_in_first_scope(scopes: list[MemoryScope], memory_id: str, content: str | None) -> MemoryScope | None:
     """Rewrite one memory in the first scope holding it, or remove it when ``content`` is None; return that scope."""
-    return next((scope for scope in scopes if _replace_scope_memory_entry(scope, memory_id, content)), None)
+    for scope in scopes:
+        with _scope_write_lock(scope.root):
+            if _replace_scope_memory_entry(scope, memory_id, content):
+                return scope
+    return None
 
 
 def append_agent_daily_file_memory(
