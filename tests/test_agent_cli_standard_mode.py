@@ -622,6 +622,7 @@ async def test_managed_native_shell_handoff_closes_only_pending_cli_calls(  # no
         assert outer.background_job_id is first.background_job_id is None
         assert first.result_preview == "early finished"
         assert (handoff.background_job_id, handoff.result_preview) == (job_id, None)
+        assert handoff.parent_bash_call_id == outer.tool_call_id == "provider-1-0"
         assert [receipt["outcome"] for receipt in receipts] == ["early finished", "pending finished", "late finished"]
         stored = map(json.loads, await principal.replies.tool_calls((span.span_id,)))
         [record] = [call for call in stored if call.get("tool_call_id") == str(pending)]
@@ -654,9 +655,9 @@ async def test_handoff_seal_stays_with_its_shell_and_stream() -> None:
         yield None
 
     async def source() -> AsyncIterator[None]:
-        with managed_shell_events("a" * 16) as shell:
+        with managed_shell_events("a" * 16, "parent") as shell:
             start("handoff")
-            with managed_shell_events("b" * 16):
+            with managed_shell_events("b" * 16, "parent"):
                 start("sibling")
                 shell.seal()
                 emit_cli_tool_event(

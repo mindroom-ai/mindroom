@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ from mindroom.history.interrupted_replay import (
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.provider import ReasoningDelta, ReasoningReset, TextDelta
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
@@ -1154,9 +1155,9 @@ class TestStreamingBehavior:
         await _finish_delivery(delivery_queue, delivery_task)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("background_job_id", ["a" * 16, None], ids=["handoff", "ordinary"])
-    async def test_handoff_refreshes_recent_edit_while_sibling_is_quiet(self, background_job_id: str | None) -> None:
-        """Drain delivery requests, not the turn: the sibling is still pending and sends no more chunks."""
+    @pytest.mark.parametrize("parent_is_shown", [True, False], ids=["handoff", "unshown-parent"])
+    async def test_handoff_refreshes_recent_edit_while_sibling_is_quiet(self, parent_is_shown: bool) -> None:
+        """Drain each delivery separately, without any new progress from the quiet sibling."""
         client = _sending_client_mock()
         streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
@@ -1167,24 +1168,51 @@ class TestStreamingBehavior:
             **reply_hooks(),
         )
         streaming.event_id = "$answer"
+        outer = ReportedCall("outer", "run_shell_command", {})
+        unrelated = ReportedCall("unrelated", outer.tool_name, {})
         nested = ReportedCall("child", "demo", {})
         sibling = ReportedCall("sibling", "quiet", {})
-        with patch("mindroom.streaming.time.time", return_value=100.0):
-            starts = _aiter(ToolStarted(nested), ToolStarted(sibling))
-            await _consume_streaming_chunks_for_test(client, starts, streaming)
+        origin = ToolCallOrigin(
+            parent_bash_call_id=outer.tool_call_id if parent_is_shown else "unshown",
+            toolkit_name="demo",
+        )
+        job_id = "a" * 16
+
+        async def deliver(*events: ToolStarted | ToolCompleted) -> None:
+            await _consume_streaming_chunks_for_test(client, _aiter(*events), streaming)
+
+        with patch("mindroom.streaming.time.time", return_value=100.0) as clock:
+            await deliver(ToolStarted(outer), ToolStarted(unrelated), ToolStarted(nested, origin), ToolStarted(sibling))
             assert client.room_send.await_count == 1
-            first_edit = client.room_send.await_args.kwargs["content"]
-            assert "m.new_content" in first_edit
-            assert _shown_body(first_edit).count("⏳") == 2
-            ended = ToolCompleted(ReportedCall("child", "demo", {}, background_job_id=background_job_id))
-            await _consume_streaming_chunks_for_test(client, _aiter(ended), streaming)
-        assert client.room_send.await_count == (2 if background_job_id is not None else 1)
-        if background_job_id is not None:
+            assert _shown_body(client.room_send.await_args.kwargs["content"]).count("⏳") == 4
+
+            # The owning shell waits a long time; the unshown-parent case must refresh even within throttle.
+            clock.return_value = 200.0 if parent_is_shown else 100.01
+            await deliver(ToolCompleted(replace(nested, background_job_id=job_id), origin))
+            assert client.room_send.await_count == 2
+            edit = client.room_send.await_args.kwargs["content"]
+            assert _shown_body(edit).count("⏳") == 3
+            events = edit["m.new_content"][TOOL_TRACE_CONTENT_KEY]["events"]
+            assert events[0]["type"] == "tool_call_started"
+            assert events[2]["background_job_id"] == job_id
+
+            clock.return_value += 0.01
+            await deliver(ToolCompleted(replace(unrelated, result="Finished")))
+            assert client.room_send.await_count == 2
+            await deliver(ToolCompleted(replace(outer, result="Foreground wait returned")))
+
+        assert client.room_send.await_count == (3 if parent_is_shown else 2)
+        if parent_is_shown:
             edit = client.room_send.await_args.kwargs["content"]
             assert _shown_body(edit).count("⏳") == 1
-            handoff, pending = edit["m.new_content"][TOOL_TRACE_CONTENT_KEY]["events"]
-            assert handoff["background_job_id"] == background_job_id
-            assert pending["type"] == "tool_call_started"
+            events = edit["m.new_content"][TOOL_TRACE_CONTENT_KEY]["events"]
+            assert [(event["tool_call_id"], event["type"]) for event in events] == [
+                ("outer", "tool_call_completed"),
+                ("unrelated", "tool_call_completed"),
+                ("child", "tool_call_completed"),
+                ("sibling", "tool_call_started"),
+            ]
+            assert events[2]["background_job_id"] == job_id
 
     @pytest.mark.asyncio
     async def test_visible_tool_start_burst_coalesces_to_one_nonterminal_send(self) -> None:

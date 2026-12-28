@@ -32,6 +32,7 @@ class _ShellForwarder:
 
     sink: Callable[[object], None] | None
     job_id: str
+    parent_bash_call_id: str
     pending: dict[str, ToolStarted] = field(default_factory=dict)
     sealed: bool = False
     handoffs: tuple[ToolCompleted, ...] = ()
@@ -50,8 +51,15 @@ class _ShellForwarder:
         if self.sealed:
             return
         self.sealed = True
+        # Native CLI windows have their own IDs; the handoff closes under the shell call the reply shows.
         self.handoffs = tuple(
-            ToolCompleted(replace(start.call, background_job_id=self.job_id), origin=start.origin)
+            ToolCompleted(
+                replace(start.call, background_job_id=self.job_id),
+                origin=ToolCallOrigin(
+                    self.parent_bash_call_id,
+                    start.origin.toolkit_name if start.origin is not None else None,
+                ),
+            )
             for start in self.pending.values()
         )
         self.pending.clear()
@@ -64,9 +72,9 @@ _SHELL_FORWARDER: ContextVar[_ShellForwarder | None] = ContextVar("cli_shell_for
 
 
 @contextmanager
-def managed_shell_events(job_id: str) -> Iterator[_ShellForwarder]:
+def managed_shell_events(job_id: str, parent_bash_call_id: str) -> Iterator[_ShellForwarder]:
     """Give the admitted shell (and its CLI window) a revocable path to this reply's event sink."""
-    forwarder = _ShellForwarder(_SINK.get(), job_id)
+    forwarder = _ShellForwarder(_SINK.get(), job_id, parent_bash_call_id)
     token = _SHELL_FORWARDER.set(forwarder)
     try:
         yield forwarder

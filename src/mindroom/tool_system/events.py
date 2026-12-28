@@ -313,6 +313,8 @@ class StreamingToolTracker:
         existing_entry.is_error = completed_trace.is_error
         existing_entry.call = completed_trace.call
         existing_entry.background_job_id = completed_trace.background_job_id
+        if completed_trace.background_job_id is not None and completed_trace.parent_bash_call_id is not None:
+            existing_entry.parent_bash_call_id = completed_trace.parent_bash_call_id
         return True
 
     def restore_pending(self, tool_trace: Sequence[ToolTraceEntry]) -> None:

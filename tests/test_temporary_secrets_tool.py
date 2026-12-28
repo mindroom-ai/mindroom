@@ -442,7 +442,7 @@ async def test_a_card_names_the_reply_and_the_call_that_asked(
     handle.reply = MagicMock(event_id=reply_event_id)
     token = _current_slot.set(SpanSlot(handle=handle) if in_reply else None)
     try:
-        with tool_runtime_context(context), managed_shell_events("0123456789abcdef") as shell:
+        with tool_runtime_context(context), managed_shell_events("0123456789abcdef", "call-bash") as shell:
             if mode == "handed-off":
                 shell.seal()
             run = (

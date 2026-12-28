@@ -825,7 +825,7 @@ async def _run_managed_call(  # noqa: C901, PLR0912, PLR0915 - Keep admission, i
                     if (parent_id := current_job_id()) is not None and (parent := runtime.retained_job(parent_id)):
                         reply_id, stop_order = parent.reply_id, parent.reply_stop_order
                 shell_events = (
-                    managed_shell_events(job_id)
+                    managed_shell_events(job_id, call_id)
                     if function.registered_toolkit == "shell"
                     and shell_job_wait_seconds("shell", function.name) is not None
                     else nullcontext()
