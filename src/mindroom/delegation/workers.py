@@ -7,6 +7,7 @@ import shutil
 import sys
 from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeIs
 
 from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
@@ -18,13 +19,12 @@ from mindroom.config.worker_backend import (
     scratch_workers_enabled,
     worker_backend_kind,
 )
-from mindroom.custom_tools.local_subagent_shell import local_child_launch_settings
 from mindroom.delegation.fork_policy import SessionForkError
 from mindroom.delegation.personas import persona_allows
 from mindroom.delegation.state import child_execution_identity
 from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage
-from mindroom.shell.local_sandbox import LocalSandboxError
+from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_launch_settings
 from mindroom.tool_system.agent_tools import AgentTools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.runtime_context import live_plugins
@@ -57,6 +57,7 @@ __all__ = [
     "child_placement",
     "dedicated_worker_caller_refusal",
     "dedicated_worker_refusal",
+    "local_child_launch_settings",
     "local_sandbox_eligible",
     "local_sandbox_request",
     "parse_delegation_sandbox",
@@ -124,7 +125,7 @@ def local_sandbox_eligible(
             return False
         for entry in tools.candidates():
             if entry.name == "shell" and entry.defer != "code_mode":
-                target = resolve_agent_execution(caller, config, paths, identity).worker_target
+                target = resolve_agent_execution(caller, config, paths, execution_identity=identity).worker_target
                 functions, _ = tools.functions_for(entry, paths, target)
                 primary_shell = tools.deferred_shell_uses_private_scratch(entry, paths, target)
                 return primary_shell and SHELL_FUNCTION in (functions or ())
@@ -251,6 +252,21 @@ def dedicated_worker_refusal(  # noqa: C901, PLR0911 - authorization and placeme
     except ValueError as exc:
         return f"Cannot delegate: {exc}"
     return None
+
+
+def local_child_launch_settings(
+    paths: RuntimePaths,
+    sandbox: WorkerSandboxConfig,
+    root: Path,
+) -> tuple[LocalSandboxPolicy, dict[str, str]]:
+    """Validate the mount and build only its dedicated shell policy."""
+    return local_sandbox_launch_settings(
+        paths,
+        mode="read_only" if sandbox.mount_read_only else "workspace_write",
+        network="broker_only" if sandbox.network else "off",
+        workspace=Path(sandbox.mount_dir or ""),
+        directory_sandbox=root,
+    )
 
 
 def _validate_sandbox_execution(  # noqa: C901, PLR0911, PLR0912 - shared placement checks

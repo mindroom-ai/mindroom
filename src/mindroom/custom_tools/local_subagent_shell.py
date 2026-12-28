@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
 from subprocess import DEVNULL
 from typing import TYPE_CHECKING
 
+from mindroom.delegation.workers import local_child_launch_settings
 from mindroom.egress_broker.service import execution_env_for_local_child
-from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy, local_sandbox_launch_settings
+from mindroom.shell.local_sandbox import LocalSandboxError
 from mindroom.shell.policy import normalize_shell_args
 from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.authoring import Toolkit, tool
@@ -21,22 +21,7 @@ if TYPE_CHECKING:
     from mindroom.runtime_resolution import ResolvedAgentRuntime
     from mindroom.workers.models import WorkerSandboxConfig
 
-__all__ = ["LocalSubagentShell", "local_child_launch_settings"]
-
-
-def local_child_launch_settings(
-    paths: RuntimePaths,
-    sandbox: WorkerSandboxConfig,
-    root: Path,
-) -> tuple[LocalSandboxPolicy, dict[str, str]]:
-    """Validate the mount and build only its dedicated shell policy."""
-    return local_sandbox_launch_settings(
-        paths,
-        mode="read_only" if sandbox.mount_read_only else "workspace_write",
-        network="broker_only" if sandbox.network else "off",
-        workspace=Path(sandbox.mount_dir or ""),
-        directory_sandbox=root,
-    )
+__all__ = ["LocalSubagentShell"]
 
 
 class LocalSubagentShell(Toolkit):
