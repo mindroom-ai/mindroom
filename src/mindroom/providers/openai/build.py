@@ -30,7 +30,6 @@ from mindroom.model_defaults import (
     DEEPSEEK_BASE_URL_DEFAULT,
     GROQ_HOST_DEFAULT,
     OPENAI_BASE_URL_DEFAULT,
-    OPENAI_GPT_6_3_ASTRA,
     OPENROUTER_BASE_URL_DEFAULT,
     OPENROUTER_SYSTEM_UPDATE_MODELS,
     ZAI_BASE_URL_DEFAULT,
@@ -748,9 +747,8 @@ def _build_responses(
     openrouter = wire_route == "openai" and endpoint == OPENROUTER_BASE_URL_DEFAULT
     sent_model_id = settings.sent_model_id(model_id, openrouter=openrouter)
     fixed_model_id = sent_model_id or ""
-    inline_audio = fixed_model_id == OPENAI_GPT_6_3_ASTRA and (
-        (route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT)
-        or (route_key == "codex" and endpoint == CODEX_BASE_URL)
+    inline_audio = (route_key == "openai" and endpoint == OPENAI_BASE_URL_DEFAULT) or (
+        route_key == "codex" and endpoint == CODEX_BASE_URL
     )
     if openrouter and store is None:
         # OpenRouter's Responses endpoint stores no response and rejects ``store: true``, which an unset one sends.
