@@ -108,7 +108,7 @@ class ThreadSnoozeTools(Toolkit):
         if isinstance(wake_at, str):
             return self._payload("error", action="snooze", thread_id=thread_id, message=wake_at)
         try:
-            await set_thread_tag(
+            state = await set_thread_tag(
                 context.client,
                 context.room_id,
                 thread_id,
@@ -123,9 +123,7 @@ class ThreadSnoozeTools(Toolkit):
             context.orchestrator.thread_snooze.snoozed(
                 context.room_id,
                 thread_id,
-                until=wake_at,
-                note=note,
-                set_by=context.requester_id,
+                state.tags[SNOOZED_THREAD_TAG],
             )
         return self._payload(
             "ok",

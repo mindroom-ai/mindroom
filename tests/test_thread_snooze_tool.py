@@ -82,13 +82,20 @@ async def test_snooze_thread_writes_the_tag_and_tells_the_runtime(tmp_path: Path
     """A snooze is a tag write followed by a runtime notification."""
     orchestrator = MagicMock()
     context = _context(tmp_path, orchestrator=orchestrator)
+    record = ThreadTagRecord(
+        set_by=context.requester_id,
+        set_at=datetime(2099, 11, 13, tzinfo=UTC),
+        note="check CI",
+        data={"until": "2099-11-14T08:00:00+00:00"},
+    )
+    state = ThreadTagsState(room_id=ROOM_ID, thread_root_id=THREAD_ID, tags={SNOOZED_THREAD_TAG: record})
 
     with (
-        patch(f"{_MODULE}.set_thread_tag", new=AsyncMock()) as mock_set,
+        patch(f"{_MODULE}.set_thread_tag", new=AsyncMock(return_value=state)) as mock_set,
         tool_runtime_context(context),
     ):
         payload = json.loads(
-            await ThreadSnoozeTools().thread_snooze("snooze", "2099-11-14T10:00:00+02:00", note="check CI"),
+            await ThreadSnoozeTools().thread_snooze("snooze", "2099-11-14T10:00:00+02:00", note=" check CI "),
         )
 
     assert payload == {
@@ -106,15 +113,13 @@ async def test_snooze_thread_writes_the_tag_and_tells_the_runtime(tmp_path: Path
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         set_by="@user:localhost",
-        note="check CI",
+        note=" check CI ",
         data={"until": "2099-11-14T08:00:00+00:00"},
     )
     orchestrator.thread_snooze.snoozed.assert_called_once_with(
         ROOM_ID,
         THREAD_ID,
-        until=datetime(2099, 11, 14, 8, tzinfo=UTC),
-        note="check CI",
-        set_by="@user:localhost",
+        record,
     )
 
 

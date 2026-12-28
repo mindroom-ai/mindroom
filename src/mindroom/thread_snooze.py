@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -19,6 +19,8 @@ from mindroom.thread_tags import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from mindroom.thread_tags import ThreadTagRecord
 
 logger = get_logger(__name__)
 
@@ -56,8 +58,16 @@ class Snooze:
     room_id: str
     thread_root_id: str
     until: datetime
-    note: str | None
+    record: ThreadTagRecord
     mention: str | None
+
+    def matches_record(self, record: ThreadTagRecord | None) -> bool:
+        """Compare canonical payloads, as conditional thread-tag removal does."""
+        return record is not None and self.record.model_dump(mode="json") == record.model_dump(mode="json")
+
+    def same_snooze(self, other: Snooze) -> bool:
+        """Match a snooze on the same thread, including its sender-validated mention."""
+        return self is other or (self.mention == other.mention and self.matches_record(other.record))
 
 
 def snooze_from_state_event(
@@ -92,7 +102,7 @@ def snooze_from_state_event(
         room_id=room_id,
         thread_root_id=thread_root_id,
         until=until,
-        note=record.note,
+        record=record,
         mention=mention,
     )
 
@@ -108,16 +118,16 @@ def wake_message_body(note: str | None) -> str:
 class SnoozeDelivery(Protocol):
     """Matrix work the runtime needs to wake one thread."""
 
-    async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
-        """Return the wake time now in room state, or None when the snooze is gone or no bot can see the room."""
+    async def current_snooze(self, snooze: Snooze) -> Snooze | None:
+        """Return the current snooze, or None when gone or no bot can see the room."""
         ...
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
         ...
 
-    async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:
-        """Remove the snooze only while room state still holds the one waking at ``until``."""
+    async def clear(self, snooze: Snooze) -> SnoozeClear:
+        """Attempt to remove only the observed snooze."""
         ...
 
     async def send_ended(self, snooze: Snooze) -> bool:
@@ -151,14 +161,13 @@ class ThreadSnoozeRuntime:
         key = snooze.room_id, snooze.thread_root_id
         pending = self._pending_sends.get(key)
         if pending is not None:
-            if pending.snooze.until == snooze.until:
+            if pending.snooze.same_snooze(snooze):
                 # A late copy, such as another bot's delayed sync, of the snooze whose wake message is waiting.
                 return
             del self._pending_sends[key]
         entry = self._snoozes.get(key)
-        if entry is not None and entry.snooze.until == snooze.until:
+        if entry is not None and entry.snooze.same_snooze(snooze):
             # The same snooze observed again keeps its entry, so a wake in progress and a pending retry delay stand.
-            entry.snooze = snooze
             return
         self._snoozes[key] = _Entry(snooze, snooze.until)
         self._changed.set()
@@ -212,14 +221,14 @@ class ThreadSnoozeRuntime:
 
     async def _wake(self, key: _ThreadKey, entry: _Entry) -> None:
         snooze = entry.snooze
-        current_until = await self._delivery.current_until(*key)
+        current = await self._delivery.current_snooze(snooze)
         if self._snoozes.get(key) is not entry:
             return
-        if current_until is None:
+        if current is None:
             self._drop(key, entry)
             return
-        if current_until != snooze.until:
-            self.track(replace(snooze, until=current_until))
+        if not snooze.same_snooze(current):
+            self.track(current)
             return
 
         if self._clock() - snooze.until > SNOOZE_STALE_AFTER:
@@ -235,7 +244,7 @@ class ThreadSnoozeRuntime:
 
     async def _clear(self, key: _ThreadKey, entry: _Entry) -> bool:
         """Remove the snooze from room state; True when it was removed and the wake goes on."""
-        cleared = await self._delivery.clear(*key, entry.snooze.until)
+        cleared = await self._delivery.clear(entry.snooze)
         if cleared == "changed":
             # Room state holds another snooze now: keep the entry, and the next pass reads room state again.
             logger.info("thread_snooze_changed_before_clear", room_id=key[0], thread_root_id=key[1])
@@ -249,12 +258,15 @@ class ThreadSnoozeRuntime:
         return True
 
     async def _send(self, key: _ThreadKey, snooze: Snooze) -> None:
+        current = self._snoozes.get(key)
+        if current is not None and not current.snooze.same_snooze(snooze):
+            return
         if await self._delivery.send_ended(snooze):
             self._pending_sends.pop(key, None)
             return
         current = self._snoozes.get(key)
         if current is not None:
-            if current.snooze.until != snooze.until:
+            if not current.snooze.same_snooze(snooze):
                 # The thread was snoozed again meanwhile, which cancels this wake message.
                 return
             # A late copy of this ended snooze arrived meanwhile; the retry below replaces it.
@@ -263,12 +275,15 @@ class ThreadSnoozeRuntime:
         self._pending_sends[key] = _Entry(snooze, self._clock() + SNOOZE_RETRY_DELAY)
 
     async def _retry_send(self, key: _ThreadKey, entry: _Entry) -> None:
+        if self._pending_sends.get(key) is not entry:
+            return
         if self._clock() - entry.snooze.until > SNOOZE_STALE_AFTER:
             logger.info("thread_snooze_stale_send_dropped", room_id=key[0], thread_root_id=key[1])
             self._pending_sends.pop(key, None)
             return
         try:
             resolved = await self._delivery.is_resolved(*key)
+            current = None if resolved else await self._delivery.current_snooze(entry.snooze)
         except SnoozeUnavailableError as exc:
             logger.warning("thread_snooze_send_retry", room_id=key[0], thread_root_id=key[1], error=str(exc))
             entry.next_try = self._clock() + SNOOZE_RETRY_DELAY
@@ -278,6 +293,9 @@ class ThreadSnoozeRuntime:
         if resolved:
             logger.info("thread_snooze_resolved_send_dropped", room_id=key[0], thread_root_id=key[1])
             del self._pending_sends[key]
+            return
+        if current is not None and not entry.snooze.same_snooze(current):
+            self.track(current)
             return
         await self._send(key, entry.snooze)
 

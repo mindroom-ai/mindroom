@@ -36,17 +36,18 @@ from mindroom.thread_tags import (
     parse_thread_tag_record,
     remove_thread_tag,
     snooze_until,
+    thread_tag_state_key,
 )
 from mindroom.turn_restrictions import DENY_ALL
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
-    from datetime import datetime
     from typing import Any
 
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.thread_tags import ThreadTagRecord
 
 __all__ = ["ThreadSnoozeRuntimeCoordinator"]
 
@@ -87,10 +88,12 @@ class ThreadSnoozeRuntimeCoordinator:
         await asyncio.gather(*retries, return_exceptions=True)
         await self._loop.stop()
 
-    def snoozed(self, room_id: str, thread_root_id: str, *, until: datetime, note: str | None, set_by: str) -> None:
+    def snoozed(self, room_id: str, thread_root_id: str, record: ThreadTagRecord) -> None:
         """Index a snooze this runtime just wrote, mentioning its setter on wake when that is a person."""
-        mention = None if self._is_bot(set_by) else set_by
-        self._runtime.track(Snooze(room_id, thread_root_id, until, note, mention))
+        until = snooze_until(record)
+        assert until is not None
+        mention = None if self._is_bot(record.set_by) else record.set_by
+        self._runtime.track(Snooze(room_id, thread_root_id, until, record, mention))
 
     def unsnoozed(self, room_id: str, thread_root_id: str) -> None:
         """Drop a snooze this runtime just removed."""
@@ -218,36 +221,56 @@ class ThreadSnoozeRuntimeCoordinator:
             logger.warning("thread_snooze_tag_unread", room_id=room_id, thread_root_id=thread_root_id, exc_info=True)
             raise SnoozeUnavailableError(str(exc)) from exc
 
-    async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
-        """Return the wake time now in room state, or None when the snooze is gone or no bot is joined."""
+    async def current_snooze(self, snooze: Snooze) -> Snooze | None:
+        """Check the single state key, fetching a sender envelope only for a replacement."""
+        room_id, thread_root_id = snooze.room_id, snooze.thread_root_id
         content = await self._read_tag(room_id, thread_root_id, SNOOZED_THREAD_TAG)
-        if content is None:
+        record = parse_thread_tag_record(SNOOZED_THREAD_TAG, content)
+        if record is None:
             return None
-        return snooze_until(parse_thread_tag_record(SNOOZED_THREAD_TAG, content))
+        if snooze.matches_record(record):
+            return snooze
+
+        joined = next(self._joined_bots(room_id), None)
+        if joined is None:
+            self._restored_rooms.discard(room_id)
+            return None
+        try:
+            response = await read_filtered_room_state(joined[1], room_id, (THREAD_TAGS_EVENT_TYPE,))
+        except Exception as exc:
+            raise SnoozeUnavailableError(str(exc)) from exc
+        if not isinstance(response, nio.RoomGetStateResponse):
+            raise SnoozeUnavailableError(str(response))
+        state_key = thread_tag_state_key(thread_root_id, SNOOZED_THREAD_TAG)
+        for event in response.events:
+            if event.get("state_key") == state_key and (parsed := self._parse_state_event(room_id, event)) is not None:
+                return parsed[1]
+        return None
 
     async def is_resolved(self, room_id: str, thread_root_id: str) -> bool:
         """Return whether the thread carries the resolved tag."""
         content = await self._read_tag(room_id, thread_root_id, RESOLVED_THREAD_TAG)
         return parse_thread_tag_record(RESOLVED_THREAD_TAG, content) is not None
 
-    async def clear(self, room_id: str, thread_root_id: str, until: datetime) -> SnoozeClear:
-        """Remove the snooze waking at ``until`` through the first joined bot allowed to, leaving any other snooze.
+    async def clear(self, snooze: Snooze) -> SnoozeClear:
+        """Remove the observed record through the first joined bot allowed to, leaving any other snooze.
 
         Matrix has no compare-and-swap, so the snooze is read again right before its removal, which narrows the
         window in which a person's replacement snooze could be erased.
         """
+        room_id, thread_root_id = snooze.room_id, snooze.thread_root_id
         for bot, client in self._joined_bots(room_id):
             try:
                 state = await get_thread_tags(client, room_id, thread_root_id)
                 record = None if state is None else state.tags.get(SNOOZED_THREAD_TAG)
-                if snooze_until(record) != until:
+                if not snooze.matches_record(record):
                     return "changed"
                 state = await remove_thread_tag(
                     client,
                     room_id,
                     thread_root_id,
                     SNOOZED_THREAD_TAG,
-                    expected_record=record,
+                    expected_record=snooze.record,
                 )
             except ThreadTagsPermissionError:
                 logger.info("thread_snooze_clear_denied", agent=bot.agent_name, room_id=room_id)
@@ -273,7 +296,7 @@ class ThreadSnoozeRuntimeCoordinator:
         try:
             event_id = await poster.hook_context.send_message(
                 snooze.room_id,
-                wake_message_body(snooze.note),
+                wake_message_body(snooze.record.note),
                 snooze.thread_root_id,
                 "thread_snooze",
                 {THREAD_SNOOZE_CONTENT_KEY: {"event": "ended", "until": snooze.until.isoformat()}},

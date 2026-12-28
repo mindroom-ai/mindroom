@@ -12,9 +12,9 @@ import pytest
 
 from mindroom import legacy_thread_tags
 from mindroom.thread_snooze import SNOOZE_RETRY_DELAY, SNOOZE_STALE_AFTER
-from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
+from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, ThreadTagRecord
 from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
-from tests.thread_tag_recovery_helpers import HUMAN, RESOLVED, ROOM, ROOT, SNOOZED, TS, WAITING, ThreadTagRoom, metadata
+from tests.thread_tag_recovery_helpers import RESOLVED, ROOM, ROOT, SNOOZED, TS, WAITING, ThreadTagRoom, metadata
 
 if TYPE_CHECKING:
     from mindroom.bot import AgentBot
@@ -60,7 +60,7 @@ async def test_resolution_import_does_not_cancel_a_native_snooze_wake(
 
     if mode == "lagging-snapshot":
         room.matrix_client.room_get_state.side_effect = lagging_snapshot
-        coordinator.snoozed(ROOM, ROOT, until=until, note=None, set_by=HUMAN)
+        coordinator.snoozed(ROOM, ROOT, ThreadTagRecord.model_validate(room.content(SNOOZED)))
     elif mode == "lagging-point":
         room.tag_read_errors[SNOOZED] = nio.RoomGetStateEventError("missing", "M_NOT_FOUND", http_status=404)
     await room.recover("inline")
