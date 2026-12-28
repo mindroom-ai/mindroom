@@ -12,7 +12,10 @@ import pytest
 
 from mindroom import ai
 from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.ai_policy import _narrow_ai_policy_scope, team_ai_policy_scope
 from mindroom.attachments.storage import register_local_attachment
+from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.custom_tools.job import JobTools
@@ -185,6 +188,123 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
     assert "See report" in result.handoff
     assert ids[1] in result.handoff
     assert ids[0] not in result.handoff
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_zone", "target_zone", "outer", "policy", "inherits"),
+    [
+        (None, None, None, None, True),
+        (["local", "remote"], ["local"], None, None, True),
+        (["local"], ["remote"], None, None, False),
+        (["local"], "any", None, None, False),
+        (None, ["local", "remote"], ["local"], None, False),
+        (["local"], "any", None, AIPolicyConfig(default=["local"]), True),
+        (["local"], "any", None, AIPolicyConfig(default=["local"], purposes={"embedding": ["local", "remote"]}), False),
+    ],
+    ids=[
+        "no-zones",
+        "narrower",
+        "other",
+        "wider",
+        "wider-than-outer-scope",
+        "equal-under-instance-policy",
+        "wider-under-purpose-override",
+    ],
+)
+async def test_a_child_in_a_wider_zone_does_not_inherit_its_callers_turn_files(
+    tmp_path: Path,
+    caller_zone: list[str] | None,
+    target_zone: list[str] | str | None,
+    outer: list[str] | None,
+    policy: AIPolicyConfig | None,
+    *,
+    inherits: bool,
+) -> None:
+    """Only another agent's child whose zone allows more than its caller's misses the files its caller's turn registered."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    config.ai_policy = policy
+    config.agents["leader"].allow_ai_tags = caller_zone
+    config.agents["code"].allow_ai_tags = target_zone
+    copy = prepare_child_turn(
+        "leader",
+        "leader",
+        "task",
+        owner=owner,
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        budget_monitor=None,
+        model=None,
+        agent_mode="standard",
+        previous=None,
+        persona=None,
+    )
+    media = RuntimeEncryptedMediaAttachment(
+        "att_media",
+        "image.png",
+        "mxc://example.org/a",
+        "k",
+        "iv",
+        "h",
+        "image/png",
+        1,
+    )
+    parent = replace(
+        turn_tool_context(config, paths, owner),
+        attachment_ids=("att_conversation",),
+        runtime_attachment_ids=["att_download"],
+        runtime_media_attachments={media.attachment_id: media},
+    )
+    seen = {}
+    with tool_runtime_context(parent), _narrow_ai_policy_scope(outer, label="outer"):
+        for turn in (child, copy):
+            await start_child_turn(
+                turn,
+                parent_run_id=None,
+                config=config,
+                runtime_paths=paths,
+                caller_execution_identity=owner,
+            )
+            async with child_run_context(turn, config=config, runtime_paths=paths):
+                context = child_tool_runtime_context(parent, turn, config=config)
+                seen[turn.child_agent_name] = (
+                    context.attachment_ids,
+                    context.runtime_attachment_ids,
+                    context.runtime_media_attachments,
+                )
+    turn_files = (("att_conversation",), ["att_download"], {media.attachment_id: media})
+    assert seen == {"code": turn_files if inherits else (("att_conversation",), [], {}), "leader": turn_files}
+
+
+@pytest.mark.asyncio
+async def test_child_withholds_caller_files_after_a_teammates_zone_narrows(tmp_path: Path) -> None:
+    """A child starting under live policy cannot inherit files based on a stale team cap."""
+    paths = _runtime_paths(tmp_path)
+    config, owner, child = _prepared_child(paths)
+    config.agents["teammate"] = AgentConfig(display_name="Teammate")
+    for agent in config.agents.values():
+        agent.allow_ai_tags = ["local", "remote"]
+    live = config
+    parent = replace(
+        turn_tool_context(config, paths, owner),
+        config_provider=lambda: live,
+        runtime_attachment_ids=["att_download"],
+    )
+    with tool_runtime_context(parent), team_ai_policy_scope(config, ("leader", "teammate")):
+        await start_child_turn(
+            child,
+            parent_run_id=None,
+            config=config,
+            runtime_paths=paths,
+            caller_execution_identity=owner,
+        )
+        live = config.model_copy(deep=True)
+        live.agents["teammate"].allow_ai_tags = ["local"]
+        async with child_run_context(child, config=config, runtime_paths=paths):
+            context = child_tool_runtime_context(parent, child, config=live)
+            assert not context.runtime_attachment_ids
 
 
 @pytest.mark.asyncio

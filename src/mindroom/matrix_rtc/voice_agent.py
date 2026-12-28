@@ -708,7 +708,7 @@ class VoiceSession:
         return _describe_voice_error(event)
 
     def _register_conversation_listener(self, session: AgentSession, options: CallVoiceAgentOptions) -> None:
-        """Record transcript items and reconcile cascaded assistant playout."""
+        """Record speech text and reconcile cascaded assistant playout."""
         from livekit.agents.llm import ChatMessage  # noqa: PLC0415
 
         on_turn = options.on_conversation_turn

@@ -3,23 +3,41 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
+from mindroom.ai_policy import (
+    AIPolicyScope,
+    _narrow_ai_policy_scope,
+    agent_ai_policy_scope,
+    allowed_tags,
+    current_ai_policy_scope,
+    team_ai_policy_scope,
+)
 from mindroom.config.agent import AgentConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.constants import resolve_runtime_paths, subagent_sessions_dir
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import child_run_context, prepare_child_turn, start_child_turn
 from mindroom.delegation.state import DelegationChild, DelegationExecutor
 from mindroom.delegation.targets import resolve_fresh_target
 from mindroom.delegation.workers import child_placement, dedicated_worker_refusal
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TURN_BEFORE_REQUEST
+from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
+from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement, placement_for_session
 from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.access_schema_support import with_responder_access
@@ -30,18 +48,22 @@ from tests.delegation_helpers import (
     default_delegation_executor,
     direct_failure_text,
     inline_delegation_config,
+    offered_tools,
     respond,
+    subagent_id_from_result,
+    system_prompts,
 )
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.scripted_agent_helpers import registered_toolkit
+from tests.test_tool_hooks import _plugin
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import BeforeRequestContext, RequestMessage, ToolBeforeCallContext
 
 _REQUESTER = "@alice:example.org"
 _KUBERNETES = {"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30"}
@@ -107,12 +129,18 @@ def _tools(
     )
 
 
-def _child(config: Config, paths: RuntimePaths, **worker: object) -> DelegationChild:
+def _child(
+    config: Config,
+    paths: RuntimePaths,
+    caller: str = "leader",
+    agent: str = "code",
+    **worker: object,
+) -> DelegationChild:
     return prepare_child_turn(
-        "leader",
-        "code",
+        caller,
+        agent,
         "task",
-        owner=_identity(),
+        owner=_identity(caller),
         config=config,
         runtime_paths=paths,
         depth=0,
@@ -373,33 +401,48 @@ async def test_an_attempt_follows_the_live_setting_not_its_responses_snapshot(tm
 
 
 @pytest.mark.asyncio
-async def test_child_execution_uses_live_caller_and_target_zones(tmp_path: Path) -> None:
-    """Even a resumed attempt uses the current caller/target intersection and respects an in-process parent."""
+async def test_child_execution_uses_its_own_live_zone(tmp_path: Path) -> None:
+    """Another agent's child, a grandchild too, runs under its own live zone, in a team too, within the instance policy."""
     paths = _paths(tmp_path, _KUBERNETES)
     snapshot, live = _config(paths), _config(paths)
-    live.agents["leader"].allow_ai_tags = ["local", "private"]
-    live.agents["code"].allow_ai_tags = ["local", "remote"]
+    live.agents["leader"].allow_ai_tags = ["local"]
+    live.agents["code"].allow_ai_tags = ["remote"]
     child = _child(snapshot, paths)
-    await start_child_turn(
-        child,
-        parent_run_id="parent",
-        config=snapshot,
-        runtime_paths=paths,
-        caller_execution_identity=_identity(),
-    )
+    copy = _child(snapshot, paths, agent="leader")
+    grandchild = _child(snapshot, paths, caller="code", agent="leader")
+    for started in (child, copy, grandchild):
+        await start_child_turn(
+            started,
+            parent_run_id="parent",
+            config=snapshot,
+            runtime_paths=paths,
+            caller_execution_identity=_identity(started.caller_agent_name),
+        )
     runtime = replace(
         _delegate_runtime_context(snapshot, paths, execution_identity=_identity()),
         config_provider=lambda: live,
     )
-    with tool_runtime_context(runtime):
+    with tool_runtime_context(runtime), agent_ai_policy_scope(live, "leader"):
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            assert allowed_tags(None, "chat") == {"remote"}
+            assert current_ai_policy_scope() == AIPolicyScope(frozenset({"remote"}), "agents.code", ("code",))
+            async with child_run_context(grandchild, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == {"local"}
+            assert allowed_tags(None, "chat") == {"remote"}
+        async with child_run_context(copy, config=snapshot, runtime_paths=paths):
             assert allowed_tags(None, "chat") == {"local"}
         with _narrow_ai_policy_scope(["remote"], label="outer delegation"):
-            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+            async with child_run_context(copy, config=snapshot, runtime_paths=paths):
                 assert allowed_tags(None, "chat") == set()
-        live.agents["leader"].allow_ai_tags = "any"
+        assert allowed_tags(None, "chat") == {"local"}
+        with team_ai_policy_scope(live, ("leader", "code")):
+            assert allowed_tags(None, "chat") == set()
+            async with child_run_context(child, config=snapshot, runtime_paths=paths):
+                assert allowed_tags(None, "chat") == {"remote"}
+                assert allowed_tags(AIPolicyConfig(default=["local"]), "chat") == set()
+        live.agents["code"].allow_ai_tags = "any"
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
-            assert allowed_tags(None, "chat") == {"local", "remote"}
+            assert allowed_tags(None, "chat") is None
 
 
 def test_child_snapshot_without_worker_fields_runs_on_its_normal_worker(tmp_path: Path) -> None:
@@ -499,3 +542,210 @@ async def test_an_inline_child_calls_its_tools_placed_in_its_own_worker(
     assert (child.dedicated_worker, child.worker_resource_profile) == (True, "large")
     assert PlacementProbeTools.seen == [DedicatedWorkerPlacement(child.subagent_id, "large")]
     assert placement_for_session(child.session_id) is None
+
+
+def _local_config(paths: RuntimePaths) -> Config:
+    config = _config(paths, allowed=False)
+    config.agents["leader"].tools = ["shell", "filesystem", "delegate"]
+    config.agents["leader"].file_access = "unrestricted"
+    config.agents["leader"].worker_tools = []
+    config.defaults.allow_shell_without_worker = True
+    return config
+
+
+@pytest.mark.parametrize("backend", ["docker", "kubernetes"])
+def test_local_directory_sandbox_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    """A Docker primary with a local shell offers directory options, never a Kubernetes worker's network flag."""
+    monkeypatch.setattr("mindroom.delegation.workers.sys.platform", "linux")
+    monkeypatch.setattr("mindroom.delegation.workers.shutil.which", lambda _: "/bin/bwrap")
+    paths = _paths(tmp_path, {"MINDROOM_WORKER_BACKEND": backend})
+    fn = toolkit_offers(_tools(_local_config(paths), paths), "run_subagent")
+    options = {"mount_dir", "mount_read_only", "network", "dedicated_worker", "sandbox", "resource_profile"}
+    assert options & fn.parameters["properties"].keys() == (
+        {"mount_dir", "mount_read_only", "network"} if backend == "docker" else set()
+    )
+    assert ("network" in fn.strict_boolean_arguments) is (backend == "docker")
+    if backend == "kubernetes":
+        sandbox = WorkerSandboxConfig("project", True)
+        assert sandbox.to_stored_dict() == {"mount_dir": "project", "mount_read_only": True}
+        assert WorkerSandboxConfig.from_stored_dict(sandbox.to_stored_dict()) == sandbox
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mount_dir", ["none", "null", None], ids=["none-string", "null-string", "json-null"])
+async def test_local_directory_mount_names_are_literal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mount_dir: str | None,
+) -> None:
+    """Only JSON null, not a directory named none or null, selects an ordinary child."""
+    monkeypatch.setattr("mindroom.delegation.workers.sys.platform", "linux")
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/bwrap" if name == "bwrap" else real_which(name))
+    paths = _paths(tmp_path, _DOCKER)
+    config = _local_config(paths)
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    for name in ("none", "null"):
+        (workspace / name).mkdir(parents=True)
+    parent = ScriptedModel(
+        [
+            calls(
+                tool_call("run_subagent", "delegate", task="Check", mount_dir=mount_dir, mount_read_only=False),
+            ),
+            answer("Done"),
+        ],
+    )
+    child = ScriptedModel([answer("Child finished")])
+    identity = _identity()
+    ScriptedAgents({"leader": child}, by_session={identity.session_id: parent}).install(monkeypatch)
+
+    await respond("leader", "Delegate", config=config, runtime_paths=paths, identity=identity)
+
+    [record] = subagent_sessions_dir(paths).glob("*.json")
+    stored = json.loads(record.read_text())["child"]["worker_sandbox"]
+    if mount_dir is None:
+        assert stored is None
+    else:
+        assert stored == {"mount_dir": str(workspace / mount_dir), "mount_read_only": False, "network": True}
+        assert offered_tools(child) == [["run_shell_command"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_local_directory_subagent_rechecks_live_policy_before_each_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An already-offered shell must not start after policy changes during the model request."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    paths = _paths(tmp_path / "runtime", _DOCKER)
+    config = _local_config(paths)
+    live = config
+    project = tmp_path / "project"
+    project.mkdir()
+
+    async def require_approval() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.tool_approval.rules.append(ApprovalRuleConfig(match="run_shell_command", action="require_approval"))
+
+    command = [str(Path(sys.executable).resolve()), "-c", "from pathlib import Path; Path('started').touch()"]
+    model = ScriptedModel(
+        [[Await(require_approval), *calls(tool_call("run_shell_command", "write", args=command))], answer("Finished")],
+    )
+    ScriptedAgents({"leader": model, "default": model}).install(monkeypatch)
+    context = _delegate_runtime_context(config, paths, execution_identity=_identity())
+    with tool_runtime_context(replace(context, config_provider=lambda: live)):
+        result = await _tools(config, paths).run_subagent("Write a marker", mount_dir=str(project), network=False)
+        subagent_id_from_result(result)
+    assert not (project / "started").exists()
+    [refusal] = [message for message in model.requests[1].messages if message.tool_call_id == "write"]
+    assert refusal.content == "Local directory sandbox shell access was revoked."
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_local_directory_subagent_continues_from_disk(  # noqa: PLR0915 - one run exercises the stored lifecycle
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the actual child response, shell-only tool surface, and persisted mount through the delegate API."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    paths = _paths(
+        tmp_path / "runtime",
+        {
+            **_DOCKER,
+            "PATH": os.defpath + ":" + str(Path(shutil.which("bash") or "/bin/bash").parent),
+            "PARENT_SECRET": "synthetic",
+        },
+    )
+    config = _local_config(paths)
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    project = workspace / "project"
+    project.mkdir(parents=True)
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_shell_command", "write", args='test -z "${PARENT_SECRET+x}" && printf result > done')),
+            answer("First pass"),
+            calls(tool_call("run_shell_command", "read", args=["cat", "done"])),
+            answer("Follow-up pass"),
+            answer("Ordinary child"),
+            answer("Online child"),
+        ],
+    )
+    ScriptedAgents({"leader": model, "default": model}).install(monkeypatch)
+    seen_tools = []
+    seen_requests = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(context: ToolBeforeCallContext) -> None:
+        seen_tools.append(context.tool_name)
+        if context.tool_name == "run_shell_command":
+            context.decline("The parent hook must not run inside the child.")
+
+    @hook(EVENT_TURN_BEFORE_REQUEST)
+    async def before_request(context: BeforeRequestContext) -> list[RequestMessage]:
+        seen_requests.append((context.session_id, context.requester_id))
+        return list(context.messages)
+
+    registry = HookRegistry.from_plugins([_plugin("parent-policy", [before, before_request])])
+    with tool_runtime_context(
+        _delegate_runtime_context(config, paths, execution_identity=_identity(), hook_registry=registry),
+    ):
+        tools = _tools(config, paths)
+        result = await tools.run_subagent(
+            "Write a file",
+            title="Write a file",
+            mount_dir="project",
+            network=False,
+            minimal=True,
+            system_prompt="Keep it short.",
+        )
+        subagent_id = subagent_id_from_result(result)
+        assert (project / "done").read_text() == "result"
+        stored = json.loads((subagent_sessions_dir(paths) / f"{subagent_id}.json").read_text())["child"]
+        assert stored["worker_sandbox"] == {"mount_dir": str(project), "mount_read_only": False, "network": False}
+        assert not stored["dedicated_worker"]
+        assert stored["agent_mode"] == "standard"
+        assert stored["worker_resource_profile"] is None
+        tools = _tools(config, paths)
+        follow_up = await tools.continue_subagent(subagent_id, "Read it")
+        assert subagent_id_from_result(follow_up) == subagent_id
+        fork = await tools.run_subagent("Fork it", fork_of=subagent_id)
+        assert "Cannot fork a local directory sandbox" in direct_failure_text(fork)
+        ordinary = subagent_id_from_result(await tools.run_subagent("Ordinary child"))
+        ordinary_session = json.loads((subagent_sessions_dir(paths) / f"{ordinary}.json").read_text())["child"][
+            "session_id"
+        ]
+        fork = await tools.run_subagent("Fork it", fork_of=ordinary, mount_dir="project")
+        assert "Cannot fork into a local directory sandbox" in direct_failure_text(fork)
+        online = subagent_id_from_result(await tools.run_subagent("Online child", mount_dir="project"))
+        stored = json.loads((subagent_sessions_dir(paths) / f"{online}.json").read_text())["child"]
+        assert stored["worker_sandbox"]["network"] is True
+        config.agents["leader"].file_access = "workspace"
+        refused = await tools.continue_subagent(subagent_id, "No longer eligible")
+        assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
+        refused = await tools.run_subagent("No longer eligible", mount_dir="missing-dir", network=False)
+        assert "requires unrestricted self-copy shell access" in direct_failure_text(refused)
+        config.agents["leader"].file_access = "unrestricted"
+        missing = await tools.run_subagent("No mount", mount_read_only=True)
+        assert "require mount_dir" in direct_failure_text(missing)
+        project.rename(tmp_path / "moved")
+        assert "local directory sandbox" in direct_failure_text(await tools.continue_subagent(subagent_id, "Again"))
+    assert offered_tools(model)[:4] == [["run_shell_command"]] * 4
+    assert offered_tools(model)[-1] == ["run_shell_command"]
+    assert "Keep it short." in system_prompts(model)[0]
+    assert "Internet is disabled" in system_prompts(model)[0]
+    assert "Public internet via the HTTP/HTTPS proxy" in system_prompts(model)[-1]
+    assert "run_shell_command" not in seen_tools
+    assert seen_requests == [(ordinary_session, _REQUESTER)]

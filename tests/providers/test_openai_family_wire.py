@@ -1969,18 +1969,19 @@ async def test_llama_cpp_sends_native_video(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("provider", "mime_type"), [("openai", "audio/x-mpeg"), ("codex", "audio/mpeg")])
-async def test_astra_responses_omits_video_without_disrupting_audio_or_tools(
+async def test_official_responses_omits_video_without_disrupting_audio_or_tools(
     tmp_path: Path,
     provider: str,
     mime_type: str,
 ) -> None:
     """A mixed-media turn keeps the attachment function callable without a separate upload or model request."""
+    model_id = "audio-capable-test-model"
     config = (
-        _ASTRA_RESPONSES
+        {**_OPENAI_RESPONSES, "id": model_id}
         if provider == "openai"
         else {
             "provider": "codex",
-            "id": "gpt-6.3-astra",
+            "id": model_id,
             "extra_kwargs": {"codex_home": "<codex_home>"},
         }
     )
@@ -2113,7 +2114,7 @@ def test_video_capabilities_for_existing_routes(tmp_path: Path) -> None:
     assert (or_chat.omitted_media, or_chat.url_media) == (frozenset(), frozenset({"image"}))
     assert (or_resp.omitted_media, or_resp.url_media) == (frozenset({"audio"}), frozenset({"file", "image"}))
     assert "video" in openai_chat.omitted_media
-    assert openai_resp.omitted_media == frozenset({"audio", "video"})
+    assert openai_resp.omitted_media == frozenset({"video"})
     assert "video" not in build_provider(ModelConfig(provider="llama_cpp", id="m"), runtime).capabilities.omitted_media
     for route in ("azure", "deepseek", "zai", "kimi", "groq", "cerebras"):
         assert "video" in build_provider(ModelConfig(provider=route, id="m"), runtime).capabilities.omitted_media
@@ -3471,6 +3472,7 @@ def test_codex_native_compaction_follows_the_endpoint_and_never_recovers_sticky_
     assert adapter.capabilities.native_compaction is expected
     assert adapter.capabilities.sticky_replay_recovery is None
     assert adapter.capabilities.replay_reset_scope is None
+    assert adapter.capabilities.omitted_media == frozenset({"audio", "video"})
 
 
 @pytest.mark.asyncio
@@ -6047,7 +6049,8 @@ def test_responses_capabilities_follow_model_and_endpoint(tmp_path: Path, model_
     assert (gpt5.native_tool_search, gpt5.native_compaction) == (False, False)
     assert stored.native_compaction is False
     assert (proxied.capabilities.native_tool_search, proxied.capabilities.native_compaction) == (False, False)
-    assert recent.capabilities.omitted_media == frozenset({"audio", "video"})
+    assert recent.capabilities.omitted_media == frozenset({"video"})
+    assert proxied.capabilities.omitted_media == frozenset({"audio", "video"})
 
 
 @pytest.mark.asyncio

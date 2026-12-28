@@ -76,7 +76,7 @@ from tests.providers.golden_support import (
     sse_response,
     streamed_reply,
 )
-from tests.providers.openai_family_support import provider_runtime, unsigned_jwt
+from tests.providers.openai_family_support import openai_family_adapter, provider_runtime, unsigned_jwt
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -145,6 +145,12 @@ _RESPONSES_SVG_FILE = {
     "type": "invalid_request_error",
     "param": None,
     "code": None,
+}
+_RESPONSES_AUDIO_UNSUPPORTED = {
+    "message": "Audio input is not supported by this model.",
+    "type": "invalid_request_error",
+    "param": "input",
+    "code": "invalid_value",
 }
 _GEMINI_INVALID_ARGUMENT = {
     "code": 400,
@@ -1625,28 +1631,104 @@ async def test_responses_rejecting_one_kind_retries_without_that_kind(
 
 
 @pytest.mark.asyncio
-async def test_astra_replay_does_not_claim_rejected_audio_was_heard(tmp_path: Path) -> None:
-    """Audio rejected on its first attempt gets a neutral attachment hint on replay."""
-    spec = replace(
-        FAMILIES["openai_responses"],
-        config={"provider": "openai", "api": "responses", "id": "gpt-6.3-astra", "api_key": "test-key"},
-    )
-    wire = Wire(_rejected({"message": "Could not decode audio format"}), spec.reply())
-    provider = pipeline_provider(spec.adapter(tmp_path, wire))
+@pytest.mark.parametrize(
+    ("config", "rejection", "learned"),
+    [
+        pytest.param(
+            {"provider": "openai", "api": "responses", "id": "gpt-6.3-astra", "api_key": "test-key"},
+            {"message": "Could not decode audio format"},
+            False,
+            id="decode-failure",
+        ),
+        pytest.param(
+            {"provider": "openai", "api": "responses", "id": "gpt-6-luna", "api_key": "test-key"},
+            _RESPONSES_AUDIO_UNSUPPORTED,
+            True,
+            id="openai-unsupported",
+        ),
+        pytest.param(
+            {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"codex_home": "<codex_home>"}},
+            _RESPONSES_AUDIO_UNSUPPORTED,
+            True,
+            id="codex-unsupported",
+        ),
+    ],
+)
+async def test_responses_audio_rejection_retries_without_audio_and_replays_with_a_note(
+    tmp_path: Path,
+    config: dict[str, Any],
+    rejection: dict[str, Any],
+    *,
+    learned: bool,
+) -> None:
+    """A model capability rejection also skips fresh audio on the next request; a decode failure does not."""
+    reply = FAMILIES["openai_responses"].reply
+    wire = Wire(_rejected(rejection), reply(), reply())
+    provider = pipeline_provider(openai_family_adapter(config, tmp_path, wire.respond))
     message = Message(role="user", content=_PROMPT, images=[_PHOTO], audio=[_CLIP])
     request = ModelRequest(messages=[message], portable_replay=True)
 
     answer = await complete(provider, request)
-    await complete(provider, replace(request, messages=[message, answer.message, Message(role="user", content="Next")]))
 
-    assert len(wire.requests) == 3
-    assert sends(wire.body(0), b"RIFF clip")
-    assert not sends(wire.body(1), b"RIFF clip")
-    assert sends(wire.body(1), b"PNG photo")
-    assert wire.body(2)["input"][0]["content"][0]["text"] == (
+    assert (answer.content, len(wire.requests)) == ("ok", 2)
+    first, retry = wire.body(0), wire.body(1)
+    assert [part["type"] for part in user_parts(first)] == ["input_text", "input_image", "input_audio"]
+    assert sends(first, b"RIFF clip")
+    assert user_parts(retry) == [{"type": "input_text", "text": f"{_PROMPT}\n\n{_NOTE}"}, user_parts(first)[1]]
+
+    other = replace(_CLIP, id="att_other", content=b"RIFF other")
+    follow_up = Message(role="user", content="Next", audio=[other])
+    next_answer = await complete(provider, replace(request, messages=[message, answer.message, follow_up]))
+
+    assert (next_answer.content, len(wire.requests)) == ("ok", 3)
+    replayed_text, replayed_image = wire.body(2)["input"][0]["content"]
+    assert replayed_image == user_parts(first)[1]
+    answered_note = (
         f"{_PROMPT}\n\n[Earlier inline audio omitted]\nNot sent: audio (att_clip).\n"
         'Call attachment(action="get", attachment_id=..., view=True) to inspect the audio if needed.'
     )
+    assert replayed_text["text"] == (f"{_PROMPT}\n\n{_NOTE}" if learned else answered_note)
+    assert sends(wire.body(2), b"RIFF other") is (not learned)
+    assert prompt_text(wire.body(2)) == (f"Next\n\n{_NOTE}" if learned else "Next")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "override_key"),
+    [
+        pytest.param({"provider": "openai", "api": "responses", "api_key": "test-key"}, "request_params", id="openai"),
+        pytest.param({"provider": "codex", "extra_kwargs": {"codex_home": "<codex_home>"}}, "extra_body", id="codex"),
+    ],
+)
+async def test_learned_responses_audio_rejection_stays_on_the_model_sent_on_the_wire(
+    tmp_path: Path,
+    config: dict[str, Any],
+    override_key: str,
+) -> None:
+    """An override can teach the rejecting model to omit audio, but not the configured model."""
+    astra, luna = "gpt-6.3-astra", "gpt-6-luna"
+    reply = FAMILIES["openai_responses"].reply
+    wire = Wire(_rejected(_RESPONSES_AUDIO_UNSUPPORTED), reply())
+    extra_kwargs = {**config.get("extra_kwargs", {}), override_key: {"model": luna}}
+    overridden = openai_family_adapter({**config, "id": astra, "extra_kwargs": extra_kwargs}, tmp_path, wire.respond)
+    request = ModelRequest(messages=[Message(role="user", content=_PROMPT, audio=[_CLIP])])
+
+    assert (await complete(pipeline_provider(overridden), request)).content == "ok"
+    assert overridden.identity.id == astra
+    assert len(wire.requests) == 2
+    assert [wire.body(i)["model"] for i in range(2)] == [luna, luna]
+    assert sends(wire.body(0), b"RIFF clip")
+    assert not sends(wire.body(1), b"RIFF clip")
+
+    for model_id, expects_audio in [(astra, True), (luna, False)]:
+        root = tmp_path / model_id
+        root.mkdir()
+        plain_wire = Wire(reply())
+        plain = openai_family_adapter({**config, "id": model_id}, root, plain_wire.respond)
+        assert (await complete(pipeline_provider(plain), request)).content == "ok"
+        assert len(plain_wire.requests) == 1
+        assert plain_wire.body()["model"] == model_id
+        assert sends(plain_wire.body(), b"RIFF clip") is expects_audio, model_id
 
 
 @pytest.mark.asyncio

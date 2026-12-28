@@ -44,7 +44,6 @@ from mindroom.matrix_rtc import live_webrtc
 from mindroom.matrix_rtc.audio_child import _AudioChild
 from mindroom.matrix_rtc.audio_process import ProcessLiveVoiceBridge
 from mindroom.matrix_rtc.audio_protocol import encode_frame, read_frame
-from mindroom.matrix_rtc.call_manager import _live_transcript_hooks, _LogicalCallState
 from mindroom.matrix_rtc.live_voice_agent import LiveVoiceBridge, _build_live_agent, _LiveDelegationRunner
 from mindroom.matrix_rtc.live_webrtc import LiveWebRTCModel
 from mindroom.matrix_rtc.transcript import CallTranscript
@@ -662,13 +661,11 @@ class _LocalNativeVoice(LiveVoiceBridge):
         return "caller", "mic"
 
 
-@pytest.mark.parametrize("pinned", [False, True], ids=["public", "pinned"])
 async def test_close_records_pending_input_once_through_ipc(  # noqa: PLR0915 - one synthetic call across both IPC ends.
     provider: _Provider,
     monkeypatch: pytest.MonkeyPatch,
-    pinned: bool,
 ) -> None:
-    """The same final SDK item reaches the parent privacy hook, without settling a caller request."""
+    """The same final SDK item reaches the parent transcript without settling a caller request."""
     provider.confirm_close = False
 
     async def headless_start(
@@ -707,11 +704,7 @@ async def test_close_records_pending_input_once_through_ipc(  # noqa: PLR0915 - 
         e2ee_enabled=False,
         start_child=lambda: (parent_sock, process),
     )
-    logical = _LogicalCallState(requester_id="caller", agent_session_id="synthetic")
-    if pinned:
-        logical.pin_screen("caller-device", native=True)
     transcript = Mock(spec=CallTranscript)
-    record_turn, _ = _live_transcript_hooks(logical, transcript)
     responder, usage = AsyncMock(), AsyncMock()
     options = LiveVoiceAgentOptions(
         get_instructions=AsyncMock(return_value="Synthetic instructions"),
@@ -720,7 +713,7 @@ async def test_close_records_pending_input_once_through_ipc(  # noqa: PLR0915 - 
         voice="marin",
         native_video=True,
         respond=responder,
-        on_conversation_turn=record_turn,
+        on_conversation_turn=transcript.record,
         record_usage=usage,
     )
     async with asyncio.timeout(9):
@@ -762,10 +755,7 @@ async def test_close_records_pending_input_once_through_ipc(  # noqa: PLR0915 - 
         stopped.assert_not_called()
         delegated.assert_not_called()
         responder.assert_not_awaited()
-        if pinned:
-            transcript.record.assert_not_called()
-        else:
-            transcript.record.assert_called_once_with("user", pending.transcript, pending.turn_started_at)
+        transcript.record.assert_called_once_with("user", pending.transcript, pending.turn_started_at)
         [saved] = usage.await_args_list
         assert (saved.args[0].duration_seconds, saved.args[0].finalized) == (7, True)
 

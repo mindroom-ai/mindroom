@@ -109,7 +109,7 @@ _ROOM_LIST_EVENT_FIELDS = [
     "content.via",
 ]
 _TOO_MANY_ROOMS = (
-    'This account has too many rooms to list at once. Ask your owner for the room\'s ID and use action "room".'
+    'This account has too many rooms to list at once. Ask the requester for the room\'s ID and use action "room".'
 )
 _NO_FILE = "That message has no file."
 _NOT_FETCHED = (

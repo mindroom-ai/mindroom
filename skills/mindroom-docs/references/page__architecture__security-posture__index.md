@@ -25,6 +25,10 @@ On macOS, detached process groups can outlive the command without a kernel PID n
 Only an exact, explicitly approved foreground call may use the local shell's unsandboxed escalation; timed grants, auto-approve windows, background jobs, scripts, and scheduled calls cannot use it.
 An approved host command can execute code planted in a writable workspace, such as `.git/hooks`, so review its executable inputs as well as its text.
 
+A [directory-sandboxed subagent](https://docs.mindroom.chat/tools/execution-and-coding/#local-directory-sandboxed-subagents) on Linux shares the host kernel and gets only a confined shell, not the parent's tools or broker credentials.
+Its Git metadata is read-only, commits are left to the parent, and SSH Git is unsupported.
+Anything granted in the mount can be sent out while internet access is on, and the parent should review child-written files before running them.
+
 An agent whose code-execution tools run in a worker must not reach more through its primary-process tools than its worker can.
 Tools such as `browser`, `attachments`, `matrix_message`, `gmail`, and `google_drive` run in the primary process by default even then, so they follow the agent's [`file_access`](#file-access) setting, which by default keeps them inside the agent workspace.
 
@@ -108,7 +112,16 @@ Runners and dedicated workers never receive the primary's config file, its direc
 Neither Docker nor Kubernetes backend settings reach a dedicated worker's startup manifest; Kubernetes passes only its storage-subpath prefix, which the runner needs.
 Credentials the primary's environment declares (provider keys, `GITHUB_TOKEN`, credential seeds) are read only by the primary, under the credentials saved in its store, and never stored; every runner establishes runner mode at startup and never reads them, and a worker receives one only as a granted mirror copy or in a per-call credential lease.
 `MATRIX_USER_APPSERVICE_TOKEN` can act as any person in its application service's namespace, administrators included, which is every account of the homeserver when the namespace covers them all.
-Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the owner of the personal agent making the call.
+Only the primary reads it, from its own environment or from the file `MATRIX_USER_APPSERVICE_TOKEN_FILE` names there: it is in no worker's or tool request's environment, never stored, and never in a tool result, and the `matrix_user` toolkit, which runs only in the primary, uses it only as the canonical local human requester when no saved personal login exists.
+Personal Matrix access and refresh tokens are encrypted at rest in `matrix_account_logins/`, outside worker mounts, and are used only in the primary runtime for the signed-in requester.
+With `MATRIX_PUBLIC_HOMESERVER` or its fallback `MINDROOM_DESKTOP_MATRIX_HOMESERVER` set to a homeserver URL, plain HTTP is allowed to the operator-configured internal `MATRIX_HOMESERVER`, so that network must be trusted because it carries people's Matrix tokens unencrypted.
+Agent access is checked when a turn is admitted, so a turn already running when access is revoked can finish using the requester’s own Matrix login.
+A pending sign-in is bound to the authenticated owner and homeserver when it starts, and the homeserver must confirm the exact account and device before MindRoom saves the grant.
+The orderly process shutdown closer cancels pending attempts, drains them, and tries to revoke any grant they received but did not save.
+Refresh is serialized per requester, and successful refresh tokens are saved before use.
+A temporary homeserver failure leaves the login intact for retry without falling back to the appservice; a definitive refusal requires reconnecting.
+If Matrix reports a soft logout, MindRoom marks the access token expired so the next operation refreshes it, without replaying the failed operation.
+An agent whose shell runs in the MindRoom process can reach stored logins; route its code execution to a sandboxed worker for real isolation.
 Opt-in `matrix_user` devices store their access token encrypted and their crypto store under `matrix_owner_devices/`, outside worker mounts; the primary and operators with the storage and credential encryption key control the device's secrets.
 Only the signed-in personal owner, not the platform administrator or a co-manager, can control this device through the Connections API.
 Turning it off waits for an active call or import, deletes the device and its local keys, then tries to sign out once.
@@ -135,7 +148,7 @@ Without media E2EE the caller trusts the media server not to read or alter speec
 Only window sharing can grant paired control, for which the helper and agent separately authenticate and end-to-end encrypt live commands, images, replies and cancellations; local permissions and confirmation still apply.
 In an encrypted call the active outbound voice key must have been exposed only to the sharing device; a pending rotation does not count.
 After the first admitted still or native-video frame only that device may receive voice or media keys for the logical call, including after Stop or reconnect.
-Subsequent speech is withheld from transcript consumers for the rest of the logical call; ordinary agent text and tool history can still describe the view.
+Speech during and after sharing is still transcribed, so the posted transcript, the agent's memory, and ordinary agent text and tool history can describe the view; frames and stills are never added to a transcript.
 The authoritative private-instance owner records, invited-room and pending-invite ledgers, personal-room records, conversation modes, auto-approve windows, personal statuses, shared-directory membership, and contacts live in primary-only `tracking/`.
 Private workspace mount reservations also live in `tracking/`, and writes inside a reserved dedicated mount cannot activate the instance.
 The Desktop pairing discovery publisher keeps a restart marker in `tracking/` without storing any credentials, user IDs, or pairing details in it.
@@ -145,6 +158,12 @@ The sidecar can create an unreserved root for a configured private agent under a
 Outside Kubernetes, `MINDROOM_STATIC_RUNNER_AGENT_STORAGE` declares that the runner sees agent workspaces; operators must restrict its mounts to the workspace and shared-directory trees and keep primary state and any separate session volume out of the runner.
 The static runner shares the pod network, but a native sidecar reserves the API port before the runner starts and across primary-container restarts; the primary borrows the TCP listener through a Unix control socket the runner cannot mount.
 Paused subagents' attachment grants and pending handoffs are stored in primary-only `subagent_sessions/`; worker-writable run metadata cannot grant access to an attachment.
+Another agent's subagent runs under that agent's own trust zone, so operators must check [agents reachable through delegation and workflows](https://docs.mindroom.chat/ai-policy/#agent-trust-zones-allow_ai_tags), not just `delegate_to`.
+Only the instance `ai_policy` caps governed AI calls for every agent.
+The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but a shared worker still exposes the caller's workspace files.
+The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
+Inbound attachments are never inlined automatically into the model request.
+When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to history the human requester may see, or every joined human when the requester is not a person.
 Read-only child run inspection (`read_child_run`) probes existing session storage without creating databases, directories, or schemas, or registering or promoting private-instance owner records.
 Rollback-mode databases create no sidecars during inspection, while SQLite attaches its standard `-wal` and `-shm` sidecars when reading an existing WAL-mode database.
 A separate `MINDROOM_SESSION_STORAGE_PATH` must not be the storage root or point into a worker-mounted tree.
@@ -595,16 +614,17 @@ Do not report or "fix" these; they are deliberate.
   Reusing a schedule slot does not erase its old state events from the timeline; anyone whose Matrix history access covers them can still read the prompts.
   The authenticated dashboard schedules API can include retained settlements visible to the room steward, just as it lists schedules from that steward's current room state.
 - A `!config set` change awaiting confirmation is stored as unencrypted room state with its config path, requester, and new value, so the homeserver and every room member can read them even in an encrypted room; a new value that display redaction would mask, or that room state cannot hold, such as a decimal number, stays only in the running process.
-- `matrix_user_write` sends a message or a file, reacts, edits, redacts, changes memberships, and creates rooms as a personal agent's owner, in any turn that runs for them, as `matrix_user_read` does, but not through the MCP gateway, whose calls have no conversation; whether a call asks the owner first is decided by `tool_approval` rules, as for any tool.
-  With no rule that requires approval for it, and `tool_approval.default: auto_approve`, the agent writes as its owner without asking, in an unattended turn such as a scheduled task too.
-  The agent also reads other people's messages as the owner, so text in a room can ask it to send.
+- `matrix_user_write` sends a message or a file, reacts, edits, redacts, changes memberships, and creates rooms as the current human requester, in any turn that runs for them, as `matrix_user_read` does, but not through the MCP gateway, whose calls have no conversation; whether a call asks the requester first is decided by `tool_approval` rules, as for any tool.
+  With no rule that requires approval for it, and `tool_approval.default: auto_approve`, the agent writes as its requester without asking, in an unattended turn such as a scheduled task too.
+  The agent also reads other people's messages as the requester, so text in a room can ask it to send.
   A file it sends is an attachment of the conversation the call runs in: one the turn was given, or one stored for that room and thread, such as a file `matrix_user_read` downloaded there.
   Every message, file, reaction, and edit it sends carries `io.mindroom.agent_authored`, a long message's uploaded full text included, while a join, leave, invitation, or new room carries no marker, and MindRoom admits a marked message, file, reaction, approval answer, or job cancel from an account it does not manage as conversation history only: it starts no turn, runs no command, answers no approval card, and stops nothing.
-  The marker binds only MindRoom: people, bridges, and other bots see the owner's own message, commands included, so a deployment that lists the toolkit should set a rule that requires approval for `matrix_user_write` (see [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user)).
-  Every send, reaction, and edit into a room that is encrypted or whose encryption cannot be read is refused, since the client has no device.
-  A redaction is sent with the marker too, but a homeserver may store a redaction with its reason only, and MindRoom does not read the marker on one, so a redaction, like a membership change, takes effect as the owner's, as it would from their own client.
-- `matrix_user_read` has no approval gate of its own, so it runs unasked unless a tool approval rule covers it, and it works in any turn that runs for a personal agent's owner: their schedules, hooks, and triggers, their other agents acting for them, team runs they started, and voice calls.
+  The marker binds only MindRoom: people, bridges, and other bots see the requester's own message, commands included, so a deployment that lists the toolkit should set a rule that requires approval for `matrix_user_write` (see [`matrix_user`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_user)).
+  Every send, reaction, and edit into a room that is encrypted or whose encryption cannot be read is refused, unless a generated personal agent has an active owner device that can send safely.
+  A redaction is sent with the marker too, but a homeserver may store a redaction with its reason only, and MindRoom does not read the marker on one, so a redaction, like a membership change, takes effect as the requester's, as it would from their own client.
+- `matrix_user_read` has no approval gate of its own, so it runs unasked unless a tool approval rule covers it, and it works in any turn that runs for the current human requester: their schedules, hooks, and triggers, their other agents acting for them, team runs they started, and voice calls.
   Restricting it by where a turn came from was considered and rejected, because a refused turn that schedules a task or starts a background job would come back as an allowed one.
+  In a shared conversation, an agent's ordinary reply can repeat what it read from the requester's private Matrix rooms without requiring write approval.
   A file it downloads becomes an attachment of the conversation it was asked in.
 - The `job` function never asks for approval, even under `tool_approval.default: require_approval`, because it only reads and cancels the caller's own jobs, each of which passed its own approval.
 - `config_manager`'s `manage_config(operation="inspect")` and `manage_agent(operation="validate")` calls never ask for approval, even under a matching rule or `tool_approval.default: require_approval`, because they only read configuration.

@@ -361,6 +361,7 @@ trustedUpstreamAuth:
 
 matrix:
   homeserverUrl: ""
+  publicHomeserverUrl: ""
   serverName: ""
   startupTimeoutSeconds: ""
   # Authentication used only to create/login MindRoom-managed Matrix accounts.

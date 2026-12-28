@@ -10,7 +10,9 @@ import time
 from collections import Counter, defaultdict
 from contextvars import Context
 from dataclasses import dataclass, field, replace
+from math import ceil
 from typing import TYPE_CHECKING, Literal
+from zlib import crc32
 
 import nio
 
@@ -314,7 +316,12 @@ class MatrixHttpReceiver:
                 code = (
                     "overloaded" if reason in {"rate_limited_global", "rate_limited_user_inflight"} else "rate_limited"
                 )
-                self._notice(event, pin, target, request_id, code)
+                retry_after_ms = _RETRY_AFTER_MS
+                if reason == "rate_limited_user_window":
+                    # Spread simultaneous retries without tracking refused requests.
+                    wait_ms = ceil(admission.user_window_wait_seconds(pin.user_id) * 1000)
+                    retry_after_ms = max(1, wait_ms + crc32(request_id.encode()) % 250)
+                self._notice(event, pin, target, request_id, code, retry_after_ms=retry_after_ms)
             return None
 
         slot = admission.active[key]
@@ -327,7 +334,7 @@ class MatrixHttpReceiver:
             if hello is not None:
                 return ("ok", "") if await self._hello(event, pin, target, hello, admission) else None
             response, route = await self._request(event, pin, target, request_id, received)
-            # After handoff, the durable Matrix transport owns delivery.
+            # A client cancel event only stops the read, not a reply already being sent.
             target._read_tasks.pop(read_key, None)
             await self._reply(event, pin, response)
             return (f"{response.status // 100}xx", route) if response.status is not None else None
@@ -423,6 +430,7 @@ class MatrixHttpReceiver:
             pin,
             event_type=HTTP_HELLO_RESPONSE_TYPE,
             content=response.to_content(),
+            volatile=True,
         )
         if admission is target.fallback_hello_admission:
             # Other bots' syncs can deliver the same probe after this reservation is released.
@@ -567,7 +575,13 @@ class MatrixHttpReceiver:
         response: HttpMatrixResponse,
     ) -> None:
         self._check_sender(event, pin)
-        await send_encrypted_to_device(self.client, pin, event_type=HTTP_RESPONSE_TYPE, content=response.to_content())
+        await send_encrypted_to_device(
+            self.client,
+            pin,
+            event_type=HTTP_RESPONSE_TYPE,
+            content=response.to_content(),
+            volatile=True,
+        )
 
     def _notice(
         self,
@@ -576,10 +590,12 @@ class MatrixHttpReceiver:
         target: MatrixHttpTarget,
         request_id: str,
         code: str,
+        *,
+        retry_after_ms: int,
     ) -> None:
         async def send() -> None:
             async with asyncio.timeout(5):
-                await self._reply(event, pin, _error(target, request_id, code, retry_after_ms=_RETRY_AFTER_MS))
+                await self._reply(event, pin, _error(target, request_id, code, retry_after_ms=retry_after_ms))
 
         target.send_notice(send, start_task=self.start_task)
 

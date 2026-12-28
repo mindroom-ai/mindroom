@@ -1,12 +1,15 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Copy, ExternalLink } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ConnectionIcon } from "./ConnectionIcon";
 import { ConnectionUsage } from "./ConnectionUsage";
-import { ConnectionsExternalLink } from "./ConnectionsLink";
+import { DeviceCode } from "./DeviceCode";
+import {
+  replaceDeviceLoginRequest,
+  useDeviceLoginStatus,
+} from "./useDeviceLoginStatus";
 import { errorText, HttpStatusError, type requestConnection } from "./request";
 import { StatusLabel } from "./ToolRow";
 import type {
@@ -28,70 +31,6 @@ export type UpdateAccount = (
 
 function refreshUnavailable(cause: unknown) {
   return cause instanceof HttpStatusError && [404, 405].includes(cause.status);
-}
-
-function DeviceCode({
-  challenge,
-  onCancel,
-  disabled,
-}: {
-  challenge: ModelAccountChallenge;
-  onCancel: () => void;
-  disabled: boolean;
-}) {
-  const [feedback, setFeedback] = useState("");
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(challenge.user_code);
-      setFeedback("Copied");
-    } catch {
-      setFeedback("Copy the code manually.");
-    }
-  };
-  return (
-    <div className="space-y-2 border-t pt-3">
-      <p className="text-sm text-muted-foreground">
-        Copy the code, then enter it on the OpenAI sign-in page.
-      </p>
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/50 py-1 ps-3 pe-1">
-        <code
-          dir="ltr"
-          className="min-w-0 flex-[1_1_6rem] select-all font-mono text-lg font-semibold wrap-anywhere"
-        >
-          {challenge.user_code}
-        </code>
-        <Button
-          variant="outline"
-          className="h-auto min-h-11 max-w-full gap-2 whitespace-normal"
-          onClick={() => void copy()}
-        >
-          <Copy className="size-4 shrink-0" aria-hidden="true" /> Copy code
-        </Button>
-      </div>
-      <Button
-        asChild
-        className="h-auto min-h-11 w-full gap-2 rounded-xl bg-primary px-3 whitespace-normal text-primary-foreground hover:bg-primary/90"
-      >
-        <ConnectionsExternalLink url={challenge.verification_url}>
-          Open OpenAI sign-in{" "}
-          <ExternalLink className="size-4 shrink-0" aria-hidden="true" />
-        </ConnectionsExternalLink>
-      </Button>
-      <div className="flex flex-wrap items-center justify-between gap-x-2">
-        <p role="status" className="text-sm text-muted-foreground">
-          Waiting for sign-in… {feedback}
-        </p>
-        <Button
-          variant="ghost"
-          className="min-h-11"
-          disabled={disabled}
-          onClick={onCancel}
-        >
-          Cancel
-        </Button>
-      </div>
-    </div>
-  );
 }
 
 export function ModelAccountRow({
@@ -145,10 +84,7 @@ export function ModelAccountRow({
 
   async function run(action: Action) {
     stopAllowanceCheck();
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    const { signal } = controller;
+    const { signal } = replaceDeviceLoginRequest(request);
     setError(null);
     setBusy(action);
     try {
@@ -192,8 +128,6 @@ export function ModelAccountRow({
       if (!signal.aborted) setBusy(null);
     }
   }
-
-  useEffect(() => () => request.current?.abort(), []);
 
   // Pending sign-in suppresses an entry check, but clearing it on Cancel must not trigger one.
   const signInPending = pending !== null;
@@ -246,39 +180,40 @@ export function ModelAccountRow({
   ]);
 
   const retryStatus = error?.retryStatus ?? false;
-  useEffect(() => {
-    if (busy || (!refresh && !pending)) return;
-    const controller = new AbortController();
-    request.current = controller;
-    const { signal } = controller;
-    async function fetchStatus() {
-      if (!shared && refresh === "manual") {
-        try {
-          return await send<ModelAccount | undefined>(
-            `${codexPath}/refresh`,
-            signal,
-            "POST",
-            { force: true },
-          );
-        } catch (cause) {
-          if (!refreshUnavailable(cause)) throw cause;
+  const pendingId = pending?.login_id;
+  const readStatus = useCallback(
+    async (signal: AbortSignal): Promise<boolean> => {
+      async function fetchStatus() {
+        if (!shared && refresh === "manual") {
+          try {
+            return await send<ModelAccount | undefined>(
+              `${codexPath}/refresh`,
+              signal,
+              "POST",
+              {
+                force: true,
+              },
+            );
+          } catch (cause) {
+            if (!refreshUnavailable(cause)) throw cause;
+          }
         }
+        if (signal.aborted) return;
+        const { accounts } = await send<ModelAccountsResponse<Account>>(
+          path,
+          signal,
+        );
+        return accounts.find((row) => row.connection === connection);
       }
-      if (signal.aborted) return;
-      const { accounts } = await send<ModelAccountsResponse<Account>>(
-        path,
-        signal,
-      );
-      return accounts.find((row) => row.connection === connection);
-    }
-    async function readStatus() {
       try {
         const next = await fetchStatus();
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         // A whole-list response can be stale for a sibling with a concurrent action. Only update this row.
         updateAccount(connection, () => next ?? null);
         const settledLogin =
-          !refresh && next?.challenge?.status !== "pending" ? pending : null;
+          !refresh && next?.challenge?.status !== "pending"
+            ? pendingId
+            : undefined;
         // A manual refresh can see a different login with identical status.
         if (!shared && (refresh === "manual" || settledLogin)) {
           onInvalidateUsage();
@@ -288,8 +223,9 @@ export function ModelAccountRow({
             next?.connected &&
             (!next.challenge || next.challenge.status === "completed")
           )
-            setCompletedLogin(settledLogin.login_id);
+            setCompletedLogin(settledLogin);
         }
+        return next?.challenge?.status === "pending";
       } catch (cause) {
         if (!signal.aborted)
           setError({
@@ -299,29 +235,26 @@ export function ModelAccountRow({
       } finally {
         if (!signal.aborted) setRefresh(false);
       }
-    }
-    // The server snapshot decides whether sign-in completed or expired.
-    let poll: number | undefined;
-    if (refresh) void readStatus();
-    else if (!retryStatus)
-      poll = window.setTimeout(() => void readStatus(), 2500);
-    return () => {
-      window.clearTimeout(poll);
-      controller.abort();
-    };
-  }, [
-    busy,
-    codexPath,
-    connection,
-    onInvalidateUsage,
-    path,
-    pending,
-    refresh,
-    retryStatus,
-    send,
-    shared,
-    updateAccount,
-  ]);
+      return false;
+    },
+    [
+      codexPath,
+      connection,
+      onInvalidateUsage,
+      path,
+      pendingId,
+      refresh,
+      send,
+      shared,
+      updateAccount,
+    ],
+  );
+  // The server snapshot decides whether sign-in completed or expired.
+  useDeviceLoginStatus(
+    request,
+    readStatus,
+    !busy && (refresh ? "now" : pending && !retryStatus ? "poll" : false),
+  );
 
   const refreshStatus = () => {
     stopAllowanceCheck();
@@ -445,7 +378,8 @@ export function ModelAccountRow({
           {pending && (
             <DeviceCode
               key={pending.login_id}
-              challenge={pending}
+              code={pending.user_code}
+              url={pending.verification_url}
               disabled={buttonProps.disabled}
               onCancel={() => void run("cancel")}
             />

@@ -16,6 +16,7 @@ import nio
 from nio.api import RelationshipType
 
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
+from mindroom.custom_tools.ui_destinations import search_ui_destinations, validate_ui_destination
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.file_access import resolve_agent_file
 from mindroom.logging_config import get_logger
@@ -32,31 +33,23 @@ from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix_content_keys import UI_ACTION_CONTENT_KEY
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.reply_scope import current_span
-from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import turn_restrictions_from_trusted_content
+from mindroom.worker_computer.provider import worker_computer_provider
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection
+    from collections.abc import Awaitable, Callable, Collection, Mapping
     from pathlib import Path
 
     from mindroom.config.models import FileAccess
+    from mindroom.custom_tools.ui_destinations import ValidatedDestination
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = ["ChatUITools", "show_computer_once"]
 
-_SettingsSection = Literal[
-    "general",
-    "account",
-    "notifications",
-    "devices",
-    "emojis-stickers",
-    "developer",
-    "about",
-]
-_SidePanel = Literal["members", "computer"]
 # The libraries MindRoom Chat serves to canvas pages itself.
 _CanvasLibrary = Literal["chartjs", "d3", "mermaid", "katex"]
 
@@ -102,9 +95,10 @@ _CANVAS_EXAMPLES_HINT = (
     "When explaining something users could better understand by experimenting, "
     "embed interactive examples directly alongside the explanation using `show_canvas`."
 )
-# Added only when the agent has both show_canvas and open_panel.
+# Added only when the agent is offered both show_canvas and open_ui.
 _REAL_WEBSITE_HINT = (
-    "To show a real website, open it in your worker browser (first call shows the Computer panel); a canvas cannot."
+    "To show a real website, open it in your worker browser (first call shows the Computer panel if available); "
+    "a canvas cannot."
 )
 # Only for agents whose operator says the user's Chat allows libraries; where it does not, such pages break.
 _CANVAS_LIBRARIES_HINT = (
@@ -215,7 +209,7 @@ class ChatUITools(Toolkit):
         self._file_access = file_access
         self._canvas_libraries = enable_canvas_libraries
         self._canvas_remote_assets = enable_canvas_remote_assets
-        tools: list[Callable[..., Awaitable[str]]] = [self.open_settings, self.open_panel]
+        tools: list[Callable[..., Awaitable[str]]] = [self.find_ui, self.open_ui]
         # Canvases are opt-in, like Chat's own switch, so existing chat_ui agents do not send pages
         # their users' clients refuse to show.
         if enable_show_canvas:
@@ -223,9 +217,11 @@ class ChatUITools(Toolkit):
         super().__init__(name="chat_ui", tools=tools)
 
     def offered_function(self, function: ToolFunction) -> ToolFunction:
-        """Allow redirecting canvas state reads while keeping UI actions lean."""
+        """Offer scheduler rejection checks and redirected canvas state reads."""
         if function.name == "read_canvas_state":
             return replace(function, offer_output_path=True)
+        if function.name == "open_ui":
+            return replace(function, scheduled_call_rejection=self._scheduled_destination_rejection)
         return function
 
     @property
@@ -237,18 +233,20 @@ class ChatUITools(Toolkit):
         """Return cross-function Chat UI rules and enabled dynamic hints for ``function_names``."""
         enabled = set(function_names)
         lines: list[str] = []
+        if "find_ui" in enabled:
+            lines.append("Use find_ui to include copyable in-app links in ordinary replies.")
         if "show_canvas" in enabled:
             lines.append(_CANVAS_EXAMPLES_HINT)
-        if {"show_canvas", "open_panel"} <= enabled:
-            lines.append(_REAL_WEBSITE_HINT)
-        # Remote assets include the library source, and the libraries hint says no other source works.
-        if "show_canvas" in enabled and self._canvas_remote_assets:
-            lines.append(_CANVAS_REMOTE_ASSETS_HINT)
-        elif "show_canvas" in enabled and self._canvas_libraries:
-            lines.append(_CANVAS_LIBRARIES_HINT)
-        if not lines:
-            return _CHAT_UI_INSTRUCTIONS
-        return "\n".join([_CHAT_UI_INSTRUCTIONS, *(f"- {line}" for line in lines)])
+            if "open_ui" in enabled:
+                lines.append(_REAL_WEBSITE_HINT)
+            if "read_canvas_state" in enabled:
+                lines.append("Use read_canvas_state to read state from canvases shown with share_state=true.")
+            # Remote assets include the library source, and the libraries hint says no other source works.
+            if self._canvas_remote_assets:
+                lines.append(_CANVAS_REMOTE_ASSETS_HINT)
+            elif self._canvas_libraries:
+                lines.append(_CANVAS_LIBRARIES_HINT)
+        return "\n- ".join([_CHAT_UI_INSTRUCTIONS, *lines])
 
     @staticmethod
     def _payload(status: str, **fields: object) -> str:
@@ -355,19 +353,6 @@ class ChatUITools(Toolkit):
         }
 
     @classmethod
-    async def _send_action(
-        cls,
-        action: Literal["open_settings", "open_panel"],
-        body: str,
-        **action_fields: object,
-    ) -> str:
-        validated = cls._validated_context(action)
-        if isinstance(validated, str):
-            return validated
-        context, requester_id = validated
-        return await cls._send_validated_action(context, requester_id, action, body, action_fields)
-
-    @classmethod
     async def _send_validated_action(
         cls,
         context: ToolRuntimeContext,
@@ -435,12 +420,8 @@ class ChatUITools(Toolkit):
             ),
         )
 
-    async def _show_computer(self) -> str:
-        """Send the show_computer notice for open_panel(panel='computer'), at most once per reply."""
-        validated = self._validated_context("show_computer")
-        if isinstance(validated, str):
-            return validated
-        context, requester_id = validated
+    async def _show_computer(self, context: ToolRuntimeContext, requester_id: str) -> str:
+        """Send an explicit request for the agent's worker computer at most once per reply."""
         notice = _computer_notice(context, requester_id)
         async with notice.lock:
             if notice.delivered and context.correlation_id is not None and notice.reply == context.correlation_id:
@@ -452,31 +433,109 @@ class ChatUITools(Toolkit):
                 )
             return await _send_computer_notice(context, requester_id, notice)
 
-    async def open_settings(self, section: _SettingsSection = "general") -> str:
-        """Open MindRoom Chat Settings at one section. Changes no setting (user decides). Success = request sent, not opened."""
-        return await self._send_action(
-            "open_settings",
-            f"Open Settings ({section}) in MindRoom Chat.",
-            section=section,
-        )
-
-    async def open_panel(self, panel: _SidePanel = "members") -> str:
-        """Show a MindRoom Chat side panel: computer or members.
-
-        computer: live worker browser view (browser_read/browser_control target=host); user may take control (e.g. login), blocking your browser calls until handback. Never navigates, takes control, or opens the user's browser. First live host call (browser_control, browser_read page view, or browser_mcp) auto-shows it; reopen only in a later reply (max 1/reply). members: room people/agents. Success = request sent, not opened.
+    @tool(offer_background_after=False, read_only=True)
+    async def find_ui(self, query: str = "", kind: str | None = None, limit: int = 10) -> str:
+        """Find Chat destinations and ready-to-use Markdown links, e.g. for Connections models. Does not open anything.
 
         Args:
-            panel: computer (worker browser) or members (default).
+            query: Words or a destination ID.
+            kind: Filter by destination kind.
+            limit: Maximum matches (1 to 25).
 
         """
-        if panel == "computer":
-            # Chat reads the Computer panel request as its own show_computer wire action.
-            return await self._show_computer()
-        return await self._send_action(
-            "open_panel",
-            "Open the Members panel in MindRoom Chat.",
-            panel=panel,
+        context = get_tool_runtime_context()
+        matches = search_ui_destinations(
+            query,
+            kind=kind,
+            limit=limit,
+            room_id=context.room_id if context is not None else None,
+            thread_id=context.resolved_thread_id if context is not None else None,
         )
+        return self._payload("ok", action="find_ui", **matches)
+
+    @tool(offer_background_after=False)
+    async def open_ui(self, destination: str, params: dict[str, str] | None = None) -> str:
+        """Request a Chat view without changing settings. Success means sent, not opened.
+
+        Common IDs: settings/account, connections/models, room/panel/members, room/panel/computer.
+        The first live worker browser call shows Computer if available; reopen only in a later reply.
+        If the user has control, wait for handback.
+
+        Args:
+            destination: Chat destination ID, not a URL.
+            params: Optional string parameters.
+
+        """
+        try:
+            resolved = validate_ui_destination(destination, params)
+        except ValueError as exc:
+            return self._payload("error", action="open_ui", message=str(exc))
+
+        action = resolved.wire.legacy_action if resolved.wire is not None else "open_destination"
+        validated = self._validated_context(action)
+        if isinstance(validated, str):
+            return validated
+        context, requester_id = validated
+        values = self._destination_params_for_context(resolved, context)
+        if isinstance(values, str):
+            return self._payload("error", action="open_ui", message=values)
+        if action == "show_computer":
+            return await self._show_computer(context, requester_id)
+        body, action_fields = self._destination_notice(resolved, values)
+        return await self._send_validated_action(context, requester_id, action, body, action_fields)
+
+    @staticmethod
+    def _scheduled_destination_rejection(
+        context: ToolRuntimeContext,
+        arguments: Mapping[str, object],
+    ) -> str | None:
+        try:
+            resolved = validate_ui_destination(arguments.get("destination"), arguments.get("params"))
+        except ValueError as exc:
+            return str(exc).removesuffix(".")
+        values = ChatUITools._destination_params_for_context(resolved, context)
+        return values.removesuffix(".") if isinstance(values, str) else None
+
+    @staticmethod
+    def _destination_params_for_context(
+        resolved: ValidatedDestination,
+        context: ToolRuntimeContext,
+    ) -> dict[str, str] | str:
+        values = dict(resolved.params)
+        if resolved.scope == "room":
+            for key, identity in (("room", context.room_id), ("thread", context.resolved_thread_id)):
+                if key in values and values.pop(key) != identity:
+                    return f"Destination must use the current {key}."
+        if resolved.destination == "room/panel/computer":
+            if "agent" in values and values["agent"] not in {context.agent_name, context.client.user_id}:
+                return "Only this agent's Computer panel can be opened."
+            if worker_computer_provider(context.agent_name, context.current_config, context.runtime_paths) is None:
+                return "This agent has no Computer panel."
+        return values
+
+    @staticmethod
+    def _destination_notice(
+        resolved: ValidatedDestination,
+        values: dict[str, str],
+    ) -> tuple[str, dict[str, object]]:
+        # LEGACY_COMPAT: Retain v1 notices accepted by Chat clients predating open_destination.
+        # Legacy format: section/panel fields and a dedicated Computer action from Chat's immutable v1 protocol.
+        # Last legacy release: v2026.12.720 is the latest backend tag before the destination implementation.
+        # Handling: use only the exact legacy action and value declared for the resolved destination.
+        # Coverage: tests/test_chat_ui_contract_fixture.py and tests/test_chat_ui_tools.py.
+        wire = resolved.wire
+        if wire is not None and wire.legacy_field is not None:
+            value = wire.legacy_value
+            body = (
+                f"Open Settings ({value}) in MindRoom Chat."
+                if wire.legacy_action == "open_settings"
+                else "Open the Members panel in MindRoom Chat."
+            )
+            return body, {wire.legacy_field: value}
+        action_fields: dict[str, object] = {"destination": resolved.destination}
+        if values:
+            action_fields["params"] = values
+        return f"Open {resolved.title} in MindRoom Chat.", action_fields
 
     async def show_canvas(
         self,
@@ -505,7 +564,7 @@ class ChatUITools(Toolkit):
         Vars (--mr-*, e.g. var(--mr-bg)): bg, surface, surface-raised, border, text, text-muted, accent, accent-text, success, warning, danger, radius, font; window.mindroom.colorScheme (light|dark).
 
         Submit & state: nothing reaches you until commit via window.mindroom.submit(data, {label: "short summary"}) (<512KB JSON; decimals as text) or <form data-mindroom-label="...">. User confirms before Canvas response (<canvas_event_id>, revision <event_id>): <label> + JSON (older = earlier) or Canvas error (<canvas_event_id>, revision <event_id>): + lines.
-        Auto-persist inputs/selects/textareas via stable id/name (not type=password/hidden/autocomplete="off"; rename id if meaning changes; redraw on restored input). Other state: call window.mindroom.saveState(v) on change (<=256K chars JSON; larger throws); restore from window.mindroom.state on load (undefined if unset; read defensively). Device-local (100 recent) unless share_state=true (at creation; user notified; room-readable via read_canvas_state without submit; no secrets).
+        Auto-persist inputs/selects/textareas via stable id/name (not type=password/hidden/autocomplete="off"; rename id if meaning changes; redraw on restored input). Other state: call window.mindroom.saveState(v) on change (<=256K chars JSON; larger throws); restore from window.mindroom.state on load (undefined if unset; read defensively). Device-local (100 recent) unless share_state=true (at creation; user notified; room-readable without submit; no secrets).
 
         path reads immediately: call ONLY after file writes finish, never in parallel. Success = request sent, not opened/answered.
 
@@ -514,7 +573,7 @@ class ChatUITools(Toolkit):
             html: Inline HTML; pass html or path, never both (one required on update).
             path: Workspace HTML path instead of html; finish writes first (one required on update).
             canvas_event_id: Original $ID in this conversation to replace in place; still needs html or path, cannot reopen unchanged.
-            share_state: Expose state to read_canvas_state (on create; kept on update).
+            share_state: Share state with the room (on create; kept on update).
             inline: Show inline vs side panel (on create; kept on update).
             raw: Omit Chat styles/vars (per revision; re-pass on update).
             width: Target width px, 320-2560 (per revision; panel uses own).

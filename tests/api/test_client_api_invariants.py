@@ -278,6 +278,7 @@ def test_scope_identity_rejects_non_instances(forgery: object) -> None:
     )
 
 
+@pytest.mark.usefixtures("fake_plain_member_reads")
 def test_scope_identity_keeps_route_authorization_and_bearer_revocation(tmp_path: Path) -> None:
     """Olm identifies the same Matrix user; membership, per-agent grants and bearer revocation are unchanged."""
     room = _Room(
