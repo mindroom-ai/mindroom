@@ -80,7 +80,7 @@ def scope_history_messages(
 
     ``runs`` are the session's runs in stored order. The two limits are the request's own, which a replay plan may
     narrow from the configured policy. The run limit applies before the message limit, which counts only messages that
-    replay; a tool result whose call the message limit cut off is dropped, since it cannot replay without that call.
+    replay; leading tool results and their media follow-ups are dropped when the window cuts off their calls.
     Turn context (``is_turn_context=True``) replays where it was sent, except under a message limit, which counts
     conversation only. Continuation notices, context meters, and compaction status notices stay in place in that window
     without taking a slot, as does the marked stem preceding a scope summary if the window still starts there.
@@ -113,7 +113,8 @@ def _project_history(
     if num_history_messages is not None:
         conversation = [index for index, message in enumerate(selected) if not message.is_turn_context]
         newest = conversation[-num_history_messages:] if num_history_messages > 0 else []
-        newest = list(dropwhile(lambda index: selected[index].role == "tool", newest))
+        # Resuming approval can put a tool result after the batch's media follow-up.
+        newest = list(dropwhile(lambda i: selected[i].role == "tool" or is_media_follow_up(selected[i]), newest))
         keep_stem = num_history_messages > 0 and len(newest) == len(conversation)
         stem = list(takewhile(summary_follows, selected)) if keep_stem else []
         window = selected[max(len(stem), newest[0]) :] if newest else []
