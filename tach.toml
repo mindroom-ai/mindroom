@@ -296,27 +296,6 @@ expose = [
 ]
 
 [[modules]]
-path = "mindroom.agent_cli.events"
-depends_on = [
-    "mindroom.tool_system.context_bound_streams",
-    "mindroom.llm",
-]
-visibility = [
-    "mindroom.agent_cli.turn",
-    "mindroom.ai",
-    "mindroom.agent_cli.cli_approval_recovery",
-    "mindroom.agent_cli.cli_approval_waits",
-]
-
-[[interfaces]]
-from = ["mindroom.agent_cli.events"]
-expose = [
-    "emit_cli_suspension",
-    "emit_cli_tool_event",
-    "stream_cli_events",
-]
-
-[[modules]]
 path = "mindroom.agent_cli.json_io"
 depends_on = ["mindroom.json_utils"]
 visibility = [
@@ -475,7 +454,7 @@ depends_on = [
     "mindroom.config.tool_aliases",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.approval",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.json_io",
     "mindroom.agent_cli.projection",
     "mindroom.agent_cli.protocol",
@@ -1016,7 +995,7 @@ depends_on = [
     "mindroom.tool_system.events",
     "mindroom.tool_system.runtime_context",
     "mindroom.agent_cli.cli_shell_agent",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.minimal_agent",
     "mindroom.turn_model",
@@ -10905,6 +10884,32 @@ visibility = [
 ]
 
 [[modules]]
+path = "mindroom.tool_system.cli_events"
+depends_on = [
+    "mindroom.tool_system.context_bound_streams",
+    "mindroom.llm",
+]
+visibility = [
+    "mindroom.tool_jobs.execution",
+    "mindroom.secret_request_cards",
+    "mindroom.agent_cli.turn",
+    "mindroom.ai",
+    "mindroom.agent_cli.cli_approval_recovery",
+    "mindroom.agent_cli.cli_approval_waits",
+]
+
+[[interfaces]]
+from = ["mindroom.tool_system.cli_events"]
+expose = [
+    "cli_call_excluded_from_reply",
+    "discard_pending_cli_handoff",
+    "emit_cli_suspension",
+    "emit_cli_tool_event",
+    "managed_shell_events",
+    "stream_cli_events",
+]
+
+[[modules]]
 path = "mindroom.tool_system.context_bound_streams"
 depends_on = ["mindroom.background_tasks"]
 visibility = [
@@ -10916,7 +10921,7 @@ visibility = [
     "mindroom.teams",
     "mindroom.teams.runtime",
     "mindroom.agent_cli.cli_approval_recovery",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.turn",
     "mindroom.ai",
     "mindroom.response_turn",
@@ -11395,6 +11400,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.secret_request_cards"
 depends_on = [
+    "mindroom.tool_system.cli_events",
     "mindroom.background_tasks",
     "mindroom.matrix.authenticated_user",
     "mindroom.active_runs",
@@ -16904,6 +16910,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_jobs.execution"
 depends_on = [
+    "mindroom.tool_system.cli_events",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.state",
     "mindroom.custom_tools.subagent_parent",
@@ -17123,7 +17130,7 @@ depends_on = [
     "mindroom.turn_origin",
     "mindroom.turn_restrictions",
     "mindroom.agent_cli.session",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.projection",
     "mindroom.approval.tool_owners",
@@ -18034,7 +18041,7 @@ path = "mindroom.agent_cli.cli_approval_waits"
 depends_on = [
     "mindroom.reply_scope",
     "mindroom.active_runs",
-    "mindroom.agent_cli.events",
+    "mindroom.tool_system.cli_events",
     "mindroom.agent_cli.lifetime",
     "mindroom.approval.continuation_rules",
     "mindroom.approval.failure",

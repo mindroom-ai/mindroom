@@ -2049,7 +2049,15 @@ class ToolJobRuntime:
         raw_progress = None if entry.progress is None else entry.progress.read()
         return await run_blocking_until_complete(_copy_display_job, self._snapshot_fields(entry), raw_progress)
 
-    async def _unclaimed_wait(self, entry: _Entry, *, readable: bool) -> _JobWait:
+    async def _unclaimed_wait(
+        self,
+        entry: _Entry,
+        *,
+        readable: bool,
+        on_release: Callable[[], None] | None,
+    ) -> _JobWait:
+        if on_release is not None and not entry.job.is_terminal:
+            on_release()
         job = await self._snapshot(entry)
         if readable:
             return _JobWait(job)
@@ -2184,6 +2192,7 @@ class ToolJobRuntime:
         pause_on_human_wait: Callable[[], AbstractContextManager[None]] | None = None,
         after_revision: int | None = None,
         release: asyncio.Event | None = None,
+        on_release: Callable[[], None] | None = None,
         has_unnoticed_endings: Callable[[tuple[BackgroundJob, ...]], bool] | None = None,
         room_endings: Callable[[], Awaitable[tuple[BackgroundJob, ...]]] | None = None,
     ) -> _JobWait:
@@ -2195,6 +2204,7 @@ class ToolJobRuntime:
         during this wait. A default service wait also gives the initial approval check its own ``approval_timeout``
         so the zero work budget cannot detach the caller before policy is evaluated. ``timeout`` bounds it all.
         ``while_waiting_on`` returns early if the live reason for an ongoing human wait does not match.
+        A shell's ``on_release`` closes its foreground observation synchronously when its wait yields live work.
         """
         timeout = validate_wait_seconds(timeout, argument="wait_timeout")
         started = asyncio.get_running_loop().time()
@@ -2221,7 +2231,7 @@ class ToolJobRuntime:
                     raise ValueError(msg)
             claim = self._claim_waited_entry(entry, readable=readable, claim=claim)
             if claim is None:
-                return await self._unclaimed_wait(entry, readable=readable)
+                return await self._unclaimed_wait(entry, readable=readable, on_release=on_release)
         # A newer human message in the waiting reply's own conversation releases the wait unless the mid-turn judge
         # lets it wait; the job runs on.
         human = current_pending_human_messages()
@@ -2237,7 +2247,7 @@ class ToolJobRuntime:
                 async with self._lock:
                     _, readable = await self._waited_entry(job_id, owner, depth)
                     if not readable:
-                        return await self._unclaimed_wait(entry, readable=False)
+                        return await self._unclaimed_wait(entry, readable=False, on_release=on_release)
                     if entry.job.status in TERMINAL_STATUSES:
                         # A released claim can be taken again unless another waiter has claimed the outcome since.
                         claim = self._claim_for(entry, claim)
@@ -2287,6 +2297,8 @@ class ToolJobRuntime:
                         or (while_waiting_on is not None and awaiting and _entry_waiting_on(entry) != while_waiting_on)
                     )
                     if early or (remaining is not None and remaining <= 0):
+                        if on_release is not None:
+                            on_release()
                         reason = (
                             ("released" if early else "timeout")
                             if after_revision is not None or (release is not None and (early or not depth))

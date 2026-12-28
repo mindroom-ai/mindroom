@@ -16,7 +16,7 @@ __all__ = [
     "latest_for_delivery",
     "load",
     "newest_reply_id_for_sources",
-    "record_tool_call",
+    "record_tool_calls",
     "save",
     "tool_calls",
     "tool_calls_by_span",
@@ -222,24 +222,24 @@ def save(transaction: Transaction, principal_id: str, span: Span) -> None:
     )
 
 
-def record_tool_call(
+def record_tool_calls(
     transaction: Transaction,
     principal_id: str,
     *,
     span_id: str,
-    call_id: str,
-    entry_json: str,
+    calls: tuple[tuple[str, str], ...],
     now_ns: int,
 ) -> None:
-    """Record or update one tool call a span made, keeping when it was first recorded."""
-    transaction.execute(
-        """
-        INSERT INTO reply_tool_calls (principal_id, span_id, call_id, entry_json, recorded_at_ns)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (principal_id, span_id, call_id) DO UPDATE SET entry_json = excluded.entry_json
-        """,
-        (principal_id, span_id, call_id, entry_json, now_ns),
-    )
+    """Upsert a span's calls atomically, keeping when each was first recorded."""
+    for call_id, entry_json in calls:
+        transaction.execute(
+            """
+            INSERT INTO reply_tool_calls (principal_id, span_id, call_id, entry_json, recorded_at_ns)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (principal_id, span_id, call_id) DO UPDATE SET entry_json = excluded.entry_json
+            """,
+            (principal_id, span_id, call_id, entry_json, now_ns),
+        )
 
 
 def tool_calls(transaction: Transaction, principal_id: str, span_ids: tuple[str, ...]) -> tuple[str, ...]:

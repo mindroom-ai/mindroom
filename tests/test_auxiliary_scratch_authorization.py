@@ -12,7 +12,6 @@ import httpx
 import nio
 import pytest
 
-from mindroom.agent_cli.events import emit_cli_suspension
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_loop.spec import RunContext
@@ -46,6 +45,7 @@ from mindroom.shell.runner import ShellRunResult, run_foreground
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import AgentToolCallStep, execute_agent_tool_call
+from mindroom.tool_system.cli_events import emit_cli_suspension
 from mindroom.tool_system.invocation import run_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport, tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey

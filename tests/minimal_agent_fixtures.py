@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.agent_cli.bash import minimal_bash_toolkit
-from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
+from mindroom.agent_cli.protocol import ToolCallOperation
+from mindroom.agent_cli.shell_contract import SHELL_FUNCTION, current_agent_cli_shell_env
 from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState
 from mindroom.agent_loop.run import run_agent
@@ -32,6 +33,7 @@ from tests.support.turn_mocks import install_model_providers
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+    from uuid import UUID
 
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_loop.spec import RunContext
@@ -96,6 +98,21 @@ async def settled_receipt(owner: LiveTurnTools, call_id: str) -> dict[str, objec
     except TimeoutError:
         pytest.fail(f"Call {call_id} did not settle within {SETTLE_TIMEOUT_SECONDS} s; last receipt: {receipt}")
     return receipt
+
+
+async def settled_shell_call(owner: LiveTurnTools, window: str, call_id: UUID, command: str) -> dict[str, object]:
+    """Submit a shell call through its CLI window and return its settled receipt."""
+    await owner.operation(
+        ToolCallOperation(
+            operation="tools.call",
+            call_id=call_id,
+            toolkit="shell",
+            function=SHELL_FUNCTION,
+            arguments={"args": command},
+        ),
+        window=window,
+    )
+    return await settled_receipt(owner, str(call_id))
 
 
 PLUGIN = """from dataclasses import replace
