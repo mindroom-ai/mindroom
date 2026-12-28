@@ -1880,6 +1880,10 @@ class AgentBot:
         """Check whether the room lifecycle has positive evidence this bot should stay in a room."""
         return await self._room_lifecycle.is_room_retained(room_id)
 
+    async def wait_for_room_join_setup(self, room_id: str) -> bool:
+        """Wait out an in-progress room join without running its callbacks or changing membership."""
+        return await self._room_lifecycle.wait_for_room_join_setup(room_id)
+
     async def has_initial_room_state(self, room_id: str) -> bool:
         """Check the sending session's room readiness without waiting for a future sync."""
         session = self._ingestion_session

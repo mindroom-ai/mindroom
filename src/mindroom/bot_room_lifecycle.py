@@ -593,6 +593,14 @@ class BotRoomLifecycle:
         lock = self._invite_join_locks.get(room_id)
         return retained and (lock is None or not lock.locked())  # A listed join may still be validating its parent.
 
+    async def wait_for_room_join_setup(self, room_id: str) -> bool:
+        """Wait for invite/listed join setup, returning whether there was work to wait for."""
+        lock = self._invite_join_locks.get(room_id)
+        if lock is None or not lock.locked():
+            return False
+        async with lock:
+            return True
+
     async def _room_cleanup_plan(self, joined_at_setup: set[str] | None) -> tuple[list[str], set[str]]:
         """Separate possible departures before DM filtering from positively retained rooms."""
         if self.deps.agent_name == ROUTER_AGENT_NAME:

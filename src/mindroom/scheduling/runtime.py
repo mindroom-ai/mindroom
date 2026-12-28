@@ -218,6 +218,7 @@ class ScheduledTaskRuntime:
         async def recover() -> None:
             for delay in _DISCOVERY_RETRY_DELAYS:
                 await asyncio.sleep(delay)
+                await bot.wait_for_room_join_setup(room_id)
                 if bot.client is not client or self.bots().get(bot.agent_name) is not bot:
                     return
                 if await self._restore(bot, room_id, detached=True, epoch=epoch, retrying=True) is not None:
@@ -368,9 +369,10 @@ class ScheduledTaskRuntime:
                     room = room_from_state(room_id, client.user_id, response.events)
                     if client.user_id not in room.users or client.user_id in room.invited_users:
                         return 0
-                    if not await admitted(True):
-                        # Invite setup keeps the room but blocks retention until its join callbacks return.
-                        return None if await still_current() else 0
+                    while not await admitted(True):
+                        # Join setup may have started during the read. Wait outside any schedule lock.
+                        if not await bot.wait_for_room_join_setup(room_id) or not await still_current():
+                            return 0
 
                 restored = await self._restore_tasks(bot, client, room_id, response, admitted)
                 # The strict reader marks its response; a full-state fallback already includes tags.
