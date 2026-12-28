@@ -48,7 +48,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Find or open MindRoom Chat destinations (Computer/Members panels, Settings, Connections); show interactive canvases when enabled",
+      "description": "Look here before explaining how MindRoom Chat works; open destinations (Computer/Members panels, Settings, Connections) or show canvases.",
       "display_name": "Chat UI",
       "docs_url": "https://docs.mindroom.chat/tools/chat-ui/",
       "executes_code": false,

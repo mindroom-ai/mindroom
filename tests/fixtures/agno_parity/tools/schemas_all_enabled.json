@@ -818,26 +818,26 @@
       "enable_canvas_remote_assets": true,
       "enable_show_canvas": true
     },
-    "instructions": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui to include copyable in-app links in ordinary replies.\n- When explaining something users could better understand by experimenting, embed interactive examples directly alongside the explanation using `show_canvas`.\n- To show a real website, open it in your worker browser (first call shows the Computer panel if available); a canvas cannot.\n- Use read_canvas_state to read state from canvases shown with share_state=true.\n- Canvas pages may load images, styles, fonts, media, and scripts from any https: address (e.g. real site assets); data fetches, workers, and nested frames stay blocked.",
-    "guidance": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui to include copyable in-app links in ordinary replies.\n- When explaining something users could better understand by experimenting, embed interactive examples directly alongside the explanation using `show_canvas`.\n- To show a real website, open it in your worker browser (first call shows the Computer panel if available); a canvas cannot.\n- Use read_canvas_state to read state from canvases shown with share_state=true.\n- Canvas pages may load images, styles, fonts, media, and scripts from any https: address (e.g. real site assets); data fetches, workers, and nested frames stay blocked.",
+    "instructions": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Use its guides and copyable links; if nothing fits, say you don't know rather than guessing buttons.\n- When explaining something users could better understand by experimenting, embed interactive examples directly alongside the explanation using `show_canvas`.\n- To show a real website, open it in your worker browser (first call shows the Computer panel if available); a canvas cannot.\n- Use read_canvas_state to read state from canvases shown with share_state=true.\n- Canvas pages may load images, styles, fonts, media, and scripts from any https: address (e.g. real site assets); data fetches, workers, and nested frames stay blocked.",
+    "guidance": "chat_ui only affects MindRoom Chat (never the user's computer/browser). Side panels share one slot.\n- Use find_ui before answering how MindRoom Chat works or where something is. Use its guides and copyable links; if nothing fits, say you don't know rather than guessing buttons.\n- When explaining something users could better understand by experimenting, embed interactive examples directly alongside the explanation using `show_canvas`.\n- To show a real website, open it in your worker browser (first call shows the Computer panel if available); a canvas cannot.\n- Use read_canvas_state to read state from canvases shown with share_state=true.\n- Canvas pages may load images, styles, fonts, media, and scripts from any https: address (e.g. real site assets); data fetches, workers, and nested frames stay blocked.",
     "functions": [
       {
         "name": "find_ui",
-        "description": "Find Chat destinations and ready-to-use Markdown links, e.g. for Connections models. Does not open anything.",
+        "description": "Look up how MindRoom Chat works or where something is before answering.\nUse the guides and copyable links. If nothing fits, say you don't know rather than guessing buttons.",
         "parameters": {
           "type": "object",
           "properties": {
             "query": {
               "type": "string",
-              "description": "Words or a destination ID."
+              "description": "Question, keywords, or destination ID."
             },
             "kind": {
               "type": "string",
-              "description": "Filter by destination kind."
+              "description": "Filter by destination kind without guides."
             },
             "limit": {
               "type": "integer",
-              "description": "Maximum matches (1 to 25)."
+              "description": "Maximum destinations (1 to 25)."
             }
           },
           "required": []

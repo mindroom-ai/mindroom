@@ -7,6 +7,7 @@ from importlib.resources import files
 
 import pytest
 
+from mindroom.custom_tools import ui_destinations
 from mindroom.custom_tools.ui_destinations import (
     _load_catalog,
     _parse_catalog,
@@ -29,7 +30,10 @@ def test_published_targets_and_aliases_round_trip() -> None:
                 assert validate_ui_destination(alias).destination == expected
 
 
-@pytest.mark.parametrize("defect", ["version", "duplicate", "url", "required", "regex", "enum_by", "platforms"])
+@pytest.mark.parametrize(
+    "defect",
+    ["version", "duplicate", "guide-duplicate", "url", "required", "regex", "enum_by", "platforms"],
+)
 def test_bad_publication_is_rejected(defect: str) -> None:
     """Reject a broken exporter snapshot instead of silently shipping incorrect links."""
     data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
@@ -38,6 +42,9 @@ def test_bad_publication_is_rejected(defect: str) -> None:
         data["schema_version"] = 2
     elif defect == "duplicate":
         data["destinations"].append(entry)
+    elif defect == "guide-duplicate":
+        guide = {"id": "example", "question": "What is this?", "answer": "An example.", "keywords": [], "links": []}
+        data["guides"] = [guide, guide]
     elif defect == "url":
         entry["url"] = "https://example.org/"
     elif defect == "required":
@@ -60,6 +67,7 @@ def test_bad_publication_is_rejected(defect: str) -> None:
     [
         ("notificationSound", "setting", "settings/notifications?setting=notificationSound"),
         ("messageSpacing", "setting", "settings/appearance?setting=messageSpacing"),
+        ("How do I change the message spacing in my app?", "setting", "settings/appearance?setting=messageSpacing"),
         ("room panel members", "room_panel", "room/panel/members?room=%21room%3Aexample.org&thread=%24root"),
     ],
 )
@@ -73,6 +81,109 @@ def test_discovery_returns_a_ready_to_use_link(query: str, kind: str, expected: 
     assert result["params"]
     assert is_mindroom_ui_href(result["url"])
     assert results["patterns"] == []
+
+
+@pytest.fixture
+def guide_catalog(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Use independent sample guides so the backend tests do not depend on editorial choices in Chat."""
+    guides = [
+        {
+            "id": "find-members",
+            "question": "Where are the people in a room?",
+            "answer": "Choose Members in the room header.",
+            "keywords": ["participants"],
+            "links": [{"title": "Open [Members]", "destination": "room/panel/members", "params": {}}],
+        },
+        {
+            "id": "pin-thread",
+            "question": "How do I pin a thread?",
+            "answer": "Open Thread options and choose Pin thread.",
+            "keywords": [],
+            "links": [],
+        },
+        {
+            "id": "resolve-thread",
+            "question": "How do I resolve a thread?",
+            "answer": "Open Thread options and choose Resolve.",
+            "keywords": ["done"],
+            "links": [],
+        },
+        {
+            "id": "snooze-thread",
+            "question": "How do I snooze a thread?",
+            "answer": "Open Thread options and choose Snooze.",
+            "keywords": ["hide", "later", "tomorrow"],
+            "links": [
+                {"title": "Show how", "destination": "dialog/tour", "params": {"level": "full", "step": "snooze"}},
+            ],
+        },
+    ]
+    data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    data["guides"] = guides
+    catalog = _parse_catalog(json.dumps(data))
+    monkeypatch.setattr(ui_destinations, "_load_catalog", lambda: catalog)
+    return {guide["id"]: guide["question"] for guide in guides}
+
+
+@pytest.mark.parametrize(
+    ("query", "guide_id"),
+    [
+        ("What happens to my snoozed threads?", "snooze-thread"),
+        ("What's snoozing?", "snooze-thread"),
+        ("Where in the app can I see about resolving my threads?", "resolve-thread"),
+        ("How can I hide this thread until later?", "snooze-thread"),
+        ("Can I turn on automatic translation for my thread?", None),
+    ],
+)
+def test_discovery_answers_ordinary_questions(guide_catalog: dict[str, str], query: str, guide_id: str | None) -> None:
+    """Prefer a matching guide, without treating an incidental word as a match for an unknown feature."""
+    guides = search_ui_destinations(query)["guides"]
+    if guide_id is None:
+        assert guides == []
+    else:
+        assert guides[0]["question"] == guide_catalog[guide_id]
+
+
+def test_discovery_guides_have_copyable_links_and_their_own_limit(guide_catalog: dict[str, str]) -> None:
+    """Guide links and destination links bind to the same conversation; only destinations heed limit."""
+    result = search_ui_destinations("room people", limit=1, room_id="!room:example.org", thread_id="$root")
+    assert result["guides"] == [
+        {
+            "question": guide_catalog["find-members"],
+            "answer": "Choose Members in the room header.",
+            "links": [
+                r"[Open \[Members\]](mindroom://ui/room/panel/members?room=%21room%3Aexample.org&thread=%24root)",
+            ],
+        },
+    ]
+    assert len(search_ui_destinations("thread", limit=1)["guides"]) == 3
+    assert search_ui_destinations("thread", kind="room_setting")["guides"] == []
+    assert search_ui_destinations()["guides"] == []
+
+
+@pytest.mark.parametrize(
+    ("destination", "params"),
+    [
+        ("dialog/snooze", {}),
+        ("settings/general", {}),
+        ("dialog/tour", {"level": "quick", "step": "snooze"}),
+        ("room/panel/members", {"room": "!room:example.org"}),
+    ],
+)
+def test_bad_guide_link_is_rejected(destination: str, params: dict[str, str]) -> None:
+    """Guides link to declared base destinations with valid, unbound parameters."""
+    data = json.loads(files("mindroom.custom_tools").joinpath("ui_destinations_catalog_v1.json").read_text())
+    data["guides"] = [
+        {
+            "id": "bad-guide",
+            "question": "How do I open this?",
+            "answer": "Choose the button.",
+            "keywords": [],
+            "links": [{"title": "Open", "destination": destination, "params": params}],
+        },
+    ]
+    with pytest.raises(ValueError, match="Invalid guide link"):
+        _parse_catalog(json.dumps(data))
 
 
 def test_fixed_setting_discovery_only_offers_its_value() -> None:

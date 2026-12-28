@@ -1430,6 +1430,9 @@ async def test_tool_search_avoids_chat_ui_browser_false_positives_and_finds_scre
         names = [m["name"] for m in cast("list[dict[str, str]]", (await _search(agent, noisy_word))["matches"])]
         assert "show_canvas" not in names
 
+    help_matches = (await _search(agent, "how does MindRoom Chat work"))["matches"]
+    assert help_matches[0]["name"] == "find_ui"
+
     assert _CANVAS_EXAMPLE_BULLET not in _build_prompt(agent)
     assert (await _search(agent, "show_canvas"))["instructions"]["chat_ui"].count(_CANVAS_EXAMPLE_BULLET) == 1
 
@@ -1600,7 +1603,7 @@ def test_chat_ui_instructions_name_only_the_functions_a_narrowed_agent_is_offere
     assert [function.name for function in chat_ui.functions] == expected
     for text in (_build_prompt(agent), chat_ui.guidance or ""):
         assert "chat_ui only affects MindRoom Chat" in text
-        assert ("Use find_ui to include copyable in-app links" in text) == ("find_ui" in expected)
+        assert ("Use find_ui before answering how MindRoom Chat works" in text) == ("find_ui" in expected)
         assert "a canvas cannot." not in text
         assert "https://cdn.jsdelivr.net/npm/" not in text
         assert _CANVAS_EXAMPLE_BULLET not in text
@@ -1761,6 +1764,7 @@ async def test_browser_catalog_points_at_the_deferred_chat_ui_panel(tmp_path: Pa
 
     catalog = next(block for block in agent.prompt.instructions if block.startswith("## Deferred Tools\n"))
     assert "chat_ui.open_ui" not in catalog
+    assert "before explaining how MindRoom Chat works" in catalog
     assert "Computer/Members panels, Settings, Connections" in catalog
     assert (await _search(agent, "browser"))["matches"][0]["toolkit"] == "browser"
     for query in ("computer", "members", "settings", "connections"):

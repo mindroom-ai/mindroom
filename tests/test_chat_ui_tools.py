@@ -2067,6 +2067,7 @@ async def test_find_ui_returns_room_bound_markdown_without_sending(tmp_path: Pat
     with tool_runtime_context(context):
         result = json.loads(await ChatUITools().find_ui("members", kind="room_panel", limit=1))
     assert result["status"] == "ok"
+    assert result["guides"] == []
     (match,) = result["results"]
     assert match["markdown"] == (
         f"[{match['title']}](mindroom://ui/room/panel/members?room=%21room%3Aexample.org&thread=%24root)"
