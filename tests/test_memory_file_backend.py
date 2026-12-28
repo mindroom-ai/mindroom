@@ -24,6 +24,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._semantic_file_search as semantic_file_search
 import mindroom.memory.file_backend as file_backend_module
 import mindroom.memory.functions as memory_functions
+from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeRerankerConfig, RerankerConfig
 from mindroom.config.main import Config
@@ -2208,13 +2209,12 @@ async def test_file_backend_keeps_acknowledged_append_during_edit(
     rewrite_ready = threading.Event()
     resume_rewrite = threading.Event()
     append_started = threading.Event()
-    publish = file_backend_module.atomic_write_bytes_at
     append_line = file_backend_module._append_scope_markdown_line
 
     def pause_publish(directory_fd: int, filename: str, payload: bytes, *, file_mode: int | None) -> None:
         rewrite_ready.set()
         assert resume_rewrite.wait(10), "test did not release the edit"
-        publish(directory_fd, filename, payload, file_mode=file_mode)
+        atomic_write_bytes_at(directory_fd, filename, payload, file_mode=file_mode)
 
     def observe_append(scope_path: Path, relative_path: Path, line: str, *, initial_text: bytes) -> None:
         if scope_path == workspace:
