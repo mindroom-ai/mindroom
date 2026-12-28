@@ -250,7 +250,7 @@ For example, a `[local]` agent under `purposes.embedding: [zdr]` cannot use an e
   The child gets the caller's task and messages, not its conversation history, and in standard mode recalls its own and its teams' memories when recall is enabled.
   A memory plugin may read room state through the bot running the calling turn.
   When available, `matrix_message` reads through the calling turn's bot, which is the outermost turn's bot for nested children.
-  It reads only threads visible to that bot under Matrix history rules, in the starting room or in other rooms the bot and requester share and where the child's agent admits the requester.
+  It reads only threads visible to that bot under Matrix history rules, in the starting room, in other rooms the bot and requester share and where the child's agent admits the requester, or in a contact room its owner is invited to.
   The child can use inbound attachments through tools, but they are not inlined into its model request, and `matrix_user` acts as the requester's own account.
   The child does not inherit files the caller's turn registered if, under the live instance policy, the child's zone allows a tag for a purpose that the caller's run does not, even if no configured destination has that tag.
   Withholding those files is not a filesystem boundary: a subagent that shares a worker or workspace with its caller can still reach the files there.
