@@ -37,6 +37,7 @@ from mindroom.matrix_content_keys import (
     ROUTE_REVISION_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
     is_member_notification,
+    is_tool_approval_notice,
 )
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.router.route_event import ROUTE_CONTENT_FORBIDDEN_KEYS, ROUTE_SOURCE_MARKS
@@ -213,7 +214,11 @@ def _event_class_for(
     if isinstance(event, nio.RoomMessageNotice | nio.RoomMessageUnknown):
         return EventClass.CONTEXT_ONLY
     content = event.source.get("content")
-    if kind in {EventKind.MESSAGE, EventKind.MEDIA} and isinstance(content, dict) and _is_member_notification(content):
+    if (
+        kind in {EventKind.MESSAGE, EventKind.MEDIA}
+        and isinstance(content, dict)
+        and (_is_member_notification(content) or is_tool_approval_notice(content))
+    ):
         return EventClass.CONTEXT_ONLY
     if isinstance(event, TEXTUAL_MESSAGE_EVENT_TYPE) and is_unfinished_reply(content or {}):
         return EventClass.CONTEXT_ONLY

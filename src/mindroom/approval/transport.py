@@ -21,7 +21,6 @@ from mindroom.matrix.client_delivery import (
     send_room_event_result,
 )
 from mindroom.matrix.large_messages import (
-    content_fits_normal_event,
     fits_one_event,
     sidecar_upload_is_usable,
     upload_json_sidecar,
@@ -29,6 +28,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content, build_thread_relation
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
+from mindroom.matrix_content_keys import is_tool_approval_event, is_tool_approval_notice
 from mindroom.matrix_identifiers import storable_text
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
@@ -47,6 +47,13 @@ logger = get_logger(__name__)
 
 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY = "io.mindroom.approval_unavailable_id"
 _UNREADABLE = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})
+
+
+def _approval_wire_type(claimed: MatrixDelivery) -> str:
+    """Pick the wire type from the frozen payload, never from the running version."""
+    if claimed.payload is not None and is_tool_approval_notice(claimed.payload):
+        return "m.room.message"
+    return claimed.event_type
 
 
 def _approval_delivery_content(claimed: MatrixDelivery) -> dict[str, object]:
@@ -89,7 +96,8 @@ async def _offload_oversized_full_arguments(
     """Keep large evidence outside timed receipts, which gain decision metadata later."""
     full_arguments = send_content.get("full_arguments")
     if not isinstance(full_arguments, dict) or (
-        not send_content.get("auto_approve_options") and content_fits_normal_event(send_content)
+        not send_content.get("auto_approve_options")
+        and fits_one_event(client, room_id, send_content, room_encrypted=True)
     ):
         return send_content
     offloaded = {key: value for key, value in send_content.items() if key != "full_arguments"}
@@ -295,7 +303,7 @@ class ApprovalMatrixTransport:
             client,
             claimed.room_id,
             FrozenContent(_approval_delivery_content(claimed)),
-            message_type=claimed.event_type,
+            message_type=_approval_wire_type(claimed),
             transaction_id=claimed.transaction_id,
             operation="send_approval_delivery",
         )
@@ -320,7 +328,7 @@ class ApprovalMatrixTransport:
             delivery_sender=client.user_id,
             source_event_ids=source_event_ids,
             delivery_content=_approval_delivery_content(claimed),
-            delivery_event_type=claimed.event_type,
+            delivery_event_type=_approval_wire_type(claimed),
         )
 
     async def resolve_approval_action_delivery(self, room_id: str, card_event_id: str) -> str | None:
@@ -346,18 +354,29 @@ class ApprovalMatrixTransport:
                 refused, failed = (response, failed) if final else (refused, response)
                 continue
             content = source.get("content")
-            approval_id = storable_text(content.get("approval_id")) if isinstance(content, dict) else None
+            if not isinstance(content, dict):
+                return None
+            relation = content.get("m.relates_to")
+            if not is_tool_approval_event(source) or (
+                isinstance(relation, dict) and relation.get("rel_type") == "m.replace"
+            ):
+                return None
+            approval_id = storable_text(content.get("approval_id"))
             if (
                 cards is None
                 or event is None
                 or event.event_id != card_event_id
+                or "state_key" in source
                 or source.get("room_id") not in (None, room_id)
-                or source.get("type") != "io.mindroom.tool_approval"
                 or approval_id is None
             ):
                 return None
             card = await cards.approvals.approval_card_sender(delivery_id=approval_id)
-            if card is None or event.sender != matrix_user_of_principal(card[0] or cards.principal_id):
+            if (
+                card is None
+                or card[1] != room_id
+                or event.sender != matrix_user_of_principal(card[0] or cards.principal_id)
+            ):
                 return None
             return approval_id
         if failed is not None:

@@ -39,7 +39,7 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, M
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.large_messages import content_fits_normal_event
+from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_delivery_event_size, fits_one_event
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
@@ -152,6 +152,9 @@ async def test_terminal_wire_edits_preserve_thread_scope_for_grant_and_revocatio
             assert content["m.new_content"]["auto_approval"]["grant_id"] == grant.grant_id
         assert edits[0]["m.new_content"]["auto_approval"]["revoked_at"] is None
         assert edits[1]["m.new_content"]["auto_approval"]["revoked_at"] is not None
+        revoked_card = edits[1]["m.new_content"]
+        assert revoked_card["io.mindroom.tool_approval"] is True
+        assert revoked_card["body"] == revoked_card["formatted_body"] == "✅ Approved: shell · Auto-approval stopped"
     finally:
         await manager.shutdown()
 
@@ -424,14 +427,26 @@ async def test_grant_batch_terminal_edits_fit_after_large_inline_argument_cards(
         initial = [delivery for delivery in sent if delivery.stage is DeliveryStage.INITIAL]
         assert len(initial) == 2
         assert all("full_arguments" in delivery.payload for delivery in initial)
-        assert all(content_fits_normal_event(_approval_delivery_content(delivery)) for delivery in initial)
+        client = MagicMock(spec=nio.AsyncClient, olm=None, device_id="DEVICE")
+        assert all(
+            fits_one_event(client, delivery.room_id, _approval_delivery_content(delivery), room_encrypted=True)
+            for delivery in initial
+        )
 
         assert (await _approve(manager, first)).consumed
         finals = [delivery for delivery in sent if delivery.stage is DeliveryStage.FINAL]
         assert {delivery.delivery_id for delivery in finals} == {"card-first", "card-sibling"}
         for delivery in finals:
             wire = _approval_delivery_content(delivery)
-            assert content_fits_normal_event(wire)
+            assert (
+                _calculate_delivery_event_size(
+                    wire,
+                    room_id=delivery.room_id,
+                    room_encrypted=True,
+                    device_id="DEVICE",
+                )
+                <= _MATRIX_EVENT_HARD_LIMIT
+            )
             assert wire["m.new_content"]["status"] == "approved"
             assert wire["m.new_content"]["thread_id"] == "$thread"
             assert wire["m.new_content"]["arguments_truncated"] is True

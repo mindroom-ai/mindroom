@@ -358,7 +358,10 @@ async def test_scheduling_card_shows_the_stored_call_and_send_time(
         assert card.payload["scheduled_task_id"] == _TASK
         assert card.payload["scheduled_for"] == "2030-01-02T14:00:00+00:00"
         assert card.payload["expires_at"] == "2030-01-02T14:00:00+00:00"
-        assert card.payload["body"] == "🔒 Approval required: post_slack_message (scheduled for 9:00 AM EDT)"
+        assert (
+            card.payload["body"].splitlines()[0]
+            == "🔒 code wants to run `post_slack_message` (scheduled for 9:00 AM EDT)"
+        )
         assert "auto_approve_options" not in card.payload
         stored = await pending_card(
             journal.principal("router@shared").approvals,

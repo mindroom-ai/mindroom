@@ -44,7 +44,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.sidecar_content import sidecar_mxc_url
 from mindroom.matrix.thread_fork_access import authorize_cross_room_fork_access
 from mindroom.matrix.thread_forks import with_fork_prefix
-from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY
+from mindroom.matrix_content_keys import SUPPRESS_PUSH_KEY, is_tool_approval_event
 from mindroom.matrix_identifiers import valid_matrix_mxc_uri
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import set_initial_thread_summary
@@ -780,11 +780,12 @@ class MatrixMessageOperations:
         if isinstance(contact_verdict, MatrixMessageOperationResult):
             return contact_verdict
         window = history_window or await read_room_history_window(context, room_id)
-        target = await window.readable_event_info(event_id)
-        if target is None or target.event_type != "m.room.message":
+        target = await window.authorized_event_source(event_id)
+        event_type = target.get("type") if target is not None else None
+        if event_type != "m.room.message" or is_tool_approval_event(target):
             error = (
                 'Use polls(action="edit") to edit a poll.'
-                if target is not None and target.event_type in POLL_START_EVENT_TYPES
+                if event_type in POLL_START_EVENT_TYPES
                 else "Target event is unavailable."
             )
             return self._result("error", action="edit", room_id=room_id, message=error)

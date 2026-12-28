@@ -726,6 +726,7 @@ visibility = [
     "mindroom.response_lifecycle",
     "mindroom.event_journal",
     "mindroom.interactive",
+    "mindroom.reaction_dispatch",
 ]
 
 [[modules]]
@@ -748,6 +749,7 @@ visibility = [
 [[modules]]
 path = "mindroom.matrix.projected_events"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.event_journal",
     "mindroom.matrix.event_types",
     "mindroom.matrix.polls",
@@ -925,6 +927,7 @@ visibility = [
 [[modules]]
 path = "mindroom.reaction_dispatch"
 depends_on = [
+    "mindroom.interactive_models",
     "mindroom.approval.inbound",
     "mindroom.commands.config_confirmation",
     "mindroom.dispatch_callback_outcome",
@@ -1718,6 +1721,7 @@ depends_on = ["mindroom.tool_system.worker_routing"]
 [[modules]]
 path = "mindroom.approval.manager"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.approval.placement",
     "mindroom.approval.events",
     "mindroom.background_tasks",
@@ -1759,6 +1763,7 @@ visibility = ["mindroom.approval.hook_events", "mindroom.approval.manager"]
 [[modules]]
 path = "mindroom.approval.transport"
 depends_on = [
+    "mindroom.matrix_content_keys",
     "mindroom.approval.manager",
     "mindroom.constants",
     "mindroom.event_journal",
@@ -8224,6 +8229,7 @@ depends_on = [
     "mindroom.custom_tools.matrix_helpers",
     "mindroom.matrix.client_delivery",
     "mindroom.matrix.client_room_admin",
+    "mindroom.matrix_content_keys",
     "mindroom.matrix.inline_media",
     "mindroom.matrix.provenance",
     "mindroom.matrix.reserved_content",

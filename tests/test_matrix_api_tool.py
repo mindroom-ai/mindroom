@@ -29,7 +29,7 @@ from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchRespon
 from mindroom.custom_tools.matrix_helpers import check_rate_limit
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.matrix_content_keys import STREAM_STATUS_KEY
+from mindroom.matrix_content_keys import STREAM_STATUS_KEY, TOOL_APPROVAL_CONTENT_KEY
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -286,6 +286,8 @@ async def test_matrix_api_send_event_happy_path() -> None:
             id="nested-edit",
         ),
         pytest.param({"body": "hello", STREAM_STATUS_KEY: "completed"}, id="io-namespace"),
+        pytest.param({"msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True}, id="approval-card"),
+        pytest.param({"m.new_content": {"msgtype": "m.notice", TOOL_APPROVAL_CONTENT_KEY: True}}, id="approval-edit"),
         pytest.param(
             {"body": "* Call failed", "m.new_content": {"body": "Call failed", "chat.mindroom.call_failure": {}}},
             id="chat-client-namespace",
@@ -589,7 +591,7 @@ async def test_matrix_api_send_event_room_mode_edit_stays_room_level() -> None:
 
 @pytest.mark.asyncio
 async def test_matrix_api_send_event_room_mode_edit_errors_when_thread_lookup_fails() -> None:
-    """Room-mode edits should fail closed when thread classification cannot be resolved."""
+    """Room-mode edits should fail closed when their target cannot be read."""
     tool = MatrixApiTools()
     # The journal is unreadable, so nothing local can classify the target.
     broken = make_relation_lookup()
@@ -619,7 +621,7 @@ async def test_matrix_api_send_event_room_mode_edit_errors_when_thread_lookup_fa
     assert payload == {
         "action": "send_event",
         "event_type": "m.room.message",
-        "message": "Failed to resolve threaded Matrix message send target.",
+        "message": "A related event is unavailable.",
         "room_id": ctx.room_id,
         "status": "error",
         "tool": "matrix_api",
