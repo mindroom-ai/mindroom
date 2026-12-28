@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import resource
 import socket
+import subprocess
 import sys
 import threading
 from contextlib import ExitStack
@@ -19,14 +21,16 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths, resolve_session_state_root
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
-from mindroom.shell import _bwrap, _seatbelt
+from mindroom.shell import _bwrap, _seatbelt, runner
 from mindroom.shell.environment import sandbox_command_environment
 from mindroom.shell.local_sandbox import (
     LocalSandboxError,
     LocalSandboxMode,
     LocalSandboxNetwork,
     LocalSandboxPolicy,
+    PreparedLocalSandbox,
     _probe_local_sandbox,
+    prepare_local_sandbox,
 )
 from mindroom.shell.runner import run_foreground
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -777,3 +781,220 @@ async def test_sandbox_refuses_workspace_containing_a_credential(policy: LocalSa
     assert "Unsafe local shell sandbox root" in result.content
     assert not (policy.workspace / "started").exists()
     assert not (policy.workspace / "ordinary.txt").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_directory_subagent_mount(policy: LocalSandboxPolicy, tmp_path: Path, *, read_only: bool) -> None:
+    """Only the requested project is writable, and HOME is private even on a writeable mount."""
+    project = policy.workspace / "project"
+    project.mkdir()
+    sibling = policy.workspace / "sibling"
+    ssh = policy.host_home / ".ssh"
+    ssh.mkdir()
+    for path in (sibling, policy.host_home / "private", ssh / "key"):
+        path.write_text("hidden")
+    uv_python = policy.host_home / ".local/share/uv/python"
+    uv_python.mkdir(parents=True)
+    (uv_python / "installed").touch()
+    (project / ".venv").symlink_to(uv_python, target_is_directory=True)
+    child = replace(
+        policy,
+        workspace=project,
+        directory_sandbox=policy.workspace,
+        mode="read_only" if read_only else "workspace_write",
+    )
+    result = await _run(
+        child,
+        """
+import os, pathlib, pwd, socket, sys
+with socket.socket() as listener:
+    listener.bind(('localhost', 0))
+    assert listener.getsockname()[0] == '127.0.0.1'
+assert pwd.getpwuid(os.getuid()).pw_name
+home = pathlib.Path.home()
+assert home != pathlib.Path.cwd() and str(home).startswith('/tmp/')
+assert all(not pathlib.Path(x).exists() for x in sys.argv[2:])
+assert pathlib.Path('.venv/installed').exists()
+(home / 'marker').touch()
+for dest in (pathlib.Path('.venv/new'), pathlib.Path('written')):
+    try:
+        dest.write_text('from child')
+    except OSError:
+        assert dest.parent == pathlib.Path('.venv') or sys.argv[1] == 'True'
+    else:
+        assert dest.parent == pathlib.Path('.') and sys.argv[1] == 'False'
+""",
+        str(read_only),
+        str(sibling),
+        str(policy.host_home / "private"),
+        str(ssh / "key"),
+    )
+    assert not result.failed, result.message
+    assert (project / "written").exists() is not read_only
+    assert not (await _run(child, "import pathlib; assert not (pathlib.Path.home() / 'marker').exists()")).failed
+    hidden = policy.workspace / ".hidden"
+    hidden.mkdir()
+    # A mount that contains a Python folder would let one command redirect what the next one mounts.
+    python_parents = (uv_python, uv_python.parents[1], Path(sys.prefix))
+    for root in (policy.workspace, hidden, policy.host_home, ssh, tmp_path, *python_parents):
+        refused = await _run(replace(child, workspace=root), "raise AssertionError('must not start')")
+        assert refused.failed
+        assert "Unsafe local shell sandbox root" in refused.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("source", ["git", "mount"])
+async def test_directory_subagent_binds_keep_the_prepared_source(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    """Replacing a prepared source cannot change what the child reads, and cleanup closes the pinned sources."""
+    project = policy.workspace / "project"
+    project.mkdir()
+    bind = project / ".git" if source == "git" else project
+    bind.mkdir(exist_ok=True)
+    (bind / "original").touch()
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "private").write_text("synthetic secret")
+    child = replace(policy, workspace=project, directory_sandbox=policy.workspace)
+    fds: list[int] = []
+
+    def prepare(
+        policy: LocalSandboxPolicy,
+        argv: list[str],
+        env: dict[str, str],
+        cwd: str | None,
+    ) -> PreparedLocalSandbox:
+        plan = prepare_local_sandbox(policy, argv, env, cwd)
+        assert any(os.path.samestat(os.fstat(fd), bind.stat()) for fd in plan.pass_fds)
+        fds.extend(plan.pass_fds)
+        bind.rename(bind.with_name(f"{bind.name}-original"))
+        bind.symlink_to(replacement, target_is_directory=True)
+        return plan
+
+    monkeypatch.setattr(runner, "prepare_local_sandbox", prepare)
+    result = await _run(
+        child,
+        "import pathlib, sys; path = pathlib.Path(sys.argv[1]); "
+        "assert (path / 'original').is_file(); assert not (path / 'private').exists()",
+        str(bind),
+    )
+    if source == "git" and result.failed:
+        # The symlink remains visible at the destination in the already mounted project.
+        assert "bwrap:" in result.message
+        assert str(bind) in result.message
+    else:
+        assert not result.failed, result.message
+    assert fds
+    for fd in fds:
+        with pytest.raises(OSError, match="Bad file descriptor") as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("clone_in_workspace", [False, True])
+async def test_directory_subagent_git(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    *,
+    clone_in_workspace: bool,
+) -> None:
+    """Read Git metadata in clones and real linked worktrees, never its config or a forged grant."""
+    storage = policy.storage_root.rename(tmp_path / ".mindroom-chat")
+    workspace = storage / policy.workspace.relative_to(policy.storage_root)
+    policy = replace(policy, storage_root=storage, workspace=workspace)
+    clone = (workspace if clone_in_workspace else tmp_path) / "clone"
+    linked, forged = workspace / "linked", workspace / "forged"
+    clone.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(clone), *args], text=True)
+
+    git("init", "-q")
+    (clone / "tracked").write_text("before\n")
+    git("add", "tracked")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "baseline")
+    git("worktree", "add", "-qb", "linked", str(linked))
+    git("config", "test.hidden", "sensitive config")
+    common = clone / ".git"
+    (common / "modules").mkdir()
+    (common / "modules/hidden").touch()
+    worktree_git = common / "worktrees" / linked.name
+    (worktree_git / "config.worktree").write_text("[test]\n\thidden = synthetic\n")
+    module = worktree_git / "modules" / "nested"
+    module.mkdir(parents=True)
+    (module / "config").write_text("[test]\n\thidden = synthetic\n")
+    for project in (clone, linked):
+        (project / "tracked").write_text("after\n")
+        child = replace(policy, workspace=project, directory_sandbox=policy.workspace)
+        result = await _run(
+            child,
+            """
+import pathlib, subprocess, sys
+
+def git(*args):
+    return subprocess.check_output(['git', *args], text=True)
+
+assert ' M tracked' in git('status', '--porcelain')
+assert '+after' in git('diff')
+assert git('log', '-1', '--format=%s').strip() == 'baseline'
+common = pathlib.Path(sys.argv[1])
+assert (common / 'config').read_text() == ''
+assert not list((common / 'modules').iterdir())
+worktree_git = common / 'worktrees' / 'linked'
+assert (worktree_git / 'config.worktree').read_text() == ''
+assert not list((worktree_git / 'modules').iterdir())
+for path in (pathlib.Path('.git'), common / 'config'):
+    try:
+        (path / 'new' if path.is_dir() else path).write_text('no')
+    except OSError:
+        pass
+    else:
+        raise AssertionError(path)
+""",
+            str(common),
+        )
+        assert not result.failed, result.message
+    forged.mkdir()
+    (forged / ".git").write_text((linked / ".git").read_text())
+    child = replace(policy, workspace=forged, directory_sandbox=policy.workspace)
+    result = await _run(child, "import pathlib, sys; assert not pathlib.Path(sys.argv[1]).exists()", str(common))
+    assert not result.failed, result.message
+    (forged / ".git").unlink()
+    (forged / ".git").symlink_to(common, target_is_directory=True)
+    result = await _run(child, "raise AssertionError('must not start')")
+    assert result.failed
+    assert "symlink at .git" in result.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+@pytest.mark.usefixtures("real_backend")
+@pytest.mark.parametrize("oversized", ["pointer", "backlink"])
+async def test_directory_subagent_ignores_oversized_git_pointers(
+    policy: LocalSandboxPolicy,
+    tmp_path: Path,
+    oversized: str,
+) -> None:
+    """Even a syntactically valid pointer is ignored if it exceeds the read limit."""
+    common = tmp_path / "common"
+    target = common / "worktrees" / "project"
+    target.mkdir(parents=True)
+    pointer, backlink = policy.workspace / ".git", target / "gitdir"
+    padding = " " * 65536
+    pointer.write_text(f"gitdir: {target}\n" + (padding if oversized == "pointer" else ""))
+    backlink.write_text(f"{pointer}\n" + (padding if oversized == "backlink" else ""))
+    child = replace(policy, directory_sandbox=tmp_path)
+    result = await _run(child, "import pathlib, sys; assert not pathlib.Path(sys.argv[1]).exists()", str(common))
+    assert not result.failed, result.message

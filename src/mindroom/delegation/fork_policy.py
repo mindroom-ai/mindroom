@@ -68,7 +68,7 @@ def fork_policy(child: DelegationChild, config: Config) -> str:
         asdict(child.persona) if child.persona is not None else None,
         (child.dedicated_worker, caller.dedicated_subagent_workers) if child.dedicated_worker else False,
         child.worker_resource_profile,
-        asdict(child.worker_sandbox) if child.worker_sandbox is not None else None,
+        child.worker_sandbox.to_stored_dict() if child.worker_sandbox is not None else None,
         config.get_agent(child.child_agent_name).model_dump(mode="json"),
         scoped.memory_backend,
         scoped.tools.tool_names,

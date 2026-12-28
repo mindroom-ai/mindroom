@@ -218,6 +218,14 @@ def test_primary_shell_claim_is_signed_and_absent_means_a_worker_token(signer: T
     assert primary.primary_shell is True
 
 
+def test_public_only_claim_excludes_primary_shell(signer: TokenSigner, claims: WorkerClaims) -> None:
+    """A signed restricted token round-trips but cannot also carry primary authority."""
+    restricted = replace(claims, public_only=True)
+    assert signer.verify(signer.mint(restricted)) == restricted
+    assert signer.verify(signer.mint(replace(restricted, primary_shell=True))) is None
+    assert signer.verify(_signed_token(_payload({**_VALID_CLAIMS, "public_only": 1})), now=1000) is None
+
+
 def test_a_worker_token_keeps_the_wire_format_of_tokens_before_the_primary_claim(
     signer: TokenSigner,
     claims: WorkerClaims,
@@ -228,7 +236,7 @@ def test_a_worker_token_keeps_the_wire_format_of_tokens_before_the_primary_claim
         payload = token.split(".")[1]
         return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["claims"]
 
-    assert "primary_shell" not in signed_claims(signer.mint(claims))
+    assert {"primary_shell", "public_only"}.isdisjoint(signed_claims(signer.mint(claims)))
     assert signed_claims(signer.mint(replace(claims, primary_shell=True)))["primary_shell"] is True
 
 

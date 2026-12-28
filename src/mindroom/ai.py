@@ -69,6 +69,7 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope, PreparedHistoryState
+from mindroom.hooks.context import HookBindings
 from mindroom.hooks.enrichment import render_enrichment_block, render_system_enrichment_block
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
@@ -140,7 +141,12 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
-from mindroom.tool_system.context_scope import get_tool_runtime_context, turn_disallows_tools
+from mindroom.tool_system.context_scope import (
+    detached_requester_context,
+    get_detached_requester_context,
+    get_tool_runtime_context,
+    turn_disallows_tools,
+)
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
@@ -166,6 +172,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.delegation.state import DelegationChild
     from mindroom.execution_preparation import PreparedExecutionContext
     from mindroom.history.turn_recorder import TurnRecorder
@@ -1540,6 +1547,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
         validate_fork_policy(child, authorized)
         return authorized
 
+    local_sandbox = child.worker_sandbox is not None and child.worker_sandbox.network is not None
     child_config = authorize() if paused is None else config
     if isinstance(child_config, str):
         return child_config
@@ -1558,8 +1566,13 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     context = get_tool_runtime_context()
     # Check reloads against the config the child was authorized under, not the caller's older snapshot.
     child_context = child_tool_runtime_context(context, child, config=child_config) if context is not None else None
+    detached = get_detached_requester_context()
     if child_context is not None:
         correlation_id, tool_function_filter = child_context.correlation_id, child_context.tool_function_filter
+        if local_sandbox:
+            child_context = replace(child_context, hooks=HookBindings())
+    elif local_sandbox and detached is not None:
+        detached = replace(detached, hooks=HookBindings())
     observation = running_child_run()
     turn = ResponseTurnContext(
         agent_mode=child.agent_mode,
@@ -1622,8 +1635,8 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
             requested_model_name=requested,
         )
         requested_model_name = None
-        if paused is not None:
-            # A model switch is a new attempt and must still be authorized on the live route.
+        if paused is not None or local_sandbox:
+            # A new sandbox attempt or a model switch after approval must still be authorized on the live route.
             live = authorize()
             if isinstance(live, str):
                 raise RuntimeError(live)
@@ -1639,6 +1652,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
     # A child owns its own response and shell windows, even when called through the parent's CLI dispatch.
     with (
         cli_dispatch_scope(active=False),
+        detached_requester_context(detached),
         tool_runtime_context(child_context) if child_context is not None else detached_tool_scope(identity),
     ):
         result = await ai_response(
@@ -1651,11 +1665,18 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
                 include_folded_tool_outputs=paused is None,
             ),
         )
-    if (
-        paused is not None
-        and result.failed is not None
-        and (observation is None or observation.current_record() is None)
-    ):
+    return _delegated_child_result(child, result, observation, resumed=paused is not None)
+
+
+def _delegated_child_result(
+    child: DelegationChild,
+    result: TurnResult,
+    observation: ChildRunObservation | None,
+    *,
+    resumed: bool,
+) -> str:
+    """Record a child failure and return the terminal answer or unfinished handoff."""
+    if resumed and result.failed is not None and (observation is None or observation.current_record() is None):
         raise result.failed.reply.error
     if observation is not None:
         if result.completed is not None and result.completed.status is RunStatus.error:

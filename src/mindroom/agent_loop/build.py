@@ -51,11 +51,11 @@ class AgentSurface:
     """
 
     mode: AgentMode
-    cli_shell: bool
-    deferred: tuple[DeferredAgentToolkit, ...]
-    context_documents: tuple[str, ...]
-    context_files: tuple[str, ...]
-    knowledge_sources: tuple[KnowledgeSourceDescription, ...]
+    cli_shell: bool = False
+    deferred: tuple[DeferredAgentToolkit, ...] = ()
+    context_documents: tuple[str, ...] = ()
+    context_files: tuple[str, ...] = ()
+    knowledge_sources: tuple[KnowledgeSourceDescription, ...] = ()
     identity: str | None = None
     subagent_context: str = ""
     toolkit_names: tuple[str, ...] = ()
@@ -65,7 +65,7 @@ class AgentSurface:
     minimal_instructions: tuple[str, ...] = ()
     interactive_prompt: str = ""
     skill_toolkit: SkillsToolkit | None = None
-    output_file_policy: ToolOutputFilePolicy | None
+    output_file_policy: ToolOutputFilePolicy | None = None
     worker_sandbox: WorkerSandboxConfig | None = None
 
 

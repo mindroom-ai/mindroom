@@ -103,6 +103,7 @@ from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.contacts.test_admission import CONTACT_ROOM, _contact
 from tests.contacts.test_admission import _setup as _contact_setup
 from tests.identity_helpers import entity_ids
+from tests.journal_helpers import record_room_history_recovery
 from tests.matrix_state_helpers import save_matrix_state
 from tests.runtime_fixture_helpers import (
     bind_runtime_paths,
@@ -113,6 +114,7 @@ from tests.runtime_fixture_helpers import (
 )
 from tests.support.common import SETTLE_TIMEOUT_SECONDS, loop_runs_while_blocked
 from tests.support.config_reload import orchestrator_runtime_paths
+from tests.test_event_journal_store import admit
 from tests.test_generated_agents import CO_OWNER
 
 if TYPE_CHECKING:
@@ -1015,6 +1017,79 @@ async def test_restore_room_live_event_during_restore_wins_over_stale_snapshot(
     assert cp.state_event_id == "$live_2"
     due = store.list_due_firings()
     assert [f.dedupe_key for f in due] == ["$live_1"]
+
+
+@pytest.mark.asyncio
+async def test_room_message_rules_hold_for_a_gap_between_pages(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A second watch reusing a successful repair cannot pass a gap recorded after the first page."""
+    config, runtime_paths = _make_config(tmp_path)
+    store = ReactiveTriggerStore(runtime_paths)
+    principal = journal_store.principal("agent@research")
+
+    async def repair(room_id: str) -> None:
+        recovery = await principal.room_history_recovery(room_id)
+        if recovery is not None:
+            await admit(principal, "$in-gap", room_id=room_id, sender=_OWNER, ts=20_000)
+            await principal.settle_room_history_recovery(
+                recovery,
+                exhausted_server=True,
+                unreadable=False,
+                attempted_policy_rank=1,
+                expected_membership_epoch=await principal.membership_epoch(room_id),
+            )
+
+    hydrator = _FakeHydrator(repair_room_history=AsyncMock(side_effect=repair))
+    reader = ConversationReader(store=principal, hydrator=cast("ConversationHydrator", hydrator))
+    bot = _make_fake_bot()
+    bot.conversation_reader = reader
+    service = ReactiveTriggerService(
+        runtime_paths=runtime_paths,
+        config_provider=lambda: config,
+        bots=lambda: {"research": bot},
+        memberships=AgentReplyMembershipIndex(),
+        store=store,
+    )
+    initial = RoomCursor(created_ts=10_000, logical_event_id="$start")
+    rule_ids = ("tr_first", "tr_second")
+    for rule_id in rule_ids:
+        store.create_trigger(_room_message_rule(rule_id), initial_cursor=initial)
+
+    original = ConversationReader.read_room_after
+    lost_history = False
+
+    async def page_then_loss(
+        reader: ConversationReader,
+        room_id: str,
+        after: ConversationCursor | None,
+        limit: int,
+        until_ts: int,
+    ) -> RoomPage:
+        nonlocal lost_history
+        page = await original(reader, room_id, after, limit, until_ts)
+        if not lost_history:
+            lost_history = True
+            await record_room_history_recovery(principal, room_id)
+            await admit(principal, "$after-gap", room_id=room_id, sender=_OWNER, ts=30_000)
+        return page
+
+    with patch.object(ConversationReader, "read_room_after", page_then_loss):
+        await service._poll_room_messages_once()
+
+    hydrator.repair_room_history.assert_awaited_once_with(_ROOM_A)
+    assert [store.get_room_cursor(rule_id) for rule_id in rule_ids] == [initial, initial]
+    assert store.list_due_firings() == []
+
+    await service._poll_room_messages_once()
+    await service._poll_room_messages_once()
+
+    assert hydrator.repair_room_history.await_count == 3
+    firings = store.list_due_firings()
+    for rule_id in rule_ids:
+        assert [f.dedupe_key for f in firings if f.trigger_id == rule_id] == ["$in-gap", "$after-gap"]
+        assert store.get_room_cursor(rule_id) == RoomCursor(created_ts=30_000, logical_event_id="$after-gap")
 
 
 @pytest.mark.asyncio

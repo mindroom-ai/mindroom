@@ -158,6 +158,7 @@ def apply_runner_ca_bundle(
     directory: Path,
     *,
     trusted_before: Mapping[str, str] | None = None,
+    public_roots_only: bool = False,
 ) -> None:
     """Materialize broker CA bundle into directory and set CA env vars.
 
@@ -186,6 +187,7 @@ def apply_runner_ca_bundle(
         directory,
         kept_bundles=[Path(trusted_before[name]) for name in RUNNER_CA_BUNDLE_ENV if trusted_before.get(name)],
         kept_node_extra=Path(node_extra) if node_extra else None,
+        public_roots_only=public_roots_only,
     )
 
     # Set CA env vars

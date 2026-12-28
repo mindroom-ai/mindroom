@@ -541,9 +541,9 @@ def _end_without_change(run: _Run, thread_id: str) -> Done:
 def _unchanged_since_fire(run: _Run) -> bool:
     """Return whether every in-scope memory path and its bytes still match the snapshot.
 
-    This is batch conflict rejection, not a transaction: a memory write landing between this check and the writes
-    that follow it is not detected. MindRoom's memory writers, including the memory tool's own updates, share no lock,
-    so closing that window would mean serializing all of them; the automation accepts it.
+    This is batch conflict rejection, not a transaction.
+    Dreaming does not participate in the built-in file-memory writers' process-local lock.
+    A write landing between this snapshot check and publication can still go undetected; the automation accepts it.
     """
     current = _read_memory_tree(run.root, "")
     return {path: payload for path, payload in current.files.items() if path not in run.excluded} == dict(run.snapshot)
