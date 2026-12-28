@@ -6,9 +6,10 @@ import asyncio
 import json
 import os
 import re
+import sys
 import threading
 from contextlib import AsyncExitStack, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -68,6 +69,7 @@ from mindroom.run_storage import RunStorage
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import WORKER_CONFIGURATION_CHANGED
 from mindroom.session_storage.types import ConversationSession
+from mindroom.shell.local_sandbox import LocalSandboxError, _probe_local_sandbox
 from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
@@ -122,6 +124,7 @@ from tests.delegation_helpers import (
     approval_executor,
     default_delegation_executor,
     direct_failure_text,
+    offered_tools,
     respond,
     resume,
     stored_run,
@@ -717,13 +720,13 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     with pytest.raises(RuntimeError, match="placement no longer matches its retained session"):
         await reserve_child_turn(tampered_rw, owner=owner, runtime_paths=paths)
 
-    assert DelegationChild.from_dict(asdict(child)).worker_sandbox == ro_sandbox
+    assert DelegationChild.from_dict(child.to_dict()).worker_sandbox == ro_sandbox
     with pytest.raises(TypeError, match="Invalid worker sandbox snapshot"):
-        DelegationChild.from_dict({**asdict(child), "worker_sandbox": {"mount_dir": None, "mount_read_only": True}})
+        DelegationChild.from_dict({**child.to_dict(), "worker_sandbox": {"mount_dir": None, "mount_read_only": True}})
 
     # Background continuation after restart fails closed if mount_dir is removed.
     (ws / "repo").rmdir()
-    fake_job = MagicMock(job_id="job-1", kind="delegation", owner=owner, depth=0, adapter={"child": asdict(child)})
+    fake_job = MagicMock(job_id="job-1", kind="delegation", owner=owner, depth=0, adapter={"child": child.to_dict()})
     ctx = _delegate_runtime_context(cfg, paths, agent_name="leader", execution_identity=_identity("leader"))
     with tool_runtime_context(ctx):
         res = await continued_subagent_job(fake_job, runtime=MagicMock())
@@ -2841,3 +2844,76 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
         )
         assert "requester authorization is unavailable" in direct_failure_text(refused_detached_matrix)
         assert len(helper_model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{"mount_dir": "project"}, {"mount_dir": "project", "network": False}])
+async def test_workflow_never_starts_local_directory_sandbox(tmp_path: Path, options: dict[str, object]) -> None:
+    """A Docker primary refuses the directory sandbox at workflow admission, before any child is dispatched."""
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow",),
+        require_approval=(),
+        process_env={"MINDROOM_WORKER_BACKEND": "docker"},
+    ) as stack:
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            with pytest.raises(NodeFailed, match="Cannot run a local directory sandbox in a workflow"):
+                await stack.result("@0", "agent", {"prompt": "Check files", **options})
+            assert not stack.jobs.retained_jobs()
+        finally:
+            await stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform != "linux", reason="directory sandboxes use bubblewrap")
+async def test_workflow_agent_can_delegate_an_ordinary_directory_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflow agent's own tool call starts an ordinary local child, not another workflow node."""
+    try:
+        _probe_local_sandbox()
+    except LocalSandboxError as exc:
+        if os.environ.get("MINDROOM_TEST_REQUIRE_LOCAL_SANDBOX") == "1":
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    with workflow_stack(
+        tmp_path,
+        extra_tools=("workflow", "delegate"),
+        delegate_to=("watcher",),
+        require_approval=(),
+        process_env={"MINDROOM_WORKER_BACKEND": "docker"},
+    ) as stack:
+        watcher = stack.context.config.agents["watcher"]
+        watcher.file_access, watcher.worker_tools = "unrestricted", []
+        project = agent_workspace_root_path(stack.context.storage_path, "watcher") / "project"
+        project.mkdir(parents=True)
+        model = ScriptedModel(
+            [
+                calls(tool_call("run_subagent", "delegate", task="Write marker", mount_dir="project", network=False)),
+                calls(
+                    tool_call(
+                        "run_shell_command",
+                        "write",
+                        args=[sys.executable, "-c", "from pathlib import Path; Path('marker').write_text('done')"],
+                    ),
+                ),
+                answer("Local child done"),
+                answer("Workflow agent done"),
+            ],
+        )
+        ScriptedAgents({"watcher": model, "default": model}).install(monkeypatch)
+        entity_ids(stack.context.config, stack.context.runtime_paths)
+        await stack.open_jobs()
+        try:
+            await stack.start()
+            assert await stack.result("@0", "agent", {"prompt": "Delegate the write"}) == "Workflow agent done"
+            assert offered_tools(model)[1] == ["run_shell_command"]
+            [result] = [message for message in model.requests[2].messages if message.tool_call_id == "write"]
+            marker = project / "marker"
+            assert marker.is_file(), result.content
+            assert marker.read_text() == "done"
+        finally:
+            await stack.close()

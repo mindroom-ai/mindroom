@@ -492,7 +492,7 @@ class Relay:
             await self.deny(client, entry, refusal_body("method_not_allowed"), status=405)
             return None
         if route.refusal is None:
-            return rules, route
+            return rules, replace(route, match=None) if entry.claims.public_only else route
         entry.service = route.restricted_by
         try:
             scope = self.scope_info(entry.claims)
@@ -539,6 +539,8 @@ class Relay:
         primary = entry.claims.primary_shell
         private_networks = _EVERY_NETWORK if primary else rules.private_networks
         policy = replace(self.dial_policy, private_networks=private_networks, resolve_lan_names=primary)
+        if entry.claims.public_only:
+            policy = replace(policy, private_networks=(), allow_private_networks=False, allow_loopback=False)
         lookup_slots = self._lookup_slots[entry.claims.requester_id or entry.claims.worker_key]
         try:
             reader, writer = await _from_upstream(

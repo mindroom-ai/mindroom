@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from mindroom.config.worker_backend import auxiliary_scratch_selected, scratch_workers_enabled
@@ -113,7 +112,7 @@ def approval_card_arguments(
     if alias is None and selected is not None:
         effective["environment"] = selected.alias
     if locked_sandbox is not None and all(args.get(key) is None for key in ("sandbox", "mount_dir", "mount_read_only")):
-        effective.update(sandbox=True, **asdict(locked_sandbox))
+        effective.update(sandbox=True, **locked_sandbox.to_stored_dict())
     scratch = placement is not None or any(effective.get(key) for key in ("environment", "inputs", "outputs"))
     effective = project_scratch_sandbox(effective, scratch_placement=scratch)
     try:

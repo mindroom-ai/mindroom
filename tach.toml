@@ -967,6 +967,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.hooks.context",
     "mindroom.history.context_gauge",
     "mindroom.turn_continuation",
     "mindroom.goal_mode",
@@ -1199,6 +1200,8 @@ visibility = [
 [[modules]]
 path = "mindroom.agents"
 depends_on = [
+    "mindroom.delegation.workers",
+    "mindroom.custom_tools.local_subagent_shell",
     "mindroom.config.worker_backend",
     "mindroom.mcp.registry",
     "mindroom.goal_mode",
@@ -2996,6 +2999,19 @@ depends_on = [
 path = "mindroom.custom_tools._model_catalog"
 depends_on = ["mindroom.turn_model", "mindroom.budgets.pricing", "mindroom.providers.identity", "mindroom.token_counting.counts"]
 visibility = ["mindroom.custom_tools.delegate", "mindroom.custom_tools.workflow"]
+
+[[modules]]
+path = "mindroom.custom_tools.local_subagent_shell"
+depends_on = [
+    "mindroom.delegation.workers",
+    "mindroom.egress_broker",
+    "mindroom.shell.local_sandbox",
+    "mindroom.shell.policy",
+    "mindroom.shell.runner",
+    "mindroom.tool_system.authoring",
+    "mindroom.tool_system.tool_function",
+]
+visibility = ["mindroom.agents"]
 
 [[modules]]
 path = "mindroom.custom_tools.delegate"
@@ -11229,6 +11245,7 @@ depends_on = [
 ]
 # The broker's wiring points: every module outside the feature that may import it.
 visibility = [
+    "mindroom.custom_tools.local_subagent_shell",
     "mindroom.api.egress_broker",
     "mindroom.api.egress_credentials",
     "mindroom.api.egress_status",
@@ -11759,6 +11776,7 @@ depends_on = [
     "mindroom.workers.models",
 ]
 visibility = [
+    "mindroom.delegation.targets",
     "mindroom.delegation.workers",
     "mindroom.workers.backends._dedicated_worker_common",
     "mindroom.workers.backends.kubernetes_resources",
@@ -15049,6 +15067,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.targets"
 depends_on = [
+    "mindroom.workers.models",
+    "mindroom.workers.sandbox_mounts",
     "mindroom.agent_cli.session",
     "mindroom.delegation.lifecycle",
     "mindroom.delegation.fork_policy",
@@ -19440,13 +19460,14 @@ visibility = ["mindroom.shell.local_sandbox"]
 [[modules]]
 path = "mindroom.shell.local_sandbox"
 depends_on = [
+    "mindroom.path_confinement",
     "mindroom.constants",
     "mindroom.runtime_env_policy",
     "mindroom.shell._bwrap",
     "mindroom.shell._seatbelt",
     "mindroom.shell.environment",
 ]
-visibility = ["mindroom.shell.runner", "mindroom.tools.shell"]
+visibility = ["mindroom.delegation.workers", "mindroom.custom_tools.local_subagent_shell", "mindroom.shell.runner", "mindroom.tools.shell"]
 
 [[modules]]
 path = "mindroom.shell.runner"
@@ -19458,6 +19479,7 @@ depends_on = [
     "mindroom.shell.process",
 ]
 visibility = [
+    "mindroom.custom_tools.local_subagent_shell",
     "mindroom.desktop.login_environment",
     "mindroom.shell.registry",
     "mindroom.shell.supervisor",
@@ -22435,6 +22457,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.delegation.workers"
 depends_on = [
+    "mindroom.delegation.personas",
+    "mindroom.shell.local_sandbox",
     "mindroom.config.worker_backend",
     "mindroom.agent_cli.shell_contract",
     "mindroom.approval.tool_approval",
