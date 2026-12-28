@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import nio
 import pytest
 
 import mindroom.tools  # noqa: F401
@@ -16,7 +15,6 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.custom_tools.thread_snooze import ThreadSnoozeTools
 from mindroom.message_target import MessageTarget
-from mindroom.thread_snooze import SNOOZE_RETRY_DELAY
 from mindroom.thread_tags import SNOOZED_THREAD_TAG, ThreadTagRecord, ThreadTagsError, ThreadTagsState
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -29,13 +27,9 @@ from tests.runtime_fixture_helpers import (
     runtime_paths_for,
     test_runtime_paths,
 )
-from tests.scheduled_task_room_fixtures import native_bot as native_bot  # noqa: PLC0414 - pytest fixture
-from tests.thread_tag_recovery_helpers import HUMAN, ROOM, ROOT, SNOOZED, ThreadTagRoom
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from mindroom.bot import AgentBot
 
 ROOM_ID = "!room:localhost"
 THREAD_ID = "$thread:localhost"
@@ -210,56 +204,6 @@ async def test_snooze_thread_works_without_an_orchestrator(tmp_path: Path) -> No
 
     assert payload["status"] == "ok"
     mock_set.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_verified_resnooze_then_unsnooze_cancels_the_pending_notice(
-    native_bot: AgentBot,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A verified write supersedes a failed wake, even if that new snooze is canceled before the retry."""
-    room = ThreadTagRoom(native_bot)
-    room.matrix_client.joined_members.return_value = nio.JoinedMembersResponse([nio.RoomMember(HUMAN, "", "")], ROOM)
-    coordinator = native_bot.orchestrator.thread_snooze
-    runtime = coordinator._runtime
-    now = datetime.now(UTC)
-    runtime._clock = lambda: now
-    room.tag(SNOOZED, {"set_by": HUMAN, "set_at": now.isoformat(), "data": {"until": now.isoformat()}})
-    send = AsyncMock(side_effect=[None, "$obsolete"])
-    monkeypatch.setattr(type(native_bot.hook_context), "send_message", send)
-    context = make_test_tool_runtime_context(
-        agent_name=native_bot.agent_name,
-        target=MessageTarget.resolve(room_id=ROOM, thread_id=ROOT, reply_to_event_id=None),
-        requester_id=HUMAN,
-        client=room.matrix_client,
-        config=native_bot.config,
-        runtime_paths=native_bot.runtime_paths,
-        relations=make_relation_lookup(),
-        conversation_reader=make_conversation_reader_mock(),
-    )
-
-    await coordinator.restore_room(native_bot, ROOM)
-    await runtime._wake_due()
-    send.assert_awaited_once()
-    assert room.content(SNOOZED) == {}
-    assert runtime._next_due() == now + SNOOZE_RETRY_DELAY
-
-    tool = ThreadSnoozeTools()
-    with tool_runtime_context(replace(context, orchestrator=native_bot.orchestrator)):
-        resnoozed = json.loads(await tool.thread_snooze("snooze", _future().isoformat()))
-        assert resnoozed["status"] == "ok", resnoozed
-        assert resnoozed["snoozed"]
-        assert room.content(SNOOZED)
-        unsnoozed = json.loads(await tool.thread_snooze("unsnooze"))
-        assert unsnoozed["status"] == "ok", unsnoozed
-        assert not unsnoozed["snoozed"]
-        assert room.content(SNOOZED) == {}
-
-    now += SNOOZE_RETRY_DELAY
-    await runtime._wake_due()
-
-    send.assert_awaited_once()
-    assert runtime._next_due() is None
 
 
 @pytest.mark.asyncio

@@ -157,17 +157,15 @@ class ThreadSnoozeRuntime:
         self._pending_sends: dict[_ThreadKey, _Entry] = {}
         self._changed = asyncio.Event()
 
-    def track(self, snooze: Snooze, *, verified_write: bool = False) -> None:
-        """Index a snooze, discarding a pending notice immediately only on a verified write."""
+    def track(self, snooze: Snooze) -> None:
+        """Index a snooze, replacing any earlier one and any wake message still waiting for the same thread."""
         key = snooze.room_id, snooze.thread_root_id
         pending = self._pending_sends.get(key)
         if pending is not None:
-            if verified_write:
-                del self._pending_sends[key]
-                self._changed.set()
-            elif _same_snooze(pending.snooze, snooze):
-                # A late copy of the snooze whose wake message is waiting.
+            if pending.snooze.until == snooze.until:
+                # A late copy, such as another bot's delayed sync, of the snooze whose wake message is waiting.
                 return
+            del self._pending_sends[key]
         entry = self._snoozes.get(key)
         if entry is not None and _same_snooze(entry.snooze, snooze):
             # The same snooze observed again keeps its entry, so a wake in progress and a pending retry delay stand.
@@ -182,9 +180,10 @@ class ThreadSnoozeRuntime:
 
     def _next_due(self) -> datetime | None:
         """Return when the next wake or retry is due."""
-        # For a thread with a pending notice, its retry checks which snooze is current before any new wake.
-        scheduled = (entry.next_try for key, entry in self._snoozes.items() if key not in self._pending_sends)
-        return min((*scheduled, *(entry.next_try for entry in self._pending_sends.values())), default=None)
+        return min(
+            (entry.next_try for entry in (*self._snoozes.values(), *self._pending_sends.values())),
+            default=None,
+        )
 
     async def _wake_due(self) -> None:
         """Wake every snooze and retry every wake message whose time has come."""
@@ -193,7 +192,7 @@ class ThreadSnoozeRuntime:
             if entry.next_try <= now:
                 await self._retry_send(key, entry)
         for key, entry in list(self._snoozes.items()):
-            if entry.next_try <= now and self._snoozes.get(key) is entry and key not in self._pending_sends:
+            if entry.next_try <= now and self._snoozes.get(key) is entry:
                 try:
                     await self._wake(key, entry)
                 except SnoozeUnavailableError as exc:
@@ -242,13 +241,7 @@ class ThreadSnoozeRuntime:
         if self._snoozes.get(key) is not entry:
             return
         if await self._clear(key, entry) and not resolved:
-            current = self._snoozes.get(key)
-            if current is not None and not _same_snooze(current.snooze, snooze):
-                # A different echo arrived during clear; reconcile it before sending, just as on retry.
-                self._pending_sends[key] = entry
-                await self._retry_send(key, entry)
-            else:
-                await self._send(key, snooze)
+            await self._send(key, snooze)
 
     async def _clear(self, key: _ThreadKey, entry: _Entry) -> bool:
         """Remove the snooze from room state; True when it was removed and the wake goes on."""
@@ -270,22 +263,22 @@ class ThreadSnoozeRuntime:
             self._pending_sends.pop(key, None)
             return
         current = self._snoozes.get(key)
-        if current is not None and _same_snooze(current.snooze, snooze):
+        if current is not None:
+            if current.snooze.until != snooze.until:
+                # The thread was snoozed again meanwhile, which cancels this wake message.
+                return
             # A late copy of this ended snooze arrived meanwhile; the retry below replaces it.
             del self._snoozes[key]
         logger.warning("thread_snooze_send_retry", room_id=key[0], thread_root_id=key[1])
         self._pending_sends[key] = _Entry(snooze, self._clock() + SNOOZE_RETRY_DELAY)
 
     async def _retry_send(self, key: _ThreadKey, entry: _Entry) -> None:
-        if self._pending_sends.get(key) is not entry:
-            return
         if self._clock() - entry.snooze.until > SNOOZE_STALE_AFTER:
             logger.info("thread_snooze_stale_send_dropped", room_id=key[0], thread_root_id=key[1])
             self._pending_sends.pop(key, None)
             return
         try:
             resolved = await self._delivery.is_resolved(*key)
-            current = None if resolved else await self._delivery.current_snooze(entry.snooze)
         except SnoozeUnavailableError as exc:
             logger.warning("thread_snooze_send_retry", room_id=key[0], thread_root_id=key[1], error=str(exc))
             entry.next_try = self._clock() + SNOOZE_RETRY_DELAY
@@ -295,10 +288,6 @@ class ThreadSnoozeRuntime:
         if resolved:
             logger.info("thread_snooze_resolved_send_dropped", room_id=key[0], thread_root_id=key[1])
             del self._pending_sends[key]
-            return
-        if current is not None and not _same_snooze(entry.snooze, current):
-            del self._pending_sends[key]
-            self.track(current)
             return
         await self._send(key, entry.snooze)
 

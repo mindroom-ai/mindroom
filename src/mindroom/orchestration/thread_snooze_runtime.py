@@ -93,7 +93,7 @@ class ThreadSnoozeRuntimeCoordinator:
         until = snooze_until(record)
         assert until is not None
         mention = None if self._is_bot(record.set_by) else record.set_by
-        self._runtime.track(Snooze(room_id, thread_root_id, until, record, mention), verified_write=True)
+        self._runtime.track(Snooze(room_id, thread_root_id, until, record, mention))
 
     def unsnoozed(self, room_id: str, thread_root_id: str) -> None:
         """Drop a snooze this runtime just removed."""

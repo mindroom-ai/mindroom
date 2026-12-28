@@ -196,8 +196,6 @@ class FakeDelivery:
         result = self.clear_results.pop(0) if self.clear_results else "cleared"
         if isinstance(result, Exception):
             raise result
-        if result == "cleared":
-            self.current[snooze.room_id, snooze.thread_root_id] = None
         return result
 
     async def send_ended(self, snooze: Snooze) -> bool:
@@ -491,15 +489,7 @@ async def test_failed_send_retries_the_send_only() -> None:
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == [
-        "current_snooze",
-        "is_resolved",
-        "clear",
-        "send_ended",
-        "is_resolved",
-        "current_snooze",
-        "send_ended",
-    ]
+    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended", "is_resolved", "send_ended"]
     assert delivery.sent == [_snooze()]
     assert runtime._next_due() is None
 
@@ -544,29 +534,6 @@ async def test_pending_send_waits_when_the_resolved_check_fails() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("echo", [True, False])
-async def test_a_new_snooze_at_the_same_deadline_drops_the_pending_wake_message(*, echo: bool) -> None:
-    """A same-deadline replacement cancels a pending message, even before its sync echo."""
-    runtime, delivery, clock = _runtime(UNTIL)
-    delivery.send_results = [False]
-    original = _snooze()
-    runtime.track(original)
-    await runtime._wake_due()
-
-    replacement = replace(original, record=original.record.model_copy(update={"note": "new note"}))
-    delivery.current[ROOM, ROOT] = replacement
-    if echo:
-        runtime.track(replacement)
-    clock.now += SNOOZE_RETRY_DELAY
-    await runtime._wake_due()
-
-    assert delivery.sent == [replacement]
-    assert delivery.cleared == [original, replacement]
-    assert runtime._pending_sends == {}
-    assert runtime._next_due() is None
-
-
-@pytest.mark.asyncio
 async def test_unreadable_snooze_past_the_stale_cutoff_is_dropped() -> None:
     """A snooze whose room state stays unreadable is given up once it is more than 24 hours late."""
     runtime, delivery, clock = _runtime(UNTIL + timedelta(hours=23))
@@ -596,15 +563,7 @@ async def test_a_late_copy_of_the_woken_snooze_keeps_its_pending_wake_message() 
     clock.now += SNOOZE_RETRY_DELAY
     await runtime._wake_due()
 
-    assert delivery.calls == [
-        "current_snooze",
-        "is_resolved",
-        "clear",
-        "send_ended",
-        "is_resolved",
-        "current_snooze",
-        "send_ended",
-    ]
+    assert delivery.calls == ["current_snooze", "is_resolved", "clear", "send_ended", "is_resolved", "send_ended"]
     assert delivery.sent == [_snooze()]
     assert runtime._next_due() is None
 
