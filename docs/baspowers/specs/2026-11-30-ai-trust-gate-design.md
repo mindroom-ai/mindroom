@@ -242,7 +242,7 @@ A copy of the caller (or an unknown target) keeps the active scope intersected w
 The model request omits the caller's conversation history; ordinary standard-mode children recall their own and team memories when enabled, but sandboxed children do not.
 The child's tools can use inbound attachments only if they support them and the caller's tool context carries them; workflow agent nodes do not inherit them automatically.
 Inbound attachments are never inlined automatically into the model request.
-When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to what the requester may see under Matrix history rules.
+When available, `matrix_message` reads threads in authorized rooms as the calling turn's bot (the outermost turn's bot for nested children), limited to history the human requester may see, or every joined human when the requester is not a person.
 The child does not inherit files the caller's turn registered if its zone allows a tag for a purpose that the caller's run does not under the live instance policy, but this does not limit filesystem access on a shared worker.
 `null` and `"any"` inherit; `[]` denies all AI destinations, even without a global `ai_policy`.
 Only the instance policy caps governed AI calls for every agent.
