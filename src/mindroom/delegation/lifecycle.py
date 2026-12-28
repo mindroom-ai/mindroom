@@ -52,6 +52,7 @@ from mindroom.delegation.policy import (
     DelegationGrant,
     authorize_child_route,
     delegation_grant,
+    delegation_route_destination,
     live_delegation_config,
     recheck_steering_models,
 )
@@ -257,7 +258,12 @@ class ChildRunObservation:
     turn_prompt: str = ""
     turn_operation: DelegationTurnOperation = "start"
     delivered_parent_steering: list[SteeringNote] = field(default_factory=list)
-    approved_routes: dict[tuple[str | None, str | None], int] = field(init=False)
+    # Alias pair -> (configured destination, count of approved parent steering notes).
+    approved_routes: dict[tuple[str, str], tuple[tuple[object, ...], int]] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
     route_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     response: RunRecord | None = None
     # The live record of the child's own run that last reached a request, in which the loop counts each request that
@@ -283,7 +289,6 @@ class ChildRunObservation:
 
     def __post_init__(self) -> None:
         """Snapshot the job's wait clock so earlier legs' waits do not reduce this leg's work."""
-        self.approved_routes = {(self.child.requested_model_name, self.child.model_name): 0}
         if self.job_control is not None:
             self.work_paused_baseline = self.job_control.total_human_wait_seconds(now=self.started_monotonic)
 
@@ -987,8 +992,20 @@ def child_steering_before_request_hook() -> BeforeRequestHook:
                 route = child.requested_model_name, child.model_name
                 previous_count = len(observation.delivered_parent_steering)
                 observation.delivered_parent_steering.extend(note for note in notes if not note.sender_id)
-                if observation.approved_routes.get(route) == previous_count:
-                    observation.approved_routes[route] = len(observation.delivered_parent_steering)
+                snapshot = (
+                    observation.tool_context.config
+                    if observation.tool_context is not None
+                    else observation.dispatch_config
+                )
+                if (
+                    snapshot is not None
+                    and (
+                        destination := delegation_route_destination(live_delegation_config(snapshot), child.model_name)
+                    )
+                    is not None
+                    and observation.approved_routes.get(route) == (destination, previous_count)
+                ):
+                    observation.approved_routes[route] = destination, len(observation.delivered_parent_steering)
                 await record_child_steering(observation.audit, notes)
             observation.inflight_steering = ()
         return SendRequest()
@@ -1217,18 +1234,19 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         started_monotonic=started,
         release_start_slot=release_start_slot,
     )
-    # The paused route has already seen this steering; new routes must still check it after a resume.
-    if observation.delivered_parent_steering:
-        observation.approved_routes[child.requested_model_name, child.model_name] = len(
-            observation.delivered_parent_steering,
+    # Admission approved this snapshot's route. A paused route also already saw the retained steering.
+    if (destination := delegation_route_destination(config, child.model_name)) is not None:
+        observation.approved_routes[child.requested_model_name, child.model_name] = (
+            destination,
+            len(observation.delivered_parent_steering),
         )
 
-    async def authorize_fallback(candidate: str) -> bool:
+    async def authorize_fallback(candidate: str, pinned_config: Config) -> bool:
         denial = await authorize_child_route(
             observation,
             requested_model=child.requested_model_name,
             resolved_model=candidate,
-            config=live_delegation_config(config),
+            pinned_config=pinned_config,
             runtime_paths=runtime_paths,
         )
         return denial is None

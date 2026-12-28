@@ -24,7 +24,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
+from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig, ModelConfig
 from mindroom.delegation.background import delegation_child, delegation_job, reconcile_delegation
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.state import DelegationChild
@@ -1031,6 +1031,7 @@ def delegating_config(
                 "leader": AgentConfig(display_name="Leader", delegate_to=["code"]),
                 "code": AgentConfig(display_name="Code", tools=list(child_tools)),
             },
+            models={"default": ModelConfig(provider="openai", id="scripted-default")},
             defaults=DefaultsConfig(tools=[]),
             memory={"backend": "none"},
             tool_approval=ToolApprovalConfig(rules=list(rules)),

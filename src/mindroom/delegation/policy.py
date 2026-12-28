@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from mindroom.config.models import split_model_reference
 from mindroom.delegation.audit import record_child_steering, record_undelivered_child_steering
 from mindroom.delegation.state import child_execution_identity
 from mindroom.hooks.context import DelegationDispatch
@@ -27,6 +28,7 @@ __all__ = [
     "check_child_dispatch_policy",
     "check_dispatch_policy",
     "delegation_grant",
+    "delegation_route_destination",
     "live_delegation_config",
     "recheck_steering_models",
 ]
@@ -45,13 +47,19 @@ def delegation_grant(child: DelegationChild) -> DelegationGrant:
 
 
 def live_delegation_config(config: Config) -> Config:
-    """Return the live config that authorization and execution use, not a toolkit's or response's snapshot."""
+    """Return the live config for delegation admission, or the snapshot if there is no live source."""
     context = get_tool_runtime_context()
     if context is not None:
         return context.current_config
     detached = get_detached_requester_context()
     live = detached.config_provider() if detached is not None else None
     return live if live is not None else config
+
+
+def delegation_route_destination(config: Config, model_name: str) -> tuple[object, ...] | None:
+    """Return the destination of the alias, independent of its reasoning level."""
+    model = config.models.get(split_model_reference(model_name)[0])
+    return None if model is None else model.configured_destination()
 
 
 async def check_child_dispatch_policy(
@@ -203,18 +211,26 @@ async def _check_steering_route(
 async def authorize_child_route(
     observation: ChildRunObservation,
     *,
-    requested_model: str | None,
-    resolved_model: str | None,
-    config: Config,
+    requested_model: str,
+    resolved_model: str,
+    pinned_config: Config,
     runtime_paths: RuntimePaths,
 ) -> str | None:
     """Authorize this turn's task and delivered parent steering before sending them on a route."""
     # A parallel tool batch can ask to switch to the same route more than once.
     async with observation.route_lock:
+        config = live_delegation_config(pinned_config)
+        destination = delegation_route_destination(pinned_config, resolved_model)
+        stale_route = f"Model `{resolved_model}` changed during this delegated turn."
+        # The hook must see the destination the adapter will actually use, not a repointed alias.
+        if destination is None or destination != delegation_route_destination(config, resolved_model):
+            return stale_route
         child = observation.child
         route = requested_model, resolved_model
-        approved_count = observation.approved_routes.get(route)
-        if approved_count is None:
+        approval = observation.approved_routes.get(route)
+        if approval is not None and approval[0] == destination:
+            approved_count = approval[1]
+        else:
             denial = await check_child_dispatch_policy(
                 child,
                 task=observation.turn_prompt,
@@ -241,7 +257,10 @@ async def authorize_child_route(
             if denial is not None:
                 return denial
             approved_count += 1
-        observation.approved_routes[route] = approved_count
+        # Hooks can suspend while the operator is reloading the config.
+        if destination != delegation_route_destination(live_delegation_config(pinned_config), resolved_model):
+            return stale_route
+        observation.approved_routes[route] = destination, approved_count
         return None
 
 

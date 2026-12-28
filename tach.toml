@@ -15629,6 +15629,7 @@ depends_on = ["mindroom.run_metadata_keys", "mindroom.usage.turn", "mindroom.wor
 [[modules]]
 path = "mindroom.delegation.policy"
 depends_on = [
+    "mindroom.config.models",
     "mindroom.delegation.audit",
     "mindroom.delegation.state",
     "mindroom.hooks.context",

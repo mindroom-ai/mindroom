@@ -430,7 +430,7 @@ def _build_model_provider(
         if bound_authorizer is not None:
 
             async def authorize_fallback(candidate: str) -> bool:
-                return eligible(candidate) and await bound_authorizer(candidate)
+                return eligible(candidate) and await bound_authorizer(candidate, config)
 
             allow_fallback = authorize_fallback
         stage = partial(

@@ -276,7 +276,7 @@ class ThreadModelTools(Toolkit):
                 observation,
                 requested_model=model_name,
                 resolved_model=budgeted_model_name,
-                config=current,
+                pinned_config=context.config,
                 runtime_paths=context.runtime_paths,
             )
             if denial is not None:

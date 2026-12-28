@@ -80,18 +80,19 @@ class AIPolicyScope:
 
 
 type _Scope = AbstractContextManager[None]
+type _FallbackRouteAuthorizer = Callable[[str, Config], Awaitable[bool]]
 
 _POLICY_SCOPE: ContextVar[AIPolicyScope | None] = ContextVar("ai_policy_scope", default=None)
 
-_FALLBACK_ROUTE_AUTHORIZER: ContextVar[Callable[[str], Awaitable[bool]] | None] = ContextVar(
+_FALLBACK_ROUTE_AUTHORIZER: ContextVar[_FallbackRouteAuthorizer | None] = ContextVar(
     "fallback_route_authorizer",
     default=None,
 )
 
 
 @contextmanager
-def fallback_route_authorizer(authorizer: Callable[[str], Awaitable[bool]] | None) -> Iterator[None]:
-    """Replace the current turn's authorization callback while routing model requests."""
+def fallback_route_authorizer(authorizer: _FallbackRouteAuthorizer | None) -> Iterator[None]:
+    """Set the current turn's route check, which receives the alias and the config serving it."""
     token = _FALLBACK_ROUTE_AUTHORIZER.set(authorizer)
     try:
         yield
@@ -99,7 +100,7 @@ def fallback_route_authorizer(authorizer: Callable[[str], Awaitable[bool]] | Non
         _FALLBACK_ROUTE_AUTHORIZER.reset(token)
 
 
-def current_fallback_route_authorizer() -> Callable[[str], Awaitable[bool]] | None:
+def current_fallback_route_authorizer() -> _FallbackRouteAuthorizer | None:
     """Return the additional route check bound by the current turn, if any."""
     return _FALLBACK_ROUTE_AUTHORIZER.get()
 

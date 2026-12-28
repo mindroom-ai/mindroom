@@ -51,7 +51,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
-from tests.support.plugins import publish_hook_plugin
+from tests.support.plugins import publish_hook_plugin, publish_test_plugins
 from tests.support.turn_mocks import install_model_providers
 from tests.test_background_subagent_behavior import _IDENTITY as _JOB_IDENTITY
 from tests.test_background_subagent_behavior import _Conversation
@@ -824,6 +824,84 @@ async def test_provider_failover_checks_dispatch_once(
         assert "Cloud finished" in str(result)
         assert len(cloud.requests) == 2
         assert all(any("Plan the rollout" in str(m.content) for m in request.messages) for request in cloud.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_change", ["failover", "switch"])
+async def test_child_cannot_dispatch_to_a_repointed_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route_change: str,
+) -> None:
+    """A hook allowing only Ollama must not approve a pinned OpenAI adapter after hot reload."""
+    config = _route_config()
+    config.models["local"].id = f"delegation-reload-{route_change}"
+    if route_change == "failover":
+        config.models["local"].fallbacks = ["cloud"]
+    live = config
+    paths = _runtime_paths(tmp_path)
+    owner = replace(_JOB_IDENTITY, thread_id="$thread", resolved_thread_id="$thread")
+    task = "Plan the rollout"
+    seen: list[tuple[str, str]] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def ollama_only(ctx: DelegationBeforeDispatchContext) -> None:
+        assert ctx.resolved_model is not None
+        provider = ctx.config.models[ctx.resolved_model].provider
+        seen.append((ctx.resolved_model, provider))
+        if provider != "ollama":
+            ctx.deny("Keep the brief on Ollama.")
+
+    async def reload_while_local_is_running() -> None:
+        nonlocal live
+        live = config.model_copy(deep=True)
+        live.models["cloud"] = ModelConfig(provider="ollama", id="delegation-reload-cloud")
+        publish_test_plugins(live, paths)
+        if route_change == "failover":
+            await _unavailable()
+
+    first = [Await(reload_while_local_is_running)]
+    local = ScriptedModel(
+        [first]
+        if route_change == "failover"
+        else [
+            [
+                *first,
+                *calls(tool_call("thread_model", "switch", action="switch", model_name="cloud", when="after-toolcall")),
+            ],
+            answer("Local finished"),
+        ],
+    )
+    cloud = ScriptedModel([answer("Cloud received the brief")])
+    providers = {config.models["local"].id: local, config.models["cloud"].id: cloud}
+    monkeypatch.setattr(registry, "_build_adapter", lambda model, *_args, **_kwargs: providers[model.id])
+    view = publish_hook_plugin(config, paths, "ollama-only", [ollama_only])
+    context = replace(
+        _delegate_runtime_context(config, paths, execution_identity=owner, hook_registry=view.hooks),
+        config_provider=lambda: live,
+    )
+    tools = DelegateTools(
+        "leader",
+        paths,
+        config,
+        agent_workspace_root_path(paths.storage_root, "leader"),
+        execution_identity=owner,
+        delegation_executor=default_delegation_executor(),
+    )
+    with tool_runtime_context(context):
+        result = await tools.run_subagent(agent_name="code", task=task, model="local")
+
+    assert not cloud.requests
+    assert seen == [("local", "ollama")]
+    assert any(task in str(message.content) for message in local.requests[0].messages)
+    if route_change == "failover":
+        assert len(local.requests) == 1
+        assert "Local is unavailable" in str(result)
+    else:
+        assert "Local finished" in str(result)
+        assert not resolve_thread_model_override(paths, "$thread", config=live).active
+        tool_result = next(message for message in local.requests[-1].messages if message.tool_call_id == "switch")
+        assert json.loads(str(tool_result.content))["status"] == "error"
 
 
 @pytest.mark.asyncio

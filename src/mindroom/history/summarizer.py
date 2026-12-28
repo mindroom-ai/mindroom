@@ -91,7 +91,7 @@ class SummaryModel:
     keeps_thinking_setting: bool = False
     eligible: Callable[[], bool] | None = None
     loader: Callable[[], ModelProvider] | None = None
-    route_name: str | None = None
+    authorize_route: Callable[[], Awaitable[bool]] | None = None
 
     def load(self) -> SummaryModel:
         """Load an unbound route before estimating or sending its first chunk."""
@@ -122,18 +122,21 @@ class Summarizer:
     clock: Callable[[], float] = time.time
     focus_tokens: int = 0
     allow_warm_fork: bool = True
-    authorize_route: Callable[[str], Awaitable[bool]] | None = None
-    fork_model_name: str | None = None
+    authorize_fork: Callable[[], Awaitable[bool]] | None = None
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
         if self.before_request is not None:
             self.before_request()
 
-    async def _begin_attempt(self, model_name: str, *, route_name: str | None = None) -> bool:
+    async def _begin_attempt(
+        self,
+        model_name: str,
+        authorize_route: Callable[[], Awaitable[bool]] | None,
+    ) -> bool:
         """Check the route and record the model only if it can dispatch the request."""
         self.check_request_allowed()
-        if self.authorize_route is not None and not await self.authorize_route(route_name or model_name):
+        if authorize_route is not None and not await authorize_route():
             return False
         if self.on_model_attempt is not None:
             self.on_model_attempt(model_name)
@@ -261,6 +264,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
     primary = plan.compaction_model_name
     active_config = active_config or config
     active_route = active_config.models.get(plan.active_model_name)
+    bound_authorizer = current_fallback_route_authorizer()
     models: list[SummaryModel] = []
     primary_error: Exception | None = None
     with refresh_active_ai_policy_scope(config):
@@ -308,7 +312,8 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
                     policy_scope=current_ai_policy_scope(),
                 )
             )
-            candidate = SummaryModel(bound, name, budget, keeps, eligibility, loader, route_name=route_name)
+            authorize_route = partial(bound_authorizer, route_name, route_config) if bound_authorizer else None
+            candidate = SummaryModel(bound, name, budget, keeps, eligibility, loader, authorize_route)
             if not models:
                 try:
                     candidate = candidate.load()
@@ -335,8 +340,7 @@ def load_summarizer(  # noqa: C901 - Keep route planning and initial provider pr
         fallbacks=tuple(fallbacks),
         on_model_attempt=on_model_attempt,
         focus_tokens=plan.summary_input_budget_tokens - input_budget,
-        authorize_route=current_fallback_route_authorizer(),
-        fork_model_name=plan.active_model_name,
+        authorize_fork=partial(bound_authorizer, plan.active_model_name, active_config) if bound_authorizer else None,
         # A promoted fallback can reuse a warm request only if it kept the turn's provider binding.
         allow_warm_fork=(
             plan.can_summarize_on_active_connection and (primary_error is None or first.model is active_model)
@@ -458,7 +462,7 @@ async def _try_fork_summary(  # noqa: C901 - keep the fork outcome and downgrade
     candidate = state.current_model
     if candidate.eligible is not None and not candidate.eligible():
         return None
-    if not await summarizer._begin_attempt(candidate.name, route_name=summarizer.fork_model_name):
+    if not await summarizer._begin_attempt(candidate.name, summarizer.authorize_fork):
         return None
     committed_work = asyncio.Event()
     try:
@@ -620,7 +624,7 @@ async def summarize_chunk(  # noqa: C901, PLR0912, PLR0915 - model selection and
             }
             if candidate.eligible is not None and not candidate.eligible():
                 break
-            if not await summarizer._begin_attempt(candidate.name, route_name=candidate.route_name):
+            if not await summarizer._begin_attempt(candidate.name, candidate.authorize_route):
                 break
             started = asyncio.get_running_loop().time()
             logger.info("Compaction summary chunk request", **fields)

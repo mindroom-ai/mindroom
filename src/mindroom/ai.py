@@ -49,7 +49,7 @@ from mindroom.delegation.lifecycle import (
     running_child_job_turn,
     running_child_run,
 )
-from mindroom.delegation.policy import authorize_child_route, live_delegation_config
+from mindroom.delegation.policy import authorize_child_route
 from mindroom.delegation.state import DelegationExecutor, child_execution_identity
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import empty_response_error_info, log_reply_error, model_error_labels
@@ -1609,7 +1609,7 @@ async def run_delegated_child_response(  # noqa: C901 - owns the delegated respo
                 observation,
                 requested_model=requested,
                 resolved_model=model_name,
-                config=live_delegation_config(child_config),
+                pinned_config=child_config,
                 runtime_paths=runtime_paths,
             )
             if denial is not None:
