@@ -842,7 +842,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 runtime_paths=paths,
                 refresh_scheduler=None,
                 approval_calls=(),
-                prompt=None,
+                prompt=child.task,
                 carried_cost=None,
             )
         assert called_toolkits == []
@@ -866,7 +866,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 runtime_paths=paths,
                 refresh_scheduler=None,
                 approval_calls=(),
-                prompt=None,
+                prompt=child.task,
                 carried_cost=None,
             )
         assert called_toolkits == []
@@ -886,7 +886,7 @@ async def test_execute_child_approval_resume_verifies_sandbox_placement_and_excl
                 runtime_paths=paths,
                 refresh_scheduler=None,
                 approval_calls=(),
-                prompt=None,
+                prompt=child.task,
                 carried_cost=None,
             )
         assert called_toolkits == [()]

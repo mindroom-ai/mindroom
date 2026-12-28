@@ -62,6 +62,18 @@ def delegation_route_destination(config: Config, model_name: str) -> tuple[objec
     return None if model is None else model.configured_destination()
 
 
+def _destination_drifted(
+    pinned_config: Config,
+    live_config: Config,
+    resolved_model: str,
+    destination: tuple[object, ...] | None,
+) -> bool:
+    """Across snapshots, require a known, unchanged destination."""
+    if live_config is pinned_config:
+        return False
+    return destination is None or destination != delegation_route_destination(live_config, resolved_model)
+
+
 async def check_child_dispatch_policy(
     child: DelegationChild,
     *,
@@ -223,7 +235,7 @@ async def authorize_child_route(
         destination = delegation_route_destination(pinned_config, resolved_model)
         stale_route = f"Model `{resolved_model}` changed during this delegated turn."
         # The hook must see the destination the adapter will actually use, not a repointed alias.
-        if destination is None or destination != delegation_route_destination(config, resolved_model):
+        if _destination_drifted(pinned_config, config, resolved_model, destination):
             return stale_route
         child = observation.child
         route = requested_model, resolved_model
@@ -258,7 +270,7 @@ async def authorize_child_route(
                 return denial
             approved_count += 1
         # Hooks can suspend while the operator is reloading the config.
-        if destination != delegation_route_destination(live_delegation_config(pinned_config), resolved_model):
+        if _destination_drifted(pinned_config, live_delegation_config(pinned_config), resolved_model, destination):
             return stale_route
         observation.approved_routes[route] = destination, approved_count
         return None

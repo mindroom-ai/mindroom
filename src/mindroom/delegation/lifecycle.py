@@ -259,7 +259,7 @@ class ChildRunObservation:
     turn_operation: DelegationTurnOperation = "start"
     delivered_parent_steering: list[SteeringNote] = field(default_factory=list)
     # Alias pair -> (configured destination, count of approved parent steering notes).
-    approved_routes: dict[tuple[str, str], tuple[tuple[object, ...], int]] = field(
+    approved_routes: dict[tuple[str, str], tuple[tuple[object, ...] | None, int]] = field(
         default_factory=dict,
         init=False,
         repr=False,
@@ -1235,11 +1235,10 @@ async def child_run_context(  # noqa: PLR0915 - Drain owned work before settling
         release_start_slot=release_start_slot,
     )
     # Admission approved this snapshot's route. A paused route also already saw the retained steering.
-    if (destination := delegation_route_destination(config, child.model_name)) is not None:
-        observation.approved_routes[child.requested_model_name, child.model_name] = (
-            destination,
-            len(observation.delivered_parent_steering),
-        )
+    observation.approved_routes[child.requested_model_name, child.model_name] = (
+        delegation_route_destination(config, child.model_name),
+        len(observation.delivered_parent_steering),
+    )
 
     async def authorize_fallback(candidate: str, pinned_config: Config) -> bool:
         denial = await authorize_child_route(

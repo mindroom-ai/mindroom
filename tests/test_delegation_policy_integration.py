@@ -724,6 +724,34 @@ async def test_allowed_named_child_dispatches_once_with_its_own_model_fence(
 
 
 @pytest.mark.asyncio
+async def test_child_initial_route_without_a_destination_dispatches_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a reload, starting an admitted route does not ask policy again for a mocked default provider."""
+    tools, config, paths = _tools(tmp_path)
+    del config.models["default"]
+    config.memory.backend = "none"
+    entity_ids(config, paths)
+    child = ScriptedModel([answer("Plan complete")])
+    install_model_providers(monkeypatch, {"default": child})
+    seen: list[str | None] = []
+
+    @hook(EVENT_DELEGATION_BEFORE_DISPATCH)
+    async def observe(ctx: DelegationBeforeDispatchContext) -> None:
+        seen.append(ctx.resolved_model)
+
+    view = publish_hook_plugin(config, paths, "observe-delegation", [observe])
+    context = replace(_context_for(config, paths), hooks=HookBindings(registry=view.hooks))
+    with tool_runtime_context(context):
+        result = await tools.run_subagent(agent_name="child", task="Plan the rollout")
+
+    assert "Plan complete" in str(result)
+    assert len(child.requests) == 1
+    assert seen == ["default"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("limit", ["pending", "turn"])
 async def test_mailbox_refusal_does_not_emit_dispatch_policy(tmp_path: Path, limit: str) -> None:
     """A deterministic capacity or per-turn refusal does not call the policy hook."""
